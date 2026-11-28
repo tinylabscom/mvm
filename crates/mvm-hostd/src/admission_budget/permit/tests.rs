@@ -1127,22 +1127,35 @@ fn a_held_machine_counts_once_whatever_a_crash_left_of_its_record() {
         permit.bind_plan(&plan).unwrap();
         permit.mark_dispatching(&plan).unwrap();
         crashed_at(home.path(), "held", point, Some(&dead_marker()), true);
-        assert!(neighbour_is_counted(home.path()), "{point:?}");
+        // Exactly one 512 MiB charge: on a 1024 MiB host one more fits, two do not.
+        let _one_more =
+            HostBudgetPermit::reserve_at(home.path(), &wider(), "one-more", charge()).unwrap();
+        let error = HostBudgetPermit::reserve_at(home.path(), &wider(), "two-more", charge())
+            .expect_err("the hold and the new boot fill the host");
+        assert!(
+            format!("{error:#}").contains("exceed this host's budget"),
+            "{point:?}: {error:#}"
+        );
     }
 }
 
 #[test]
-fn a_charge_record_that_cannot_be_written_fails_the_start() {
-    use std::os::unix::fs::PermissionsExt as _;
+fn a_charge_record_that_cannot_be_renamed_into_place_fails_the_start() {
     let home = tempfile::tempdir().unwrap();
-    let directory = mvm_core::config::vm_state_dir_at(home.path(), "read-only");
-    mvm_core::config::create_private_dir(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let written = super::super::record_charge_at(home.path(), "read-only", charge());
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "blocked");
+    // A non-empty directory where the record goes: the temp file writes and
+    // syncs, and the rename is what fails.
+    let target = directory.join(super::super::CHARGE_FILE);
+    std::fs::create_dir_all(target.join("occupied")).unwrap();
     assert!(
-        written.is_err(),
+        super::super::record_charge_at(home.path(), "blocked", charge()).is_err(),
         "a record that did not land must fail the start"
     );
-    assert!(!directory.join(super::super::CHARGE_FILE).exists());
+    assert!(target.is_dir());
+    let leftovers: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != super::super::CHARGE_FILE)
+        .collect();
+    assert!(leftovers.is_empty(), "no temp file is left: {leftovers:?}");
 }
