@@ -568,7 +568,7 @@ mod tests {
     fn root_preboot_refusal_reconciles_only_matching_original_runtime_proof() {
         let _guard = mvm_runtime::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(home.path());

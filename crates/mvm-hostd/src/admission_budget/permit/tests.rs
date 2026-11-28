@@ -781,7 +781,7 @@ fn never_dispatched_reconciliation_refuses_ordinary_dispatched_and_running_holds
 fn runtime_preboot_proof_keeps_coordinator_charged_until_durable_cancellation() {
     let _guard = mvm_runtime::base::runtime_meta::HOME_TEST_LOCK
         .lock()
-        .expect("home lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = tempfile::tempdir().unwrap();
     let mut env = mvm_core::util::test_env::TestEnv::new();
     env.isolate_mvm_home(home.path());

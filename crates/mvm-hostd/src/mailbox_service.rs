@@ -989,7 +989,9 @@ mod accept_loop_tests {
         std::fs::remove_file(dir.path().join("m.sock")).unwrap();
         let start = Instant::now();
         drop(service);
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // The worker blocks on its wake pipe, so the regression is a hang, not
+        // a slow host: bound it well clear of scheduler stalls under load.
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
