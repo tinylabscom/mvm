@@ -47,6 +47,8 @@ pub(super) struct Store<'a> {
     pub(super) home: &'a Path,
     pub(super) state_dir: &'a Path,
     pub(super) coordinator: PathBuf,
+    /// What counts as now when deciding what is due, in Unix milliseconds.
+    pub(super) now_ms: i64,
 }
 
 /// Expire and compact what is due in the mailbox store of the stopped VM
@@ -71,6 +73,7 @@ pub fn expire_quarantined_mailbox(vm_name: &str) -> Result<MailboxExpiry> {
         home: &home,
         state_dir: Path::new(&state_dir),
         coordinator,
+        now_ms: crate::mailbox_launch::actor_template::current_time_ms()?,
     })
 }
 
@@ -182,7 +185,7 @@ pub(super) fn expire(store: &Store<'_>) -> Result<MailboxExpiry> {
     )
     .map_err(ordered)?;
     require_reached(&anchor, &enrolled).map_err(Error::other)?;
-    let now = crate::mailbox_launch::actor_template::current_time_ms()?;
+    let now = store.now_ms;
     let mut done = MailboxExpiry {
         expired: 0,
         compactions: 0,
