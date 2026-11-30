@@ -377,6 +377,11 @@ impl VmmDriver for MockDriver {
         child_vm_name: &str,
         _child_dir: &Path,
     ) -> std::result::Result<(), PreloadedResumeError> {
+        if !self.preloaded_standby {
+            return Err(PreloadedResumeError::Refused(StandbyError::Unsupported {
+                backend: self.name().to_string(),
+            }));
+        }
         if !self.unresponsive_preloaded_child {
             return Ok(());
         }

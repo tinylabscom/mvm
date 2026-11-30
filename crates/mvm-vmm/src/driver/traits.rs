@@ -315,7 +315,9 @@ pub trait VmmDriver: Send + Sync {
         _child_vm_name: &str,
         _child_dir: &Path,
     ) -> std::result::Result<(), PreloadedResumeError> {
-        Ok(())
+        Err(PreloadedResumeError::Refused(StandbyError::Unsupported {
+            backend: self.name().to_string(),
+        }))
     }
 
     /// Resume a child returned earlier by [`preload_standby_child`](Self::preload_standby_child).

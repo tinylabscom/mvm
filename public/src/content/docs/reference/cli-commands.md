@@ -1823,7 +1823,8 @@ scope carrying the grant and leaves the paused child for the next launch; if
 that restore is refused, the run fails and the paused child is discarded. In
 every other case (no other standby ready, a launch placed on host cores, or a
 launch no standby can serve) the paused child is discarded and the launch boots
-cold. A paused child found gone or unresponsive before the claim checks or
+cold. A paused child found gone or unresponsive (about 5 s for a wedged
+one), or whose host channels cannot be set up, before the claim checks or
 resumes it is discarded, and the launch boots cold with
 `cold_reason=preloaded_child_unusable` (a launch that requires a warm claim
 fails instead). A failed integrity check of the child, a read-only volume that

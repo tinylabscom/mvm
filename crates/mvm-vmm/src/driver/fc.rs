@@ -1428,13 +1428,15 @@ impl RunningVm for FcRunningVm {
 
     fn kill(&self) -> Result<()> {
         // Firecracker runs as the invoking user, so the signal is a plain
-        // kill; liveness is probed via /proc/<pid>/comm so a recycled pid is
-        // not mistaken for the VMM. The escalation is SIGTERM → grace →
+        // kill, sent only to the Firecracker serving this VM's socket. The escalation is SIGTERM → grace →
         // SIGKILL, mirroring the raw stop path.
         let Some(pid) = self.pid else {
             return Ok(());
         };
-        if !crate::fc::is_firecracker_pid_running(pid)? {
+        // A pid that is a Firecracker serving another socket belongs to
+        // another VM now, and is never signalled.
+        let socket = crate::fc::fc_api_socket_path(&self.state_dir.to_string_lossy());
+        if !crate::fc::is_firecracker_for_socket(pid, Path::new(&socket))? {
             remove_pid_marker_if_matches(&self.pid_file, pid);
             return Ok(());
         }
@@ -2454,6 +2456,9 @@ mod tests {
         let _guard = crate::host::shell::mock::install_handler(|script| {
             if script.starts_with("cat ") {
                 crate::host::shell::mock::MockResponse::ok("4242")
+            } else if script.contains("echo firecracker") {
+                // The socket-identity probe `kill` runs before it signals.
+                crate::host::shell::mock::MockResponse::ok("gone")
             } else {
                 crate::host::shell::mock::MockResponse::ok("no")
             }
@@ -2861,19 +2866,32 @@ mod tests {
         drop(held.join());
     }
 
-    /// The child's Firecracker died and its recorded pid now names another
-    /// process. The failed probe stops the child only through the teardown
-    /// that confirms the pid is the Firecracker serving this child's socket,
-    /// so the other process is never signalled.
+    /// A process named `firecracker` serving another socket, as another VM's
+    /// Firecracker that took over a dead child's pid would be.
+    #[cfg(target_os = "linux")]
+    fn another_vms_firecracker(dir: &Path) -> std::process::Child {
+        let impostor = dir.join("firecracker");
+        std::fs::copy("/bin/sh", &impostor).unwrap();
+        let child = std::process::Command::new(&impostor)
+            .args(["-c", "sleep 60; :", "firecracker", "--api-sock"])
+            .arg(dir.join("other").join("fc.socket"))
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        child
+    }
+
+    /// The child's Firecracker died and its recorded pid now belongs to
+    /// another VM's Firecracker. The failed probe stops the child only
+    /// through the teardown that confirms the pid serves this child's socket,
+    /// so the other VM is never signalled.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_failed_probe_never_signals_a_process_that_is_not_the_childs_firecracker() {
+    fn a_failed_probe_never_signals_another_vms_firecracker() {
         let tmp = tempfile::tempdir().unwrap();
         let child_dir = tmp.path().join("c");
         std::fs::create_dir_all(&child_dir).unwrap();
-        let mut other = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        let mut other = another_vms_firecracker(tmp.path());
         std::fs::write(child_dir.join("fc.pid"), other.id().to_string()).unwrap();
 
         let error = FcDriver::new()
@@ -2882,19 +2900,48 @@ mod tests {
 
         assert!(
             other.try_wait().unwrap().is_none(),
-            "the process the stale marker names is not signalled: {error:?}"
+            "another VM's Firecracker is not signalled: {error:?}"
         );
-        #[cfg(target_os = "linux")]
-        {
-            assert!(
-                matches!(error, PreloadedResumeError::BeforeActivation(_)),
-                "{error:?}"
-            );
-            assert!(
-                !child_dir.join("fc.pid").exists(),
-                "the stale marker is removed"
-            );
-        }
+        assert!(
+            matches!(error, PreloadedResumeError::BeforeActivation(_)),
+            "{error:?}"
+        );
+        assert!(
+            !child_dir.join("fc.pid").exists(),
+            "the stale marker is removed"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    /// A recorded pid that now belongs to another VM's Firecracker, serving
+    /// another socket, is never signalled by a stop of this VM: the process
+    /// is named `firecracker`, so only the socket check protects it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_never_signals_a_firecracker_serving_another_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut other = another_vms_firecracker(tmp.path());
+        let state_dir = tmp.path().join("child");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let pid_file = state_dir.join("fc.pid");
+        std::fs::write(&pid_file, other.id().to_string()).unwrap();
+        let vm = FcRunningVm {
+            id: VmId("child".into()),
+            state_dir: state_dir.clone(),
+            pid_file,
+            pid: Some(other.id()),
+            vsock_uds: state_dir.join("runtime/v.sock").display().to_string(),
+            flush_via_agent: false,
+        };
+
+        vm.kill()
+            .expect("a pid serving another socket is already gone for this VM");
+
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another VM's Firecracker is not signalled"
+        );
         let _ = other.kill();
         let _ = other.wait();
     }

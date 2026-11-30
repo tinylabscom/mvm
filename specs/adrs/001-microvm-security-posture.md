@@ -537,9 +537,13 @@ are limits, not guarantees:
    is stopped through the identity-checked Firecracker teardown and its
    standby dropped; its guest never ran, so the launch keeps its admission and
    boots cold (`cold_reason=preloaded_child_unusable`), or fails when it
-   requires a warm claim. The probe runs before the claim spawns the child's
-   endpoint or registers its broker, so an unusable child costs the probe (at
-   most 2 s) and no plan material reaches an endpoint for it. Any later failure (reading the
+   requires a warm claim. The state-dir check and the probe run before the
+   claim spawns the child's endpoint or registers its broker, so for those no
+   plan material reaches an endpoint; a wedged child costs the probe plus its
+   stop, about 5 s. Host channels are set up after the endpoint and broker,
+   so when they fail, the endpoint has already been handed the plan's policy
+   and substitution secrets before it is reaped and the admission returned,
+   and the cold boot spawns a second endpoint. Any later failure (reading the
    device anchors, a failed integrity check of the capture or the restored
    layout, a late volume that cannot be attached, or the resume request itself,
    which can take effect even when it reports failure) fails the launch with
@@ -554,6 +558,11 @@ are limits, not guarantees:
    are kept alive with it, even when the guest never ran. A failed claim after
    host channels were armed may also leave their exit-capture thread and
    descriptor until the launcher exits.
+   The teardown counts a missing `fc.pid` as stopped, so a wedged child whose
+   marker was removed is orphaned while the launch boots cold, until the orphan
+   sweep finds it. The probe is not repeated before the resume, so a child that
+   wedges between the two costs up to the 30-second API budget and then fails
+   the launch with its admission spent.
    A child the teardown cannot stop keeps its dir until the sweep finds its
    process gone. Its standby record is dropped all the same, so the paused
    VMM holds guest memory no budget counts, and a cold boot under its name is

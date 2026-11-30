@@ -669,6 +669,14 @@ fn an_unresponsive_preloaded_child_gives_the_launch_back_its_admission() {
         .expect_err("an unresponsive child cannot be resumed");
 
     assert!(matches!(error, StandbyError::ReservationLost), "{error}");
+    assert!(
+        runner.spawner.seen_vm.lock().unwrap().is_none(),
+        "the probe runs before any endpoint is spawned with the plan's secrets"
+    );
+    assert!(
+        runner.broker.seen.lock().unwrap().is_none(),
+        "the probe runs before the broker is registered"
+    );
     assert_eq!(runner.driver.killed_vms(), [parent.child_name()]);
     assert!(
         parent.pool.load(&parent.handle.id).is_err(),
