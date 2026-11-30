@@ -34,8 +34,8 @@ use mvm_core::vm_backend::{
 use crate::driver::spec::{BlockDev, KernelImage};
 use crate::driver::spec::{VmmSpec, VsockDirection, VsockPort};
 use crate::driver::traits::{
-    ChildForkRequest, DuplexStream, PreloadChildRequest, PreloadedChild, RunningVm,
-    StandbyParentSpawn, VmmDriver,
+    ChildForkRequest, DuplexStream, PreloadChildRequest, PreloadedChild, PreloadedResumeError,
+    RunningVm, StandbyParentSpawn, VmmDriver,
 };
 use crate::fc::{
     FcCapabilities, FirecrackerGuard, api_put_session, api_session, fc_pid_path,
@@ -314,6 +314,32 @@ fn fork_restore_error(e: anyhow::Error) -> StandbyError {
         None => StandbyError::ClaimFailed(format!("restore forked child: {e}")),
     }
 }
+
+/// Stop an unusable preloaded child through the teardown that signals only a
+/// process it confirms is the Firecracker serving this child's socket, then
+/// report it. A recorded pid that now names another process is never reached.
+/// A stop that cannot be confirmed is reported as such, so the claim keeps the
+/// child's reservation.
+fn unusable_preloaded_child(
+    child_vm_name: &str,
+    child_dir: &Path,
+    detail: String,
+) -> PreloadedResumeError {
+    use crate::snapshot::SnapshotIO as _;
+    let detail = format!("preloaded child '{child_vm_name}': {detail}");
+    match crate::fc::io::FirecrackerIO::new(child_dir.join("fc.socket")).teardown_paused() {
+        Ok(()) => PreloadedResumeError::BeforeActivation(StandbyError::ClaimFailed(detail)),
+        Err(stop) => PreloadedResumeError::Refused(StandbyError::StopUnconfirmed(format!(
+            "{detail}; stopping it failed: {stop:#}"
+        ))),
+    }
+}
+
+/// How long a preloaded child's paused Firecracker gets to answer before a
+/// claim gives up on it. It has been running since refill and answers in well
+/// under a millisecond, so a stopped or wedged one fails the claim at once,
+/// before anything about the child is checked or resumed.
+const PRELOADED_CHILD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Preserve every context frame from a failed standby preload at the driver
 /// boundary. The pool command can only report the `StandbyError` string, so a
@@ -1116,46 +1142,66 @@ impl VmmDriver for FcDriver {
         })
     }
 
+    fn check_preloaded_child(
+        &self,
+        child_vm_name: &str,
+        child_dir: &Path,
+    ) -> std::result::Result<(), PreloadedResumeError> {
+        if !child_dir.is_dir() {
+            return Err(unusable_preloaded_child(
+                child_vm_name,
+                child_dir,
+                format!("state dir {} is missing", child_dir.display()),
+            ));
+        }
+        crate::fc::fc_api::answers_within(
+            &child_dir.join("fc.socket"),
+            PRELOADED_CHILD_PROBE_TIMEOUT,
+        )
+        .map_err(|error| {
+            unusable_preloaded_child(
+                child_vm_name,
+                child_dir,
+                format!("its Firecracker does not answer: {error:#}"),
+            )
+        })
+    }
+
     fn resume_preloaded_child(
         &self,
         req: &ChildForkRequest<'_>,
-    ) -> std::result::Result<(), StandbyError> {
+    ) -> std::result::Result<(), PreloadedResumeError> {
         let started = std::time::Instant::now();
-        if !req.child_dir.is_dir() {
-            return Err(StandbyError::ClaimFailed(format!(
-                "resume preloaded child '{}': state dir {} is missing",
-                req.child_vm_name,
-                req.child_dir.display()
-            )));
-        }
         let runtime_dir = req.child_dir.join("runtime");
-        std::fs::create_dir_all(&runtime_dir).map_err(|e| {
-            StandbyError::ClaimFailed(format!(
-                "resume preloaded child '{}': create runtime dir {}: {e}",
-                req.child_vm_name,
-                runtime_dir.display()
-            ))
-        })?;
-        arm_host_channels(req.channels, req.child_dir, &runtime_dir).map_err(|e| {
-            StandbyError::ClaimFailed(format!(
-                "resume preloaded child '{}': wiring host channels: {e}",
-                req.child_vm_name
-            ))
-        })?;
+        std::fs::create_dir_all(&runtime_dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| arm_host_channels(req.channels, req.child_dir, &runtime_dir))
+            .map_err(|error| {
+                unusable_preloaded_child(
+                    req.child_vm_name,
+                    req.child_dir,
+                    format!("setting up host channels: {error:#}"),
+                )
+            })?;
         crate::agent_debug::phase("fc-resume", started, "phase=channels_armed");
-        let devices = crate::fc::host::fork_devices_for(req.child_vm_name, req.child_dir)
-            .map_err(|error| StandbyError::ClaimFailed(format!("{error:#}")))?;
-        let io = crate::fc::io::FirecrackerIO::new(req.child_dir.join("fc.socket"))
-            .forking_onto(devices);
-        crate::agent_debug::phase("fc-resume", started, "phase=devices_built");
-        crate::fc::host::resume_preloaded_fork_child(
-            &io,
-            req.child_dir,
-            req.runtime_artifacts_sha256,
-            req.device_anchors_sha256,
-            req.late_volumes,
-        )
-        .map_err(|error| StandbyError::ClaimFailed(format!("{error:#}")))
+        // From here the child's evidence is read and checked, and then it is
+        // resumed: every failure is refused, never an unusable child.
+        (|| {
+            let devices = crate::fc::host::fork_devices_for(req.child_vm_name, req.child_dir)?;
+            let io = crate::fc::io::FirecrackerIO::new(req.child_dir.join("fc.socket"))
+                .forking_onto(devices);
+            crate::agent_debug::phase("fc-resume", started, "phase=devices_built");
+            crate::fc::host::resume_preloaded_fork_child(
+                &io,
+                req.child_dir,
+                req.runtime_artifacts_sha256,
+                req.device_anchors_sha256,
+                req.late_volumes,
+            )
+        })()
+        .map_err(|error| {
+            PreloadedResumeError::Refused(StandbyError::ClaimFailed(format!("{error:#}")))
+        })
     }
 
     fn fork_standby_child(
@@ -1382,13 +1428,15 @@ impl RunningVm for FcRunningVm {
 
     fn kill(&self) -> Result<()> {
         // Firecracker runs as the invoking user, so the signal is a plain
-        // kill; liveness is probed via /proc/<pid>/comm so a recycled pid is
-        // not mistaken for the VMM. The escalation is SIGTERM → grace →
+        // kill, sent only to the Firecracker serving this VM's socket. The escalation is SIGTERM → grace →
         // SIGKILL, mirroring the raw stop path.
         let Some(pid) = self.pid else {
             return Ok(());
         };
-        if !crate::fc::is_firecracker_pid_running(pid)? {
+        // A pid that is a Firecracker serving another socket belongs to
+        // another VM now, and is never signalled.
+        let socket = crate::fc::fc_api_socket_path(&self.state_dir.to_string_lossy());
+        if !crate::fc::is_firecracker_for_socket(pid, Path::new(&socket))? {
             remove_pid_marker_if_matches(&self.pid_file, pid);
             return Ok(());
         }
@@ -2408,6 +2456,9 @@ mod tests {
         let _guard = crate::host::shell::mock::install_handler(|script| {
             if script.starts_with("cat ") {
                 crate::host::shell::mock::MockResponse::ok("4242")
+            } else if script.contains("echo firecracker") {
+                // The socket-identity probe `kill` runs before it signals.
+                crate::host::shell::mock::MockResponse::ok("gone")
             } else {
                 crate::host::shell::mock::MockResponse::ok("no")
             }
@@ -2786,6 +2837,148 @@ mod tests {
             ),
             other => panic!("expected SpawnFailed, got {other:?}"),
         }
+    }
+
+    /// The real driver's wiring of the liveness probe: a paused child whose
+    /// Firecracker accepts the connection and never answers is refused as
+    /// unusable, before anything about it is checked or resumed, and within
+    /// the probe's timeout rather than the 30-second API budget.
+    #[test]
+    fn a_silent_paused_child_is_unusable_before_activation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child_dir = tmp.path().join("c");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(child_dir.join("fc.socket")).unwrap();
+        let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let started = std::time::Instant::now();
+
+        let error = FcDriver::new()
+            .check_preloaded_child("child-vm-1", &child_dir)
+            .unwrap_err();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        match error {
+            PreloadedResumeError::BeforeActivation(StandbyError::ClaimFailed(message)) => {
+                assert!(message.contains("does not answer"), "{message}");
+            }
+            other => panic!("expected an unusable child, got {other:?}"),
+        }
+        drop(held.join());
+    }
+
+    /// A process named `firecracker` serving another socket, as another VM's
+    /// Firecracker that took over a dead child's pid would be.
+    #[cfg(all(test, target_os = "linux"))]
+    fn another_vms_firecracker(dir: &Path) -> std::process::Child {
+        let impostor = dir.join("firecracker");
+        std::fs::copy("/bin/sh", &impostor).unwrap();
+        // Its own `sleep` outlives a kill of the shell; with no inherited
+        // output it holds nothing of the test runner's open.
+        let child = std::process::Command::new(&impostor)
+            .args(["-c", "sleep 60; :", "firecracker", "--api-sock"])
+            .arg(dir.join("other").join("fc.socket"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        child
+    }
+
+    /// The child's Firecracker died and its recorded pid now belongs to
+    /// another VM's Firecracker. The failed probe stops the child only
+    /// through the teardown that confirms the pid serves this child's socket,
+    /// so the other VM is never signalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_probe_never_signals_another_vms_firecracker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child_dir = tmp.path().join("c");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let mut other = another_vms_firecracker(tmp.path());
+        std::fs::write(child_dir.join("fc.pid"), other.id().to_string()).unwrap();
+
+        let error = FcDriver::new()
+            .check_preloaded_child("child-vm-1", &child_dir)
+            .unwrap_err();
+
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another VM's Firecracker is not signalled: {error:?}"
+        );
+        assert!(
+            matches!(error, PreloadedResumeError::BeforeActivation(_)),
+            "{error:?}"
+        );
+        assert!(
+            !child_dir.join("fc.pid").exists(),
+            "the stale marker is removed"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    /// A recorded pid that now belongs to another VM's Firecracker, serving
+    /// another socket, is never signalled by a stop of this VM: the process
+    /// is named `firecracker`, so only the socket check protects it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_never_signals_a_firecracker_serving_another_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut other = another_vms_firecracker(tmp.path());
+        let state_dir = tmp.path().join("child");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let pid_file = state_dir.join("fc.pid");
+        std::fs::write(&pid_file, other.id().to_string()).unwrap();
+        let vm = FcRunningVm {
+            id: VmId("child".into()),
+            state_dir: state_dir.clone(),
+            pid_file,
+            pid: Some(other.id()),
+            vsock_uds: state_dir.join("runtime/v.sock").display().to_string(),
+            flush_via_agent: false,
+        };
+
+        vm.kill()
+            .expect("a pid serving another socket is already gone for this VM");
+
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another VM's Firecracker is not signalled"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    /// Everything after the probe and the host channels belongs to the
+    /// refused class: the device anchors are read here, and the capture and
+    /// layout are checked after, so a failure is evidence, not an unusable
+    /// child, and the launch's admission stays spent.
+    #[test]
+    fn a_child_whose_devices_cannot_be_built_is_refused_not_unusable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child_dir = tmp.path().join("c");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        let req = ChildForkRequest {
+            child_vm_name: "child-vm-1",
+            child_dir: &child_dir,
+            runtime_artifacts_sha256: None,
+            device_anchors_sha256: None,
+            parent_vm_name: None,
+            genid: sample_generation_token(),
+            channels: &[],
+            cpu_grant: None,
+            admitted_plan: None,
+            late_volumes: &[],
+        };
+
+        let error = FcDriver::new().resume_preloaded_child(&req).unwrap_err();
+
+        assert!(
+            matches!(error, PreloadedResumeError::Refused(_)),
+            "{error:?}"
+        );
     }
 
     #[test]
