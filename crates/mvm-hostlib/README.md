@@ -220,8 +220,8 @@ not accepted. New host-local requests reject duplicate or unknown fields and
 return generic parse diagnostics rather than echoing payload bytes.
 
 Export/status and self-identity verification may initialize the local identity.
-The v0 report has a zero boot measurement and no hardware measurement: a valid
-signature is not measured-boot or native readiness evidence. Report envelope
+The report carries no boot or hardware measurement: a valid signature is not
+measured-boot or native readiness evidence. Report envelope
 bytes are JSON integer arrays (0–255), not base64. Status paths describe storage,
 not keys or capabilities. Revocation update/status may initialize the private
 store directory and lock even on refusal or missing state. That infrastructure

@@ -9,15 +9,13 @@ Accepted.
 
 ## Amendment
 
-*2026-08-24.* The project now ships an opt-in TPM2 attestation provider
-(`mvm-core/attestation-tpm2`) that can quote PCR values from a host TPM
-or a software TPM. This reverses the earlier "hardware-backed key
-attestation is out of scope" wording, but only to the extent that the
-provider is a supported measurement source. It does **not** reverse the
-trusted-host boundary: a malicious host remains out of scope, because the
-host still owns the TPM, the TCTI connection, and the launch material.
-The "Explicit out of scope" and "Non-goals" sections below are updated
-to reflect this narrower in-scope change.
+*2026-11-30.* The opt-in TPM2 attestation provider added on 2026-08-24 is
+removed. No shipped path invoked it, and the host attestation report carried
+an all-zero boot measurement and no hardware measurement, so it bound nothing.
+`mvmctl trust attest` reports now bind only the host identity key and a fresh
+nonce; they are not evidence of a measured boot. Hardware-backed key
+attestation is out of scope again, as the "Explicit out of scope" and
+"Non-goals" sections below state.
 
 ## Context
 
@@ -50,11 +48,8 @@ A **malicious host** — the machine running `mvmctl` itself — is out of
 scope. mvmctl trusts the host with the hypervisor, the GC roots, the
 user's secrets, and the private signing keys. **Multi-tenant guests** are
 out of scope: one guest is one workload. **Hardware-backed key
-attestation against a malicious host** remains out of scope: a real TPM2
-source is now supported as an opt-in, host-measured attestation input,
-but it does not move the trusted-host boundary because the host still
-controls the TPM, the TCTI, and the launch material (see "Explicit out
-of scope" and "Amendment" above).
+attestation** is out of scope: mvm ships no hardware attestation provider
+(see "Explicit out of scope" and "Amendment" above).
 
 ### Hardware boundary, not a userspace syscall sandbox
 
@@ -617,11 +612,10 @@ are limits, not guarantees:
 - **Hardware-backed key attestation against a malicious host.** Every
   trust anchor a guest verifies today — the kernel cmdline, the per-launch
   config drive, even the dm-verity roothash — remains provisioned by the
-  same trusted launcher that provisions the material it protects. A real
-  TPM2 source is now supported as an opt-in, host-measured attestation
-  input, but it does not move the trusted-host boundary: the host still
-  owns the TPM, the TCTI connection, and the launch material, so a
-  compromised host remains out of scope. Real separation against a
+  same trusted launcher that provisions the material it protects. mvm
+  ships no hardware attestation provider; a host-measured TPM quote would
+  not move the trusted-host boundary anyway, because the host owns the TPM
+  and the launch material. Real separation against a
   malicious host still requires a trust root the host cannot forge —
   confidential-computing hardware (SEV-SNP/TDX) with CPU-signed
   attestation — and a future claim binding a grant's verifying key to an
@@ -1120,8 +1114,7 @@ tuning decision.
 - **Malicious host defense.**
 - **Multi-tenant guests**, at the `mvm` layer.
 - **Hardware-backed key attestation as a defense against a malicious host.**
-  TPM2 measured-boot quotes are supported as an opt-in attestation input,
-  but they do not by themselves defeat a compromised host.
+  No hardware attestation provider ships.
 - **Network policy enforcement inside the dev/test-only QEMU backend.**
   The `NetworkPolicy` type and the seccomp tier filter network syscalls,
   but QEMU's start path carries no untrusted workload and is
