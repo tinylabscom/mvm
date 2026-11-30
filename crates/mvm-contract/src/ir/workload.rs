@@ -614,6 +614,22 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// Whether some host is admitted by both `a` and `b`. Exact patterns overlap
+/// only when equal; a wildcard overlaps a host it matches, and two wildcards
+/// overlap when one's subtree holds the other's.
+pub fn host_patterns_overlap(a: &str, b: &str) -> bool {
+    let within = |inner: &str, outer: &str| {
+        inner.eq_ignore_ascii_case(outer)
+            || inner
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", outer.to_ascii_lowercase()))
+    };
+    match (a.strip_prefix("*."), b.strip_prefix("*.")) {
+        (Some(x), Some(y)) => within(x, y) || within(y, x),
+        _ => host_matches(a, b) || host_matches(b, a),
+    }
+}
+
 /// The DNS name whose subtree holds every host `pattern` admits: the suffix of a
 /// `*.suffix` wildcard, or an exact host unchanged.
 ///
@@ -1095,6 +1111,29 @@ mod tests {
         assert!(!host_is_bound(&allowed, "evil.example.org"));
         assert!(!host_is_bound(&allowed, "example.com"));
         assert!(!host_is_bound(&allowed, "evilexample.com"));
+    }
+
+    #[test]
+    fn host_patterns_overlap_only_when_some_host_matches_both() {
+        for (a, b) in [
+            ("api.example.com", "API.example.com"),
+            ("*.example.com", "api.example.com"),
+            ("*.example.com", "*.api.example.com"),
+            ("*.example.com", "*.example.com"),
+        ] {
+            assert!(host_patterns_overlap(a, b), "{a} / {b}");
+            assert!(host_patterns_overlap(b, a), "{b} / {a}");
+        }
+        for (a, b) in [
+            ("api.example.com", "www.example.com"),
+            ("*.example.com", "example.com"),
+            ("*.example.com", "*.example.org"),
+            ("*.example.com", "evilexample.com"),
+            ("api.example.com", "*.api.example.com"),
+        ] {
+            assert!(!host_patterns_overlap(a, b), "{a} / {b}");
+            assert!(!host_patterns_overlap(b, a), "{b} / {a}");
+        }
     }
 
     #[test]

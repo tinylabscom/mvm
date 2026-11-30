@@ -432,19 +432,13 @@ mod tests {
 
     #[test]
     fn redaction_extracted_from_signed_envelope() {
-        use crate::policy::{EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile};
+        use crate::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
         let mut plan = sample_plan();
         plan.redaction = RedactionPolicy {
             default: RedactionAction::default(),
             profiles: vec![RedactionProfile {
                 host: "*.untrusted.example".to_string(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                action: RedactionAction::audit_only(),
             }],
         };
         let (sk, _vk) = fresh_key();

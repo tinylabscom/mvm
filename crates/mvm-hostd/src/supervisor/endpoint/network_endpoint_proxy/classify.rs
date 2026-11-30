@@ -13,10 +13,7 @@ use super::redaction::redaction_active;
 /// deliberately chooses the typed HTTP class. Non-default detector modes are
 /// an admitted requirement and therefore make opaque relay dishonest.
 fn explicit_default_redaction(action: &mvm_core::policy::RedactionAction) -> bool {
-    !matches!(action.entropy, mvm_core::policy::EntropyMode::Off)
-        || !matches!(action.names, mvm_core::policy::NameMode::Off)
-        || action.pii.mode.is_some()
-        || !matches!(action.secrets, mvm_core::policy::SecretAction::Block)
+    action.pii.mode.is_some() || !matches!(action.secrets, mvm_core::policy::SecretAction::Block)
 }
 
 /// How an opaque TCP flow could be terminated and re-forwarded rather than
@@ -80,13 +77,12 @@ impl SubstitutionService {
             return Some("destination requires reversible replacement over typed HTTP");
         }
 
-        let explicit_redaction = self
-            .redaction_policy
-            .profiles
-            .iter()
-            .find(|profile| mvm_contract::ir::host_matches(&profile.host, destination))
-            .map(|profile| redaction_active(&profile.action))
-            .unwrap_or_else(|| explicit_default_redaction(&self.redaction_policy.default));
+        let explicit_redaction = crate::supervisor::inspection::redactor::matching_profile(
+            &self.redaction_policy,
+            destination,
+        )
+        .map(|profile| redaction_active(&profile.action))
+        .unwrap_or_else(|| explicit_default_redaction(&self.redaction_policy.default));
         explicit_redaction.then_some("destination requires redaction over typed HTTP")
     }
 
@@ -127,6 +123,20 @@ impl SubstitutionService {
                 .filter_map(|host| canonical_pattern(host))
                 .collect();
             mvm_contract::ir::host_is_bound(&allowed, identity)
+        })
+    }
+
+    /// Whether the secret stored at keystore `address` may be sent to any
+    /// destination the host `pattern` covers.
+    pub(crate) fn secret_may_reach_pattern(&self, address: &str, pattern: &str) -> bool {
+        use mvm_contract::policy::network_policy::canonical_pattern;
+        let pattern = canonical_pattern(pattern).unwrap_or_else(|| pattern.to_owned());
+        self.registry.resolve_name(address).is_some_and(|secret| {
+            secret
+                .allowed_hosts
+                .iter()
+                .filter_map(|host| canonical_pattern(host))
+                .any(|host| mvm_contract::ir::host_patterns_overlap(&host, &pattern))
         })
     }
 
@@ -233,20 +243,14 @@ mod server_tests {
     #[test]
     fn explicit_redaction_and_replacement_require_the_typed_transform_class() {
         use mvm_core::policy::{
-            EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile,
-            ReversibleReplacementAction, ReversibleReplacementPolicy, ReversibleReplacementProfile,
+            RedactionAction, RedactionPolicy, RedactionProfile, ReversibleReplacementAction,
+            ReversibleReplacementPolicy, ReversibleReplacementProfile,
         };
 
         let redaction = RedactionPolicy {
             profiles: vec![RedactionProfile {
                 host: "redact.example".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                action: RedactionAction::audit_only(),
             }],
             ..Default::default()
         };

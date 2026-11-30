@@ -1,8 +1,8 @@
 //! Per-destination egress redaction policy. Pure data; the destination
 //! resolver lives in mvm-hostd (it needs `mvm_contract::ir::host_matches`,
-//! which sits above mvm-core). Default is today's curated-only baseline:
-//! structured PII per the workload `PiiPolicy`, curated secrets block,
-//! entropy + names off.
+//! which sits above mvm-core). The default masks curated secrets and
+//! structured PII on every destination; a profile can only downgrade one
+//! destination to audit-only.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,33 +11,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::policies::PiiPolicy;
 
-/// Entropy detection disposition for a destination.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+/// Exists only to hold the signed-plan wire format (`{"action":"off"}`) of a
+/// removed detector, so every plan keeps its bytes and its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntropyMode {
-    /// No entropy scanning (default everywhere unless a profile opts in).
     #[default]
     Off,
-    /// Detect + audit, never mask (the safe first opt-in).
-    Audit {
-        min_bits_per_char: f64,
-        min_run_len: usize,
-    },
-    /// Detect + mask.
-    Redact {
-        min_bits_per_char: f64,
-        min_run_len: usize,
-    },
 }
 
-/// Name detection disposition. Names never block (false-positive risk).
+/// Exists only to hold the signed-plan wire format (`"off"`) of a removed
+/// detector, so every plan keeps its bytes and its id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NameMode {
     #[default]
     Off,
-    Audit,
-    Redact,
 }
 
 /// Curated `SecretsScanner` disposition. Default Block — a known secret prefix
@@ -53,7 +42,7 @@ pub enum SecretAction {
 }
 
 /// What to do at one destination.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct RedactionAction {
     pub entropy: EntropyMode,
@@ -66,8 +55,24 @@ pub struct RedactionAction {
     pub secrets: SecretAction,
 }
 
+impl RedactionAction {
+    /// `--redact HOST=audit`: curated secrets and structured PII are detected
+    /// and reported but not masked.
+    #[must_use]
+    pub fn audit_only() -> Self {
+        Self {
+            pii: PiiPolicy {
+                mode: Some("detect".into()),
+                categories: Vec::new(),
+            },
+            secrets: SecretAction::Audit,
+            ..Self::default()
+        }
+    }
+}
+
 /// One host-pattern → action mapping.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedactionProfile {
     /// Host or `*.`-wildcard, matched by `host_matches` at resolve time.
@@ -76,8 +81,8 @@ pub struct RedactionProfile {
 }
 
 /// A workload's per-destination redaction policy. Absent / default ⇒ the
-/// `default` curated-only action applies to every destination.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+/// `default` action masks curated secrets and PII on every destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct RedactionPolicy {
     pub default: RedactionAction,
@@ -89,25 +94,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redaction_policy_roundtrips_and_defaults_to_curated_only() {
-        let json = r#"{
-            "default": { "entropy": {"action":"off"}, "names": "off" },
-            "profiles": [
-              { "host": "*.untrusted.example",
-                "action": { "entropy": {"action":"redact","min_bits_per_char":4.0,"min_run_len":20},
-                            "names": "audit" } }
-            ]
-        }"#;
-        let p: RedactionPolicy = serde_json::from_str(json).unwrap();
-        assert_eq!(p.profiles.len(), 1);
-        assert_eq!(p.profiles[0].host, "*.untrusted.example");
-        // default action: entropy off, names off — today's curated-only baseline.
-        assert!(matches!(p.default.entropy, EntropyMode::Off));
-        assert!(matches!(p.default.names, NameMode::Off));
-        // round-trip
+    fn an_audit_profile_roundtrips() {
+        let p = RedactionPolicy {
+            default: RedactionAction::default(),
+            profiles: vec![RedactionProfile {
+                host: "*.untrusted.example".into(),
+                action: RedactionAction::audit_only(),
+            }],
+        };
         let s = serde_json::to_string(&p).unwrap();
-        let p2: RedactionPolicy = serde_json::from_str(&s).unwrap();
-        assert_eq!(p, p2);
+        assert_eq!(serde_json::from_str::<RedactionPolicy>(&s).unwrap(), p);
+    }
+
+    /// The removed detectors' other modes have no meaning any more, so a plan
+    /// naming one is refused at parse rather than silently treated as off.
+    #[test]
+    fn a_removed_detector_mode_is_refused() {
+        for action in [
+            r#"{"entropy":{"action":"audit","min_bits_per_char":4.0,"min_run_len":20}}"#,
+            r#"{"entropy":{"action":"redact","min_bits_per_char":4.0,"min_run_len":20}}"#,
+            r#"{"names":"audit"}"#,
+            r#"{"names":"redact"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RedactionAction>(action).is_err(),
+                "{action}"
+            );
+        }
     }
 
     /// Every signed plan carries the default policy, so these bytes are inside
@@ -132,10 +145,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_policy_default_is_all_off() {
+    fn the_default_masks_secrets_and_runs_the_always_on_pii_rules() {
         let p = RedactionPolicy::default();
         assert!(p.profiles.is_empty());
-        assert!(matches!(p.default.entropy, EntropyMode::Off));
-        assert!(matches!(p.default.names, NameMode::Off));
+        assert_eq!(p.default.secrets, SecretAction::Block);
+        assert_eq!(p.default.pii, PiiPolicy::default());
     }
 }

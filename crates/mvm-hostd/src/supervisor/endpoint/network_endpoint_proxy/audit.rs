@@ -24,12 +24,6 @@ pub(crate) fn redaction_categories(hits: &RedactionHits) -> Vec<String> {
         .chain(hits.pii.iter())
         .map(|s| s.to_string())
         .collect();
-    if hits.entropy > 0 {
-        categories.push("entropy".into());
-    }
-    if hits.names > 0 {
-        categories.push("name".into());
-    }
     if hits.detector_failures > 0 {
         categories.push("detector_failure".into());
     }
@@ -320,7 +314,7 @@ mod redaction_category_tests {
 
     /// A counted channel that did not fire must not be named.
     ///
-    /// Each of `entropy`, `names` and `detector_failures` is a `> 0` guard.
+    /// `detector_failures` is a `> 0` guard.
     /// Against `>= 0` every entry would name every channel, and a
     /// `secret.redacted` line that always says the same thing carries no
     /// information about the request that produced it.
@@ -331,22 +325,6 @@ mod redaction_category_tests {
             ..Default::default()
         };
         assert_eq!(redaction_categories(&hits), vec!["aws_key".to_string()]);
-    }
-
-    #[test]
-    fn entropy_is_named_only_when_it_fired() {
-        let mut hits = RedactionHits::default();
-        assert!(!redaction_categories(&hits).contains(&"entropy".to_string()));
-        hits.entropy = 1;
-        assert!(redaction_categories(&hits).contains(&"entropy".to_string()));
-    }
-
-    #[test]
-    fn names_is_named_only_when_it_fired() {
-        let mut hits = RedactionHits::default();
-        assert!(!redaction_categories(&hits).contains(&"name".to_string()));
-        hits.names = 3;
-        assert!(redaction_categories(&hits).contains(&"name".to_string()));
     }
 
     #[test]
@@ -364,19 +342,11 @@ mod redaction_category_tests {
         let hits = RedactionHits {
             secrets: vec!["zeta", "alpha", "alpha"],
             pii: vec!["email"],
-            entropy: 2,
-            names: 1,
             detector_failures: 0,
         };
         assert_eq!(
             redaction_categories(&hits),
-            vec![
-                "alpha".to_string(),
-                "email".to_string(),
-                "entropy".to_string(),
-                "name".to_string(),
-                "zeta".to_string(),
-            ]
+            vec!["alpha".to_string(), "email".to_string(), "zeta".to_string()]
         );
     }
 }
@@ -1305,7 +1275,7 @@ mod server_tests {
         use crate::supervisor::audit::audit_recorder::Recorder;
         use ed25519_dalek::SigningKey;
         use mvm_core::plan::TenantId;
-        use mvm_core::policy::{EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile};
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 
         let store = FileSecretStore::with_dir(dir.path().join("secrets"));
         store
@@ -1330,13 +1300,7 @@ mod server_tests {
             default: RedactionAction::default(),
             profiles: vec![RedactionProfile {
                 host: "api.openai.com".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                action: RedactionAction::default(),
             }],
         };
 

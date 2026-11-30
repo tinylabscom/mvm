@@ -371,6 +371,41 @@ Every microVM backend boots the workload with a vsock device and no network
 interface, so the endpoint is the only way out of the guest. The same endpoint
 enforces the same policy on each backend.
 
+## Redacting undeclared secrets and PII
+
+On every request the endpoint reads, it masks undeclared secret-shaped values
+(known key prefixes, private-key blocks, JWTs, cloud connection strings) and
+structured PII (email, US SSN, card number, E.164 phone, IBAN) to `XXX` before
+the request leaves the host, and records a `secret.redacted` entry naming the
+rules that fired. This is on by default for every destination and needs no
+flag. A compressed or oversize body that it cannot scan is refused, not
+forwarded unscanned. `mvmctl doctor` shows the default under
+"egress redaction default".
+
+`--redact HOST=audit` (repeatable, on `mvmctl run` and a foreground
+`machine run`) downgrades one destination to audit-only:
+
+```bash
+mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./ship-logs
+```
+
+- Secret-shaped data and PII sent to that destination are **not masked**. The
+  endpoint still detects them and records the same `secret.redacted` entry with
+  the rules that fired, but the bytes leave as the workload wrote them.
+- Compressed or oversize bodies to that destination are still refused, and a
+  tunnel the endpoint cannot read is refused rather than relayed unaudited.
+- `HOST` is a host name, an address, or a `*.` wildcard over two or more
+  labels. It is matched in canonical form, so `Api.Example.COM.` and
+  `api.example.com` are the same destination. A scheme, port, path or any mode
+  other than `audit` is refused when the flag is parsed.
+- The destinations are written into the signed plan, so they are covered by its
+  signature, and `plan.egress_destinations` lists them in its
+  `redaction_audit_only` label.
+- A destination that a bound secret may reach cannot be audit-only: the
+  endpoint refuses to start, naming the secret. That includes a wildcard that
+  covers a bound host.
+- A persistent `machine run` (`-d`, `--ttl`, `--port`) refuses the flag.
+
 ## Token budget
 
 None on this path. The endpoint can meter model API traffic against a token

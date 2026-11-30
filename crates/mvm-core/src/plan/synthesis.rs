@@ -168,8 +168,8 @@ pub struct SynthesisInput<'a> {
     /// guest path that one of `shares` backs with a writable disk; synthesis
     /// refuses the plan otherwise.
     pub outputs: Vec<crate::plan::OutputGrant>,
-    /// Per-destination egress redaction authored by `--redact HOST[=audit]`.
-    /// Default (all-off) preserves the curated-only baseline.
+    /// Per-destination egress redaction; `mvmctl run --redact HOST=audit`
+    /// adds audit-only profiles. Default masks curated secrets and PII.
     pub redaction: crate::policy::RedactionPolicy,
     /// Per-destination reversible replacement. Default (disabled) preserves the
     /// current one-way-only behavior.
@@ -1561,22 +1561,13 @@ mod tests {
 
     #[test]
     fn synthesized_plan_carries_redaction_profiles() {
-        use crate::policy::{
-            EntropyMode, NameMode, RedactionAction, RedactionPolicy, RedactionProfile,
-        };
+        use crate::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
         let mut inp = input("myvm");
         inp.redaction = RedactionPolicy {
             default: RedactionAction::default(),
             profiles: vec![RedactionProfile {
                 host: "api.openai.com".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    names: NameMode::Redact,
-                    ..Default::default()
-                },
+                action: RedactionAction::audit_only(),
             }],
         };
         let plan = synthesize_plan(&inp).unwrap();
