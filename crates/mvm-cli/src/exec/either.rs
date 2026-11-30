@@ -1,11 +1,11 @@
 //! A two-shape return value, and nothing else.
 //!
-//! `run` and `run_captured` differ only in what they hand back, and the
+//! The streaming and capturing runs differ only in what they hand back, and the
 //! function they share has to return both. That is a generic utility with no
 //! launch semantics in it, so it sits here rather than in the orchestrator it
 //! happens to serve.
 
-/// Tagged union for the two return shapes `run` and `run_captured` share.
+/// Tagged union for the two return shapes the streaming and capturing runs share.
 /// Internal — the public API exposes the unboxed variants.
 pub(crate) enum Either<L, R> {
     Left(L),
