@@ -183,6 +183,20 @@ wires the built-in handlers; the daemon and the per-VM broker add
 | `host.assurance.v1` | `probe` | bound | Runs a declared campaign probe by label, with no command, path, host or port from the guest; answers `NoSession` until a session is opened host-side from an admitted plan | Probe records through the assurance ledger |
 | `host.beacon.v1` | `report` | per-VM `mvm-broker` only, whenever its audit signer is configured; not gated by the plan | The guest agent's one-per-boot liveness report, 1 call/s | One `lifecycle.beacon_reported` entry |
 
+Typed capability calls add their own entries, whichever service they
+reach (`host.audit.v1`, `host.assurance.v1`, the controller-backed
+proxies). Both the daemon and the per-VM broker build their `Registry` with
+a `ChainCapabilityAudit` sink, and `Registry::new` has no default sink.
+Each capability event — admitted, registered, invoked, completed, failed,
+timed out, refused, canceled — is one digest-only `host` entry
+(`capability.<kind>`) on the workload chain, written through the same
+signer and fsynced before the broker goes on. An invocation that cannot be
+recorded never reaches its handler, an outcome that cannot be recorded is
+withheld from the guest, and a registration whose admissions cannot be
+recorded fails. A call without a typed invocation, including every
+`host.time.v1` and `host.kv.v1` call, takes the untyped path and adds no
+entry.
+
 Controller-backed services (`host.actor.v1` and other `ServiceProxyBinding`
 entries) are forwarded to a host controller rather than handled in-process;
 each must appear in the signed service bindings and its capabilities in the
@@ -260,6 +274,11 @@ own version constant were removed (#6029).
   `wrong_key_fails_verification`,
   `the_workload_and_epoch_are_covered_by_the_host_signature`.
 - Audit path end to end: `host_audit_v1_round_trip_signs_a_verifiable_workload_chain`.
+- Typed capability events on the chain, digest-only, through the daemon and
+  the `mvm-broker` binary:
+  `typed_capability_calls_reach_the_chain_without_argument_values`,
+  `mvm_broker_records_typed_capability_events_on_the_chain`; fail-closed
+  when they cannot be recorded: `a_call_that_cannot_be_audited_fails_closed`.
 - Tenant isolation and restart: `per_tenant_daemon_paths_are_isolated`,
   `worker_restart_restores_journaled_registration_and_chain`.
 - Trust gradient: `check-trust-gradient` over the ledger below.
@@ -286,16 +305,17 @@ Positive:
 
 Negative:
 
-- Per-call audit is uneven. `host.audit.v1`, `host.beacon.v1` and
-  `host.assurance.v1` write chain entries and `host.cell.v1` records its
-  refusals, but a `host.time.v1` or `host.kv.v1` call leaves only a tracing
-  line; the binding that admitted it is on the chain through the signed
-  plan, the individual call is not.
-- Typed capability events (admission, refusal, invocation) go to the
-  registry's capability audit sink, and both the daemon and the per-VM
-  broker build their `Registry` with the default no-op sink. Only tests
-  install a recording sink (`a_policy_refusal_is_audited_without_the_argument_value`),
-  so in a running host those events are not on any chain.
+- Per-call audit covers typed capability calls only. A `host.time.v1` or
+  `host.kv.v1` call, an untyped call refused `NotBound`, and a typed call
+  for an unregistered capability (`NotRegistered`) go through the untyped
+  dispatch and leave only a tracing line; the binding that admitted a
+  served call is on the chain through the signed plan, the individual call
+  is not. Whether to type those services, audit the untyped path, or narrow
+  ADR-001 claim 12 is an open owner decision (#6068).
+- Nothing bounds how fast a guest can make refused typed calls, and each
+  writes one fsynced chain entry before the guest is answered; the only
+  limit is the broker's 64 concurrent connections. A refusal throttle is
+  tracked in #6069.
 - `host.beacon.v1` is registered only by the per-VM `mvm-broker`; on the
   default resident-daemon path the guest agent's report returns `NotBound`
   and is dropped.
