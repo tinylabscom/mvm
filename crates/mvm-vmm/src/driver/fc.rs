@@ -2872,9 +2872,14 @@ mod tests {
     fn another_vms_firecracker(dir: &Path) -> std::process::Child {
         let impostor = dir.join("firecracker");
         std::fs::copy("/bin/sh", &impostor).unwrap();
+        // Its own `sleep` outlives a kill of the shell; with no inherited
+        // output it holds nothing of the test runner's open.
         let child = std::process::Command::new(&impostor)
             .args(["-c", "sleep 60; :", "firecracker", "--api-sock"])
             .arg(dir.join("other").join("fc.socket"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
