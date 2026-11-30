@@ -1134,8 +1134,9 @@ into the image; Nix-built production guests may also use
 
 On HVF, `machine run --entrypoint` serves one fresh foreground call with
 one-shot stdin, either of an installed application or, on a source-built
-`mvmctl`, of a sealed template slot built on this host (for example `--flake` on
-a sealed image). For a local build, admission records the SHA-256 and size of
+`mvmctl`, of any sealed template slot that is not an installed bundle (for
+example `--flake` on a sealed image); nothing proves where its bytes came from,
+which is why it is marked unverified. For a local build, admission records the SHA-256 and size of
 the rootfs, its dm-verity tree, `mvm-meta.json` and `rootfs.roothash`, plus the
 digest of the source guest-runtime archive, in the signed plan as
 `local_build_boot_member` identities, mirrored into the `plan.asset_identities`

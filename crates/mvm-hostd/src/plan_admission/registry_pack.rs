@@ -698,6 +698,17 @@ mod tests {
     }
 
     #[test]
+    fn a_local_build_without_its_verity_tree_is_refused() {
+        let mut build = local_build();
+        build.config.verity_path = None;
+        let error = freeze(&mut build).expect_err("no verity tree");
+        assert!(
+            format!("{error:#}").contains("verity source missing"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn a_local_build_plan_never_takes_the_ordinary_or_registry_route() {
         let mut build = local_build();
         assert!(

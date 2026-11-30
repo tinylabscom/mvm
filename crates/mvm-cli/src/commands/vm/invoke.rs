@@ -263,6 +263,16 @@ fn require_native_one_shot(call: &EntrypointCall) -> Result<()> {
     Ok(())
 }
 
+/// Says on stderr, never in the workload's stdout, that a boot has no publisher.
+fn write_local_build_notice(err: &mut impl std::io::Write) -> Result<()> {
+    writeln!(
+        err,
+        "[mvm] entrypoint: booting a local build on this checkout's source runtime; it has no \
+         publisher and the audit marks it runtime_provenance=source-unverified"
+    )?;
+    Ok(())
+}
+
 /// Whether an HVF entrypoint call takes the local-build route, decided before
 /// any work. A release build runs installed applications only, as before; a
 /// source build may also boot its own sealed local build.
@@ -311,10 +321,7 @@ fn boot_entrypoint_with_application(
         .then(crate::commands::load_enrolled_identity)
         .transpose()?;
     if local_build {
-        ui::warn(
-            "entrypoint: booting a local build on this checkout's source runtime; it has no \
-             publisher and the audit marks it runtime_provenance=source-unverified",
-        );
+        write_local_build_notice(&mut std::io::stderr().lock())?;
     }
     let local_build = local_build.then_some(mvm_client::admission::AssetSpec::LocalBuildBoot);
     let mut assets: Vec<mvm_client::admission::AssetSpec> = application
@@ -2285,6 +2292,18 @@ mod native_gate_tests {
     #[test]
     fn a_fresh_one_shot_call_passes_the_native_gate() {
         require_native_one_shot(&fresh_call()).expect("one-shot call reaches admission");
+    }
+
+    #[test]
+    fn the_local_build_notice_names_the_unverified_provenance() {
+        let mut err = Vec::new();
+        write_local_build_notice(&mut err).unwrap();
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.contains("runtime_provenance=source-unverified"),
+            "{text}"
+        );
+        assert!(text.ends_with('\n'));
     }
 
     #[test]
