@@ -1660,9 +1660,10 @@ audit noise a guest can inject. The introspection service returns only a
 workload's own bound service set, so an unbound service is invisible to
 probing.
 
-**Residual risk, named and accepted.** A non-enclave host retains a
-trust-on-first-use posture for the host signer key until hardware-enclave
-support lands; `mvmctl doctor` surfaces this as a downgrade. All
+**Residual risk, named and accepted.** No host has a hardware-backed
+host signer key yet, so the key is trusted on first use; `mvmctl doctor`
+does not report this, and the audit posture self-test checks only that
+the key file exists at mode 0600. All
 workloads on a host share one audit-signing subprocess per VM, so a
 defect there affects that workload's whole audit stream — mitigated by
 keeping that subprocess minimal and security-reviewed. The host signer
