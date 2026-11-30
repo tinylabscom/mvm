@@ -3723,6 +3723,9 @@ mod tests {
         parent_grants: Option<mvm_contract::grants::Grants>,
         child_grants: Option<mvm_contract::grants::Grants>,
     ) -> Result<CheckpointMeta> {
+        // Forks take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.join(format!("{id}-home")));
         let store = CheckpointStore::at(tmp.join(format!("{id}-store")));
         let parent = seed_fc_vm_full_checkpoint_with_grants(&store, tmp, id, parent_grants);
         let (child_plan_json, child_tenant_id) = admitted_child_plan_with_grants(child_grants);
