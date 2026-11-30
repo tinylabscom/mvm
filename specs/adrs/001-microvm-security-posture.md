@@ -410,6 +410,16 @@ not paraphrase this row without them.
      the machine counted. Every marker read is non-blocking and bounded, so no
      marker can stall an admission.
 
+   The charge record's bytes are synced before it is renamed into place, but
+   its directory is not synced afterwards. After a host crash a record may be
+   absent but is never torn, on storage that honours flushes; a FUSE or
+   virtiofs-backed `~/.mvm` gives only what its server gives. Every launch
+   path that starts a machine writes a fresh record after a fresh admission
+   (`fn:a_charge_record_lost_to_a_host_crash_never_counts_more_than_one_that_survived`).
+   A same-identity checkpoint restore takes neither, so a restored machine is
+   counted only through whatever its earlier run left in place, which a host
+   crash may have lost (issue #6046).
+
    A charge too large to add saturates. It reads as the whole host, which the
    headroom check then refuses. An idle standby carries no record or plan, so
    admission does not count it, by design; the standby budget bounds it
