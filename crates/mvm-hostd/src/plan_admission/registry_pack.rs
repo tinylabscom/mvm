@@ -524,7 +524,7 @@ mod tests {
 
     struct LocalBuild {
         _env: mvm_core::util::test_env::TestEnv,
-        home: tempfile::TempDir,
+        _home: tempfile::TempDir,
         plan: ExecutionPlan,
         config: VmStartConfig,
     }
@@ -591,7 +591,7 @@ mod tests {
         );
         LocalBuild {
             _env: env,
-            home,
+            _home: home,
             plan,
             config,
         }
@@ -643,7 +643,11 @@ mod tests {
     fn a_boot_member_changed_after_admission_is_refused_before_the_vmm_reads_it() {
         for file in ["rootfs.ext4", "rootfs.verity", "mvm-meta.json"] {
             let mut build = local_build();
-            let path = build.home.path().join("slot").join(file);
+            let slot = std::path::Path::new(&build.config.rootfs_path)
+                .parent()
+                .expect("rootfs is in its slot")
+                .to_owned();
+            let path = slot.join(file);
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::write(&path, bytes).unwrap();

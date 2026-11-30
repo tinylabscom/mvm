@@ -269,7 +269,7 @@ fn require_native_one_shot(call: &EntrypointCall) -> Result<()> {
 fn native_local_build(
     call: &EntrypointCall,
     has_application: bool,
-    channel: mvm_build::artifact_acquisition::DistributionChannel,
+    channel: mvm_client::diagnostics::DistributionChannel,
 ) -> Result<bool> {
     require_native_one_shot(call)?;
     if has_application {
@@ -294,7 +294,7 @@ fn boot_entrypoint_with_application(
         && native_local_build(
             &call,
             application.is_some(),
-            mvm_build::artifact_acquisition::compiled_channel(),
+            mvm_client::diagnostics::compiled_distribution_channel(),
         )?;
     if let Some(application) = &application {
         anyhow::ensure!(
@@ -2289,7 +2289,7 @@ mod native_gate_tests {
 
     #[test]
     fn only_a_source_build_takes_the_local_build_route() {
-        use mvm_build::artifact_acquisition::DistributionChannel;
+        use mvm_client::diagnostics::DistributionChannel;
         let call = fresh_call();
         assert!(native_local_build(&call, false, DistributionChannel::Source).unwrap());
         assert!(!native_local_build(&call, true, DistributionChannel::Source).unwrap());
