@@ -659,19 +659,12 @@ fn refuse_credentials_to_audit_only_destinations(
         .iter()
         .filter(|profile| profile.action.secrets == mvm_core::policy::SecretAction::Audit);
     for profile in audit_only {
-        if let Some(secret) = cfg.secrets.iter().find(|secret| match &secret.source {
-            mvm_core::plan::SecretSource::Keystore { address } => {
-                service.secret_may_reach_pattern(address, &profile.host)
-            }
-            _ => false,
-        }) {
+        if let Some(secret) = service.secret_reaching_pattern(&profile.host) {
             anyhow::bail!(
-                "secret {} may be sent to {}, which this workload set to audit-only \
-                 redaction (--redact {}=audit); a destination that receives a bound \
+                "secret {secret} may be sent to {host}, which this workload set to audit-only \
+                 redaction (--redact {host}=audit); a destination that receives a bound \
                  credential keeps masking — drop the --redact flag or the binding",
-                secret.name,
-                profile.host,
-                profile.host,
+                host = profile.host,
             );
         }
     }

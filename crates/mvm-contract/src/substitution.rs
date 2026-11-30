@@ -371,6 +371,25 @@ impl PlaceholderMap {
             .any(|r| host_is_bound(&r.allowed_hosts, host))
     }
 
+    /// The name of a recorded secret that may be sent to some destination
+    /// `pattern` covers, checked over every recorded ref rather than the first
+    /// one under a name. Hosts are compared as canonical identities; an
+    /// allowed host that names nothing binds the secret to nothing.
+    pub fn secret_reaching_pattern(&self, pattern: &str) -> Option<&str> {
+        use crate::policy::network_policy::canonical_pattern;
+        let pattern = canonical_pattern(pattern).unwrap_or_else(|| pattern.into());
+        self.map
+            .values()
+            .find(|secret| {
+                secret
+                    .allowed_hosts
+                    .iter()
+                    .filter_map(|host| canonical_pattern(host))
+                    .any(|host| crate::ir::host_patterns_overlap(&host, &pattern))
+            })
+            .map(|secret| secret.name.as_str())
+    }
+
     /// Whether any secret in this session puts its value on the wire — a
     /// bearer or basic credential, rather than a signing key that only ever
     /// leaves as a signature. Only such a value can come back in a response.

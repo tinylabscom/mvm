@@ -126,18 +126,10 @@ impl SubstitutionService {
         })
     }
 
-    /// Whether the secret stored at keystore `address` may be sent to any
-    /// destination the host `pattern` covers.
-    pub(crate) fn secret_may_reach_pattern(&self, address: &str, pattern: &str) -> bool {
-        use mvm_contract::policy::network_policy::canonical_pattern;
-        let pattern = canonical_pattern(pattern).unwrap_or_else(|| pattern.to_owned());
-        self.registry.resolve_name(address).is_some_and(|secret| {
-            secret
-                .allowed_hosts
-                .iter()
-                .filter_map(|host| canonical_pattern(host))
-                .any(|host| mvm_contract::ir::host_patterns_overlap(&host, &pattern))
-        })
+    /// The name of a secret this endpoint may send to some destination the
+    /// host `pattern` covers, over every ref it recorded.
+    pub(crate) fn secret_reaching_pattern(&self, pattern: &str) -> Option<&str> {
+        self.registry.as_map().secret_reaching_pattern(pattern)
     }
 
     /// The per-VM egress intermediate a terminated flow mints its per-SNI leaf
@@ -160,6 +152,33 @@ mod server_tests {
     use secrecy::SecretBox;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    /// Every ref recorded under a secret's name counts: a destination one of
+    /// them may reach is reachable, whichever ref a name lookup finds first.
+    #[test]
+    fn every_ref_of_a_secret_counts_toward_reaching_a_pattern() {
+        let (_dir, resolver) = super::super::test_support::resolver_with("openai", "sk-live");
+        let mut reg = SubstitutionRegistry::new();
+        reg.mint(bearer_ref("openai", &["api.openai.com"]));
+        reg.mint(bearer_ref("openai", &["files.openai.com"]));
+        let service = SubstitutionService::new(
+            Arc::new(reg),
+            Arc::new(resolver),
+            Arc::new(MockForwarder {
+                seen: Mutex::new(None),
+            }),
+            gate_admitting(&[]),
+        );
+        for pattern in ["api.openai.com", "Files.OpenAI.com.", "*.openai.com"] {
+            assert_eq!(
+                service.secret_reaching_pattern(pattern),
+                Some("openai"),
+                "{pattern}"
+            );
+        }
+        assert_eq!(service.secret_reaching_pattern("openai.com"), None);
+        assert_eq!(service.secret_reaching_pattern("*.example.com"), None);
+    }
 
     #[test]
     fn a_secret_bound_destination_requires_the_typed_transform_class() {

@@ -132,7 +132,7 @@ impl RedactingSubstitution {
         payload: &[u8],
         action: &mvm_core::policy::RedactionAction,
     ) -> Option<(Vec<u8>, RedactionHits)> {
-        use crate::supervisor::inspection::pii_redactor::{Mode, PiiRedactor};
+        use crate::supervisor::inspection::pii_redactor::PiiRedactor;
         use mvm_core::policy::SecretAction;
 
         // Curated secrets: default Block masks (today's behavior); a per-destination
@@ -157,10 +157,13 @@ impl RedactingSubstitution {
         // ruleset; an explicit per-destination policy overrides it — `disabled`
         // skips PII, `detect` reports without masking, a category list
         // restricts it. A malformed policy fails safe to always-on masking.
+        // Only an explicit `detect` reports without masking: a category list
+        // with no mode masks those categories.
         let pii_is_default = action.pii.mode.is_none() && action.pii.categories.is_empty();
+        let detect_only = action.pii.mode.as_deref() == Some("detect");
         let pii = match (!pii_is_default).then(|| PiiRedactor::from_policy(&action.pii)) {
             Some(Ok(None)) => Vec::new(),
-            Some(Ok(Some(r))) if matches!(r.mode(), Mode::Detect) => r.scan(&buf),
+            Some(Ok(Some(r))) if detect_only => r.scan(&buf),
             Some(Ok(Some(r))) => {
                 let (out, fired) = r.redact(&buf);
                 buf = out;
@@ -218,8 +221,16 @@ impl StreamingRedactor {
 
         let safe_len = self.pending.len() - STREAM_TRANSFORM_OVERLAP;
         let (prefix, prefix_hits) = redact_or_copy(redactor, action, &self.pending[..safe_len])?;
-        let (whole, _) = redact_or_copy(redactor, action, &self.pending)?;
-        if whole.starts_with(&prefix) {
+        let (whole, whole_hits) = redact_or_copy(redactor, action, &self.pending)?;
+        if whole.starts_with(&prefix)
+            && !cut_splits_a_match(
+                redactor,
+                action,
+                &self.pending[safe_len..],
+                &prefix_hits,
+                &whole_hits,
+            )?
+        {
             let suffix = self.pending.split_off(safe_len);
             *self.pending = suffix;
             return Ok((prefix, prefix_hits));
@@ -238,6 +249,30 @@ impl StreamingRedactor {
         let pending = std::mem::take(&mut *self.pending);
         redact_or_copy(redactor, action, &pending)
     }
+}
+
+/// Whether the whole buffer fired a rule that neither side of the cut fires
+/// alone, i.e. the cut would split a match. A pass that masks shows this in
+/// its output, but an audit-only pass leaves the bytes unchanged, so only the
+/// hits can. Hits are compared by rule name, which is all an audit record
+/// carries: a rule the prefix already reports loses nothing.
+fn cut_splits_a_match(
+    redactor: &RedactingSubstitution,
+    action: &mvm_core::policy::RedactionAction,
+    suffix: &[u8],
+    prefix_hits: &RedactionHits,
+    whole_hits: &RedactionHits,
+) -> Result<bool, SensitiveDetectionError> {
+    let unseen = |hits: &RedactionHits, seen: &RedactionHits| {
+        hits.secrets.iter().any(|rule| !seen.secrets.contains(rule))
+            || hits.pii.iter().any(|rule| !seen.pii.contains(rule))
+    };
+    if !unseen(whole_hits, prefix_hits) {
+        return Ok(false);
+    }
+    let (_, mut seen) = redact_or_copy(redactor, action, suffix)?;
+    seen.merge(prefix_hits.clone());
+    Ok(unseen(whole_hits, &seen))
 }
 
 fn redact_or_copy(
@@ -431,6 +466,57 @@ mod tests {
         let before = a.clone();
         a.merge(RedactionHits::default());
         assert_eq!(a, before, "folding in an empty set must change nothing");
+    }
+
+    /// Only an explicit `detect` mode reports without masking. A category list
+    /// with no mode masks those categories, as it always has.
+    #[test]
+    fn a_pii_category_list_without_a_mode_still_masks() {
+        use mvm_core::policy::{PiiPolicy, RedactionAction};
+        let r = RedactingSubstitution::with_default_rules();
+        let body = b"contact alice@example.com end";
+        let pii = |mode: Option<&str>| RedactionAction {
+            pii: PiiPolicy {
+                mode: mode.map(str::to_owned),
+                categories: vec!["email".into()],
+            },
+            ..Default::default()
+        };
+
+        let (out, hits) = r.redact_bytes_for(body, &pii(None)).expect("email fires");
+        assert!(!String::from_utf8_lossy(&out).contains("alice@example.com"));
+        assert_eq!(hits.pii, vec!["email"]);
+
+        let (out, hits) = r
+            .redact_bytes_for(body, &pii(Some("detect")))
+            .expect("email fires");
+        assert_eq!(out, body);
+        assert_eq!(hits.pii, vec!["email"]);
+    }
+
+    /// An audit-only stream leaves bytes unchanged, so the output cannot show
+    /// that a secret straddles the cut; the hit must still be reported, once.
+    #[test]
+    fn an_audit_only_secret_split_across_the_cut_is_reported_once() {
+        let secret = b"AKIAIOSFODNN7EXAMPLE";
+        let redactor = RedactingSubstitution::with_default_rules();
+        let action = mvm_core::policy::RedactionAction::audit_only();
+        let mut stream = StreamingRedactor::new();
+        // The cut lands ten bytes into the key.
+        let mut input = vec![b'x'; 99];
+        input.push(b' ');
+        input.extend_from_slice(secret);
+        input.extend(vec![b' '; STREAM_TRANSFORM_OVERLAP - 10]);
+        let (_, whole) = redactor
+            .redact_bytes_for(&input, &action)
+            .expect("the key is detected in one pass");
+        assert!(!whole.secrets.is_empty());
+
+        let (ready, mut hits) = stream.push(&redactor, &action, &input).unwrap();
+        let (tail, tail_hits) = stream.finish(&redactor, &action).unwrap();
+        hits.merge(tail_hits);
+        assert_eq!([ready, tail].concat(), input);
+        assert_eq!(hits.secrets, whole.secrets, "hits={hits:?}");
     }
 
     /// The `--redact HOST=audit` action reports curated secrets and PII but
