@@ -30,6 +30,106 @@ use crate::registry_pack_image::{BuiltImagePlatform, BuiltPackImageDescriptor};
 /// Signed raw member emitted by the canonical sealed-bundle producer.
 pub const APPLICATION_ROOT_HASH_MEMBER_NAME: &str = "rootfs.roothash";
 
+/// Signed-plan identity names for a sealed local build, one per frozen boot
+/// member, plus the source guest-runtime archive the boot was admitted with.
+pub const LOCAL_BUILD_ROOTFS: &str = "local-build:rootfs";
+pub const LOCAL_BUILD_VERITY: &str = "local-build:verity";
+pub const LOCAL_BUILD_METADATA: &str = "local-build:mvm-meta.json";
+pub const LOCAL_BUILD_ROOT_HASH: &str = "local-build:rootfs.roothash";
+pub const LOCAL_BUILD_RUNTIME_ARCHIVE: &str = "local-build:runtime-archive";
+
+/// The five local-build identities of one admitted plan, structurally checked.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalBuildIdentities<'a> {
+    rootfs: &'a crate::plan::AssetIdentity,
+    verity: &'a crate::plan::AssetIdentity,
+    metadata: &'a crate::plan::AssetIdentity,
+    root_hash: &'a crate::plan::AssetIdentity,
+    runtime_archive: &'a crate::plan::AssetIdentity,
+}
+
+impl LocalBuildIdentities<'_> {
+    /// The source guest-runtime archive digest the plan was admitted with.
+    #[must_use]
+    pub fn runtime_archive_sha256(&self) -> &str {
+        &self.runtime_archive.digest
+    }
+}
+
+/// Read a plan's local-build identities. `None` when it carries none.
+///
+/// # Errors
+/// Refuses a plan that also binds a registry pack, names a member twice or
+/// not at all, names an unknown member, records a boot member without a
+/// nonzero size or the runtime archive with one, or whose rootfs member is not
+/// the admitted image.
+pub fn local_build_identities(plan: &ExecutionPlan) -> Result<Option<LocalBuildIdentities<'_>>> {
+    let mut members = plan
+        .asset_identities
+        .iter()
+        .filter(|asset| asset.kind == AssetKind::LocalBuildBootMember)
+        .peekable();
+    if members.peek().is_none() {
+        return Ok(None);
+    }
+    ensure!(
+        !plan
+            .asset_identities
+            .iter()
+            .any(|asset| asset.kind == AssetKind::RegistryPack),
+        "a plan cannot bind both a local build and a registry pack"
+    );
+    let mut found: [Option<&crate::plan::AssetIdentity>; 5] = [None; 5];
+    for asset in members {
+        let slot = match asset.name.as_str() {
+            LOCAL_BUILD_ROOTFS => 0,
+            LOCAL_BUILD_VERITY => 1,
+            LOCAL_BUILD_METADATA => 2,
+            LOCAL_BUILD_ROOT_HASH => 3,
+            LOCAL_BUILD_RUNTIME_ARCHIVE => 4,
+            other => anyhow::bail!("unknown local-build identity {other}"),
+        };
+        ensure!(
+            found[slot].replace(asset).is_none(),
+            "local-build identity {} is named twice",
+            asset.name
+        );
+        if slot == 4 {
+            ensure!(
+                asset.size_bytes.is_none(),
+                "the local-build runtime archive records no size"
+            );
+        } else {
+            ensure!(
+                asset.size_bytes.is_some_and(|size| size > 0),
+                "local-build boot member {} has no size",
+                asset.name
+            );
+        }
+    }
+    let [
+        Some(rootfs),
+        Some(verity),
+        Some(metadata),
+        Some(root_hash),
+        Some(runtime_archive),
+    ] = found
+    else {
+        anyhow::bail!("a local-build plan must bind every boot member and its runtime archive");
+    };
+    ensure!(
+        rootfs.digest == plan.image.sha256,
+        "the local-build rootfs identity differs from the admitted image"
+    );
+    Ok(Some(LocalBuildIdentities {
+        rootfs,
+        verity,
+        metadata,
+        root_hash,
+        runtime_archive,
+    }))
+}
+
 /// One freshly authenticated installed image and its accepted base declarations.
 ///
 /// Not serializable: persist the pack pin, then reopen it for every start.
@@ -201,6 +301,47 @@ impl AuthenticatedBootImageExpectations {
         })
     }
 
+    /// Bind a sealed local build's bytes to the digests its admitted plan
+    /// recorded. Every expected digest and size is copied from the plan; the
+    /// files are not consulted, except the held root-hash reader, which must
+    /// match its plan digest and the effective config.
+    ///
+    /// # Errors
+    /// Refuses a plan without a well-formed local-build identity set, an
+    /// unsealed config, or a root hash that differs from the plan or config.
+    pub fn for_local_build(
+        plan: &ExecutionPlan,
+        config: &VmStartConfig,
+        root_hash_reader: impl Read,
+    ) -> Result<Self> {
+        let identities =
+            local_build_identities(plan)?.context("plan binds no local-build boot members")?;
+        ensure!(
+            config.verity_path.is_some(),
+            "a local build boots natively only when sealed with a dm-verity pair"
+        );
+        let asset = |identity: &crate::plan::AssetIdentity,
+                     file: &str|
+         -> Result<crate::registry_pack_image::BuiltImageAsset> {
+            Ok(crate::registry_pack_image::BuiltImageAsset {
+                name: crate::image_set::ArtifactName::new(file)?,
+                sha256: Sha256Hex::new(identity.digest.clone())?,
+                size: identity
+                    .size_bytes
+                    .context("local-build boot member has no size")?,
+            })
+        };
+        let roothash = asset(identities.root_hash, APPLICATION_ROOT_HASH_MEMBER_NAME)?;
+        let captured = decode_roothash(root_hash_reader, &roothash)?;
+        Ok(Self {
+            rootfs: asset(identities.rootfs, "rootfs.ext4")?,
+            verity: asset(identities.verity, "rootfs.verity")?,
+            metadata: asset(identities.metadata, crate::guest_sidecar::SIDECAR_FILENAME)?,
+            roothash,
+            root_hash: canonical_config_root_hash(config, &captured)?,
+        })
+    }
+
     fn asset(&self, role: BootImageAsset) -> &crate::registry_pack_image::BuiltImageAsset {
         match role {
             BootImageAsset::Rootfs => &self.rootfs,
@@ -367,21 +508,12 @@ impl BuiltPackBootContract {
         config: &VmStartConfig,
         captured: &str,
     ) -> Result<AuthenticatedBootImageExpectations> {
-        let root_hash = captured.trim();
-        ensure!(
-            root_hash.len() == 64
-                && root_hash
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                && config.roothash.as_deref() == Some(root_hash),
-            "built image config lacks its authenticated canonical roothash"
-        );
         Ok(AuthenticatedBootImageExpectations {
             rootfs: self.image.assets.rootfs.clone(),
             verity: self.image.assets.verity.clone(),
             metadata: self.image.assets.mvm_meta.clone(),
             roothash: self.image.assets.roothash.clone(),
-            root_hash: root_hash.to_owned(),
+            root_hash: canonical_config_root_hash(config, captured)?,
         })
     }
 
@@ -573,6 +705,20 @@ fn read_roothash(
     ensure!(asset.size <= 128, "oversized built image roothash");
     let file = open_regular(path, asset.size)?;
     decode_roothash(file, asset)
+}
+
+/// The captured root hash, if it is canonical and the config boots with it.
+fn canonical_config_root_hash(config: &VmStartConfig, captured: &str) -> Result<String> {
+    let root_hash = captured.trim();
+    ensure!(
+        root_hash.len() == 64
+            && root_hash
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && config.roothash.as_deref() == Some(root_hash),
+        "built image config lacks its authenticated canonical roothash"
+    );
+    Ok(root_hash.to_owned())
 }
 
 fn decode_roothash(

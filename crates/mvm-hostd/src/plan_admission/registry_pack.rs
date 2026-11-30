@@ -8,9 +8,21 @@ use mvm_core::vm_backend::{BackendKind, VmStartConfig};
 /// The normal runtime lifecycle rechecks and owns payload snapshots before
 /// backend effects, and retains their authenticated closure for the VM.
 pub struct PreparedBuiltPackRuntime {
-    _manifest: mvm_build::guest_runtime::evidence::VerifiedRuntimeManifest,
+    runtime: CheckedBootRuntime,
     application: Option<PreparedApplicationRuntime>,
     boot_images: Option<mvm_vmm::host::boot_images::FrozenBootImageBytes>,
+}
+
+/// The guest runtime a frozen boot was checked against.
+enum CheckedBootRuntime {
+    /// A signed CLI release, required for every registry pack.
+    Release(Box<mvm_build::guest_runtime::evidence::VerifiedRuntimeManifest>),
+    /// This checkout's source archive, accepted only for a local-build plan
+    /// that recorded exactly this digest.
+    LocalBuildSource {
+        archive_sha256: String,
+        kernel_sha256: String,
+    },
 }
 
 struct PreparedApplicationRuntime {
@@ -38,11 +50,25 @@ impl PreparedBuiltPackRuntime {
     /// Recheck the actual selection immediately before dispatch. This cannot
     /// turn the earlier checked release into a source or alternate release.
     pub fn verify_config(&self, config: &VmStartConfig) -> Result<()> {
-        let current = checked_release_runtime(config)?;
-        anyhow::ensure!(
-            current._manifest.archive_sha256() == self._manifest.archive_sha256(),
-            "built pack runtime changed after its final admission check"
-        );
+        match &self.runtime {
+            CheckedBootRuntime::Release(checked) => {
+                let current = verified_release_manifest(config)?;
+                anyhow::ensure!(
+                    current.archive_sha256() == checked.archive_sha256(),
+                    "built pack runtime changed after its final admission check"
+                );
+            }
+            CheckedBootRuntime::LocalBuildSource {
+                archive_sha256,
+                kernel_sha256,
+            } => {
+                anyhow::ensure!(
+                    config.kernel_read_sha256.as_ref() == Some(kernel_sha256),
+                    "local-build kernel changed after its final admission check"
+                );
+                checked_local_build_runtime(config, archive_sha256)?;
+            }
+        }
         if let Some(application) = &self.application {
             mvm_core::registry_pack_boot::AuthenticatedBootImageExpectations::for_application(
                 &application.candidate,
@@ -77,12 +103,12 @@ impl super::AdmittedPlan {
     /// No unsigned JSON is parsed, and the original admission remains the
     /// authority for grants, replay protection and the audit lifecycle.
     pub fn built_pack_boot_check(&self) -> Result<Option<BuiltPackBootCheck>> {
-        if !self
-            .plan()
-            .asset_identities
-            .iter()
-            .any(|asset| asset.kind == AssetKind::RegistryPack)
-        {
+        if !self.plan().asset_identities.iter().any(|asset| {
+            matches!(
+                asset.kind,
+                AssetKind::RegistryPack | AssetKind::LocalBuildBootMember
+            )
+        }) {
             return Ok(None);
         }
         Ok(Some(BuiltPackBootCheck {
@@ -176,6 +202,10 @@ pub(super) fn verify_runtime_at_dispatch(
 pub(super) fn verify_registry_pack_assets(plan: &ExecutionPlan) -> Result<()> {
     use mvm_core::registry_pack::AuthenticatedRegistryManifest as _;
 
+    // A local build and a registry pack never share a plan; refuse a
+    // malformed local-build set before it is signed.
+    mvm_core::registry_pack_boot::local_build_identities(plan)?;
+
     let packs = plan
         .asset_identities
         .iter()
@@ -240,6 +270,31 @@ fn finalize_registry_images(
     };
     use mvm_core::registry_pack_boot::{AuthenticatedBootImageExpectations, BuiltPackBootContract};
 
+    if let Some(local) = mvm_core::registry_pack_boot::local_build_identities(plan)? {
+        anyhow::ensure!(
+            matches!(preparation, ImagePreparation::Freeze),
+            "local-build boot identities are served only by the owned HVF route"
+        );
+        // The native boot holds a private copy of the kernel the plan pinned.
+        let kernel = plan
+            .environment
+            .as_ref()
+            .context("a local-build boot needs the kernel its plan pinned")?;
+        anyhow::ensure!(
+            config.canonical_kernel.is_none()
+                && config
+                    .kernel_read_sha256
+                    .as_deref()
+                    .is_none_or(|digest| digest == kernel.kernel_sha256),
+            "a local-build boot holds only the kernel its plan pinned"
+        );
+        config.kernel_read_sha256 = Some(kernel.kernel_sha256.clone());
+        let mut runtime = checked_local_build_runtime(config, local.runtime_archive_sha256())?;
+        runtime.boot_images = Some(freeze_image_sources(config, |root_hash| {
+            AuthenticatedBootImageExpectations::for_local_build(plan, config, root_hash)
+        })?);
+        return Ok(Some(runtime));
+    }
     let mut built = false;
     let mut boot_images = None;
     let mut application = None;
@@ -408,7 +463,7 @@ fn freeze_image_sources(
     )
 }
 
-fn checked_release_runtime(config: &VmStartConfig) -> Result<PreparedBuiltPackRuntime> {
+fn refuse_sdk_sidecar(config: &VmStartConfig) -> Result<()> {
     anyhow::ensure!(
         !config
             .volumes
@@ -416,12 +471,45 @@ fn checked_release_runtime(config: &VmStartConfig) -> Result<PreparedBuiltPackRu
             .any(|volume| volume.guest == mvm_core::plan::SDK_SIDECAR_GUEST_PATH),
         "built registry images require signed SDK assembly evidence for SDK sidecar attachments"
     );
-    let manifest = mvm_runtime::runtime_evidence::verify_release_runtime_for_launch(
+    Ok(())
+}
+
+fn verified_release_manifest(
+    config: &VmStartConfig,
+) -> Result<mvm_build::guest_runtime::evidence::VerifiedRuntimeManifest> {
+    refuse_sdk_sidecar(config)?;
+    mvm_runtime::runtime_evidence::verify_release_runtime_for_launch(
         config,
         mvm_runtime::runtime_evidence::MIN_GUEST_RPC_PROTOCOL_VERSION,
-    )?;
+    )
+}
+
+fn checked_release_runtime(config: &VmStartConfig) -> Result<PreparedBuiltPackRuntime> {
     Ok(PreparedBuiltPackRuntime {
-        _manifest: manifest,
+        runtime: CheckedBootRuntime::Release(Box::new(verified_release_manifest(config)?)),
+        application: None,
+        boot_images: None,
+    })
+}
+
+/// The source runtime a local-build plan recorded, and no other. Reached only
+/// from a plan carrying local-build identities and no registry pack.
+fn checked_local_build_runtime(
+    config: &VmStartConfig,
+    recorded: &str,
+) -> Result<PreparedBuiltPackRuntime> {
+    refuse_sdk_sidecar(config)?;
+    let archive_sha256 =
+        mvm_runtime::runtime_evidence::verify_local_build_source_runtime(config, Some(recorded))?;
+    let kernel_sha256 = config
+        .kernel_read_sha256
+        .clone()
+        .context("a local-build boot holds the kernel its plan pinned")?;
+    Ok(PreparedBuiltPackRuntime {
+        runtime: CheckedBootRuntime::LocalBuildSource {
+            archive_sha256,
+            kernel_sha256,
+        },
         application: None,
         boot_images: None,
     })
@@ -449,5 +537,197 @@ mod tests {
                 .to_string()
                 .contains("signed SDK assembly evidence")
         );
+    }
+
+    struct LocalBuild {
+        _env: mvm_core::util::test_env::TestEnv,
+        home: tempfile::TempDir,
+        plan: ExecutionPlan,
+        config: VmStartConfig,
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        mvm_core::packs::Sha256Hex::from_bytes(bytes)
+            .as_str()
+            .to_owned()
+    }
+
+    /// A sealed local slot booted with this checkout's source runtime, and a
+    /// plan recording its four members and that runtime's archive digest.
+    fn local_build() -> LocalBuild {
+        use mvm_core::registry_pack_boot::*;
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let slot = home.path().join("slot");
+        std::fs::create_dir(&slot).unwrap();
+        let root_hash = "b".repeat(64);
+        let members: [(&str, &str, Vec<u8>); 4] = [
+            (LOCAL_BUILD_ROOTFS, "rootfs.ext4", vec![5; 8192]),
+            (LOCAL_BUILD_VERITY, "rootfs.verity", vec![6; 4096]),
+            (LOCAL_BUILD_METADATA, "mvm-meta.json", b"{}".to_vec()),
+            (
+                LOCAL_BUILD_ROOT_HASH,
+                "rootfs.roothash",
+                format!("{root_hash}\n").into_bytes(),
+            ),
+        ];
+        for (_, file, bytes) in &members {
+            std::fs::write(slot.join(file), bytes).unwrap();
+        }
+        let (mut config, _) = mvm_runtime::runtime_evidence::checked_source_runtime_fixture(
+            "local-build-vm",
+            &slot.join("rootfs.ext4"),
+        )
+        .unwrap();
+        config.verity_path = Some(slot.join("rootfs.verity").display().to_string());
+        config.roothash = Some(root_hash);
+        let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
+        plan.image.sha256 = sha256(&members[0].2);
+        plan.environment = Some(mvm_core::plan::EnvironmentRef {
+            kernel_sha256: "d".repeat(64),
+        });
+        for (name, _, bytes) in &members {
+            plan.asset_identities.push(
+                mvm_core::plan::AssetIdentity::new(
+                    AssetKind::LocalBuildBootMember,
+                    *name,
+                    sha256(bytes),
+                )
+                .unwrap()
+                .with_size_bytes(bytes.len() as u64),
+            );
+        }
+        plan.asset_identities.push(
+            mvm_core::plan::AssetIdentity::new(
+                AssetKind::LocalBuildBootMember,
+                LOCAL_BUILD_RUNTIME_ARCHIVE,
+                config.source_runtime_archive_sha256.clone().unwrap(),
+            )
+            .unwrap(),
+        );
+        LocalBuild {
+            _env: env,
+            home,
+            plan,
+            config,
+        }
+    }
+
+    fn freeze(build: &mut LocalBuild) -> Result<Option<PreparedBuiltPackRuntime>> {
+        finalize_registry_images(
+            &build.plan,
+            &mut build.config,
+            BackendKind::Hvf,
+            ImagePreparation::Freeze,
+        )
+    }
+
+    #[test]
+    fn a_sealed_local_build_freezes_the_admitted_bytes_under_its_recorded_runtime() {
+        use mvm_core::registry_pack_boot::BootImageAsset;
+        let mut build = local_build();
+        let mut runtime = freeze(&mut build).unwrap().expect("local build prepared");
+        assert_eq!(
+            build.config.kernel_read_sha256.as_deref(),
+            Some("d".repeat(64).as_str()),
+            "the native boot holds the kernel the plan pinned"
+        );
+        runtime.verify_config(&build.config).unwrap();
+        let mut other_kernel = build.config.clone();
+        other_kernel.kernel_read_sha256 = Some("e".repeat(64));
+        assert!(runtime.verify_config(&other_kernel).is_err());
+        let images = runtime.take_boot_images().unwrap();
+        assert_eq!(
+            images.sha256(BootImageAsset::Rootfs),
+            build.plan.image.sha256
+        );
+        assert_eq!(images.root_hash(), "b".repeat(64));
+        // The registry/release route still refuses this same source selection.
+        assert!(checked_release_runtime(&build.config).is_err());
+    }
+
+    #[test]
+    fn a_boot_member_changed_after_admission_is_refused_before_the_vmm_reads_it() {
+        for file in ["rootfs.ext4", "rootfs.verity", "mvm-meta.json"] {
+            let mut build = local_build();
+            let path = build.home.path().join("slot").join(file);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                freeze(&mut build).is_err(),
+                "{file} rebuilt after admission"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_runtime_other_than_the_recorded_one_is_refused() {
+        let mut build = local_build();
+        for asset in &mut build.plan.asset_identities {
+            if asset.name == mvm_core::registry_pack_boot::LOCAL_BUILD_RUNTIME_ARCHIVE {
+                asset.digest = "0".repeat(64);
+            }
+        }
+        let error = freeze(&mut build).expect_err("other archive refused");
+        assert!(
+            format!("{error:#}").contains("differs from the one the signed plan recorded"),
+            "{error:#}"
+        );
+        // Each fixture holds the process-wide environment lock until dropped.
+        drop(build);
+        // And after freezing, a runtime swapped under the config is refused too.
+        let mut build = local_build();
+        let runtime = freeze(&mut build).unwrap().unwrap();
+        let mut swapped = build.config.clone();
+        swapped.source_runtime_archive_sha256 = Some("0".repeat(64));
+        assert!(runtime.verify_config(&swapped).is_err());
+    }
+
+    #[test]
+    fn a_local_build_without_its_pinned_kernel_is_refused() {
+        let mut build = local_build();
+        build.plan.environment = None;
+        assert!(freeze(&mut build).is_err());
+        // Each fixture holds the process-wide environment lock until dropped.
+        drop(build);
+        let mut build = local_build();
+        build.config.kernel_read_sha256 = Some("e".repeat(64));
+        assert!(freeze(&mut build).is_err());
+    }
+
+    #[test]
+    fn a_local_build_plan_never_takes_the_ordinary_or_registry_route() {
+        let mut build = local_build();
+        assert!(
+            finalize_registry_images(
+                &build.plan,
+                &mut build.config,
+                BackendKind::Hvf,
+                ImagePreparation::Legacy,
+            )
+            .is_err(),
+            "the ordinary route refuses local-build identities"
+        );
+        verify_registry_pack_assets(&build.plan).expect("a well-formed local build admits");
+        build.plan.asset_identities.push(
+            mvm_core::plan::AssetIdentity::new(
+                AssetKind::RegistryPack,
+                "runtime/python@1.0.0",
+                "f".repeat(64),
+            )
+            .unwrap(),
+        );
+        for result in [
+            verify_registry_pack_assets(&build.plan),
+            freeze(&mut build).map(drop),
+        ] {
+            let error = result.expect_err("both kinds refused");
+            assert!(
+                format!("{error:#}").contains("both a local build and a registry pack"),
+                "{error:#}"
+            );
+        }
     }
 }

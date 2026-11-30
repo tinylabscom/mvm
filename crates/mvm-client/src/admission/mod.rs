@@ -43,6 +43,7 @@ mod cli_dispatch;
 mod durability;
 pub mod entrypoint_resolve;
 pub mod instructions;
+mod local_build;
 pub mod mailbox_grant;
 mod outcome;
 mod pinned_bundle;
@@ -84,6 +85,9 @@ pub enum AssetSpec {
     /// The resident owner's exact project-policy generation and closure.
     /// Host admission revalidates it before signing; it is not a host file.
     CommittedPolicy(mvm_core::plan::AssetIdentity),
+    /// Bind the selected sealed local build's boot members and its source
+    /// runtime archive, for the owned HVF route. Never from `--asset`.
+    LocalBuildBoot,
 }
 
 pub struct AdmitPlanForBootParams<'a> {
@@ -846,10 +850,28 @@ fn admit_with_runtime_evidence(
     mvm_core::launch_trace::lap("admit_plan.share_hash");
     // Caller-declared files and selected signed packs are verified here,
     // before their identities enter the signed plan.
+    anyhow::ensure!(
+        !(p.assets.contains(&AssetSpec::LocalBuildBoot)
+            && p.assets
+                .iter()
+                .any(|spec| matches!(spec, AssetSpec::RegistryPack(_)))),
+        "a plan cannot bind both a local build and a registry pack"
+    );
     let mut caller_assets = Vec::with_capacity(p.assets.len());
     for spec in &p.assets {
         match spec {
+            AssetSpec::LocalBuildBoot => {
+                caller_assets.extend(local_build::identities(
+                    p.rootfs_path,
+                    &sha,
+                    p.runtime_config,
+                )?);
+            }
             AssetSpec::File { kind, host_path } => {
+                anyhow::ensure!(
+                    *kind != mvm_core::plan::AssetKind::LocalBuildBootMember,
+                    "a local-build boot member cannot be declared as a file asset"
+                );
                 let resolved = std::fs::canonicalize(host_path)?;
                 let digest = mvm_fs::hash::hash_source(&resolved).with_context(|| {
                     format!(

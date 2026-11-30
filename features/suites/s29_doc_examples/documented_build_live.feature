@@ -23,10 +23,10 @@ Feature: The documented flake build runs for real
   # the expensive part and this scenario reuses what the one above just built.
   # Named so it takes the cold path: an unnamed launch has to claim a prepared
   # warm standby, and nothing warms one for a freshly built flake.
-  # Native CLI invocation is deliberately refused on HVF until verified input
-  # custody and a held recovery lifetime are available there; this live witness
-  # therefore runs only on Firecracker.
-  @live @release_gate_flake @firecracker
+  # On HVF the sealed flake build boots through the local-build route: its
+  # boot members and source runtime are bound into the signed plan. HVF also
+  # needs an enrolled caller identity in the live home.
+  @live @release_gate_flake
   Scenario: the documented entrypoint launch runs the compiled workload
     When I run mvmctl in an isolated live home with "machine run --name bdd-documented-entrypoint --entrypoint --flake examples/exit_code"
     Then the command exits with code 7
@@ -52,9 +52,8 @@ Feature: The documented flake build runs for real
   # runtime and workload kernel, and network access to the pinned Nix inputs.
   # The ordinary hermetic lane skips this scenario through the @live gate.
   # A successful build includes a zero-exit health boot before signing.
-  # The health boot is an entrypoint boot, which HVF refuses until verified
-  # input custody and a held recovery lifetime exist there (#4655), so this
-  # witness runs only on Firecracker.
+  # The health boot carries portable boot assets, which the HVF entrypoint
+  # route still refuses (#4655), so this witness runs only on Firecracker.
   @live @documented_pack_live @firecracker @runtime_candidate
   Scenario: the documented pack build health-boots and signs a frozen workload
     Given a local pack build fixture

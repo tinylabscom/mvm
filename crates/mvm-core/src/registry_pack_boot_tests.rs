@@ -1003,3 +1003,210 @@ fn a_modified_image_set_list_is_not_read_as_empty_at_admission() {
     let message = refused_admission(&root);
     assert!(message.contains("image-set revocation"), "{message}");
 }
+
+struct LocalBuildFixture {
+    directory: tempfile::TempDir,
+    plan: ExecutionPlan,
+    config: VmStartConfig,
+}
+
+/// A sealed local slot and a plan binding its four members plus the source
+/// runtime archive, the way client admission records them.
+fn local_build_fixture() -> LocalBuildFixture {
+    let directory = tempfile::tempdir().unwrap();
+    let root_hash = "b".repeat(64);
+    let members: [(&str, &str, Vec<u8>); 4] = [
+        (LOCAL_BUILD_ROOTFS, "rootfs.ext4", b"local-rootfs".to_vec()),
+        (
+            LOCAL_BUILD_VERITY,
+            "rootfs.verity",
+            b"local-verity".to_vec(),
+        ),
+        (LOCAL_BUILD_METADATA, "mvm-meta.json", b"{}".to_vec()),
+        (
+            LOCAL_BUILD_ROOT_HASH,
+            "rootfs.roothash",
+            format!("{root_hash}\n").into_bytes(),
+        ),
+    ];
+    let mut plan = crate::plan::test_support::PlanFixture::new().build();
+    for (name, file, bytes) in &members {
+        std::fs::write(directory.path().join(file), bytes).unwrap();
+        let digest = Sha256Hex::from_bytes(bytes);
+        if *name == LOCAL_BUILD_ROOTFS {
+            plan.image.sha256 = digest.as_str().to_owned();
+        }
+        plan.asset_identities.push(
+            AssetIdentity::new(AssetKind::LocalBuildBootMember, *name, digest.as_str())
+                .unwrap()
+                .with_size_bytes(bytes.len() as u64),
+        );
+    }
+    plan.asset_identities.push(
+        AssetIdentity::new(
+            AssetKind::LocalBuildBootMember,
+            LOCAL_BUILD_RUNTIME_ARCHIVE,
+            "c".repeat(64),
+        )
+        .unwrap(),
+    );
+    let config = VmStartConfig {
+        rootfs_path: directory.path().join("rootfs.ext4").display().to_string(),
+        verity_path: Some(directory.path().join("rootfs.verity").display().to_string()),
+        roothash: Some(root_hash),
+        ..Default::default()
+    };
+    LocalBuildFixture {
+        directory,
+        plan,
+        config,
+    }
+}
+
+fn local_build_expectations(f: &LocalBuildFixture) -> Result<AuthenticatedBootImageExpectations> {
+    let reader = std::fs::File::open(f.directory.path().join("rootfs.roothash"))?;
+    AuthenticatedBootImageExpectations::for_local_build(&f.plan, &f.config, reader)
+}
+
+#[test]
+fn local_build_expectations_come_only_from_the_signed_plan() {
+    let f = local_build_fixture();
+    let expectations = local_build_expectations(&f).unwrap();
+    for (role, file) in [
+        (BootImageAsset::Rootfs, "rootfs.ext4"),
+        (BootImageAsset::Verity, "rootfs.verity"),
+        (BootImageAsset::Metadata, "mvm-meta.json"),
+        (BootImageAsset::RootHash, "rootfs.roothash"),
+    ] {
+        let bytes = std::fs::read(f.directory.path().join(file)).unwrap();
+        assert_eq!(expectations.expected_size(role), bytes.len() as u64);
+        assert_eq!(
+            expectations.expected_sha256(role),
+            &Sha256Hex::from_bytes(&bytes)
+        );
+        expectations.verify_reader(role, bytes.as_slice()).unwrap();
+        let mut rebuilt = bytes;
+        rebuilt[0] ^= 1;
+        assert!(
+            expectations
+                .verify_reader(role, rebuilt.as_slice())
+                .is_err(),
+            "a {file} rebuilt after admission must not verify"
+        );
+    }
+    assert_eq!(expectations.root_hash(), "b".repeat(64));
+    assert_eq!(
+        local_build_identities(&f.plan)
+            .unwrap()
+            .unwrap()
+            .runtime_archive_sha256(),
+        "c".repeat(64)
+    );
+}
+
+#[test]
+fn local_build_expectations_follow_the_plan_not_the_files_on_disk() {
+    let f = local_build_fixture();
+    // Rewriting a member after admission does not move the expectation: the
+    // frozen copy is checked against the plan digest and refused there.
+    std::fs::write(f.directory.path().join("rootfs.verity"), b"rewritten").unwrap();
+    let expectations = local_build_expectations(&f).unwrap();
+    assert!(
+        expectations
+            .verify_reader(BootImageAsset::Verity, &b"rewritten"[..])
+            .is_err()
+    );
+    // The root-hash member is read from the held reader and must match both
+    // the plan digest and the effective config.
+    std::fs::write(
+        f.directory.path().join("rootfs.roothash"),
+        format!("{}\n", "d".repeat(64)),
+    )
+    .unwrap();
+    assert!(local_build_expectations(&f).is_err());
+}
+
+#[test]
+fn local_build_expectations_refuse_a_config_root_hash_or_an_unsealed_slot() {
+    let mut f = local_build_fixture();
+    f.config.roothash = Some("e".repeat(64));
+    assert!(local_build_expectations(&f).is_err());
+    let mut f = local_build_fixture();
+    f.config.verity_path = None;
+    assert!(local_build_expectations(&f).is_err());
+}
+
+#[test]
+fn local_build_identities_refuse_registry_packs_and_malformed_sets() {
+    let reject = |change: &dyn Fn(&mut ExecutionPlan)| {
+        let mut f = local_build_fixture();
+        change(&mut f.plan);
+        assert!(local_build_identities(&f.plan).is_err());
+        assert!(local_build_expectations(&f).is_err());
+    };
+    // Both kinds in one plan.
+    reject(&|plan| {
+        plan.asset_identities.push(
+            AssetIdentity::new(
+                AssetKind::RegistryPack,
+                "runtime/python@1.0.0",
+                "f".repeat(64),
+            )
+            .unwrap(),
+        );
+    });
+    // A duplicate, an unknown, and a missing member.
+    reject(&|plan| {
+        let first = plan.asset_identities[1].clone();
+        plan.asset_identities.push(first);
+    });
+    reject(&|plan| {
+        plan.asset_identities.push(
+            AssetIdentity::new(
+                AssetKind::LocalBuildBootMember,
+                "local-build:kernel",
+                "f".repeat(64),
+            )
+            .unwrap()
+            .with_size_bytes(1),
+        );
+    });
+    reject(&|plan| {
+        plan.asset_identities
+            .retain(|asset| asset.name != LOCAL_BUILD_RUNTIME_ARCHIVE);
+    });
+    // A boot member without a size, a sized runtime archive, an empty member.
+    reject(&|plan| {
+        for asset in &mut plan.asset_identities {
+            if asset.name == LOCAL_BUILD_VERITY {
+                asset.size_bytes = None;
+            }
+        }
+    });
+    reject(&|plan| {
+        for asset in &mut plan.asset_identities {
+            if asset.name == LOCAL_BUILD_RUNTIME_ARCHIVE {
+                asset.size_bytes = Some(1);
+            }
+        }
+    });
+    reject(&|plan| {
+        for asset in &mut plan.asset_identities {
+            if asset.name == LOCAL_BUILD_METADATA {
+                asset.size_bytes = Some(0);
+            }
+        }
+    });
+    // The rootfs member must be the admitted image.
+    reject(&|plan| plan.image.sha256 = "f".repeat(64));
+}
+
+#[test]
+fn a_plan_without_local_build_identities_has_no_local_build_route() {
+    let mut f = local_build_fixture();
+    f.plan
+        .asset_identities
+        .retain(|asset| asset.kind != AssetKind::LocalBuildBootMember);
+    assert!(local_build_identities(&f.plan).unwrap().is_none());
+    assert!(local_build_expectations(&f).is_err());
+}
