@@ -110,7 +110,6 @@ const PENDING: &[&str] = &[
     "specs/adrs/004-sealed-signed-builder-image.md",
     "specs/adrs/007-vmbackend-single-trait.md",
     "specs/adrs/014-signed-audited-execution-plans.md",
-    "specs/adrs/020-host-services-broker.md",
     "specs/adrs/022-target-architecture.md",
     "specs/adrs/023-secrets-subsystem-egress-substitution.md",
     "specs/adrs/024-wasm-sandbox-backend.md",
