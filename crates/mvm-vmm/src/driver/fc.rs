@@ -2868,7 +2868,7 @@ mod tests {
 
     /// A process named `firecracker` serving another socket, as another VM's
     /// Firecracker that took over a dead child's pid would be.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     fn another_vms_firecracker(dir: &Path) -> std::process::Child {
         let impostor = dir.join("firecracker");
         std::fs::copy("/bin/sh", &impostor).unwrap();
