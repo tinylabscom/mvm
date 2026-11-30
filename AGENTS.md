@@ -59,10 +59,11 @@ direction here is not evidence that an unshipped target works.
   variants over making every small device download every platform's assets.
   A locally signed development build never gains official publisher authority.
   Rebuild from declared inputs; reuse verified bytes, never cached authorization.
-  A development watch session may build alongside the running workload and
-  automatically cut over only after the candidate passes verification,
-  admission, and readiness. Preserve accepted, still-authorized mailbox
-  messages and keep the old workload on candidate failure unless its
+  Today `mvmctl watch` only recompiles a Workload IR when its inputs change;
+  the build-alongside and automatic cutover lifecycle is not implemented.
+  When it is built, it must cut over only after the candidate passes
+  verification, admission, and readiness, preserve accepted, still-authorized
+  mailbox messages, and keep the old workload on candidate failure unless its
   enforcement is no longer trustworthy; production rollout has its own
   policy. Do not claim this workflow is shipped without a live witness on the
   named backend.
@@ -78,10 +79,9 @@ direction here is not evidence that an unshipped target works.
   the measured boundary or weaken them for a benchmark. Measure deterministic
   image construction, first-use preparation, launch, and safe replacement
   separately. Design for 1,000 concurrent workloads per suitably provisioned
-  host with bounded memory, threads, queues, idle CPU, and backpressure. Treat
-  one million handwritten, non-test production source lines per repository as
-  a preferred ceiling, excluding generated and vendored code; never compress
-  readable code or remove security coverage to meet it.
+  host with bounded memory, threads, queues, idle CPU, and backpressure. There
+  is no upper bound on lines of code; still prefer less code, and never
+  compress readable code or remove security coverage to shrink it.
 - **Review the lifecycle you touch.** For launch, build/cutover, mailbox,
   lease/reconnect, containment, and pack admission, identify state transitions,
   their owner, durable evidence, deadlines, cancellation, and crash recovery.

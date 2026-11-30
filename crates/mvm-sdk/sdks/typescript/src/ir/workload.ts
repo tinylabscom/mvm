@@ -239,7 +239,7 @@ kind: "oci_image"
 reference: string
 })
 /**
- * Threat-tier label on the *consumer* (App). Combines with the addon's `[security].trust_tier` to drive mvmd's SMT-affinity scheduler matrix.
+ * Threat-tier label on the *consumer* (App). Recorded in the plan alongside each addon's `[security].trust_tier`; no scheduler consumes either today.
  *
  * Defaults to `Untrusted` (most protective). Workloads that run only first-party reviewed code can opt into `Trusted` for finer packing.
  */
@@ -295,7 +295,7 @@ network?: (Network | null)
 resources: Resources
 source: Source
 /**
- * Threat tier of the consumer (this app). Combined with the `[security].trust_tier` of each addon to drive mvmd's SMT-affinity scheduler matrix. Defaults to `Untrusted` (most protective). Workloads that run only first-party reviewed code can opt into `Trusted` for finer packing in mvmd's scheduler. **Skip-serialized when default (`Untrusted`)** so legacy corpus fixtures stay byte-identical; the default is the maximally-protective value.
+ * Threat tier of the consumer (this app). Recorded in the plan; no scheduler consumes it today. Defaults to `Untrusted` (most protective). Workloads that run only first-party reviewed code can opt into `Trusted`. **Skip-serialized when default (`Untrusted`)** so legacy corpus fixtures stay byte-identical; the default is the maximally-protective value.
  */
 threat_tier?: ThreatTier
 }
