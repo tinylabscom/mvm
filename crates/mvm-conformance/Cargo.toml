@@ -69,7 +69,7 @@ serde.workspace = true
 # The SDK-sidecar scenarios exercise the real fail-closed admission gate rather
 # than restating its rules, and stage a sidecar cache the resolver verifies.
 # Dev-only: `cargo tree -p mvm-conformance -e no-dev` must not gain these.
-mvm-hostd.workspace = true
+mvm-hostd = { workspace = true, features = ["test-support"] }
 mvm-agentd.workspace = true
 # The HVF supervisor launch contract the save/restore scenarios assert on: the
 # restore rewrite's output IS the security boundary, so the scenarios read the

@@ -316,7 +316,7 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let task = tokio::spawn(handle_connection(
             server,
-            Arc::new(Registry::new()),
+            Arc::new(Registry::for_tests()),
             "parent".into(),
             "tenant".into(),
             4096,
@@ -342,7 +342,7 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let task = tokio::spawn(handle_connection(
             server,
-            Arc::new(Registry::new()),
+            Arc::new(Registry::for_tests()),
             "parent".into(),
             "tenant".into(),
             4096,
@@ -365,7 +365,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let endpoint = directory.path().join("holder.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry.actor_endpoint = Some(endpoint);
         let registry = Arc::new(registry);
         let (mut client, server) = UnixStream::pair().unwrap();
@@ -468,7 +468,7 @@ mod tests {
     }
 
     fn gated_registry(home: &std::path::Path, unit: &str, epoch: u64) -> Arc<Registry> {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry.register(Arc::new(EpochEchoHandler));
         registry.bind_epoch_gate(Some(crate::broker::epoch::tests::gate_at(
             home, unit, epoch,
@@ -522,7 +522,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ungated_registration_serves_without_an_epoch() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry.register(Arc::new(EpochEchoHandler));
         match call_gated(&Arc::new(registry)).await {
             ServiceResponse::Ok { payload, .. } => assert_eq!(payload, serde_json::Value::Null),
@@ -608,7 +608,7 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
             Err(error) => panic!("failed to bind typed broker test listener: {error}"),
         };
-        let registry = Arc::new(Registry::new());
+        let registry = Arc::new(Registry::for_tests());
 
         let server_task = tokio::spawn({
             let registry = registry.clone();
@@ -674,7 +674,7 @@ mod tests {
         };
         let descriptor = typed_echo_descriptor();
         let binding = descriptor.binding();
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(TypedEchoHandler), descriptor)
             .expect("register typed handler");
@@ -740,7 +740,7 @@ mod tests {
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
             Err(err) => panic!("failed to bind broker test listener: {err}"),
         };
-        let registry = Arc::new(Registry::new());
+        let registry = Arc::new(Registry::for_tests());
 
         let server_task = tokio::spawn({
             let registry = registry.clone();

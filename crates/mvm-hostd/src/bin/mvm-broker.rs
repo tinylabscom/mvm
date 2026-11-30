@@ -44,7 +44,7 @@ use mvm_hostd::broker::epoch::BrokerEpochGate;
 use mvm_hostd::broker::handlers::host_audit_v1::HostAuditV1Handler;
 use mvm_hostd::broker::handlers::host_beacon_v1::HostBeaconV1Handler;
 use mvm_hostd::broker::handlers::register_bound_handlers;
-use mvm_hostd::broker::registry::Registry;
+use mvm_hostd::broker::registry::{ChainCapabilityAudit, Registry};
 use mvm_hostd::broker::server::serve_on_listener;
 
 fn main() -> Result<()> {
@@ -85,7 +85,11 @@ fn main() -> Result<()> {
     runtime.block_on(async move {
         let listener = UnixListener::bind(&cfg.uds_path)
             .with_context(|| format!("mvm-broker UDS bind failed on {}", cfg.uds_path.display()))?;
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(Arc::new(ChainCapabilityAudit::new(
+            cfg.audit_signer_uds_path.clone().map(AuditClient::new),
+            cfg.workload_id.clone(),
+            cfg.tenant_id.clone(),
+        )));
         registry.bind_epoch_gate(BrokerEpochGate::from_registration(
             cfg.workload.as_deref(),
             cfg.execution_epoch,
@@ -109,7 +113,7 @@ fn main() -> Result<()> {
             );
             registry.bind_actor_endpoint(std::path::PathBuf::from(&proxy.endpoint))?;
         }
-        register_handlers(&mut registry, &cfg);
+        register_handlers(&mut registry, &cfg)?;
         let registry = Arc::new(registry);
         info!(
             uds_path = %cfg.uds_path.display(),
@@ -137,17 +141,19 @@ fn main() -> Result<()> {
 /// Register every handler that has a runtime dependency satisfied by
 /// the inbound `SubprocessConfig`. Anything missing logs a warn and
 /// leaves the registry without that handler; callers get
-/// `Err(NotBound)` for the missing service.
-fn register_handlers(registry: &mut Registry, cfg: &SubprocessConfig) {
+/// `Err(NotBound)` for the missing service. A typed capability whose
+/// registration cannot be audited stops startup.
+fn register_handlers(registry: &mut Registry, cfg: &SubprocessConfig) -> Result<()> {
     let refusals = cfg.audit_signer_uds_path.as_ref().map(|path| {
         Arc::new(AuditClient::new(path.clone())) as Arc<dyn mvm_hostd::audit::refusal::RefusalAudit>
     });
-    let _bound = register_bound_handlers(registry, &cfg.services_bindings, refusals);
+    register_bound_handlers(registry, &cfg.services_bindings, refusals)
+        .context("register bound host services")?;
     register_beacon(registry, cfg);
     let host_audit = mvm_core::protocol::broker::ServiceId::parse("host.audit.v1")
         .expect("host.audit.v1 is a valid ServiceId");
     if !cfg.services_bindings.contains(&host_audit) {
-        return;
+        return Ok(());
     }
     match &cfg.audit_signer_uds_path {
         Some(path) => {
@@ -157,7 +163,7 @@ fn register_handlers(registry: &mut Registry, cfg: &SubprocessConfig) {
             for descriptor in HostAuditV1Handler::capability_descriptors() {
                 registry
                     .register_capability(handler.clone(), descriptor)
-                    .expect("host.audit capability descriptors are unique and valid");
+                    .context("register host.audit typed capability")?;
             }
             info!(
                 audit_signer_uds_path = %path.display(),
@@ -171,6 +177,7 @@ fn register_handlers(registry: &mut Registry, cfg: &SubprocessConfig) {
             );
         }
     }
+    Ok(())
 }
 
 /// Register `host.beacon.v1` when the audit-signer UDS is available.

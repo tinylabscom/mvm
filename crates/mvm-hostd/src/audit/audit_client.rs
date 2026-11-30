@@ -24,6 +24,9 @@ use tokio::net::UnixStream;
 const FRAME_LEN_BYTES: usize = 4;
 const DEFAULT_MAX_FRAME_BYTES: usize = 65_536;
 
+/// The longest [`AuditClient::append_blocking`] waits for the signer.
+pub const BLOCKING_APPEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Errors the client can surface beyond a typed [`AppendEntryResponse::Err`].
 #[derive(Debug, Error)]
 pub enum AuditClientError {
@@ -135,6 +138,41 @@ impl AuditClient {
                 helper_response_to_append_response(resp, uds_path)
             }
         }
+    }
+
+    /// [`append`](Self::append) for a synchronous caller, bounded by
+    /// [`BLOCKING_APPEND_DEADLINE`] so a stalled signer fails the append
+    /// rather than holding the caller.
+    ///
+    /// Inside a runtime it runs on a scoped thread with its own, because
+    /// blocking a runtime thread on a future is a tokio panic.
+    ///
+    /// # Errors
+    ///
+    /// The signer was unreachable, did not answer in time, or answered with
+    /// a malformed frame. A typed refusal is returned as the response.
+    pub fn append_blocking(&self, req: &AppendEntryRequest) -> anyhow::Result<AppendEntryResponse> {
+        use anyhow::Context;
+        let append = || -> anyhow::Result<AppendEntryResponse> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("building a runtime for an audit append")?
+                .block_on(async {
+                    tokio::time::timeout(BLOCKING_APPEND_DEADLINE, self.append(req)).await
+                })
+                .context("the audit signer did not answer in time")?
+                .context("appending through the audit signer")
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return append();
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(append)
+                .join()
+                .map_err(|_| anyhow::anyhow!("audit append thread panicked"))?
+        })
     }
 }
 

@@ -74,13 +74,94 @@ impl CancellationToken {
 /// Host-owned sink for digest-only capability lifecycle evidence.
 pub trait CapabilityAuditSink: Send + Sync + 'static {
     /// Record one event without receiving payload or handler error text.
-    fn record(&self, event: CapabilityAuditEvent);
+    /// May block; the registry calls it off the async executor.
+    ///
+    /// # Errors
+    ///
+    /// The event was not durably recorded.
+    fn record(&self, event: CapabilityAuditEvent) -> anyhow::Result<()>;
 }
 
+/// Records each capability event as a host-category entry on the workload
+/// chain, through the signer the broker already writes that chain with.
+///
+/// The entry is the contract's digest-only [`CapabilityAuditEvent`] plus an
+/// `event` name, `capability.<kind>`; no payload or handler text exists to
+/// copy. The signer fsyncs every append before it answers, which meets every
+/// handler's declared `AuditDurability`.
+pub struct ChainCapabilityAudit {
+    client: Option<crate::audit::audit_client::AuditClient>,
+    workload_id: String,
+    tenant_id: String,
+}
+
+impl ChainCapabilityAudit {
+    /// `client` is `None` when the registration names no signer: every event
+    /// then fails, so nothing is admitted or invoked that could not be audited.
+    pub fn new(
+        client: Option<crate::audit::audit_client::AuditClient>,
+        workload_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            workload_id: workload_id.into(),
+            tenant_id: tenant_id.into(),
+        }
+    }
+}
+
+impl CapabilityAuditSink for ChainCapabilityAudit {
+    fn record(&self, event: CapabilityAuditEvent) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use mvm_core::protocol::audit_signer::{AppendEntryRequest, AppendEntryResponse};
+
+        let client = self
+            .client
+            .as_ref()
+            .context("no audit signer is configured for this workload")?;
+        let mut fields = serde_json::to_value(&event).context("encoding the capability event")?;
+        let name = format!(
+            "capability.{}",
+            fields["kind"].as_str().context("capability event kind")?
+        );
+        fields["event"] = name.clone().into();
+        let ts = mvm_core::util::time::utc_now_rfc3339();
+        let id = format!("{name}-{ts}");
+        let request = AppendEntryRequest::AppendEntry {
+            request_id: id.clone(),
+            category: super::daemon::HOST_AUDIT_CATEGORY.into(),
+            ts,
+            workload_id: self.workload_id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            // The broker's per-call context uses the workload id as session.
+            session_id: self.workload_id.clone(),
+            correlation_id: id,
+            fields,
+        };
+        match client.append_blocking(&request)? {
+            AppendEntryResponse::Ok { .. } => Ok(()),
+            other => anyhow::bail!("the audit signer did not append {name}: {other:?}"),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 struct NoopCapabilityAuditSink;
 
+#[cfg(any(test, feature = "test-support"))]
 impl CapabilityAuditSink for NoopCapabilityAuditSink {
-    fn record(&self, _event: CapabilityAuditEvent) {}
+    fn record(&self, _event: CapabilityAuditEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a guest hears when its call cannot be audited.
+fn audit_unavailable() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::Unavailable,
+        "typed capability request refused: audit unavailable",
+    )
 }
 
 struct CapabilityRegistration {
@@ -120,7 +201,9 @@ impl Registry {
         self.epoch_gate = gate;
     }
 
-    pub fn new() -> Self {
+    /// A registry whose capability events go to `audit`. There is no default
+    /// sink: a production registry that forgot one would audit nothing.
+    pub fn new(audit: Arc<dyn CapabilityAuditSink>) -> Self {
         Self {
             actor_endpoint: None,
             actor_connections: tokio::sync::Semaphore::new(4),
@@ -131,8 +214,14 @@ impl Registry {
             admitted: HashMap::new(),
             consumed_invocations: std::sync::Mutex::new(HashSet::new()),
             refusal_counts: std::sync::Mutex::new(HashMap::new()),
-            audit: Arc::new(NoopCapabilityAuditSink),
+            audit,
         }
+    }
+
+    /// A registry that records nothing, for tests that do not assert on audit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests() -> Self {
+        Self::new(Arc::new(NoopCapabilityAuditSink))
     }
 
     /// Install the host-signed exact bindings for this workload.
@@ -148,18 +237,14 @@ impl Registry {
             {
                 return Err(RegistryError::DuplicateAdmission(binding.capability));
             }
-            self.audit.record(CapabilityAuditEvent::Admitted {
-                capability: binding.capability,
-                descriptor_digest: binding.descriptor_digest,
-            });
+            self.audit
+                .record(CapabilityAuditEvent::Admitted {
+                    capability: binding.capability,
+                    descriptor_digest: binding.descriptor_digest,
+                })
+                .map_err(RegistryError::AuditUnavailable)?;
         }
         Ok(())
-    }
-
-    /// Replace the audit sink used by typed dispatch.
-    pub fn with_capability_audit_sink(mut self, audit: Arc<dyn CapabilityAuditSink>) -> Self {
-        self.audit = audit;
-        self
     }
 
     /// Register a handler. Replaces any previous handler for the same
@@ -202,12 +287,12 @@ impl Registry {
         {
             return Err(RegistryError::DuplicateRegistration(id));
         }
-        let descriptor_digest = descriptor.digest();
-        self.audit.record(CapabilityAuditEvent::Registered {
-            capability: descriptor.id.clone(),
-            descriptor_digest,
-        });
-        Ok(())
+        self.audit
+            .record(CapabilityAuditEvent::Registered {
+                capability: descriptor.id.clone(),
+                descriptor_digest: descriptor.digest(),
+            })
+            .map_err(RegistryError::AuditUnavailable)
     }
 
     /// The capability set a guest may be shown: those registered here whose
@@ -351,7 +436,8 @@ impl Registry {
                 &capability,
                 invocation,
                 CapabilityFailureCode::AdmissionDenied,
-            );
+            )
+            .await;
             return Err(self.teaching_refusal(
                 ServiceErrorCode::CapabilityDenied,
                 &capability.to_string(),
@@ -368,17 +454,19 @@ impl Registry {
                 &capability,
                 invocation,
                 CapabilityFailureCode::BindingMismatch,
-            );
+            )
+            .await;
             return Err(capability_error(CapabilityFailureCode::BindingMismatch));
         }
         if let Err(code) = invocation.validate_payload(&registration.descriptor, &payload) {
-            self.record_refusal(&capability, invocation, code);
+            self.record_refusal(&capability, invocation, code).await;
             return Err(capability_error(code));
         }
         let input_bytes = match serde_json::to_vec(&payload) {
             Ok(bytes) => bytes,
             Err(_) => {
-                self.record_refusal(&capability, invocation, CapabilityFailureCode::InvalidInput);
+                self.record_refusal(&capability, invocation, CapabilityFailureCode::InvalidInput)
+                    .await;
                 return Err(capability_error(CapabilityFailureCode::InvalidInput));
             }
         };
@@ -387,7 +475,8 @@ impl Registry {
                 &capability,
                 invocation,
                 CapabilityFailureCode::InputTooLarge,
-            );
+            )
+            .await;
             return Err(capability_error(CapabilityFailureCode::InputTooLarge));
         }
         if let Err(refusal) =
@@ -397,7 +486,8 @@ impl Registry {
                 &capability,
                 invocation,
                 CapabilityFailureCode::ArgumentRefused,
-            );
+            )
+            .await;
             return Err(ServiceError::new(
                 ServiceErrorCode::BadRequest,
                 format!(
@@ -413,30 +503,40 @@ impl Registry {
             .expect("capability replay mutex is not poisoned")
             .insert(replay_key);
         if !inserted {
-            self.record_refusal(&capability, invocation, CapabilityFailureCode::Replay);
+            self.record_refusal(&capability, invocation, CapabilityFailureCode::Replay)
+                .await;
             return Err(capability_error(CapabilityFailureCode::Replay));
         }
         if cancellation.is_cancelled() {
-            self.record_canceled(&capability, invocation);
+            self.record_canceled(&capability, invocation).await;
             return Err(capability_error(CapabilityFailureCode::Canceled));
         }
 
-        self.audit.record(CapabilityAuditEvent::Invoked {
-            capability: capability.clone(),
-            descriptor_digest: registration.descriptor.digest(),
-            invocation_id: invocation.invocation_id.clone(),
-            input_digest: invocation.input_digest,
-        });
+        // Audited before effect: a call whose invocation cannot be recorded
+        // never reaches its handler.
+        if self
+            .record(CapabilityAuditEvent::Invoked {
+                capability: capability.clone(),
+                descriptor_digest: registration.descriptor.digest(),
+                invocation_id: invocation.invocation_id.clone(),
+                input_digest: invocation.input_digest,
+            })
+            .await
+            .is_err()
+        {
+            return Err(audit_unavailable());
+        }
         let timeout = Duration::from_millis(u64::from(registration.descriptor.limits.timeout_ms));
         let dispatch = registration.handler.dispatch(ctx, verb, payload);
         tokio::pin!(dispatch);
         let result = tokio::select! {
             _ = cancellation.cancelled() => {
-                self.record_canceled(&capability, invocation);
+                self.record_canceled(&capability, invocation).await;
                 return Err(capability_error(CapabilityFailureCode::Canceled));
             }
             result = tokio::time::timeout(timeout, &mut dispatch) => result,
         };
+        let invocation_id = invocation.invocation_id.clone();
         let output = match result {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
@@ -445,66 +545,96 @@ impl Registry {
                 } else {
                     CapabilityFailureCode::HandlerFailed
                 };
-                self.audit.record(CapabilityAuditEvent::Failed {
+                self.record_failure(CapabilityAuditEvent::Failed {
                     capability,
-                    invocation_id: invocation.invocation_id.clone(),
+                    invocation_id,
                     code,
-                });
+                })
+                .await;
                 return Err(capability_error(code));
             }
             Err(_) => {
-                self.audit.record(CapabilityAuditEvent::TimedOut {
+                self.record_failure(CapabilityAuditEvent::TimedOut {
                     capability,
-                    invocation_id: invocation.invocation_id.clone(),
-                });
+                    invocation_id,
+                })
+                .await;
                 return Err(capability_error(CapabilityFailureCode::Timeout));
             }
         };
         let output_bytes = match serde_json::to_vec(&output) {
             Ok(bytes) => bytes,
             Err(_) => {
-                self.audit.record(CapabilityAuditEvent::Failed {
+                self.record_failure(CapabilityAuditEvent::Failed {
                     capability,
-                    invocation_id: invocation.invocation_id.clone(),
+                    invocation_id,
                     code: CapabilityFailureCode::HandlerFailed,
-                });
+                })
+                .await;
                 return Err(capability_error(CapabilityFailureCode::HandlerFailed));
             }
         };
         if output_bytes.len() > registration.descriptor.limits.max_output_bytes as usize {
-            self.audit.record(CapabilityAuditEvent::Failed {
+            self.record_failure(CapabilityAuditEvent::Failed {
                 capability,
-                invocation_id: invocation.invocation_id.clone(),
+                invocation_id,
                 code: CapabilityFailureCode::OutputTooLarge,
-            });
+            })
+            .await;
             return Err(capability_error(CapabilityFailureCode::OutputTooLarge));
         }
-        self.audit.record(CapabilityAuditEvent::Completed {
+        // An outcome that cannot be recorded is withheld: the guest never
+        // holds a result the chain does not show.
+        self.record(CapabilityAuditEvent::Completed {
             capability,
-            invocation_id: invocation.invocation_id.clone(),
+            invocation_id,
             output_digest: payload_digest(&output),
-        });
+        })
+        .await
+        .map_err(|_| audit_unavailable())?;
         Ok(output)
     }
 
-    fn record_refusal(
+    /// Record `event` on a blocking thread, so a sink waiting on its signer
+    /// never holds an executor thread.
+    async fn record(&self, event: CapabilityAuditEvent) -> anyhow::Result<()> {
+        let audit = Arc::clone(&self.audit);
+        let result = tokio::task::spawn_blocking(move || audit.record(event))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|recorded| recorded);
+        if let Err(error) = &result {
+            tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
+        }
+        result
+    }
+
+    /// Record the event for a call that is already refused or failed. The
+    /// guest is refused either way; a lost record is logged by `record`.
+    async fn record_failure(&self, event: CapabilityAuditEvent) {
+        let _ = self.record(event).await;
+    }
+
+    async fn record_refusal(
         &self,
         capability: &CapabilityId,
         invocation: &CapabilityInvocation,
         code: CapabilityFailureCode,
     ) {
-        self.audit.record(CapabilityAuditEvent::Refused {
+        self.record_failure(CapabilityAuditEvent::Refused {
             capability: capability.clone(),
             invocation_id: Some(invocation.invocation_id.clone()),
             code,
-        });
+        })
+        .await;
     }
 
-    fn record_canceled(&self, capability: &CapabilityId, invocation: &CapabilityInvocation) {
-        self.audit.record(CapabilityAuditEvent::Canceled {
+    async fn record_canceled(&self, capability: &CapabilityId, invocation: &CapabilityInvocation) {
+        self.record_failure(CapabilityAuditEvent::Canceled {
             capability: capability.clone(),
             invocation_id: invocation.invocation_id.clone(),
-        });
+        })
+        .await;
     }
 
     /// True if any handler is registered. Useful for the broker's
@@ -521,6 +651,8 @@ pub enum RegistryError {
     DuplicateAdmission(CapabilityId),
     #[error("capability {0} was registered more than once")]
     DuplicateRegistration(CapabilityId),
+    #[error("capability audit unavailable: {0:#}")]
+    AuditUnavailable(anyhow::Error),
     #[error("handler service {handler} does not own descriptor service {descriptor}")]
     HandlerIdentityMismatch {
         handler: ServiceId,
@@ -550,12 +682,6 @@ fn capability_error(code: CapabilityFailureCode) -> ServiceError {
         service_code,
         format!("typed capability request refused: {code:?}"),
     )
-}
-
-impl Default for Registry {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 // ============================================================================
@@ -724,14 +850,15 @@ mod tests {
     struct TestAudit(Arc<Mutex<Vec<CapabilityAuditEvent>>>);
 
     impl CapabilityAuditSink for TestAudit {
-        fn record(&self, event: CapabilityAuditEvent) {
+        fn record(&self, event: CapabilityAuditEvent) -> anyhow::Result<()> {
             self.0.lock().expect("test audit mutex").push(event);
+            Ok(())
         }
     }
 
     #[tokio::test]
     async fn unbound_service_returns_not_bound() {
-        let registry = Registry::new();
+        let registry = Registry::for_tests();
         let svc = ServiceId::parse("host.time.v1").unwrap();
         let err = registry
             .dispatch(&ctx(), &svc, "now", serde_json::json!({}))
@@ -744,7 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn registered_handler_dispatches() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry.register(Arc::new(EchoHandler));
         let svc = ServiceId::parse("host.dev.echo.v1").unwrap();
         let payload = serde_json::json!({"hello": "world"});
@@ -760,7 +887,7 @@ mod tests {
         let descriptor = descriptor();
         let binding = descriptor.binding();
         let audit = TestAudit::default();
-        let mut registry = Registry::new().with_capability_audit_sink(Arc::new(audit.clone()));
+        let mut registry = Registry::new(Arc::new(audit.clone()));
         registry
             .register_capability(Arc::new(EchoHandler), descriptor)
             .expect("register");
@@ -814,7 +941,7 @@ mod tests {
     async fn typed_dispatch_rejects_downgrade_oversize_and_cancellation() {
         let descriptor = descriptor();
         let binding = descriptor.binding();
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(EchoHandler), descriptor)
             .expect("register");
@@ -889,7 +1016,7 @@ mod tests {
     async fn typed_dispatch_accepts_input_at_the_exact_byte_limit() {
         let descriptor = descriptor();
         let binding = descriptor.binding();
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(EchoHandler), descriptor)
             .expect("register");
@@ -932,7 +1059,7 @@ mod tests {
         let binding = descriptor.binding();
         let mut admitted_binding = binding.clone();
         admitted_binding.descriptor_digest = [9; 32];
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(EchoHandler), descriptor)
             .expect("register");
@@ -965,7 +1092,7 @@ mod tests {
     async fn typed_dispatch_classifies_schema_rejection_without_leaking_handler_text() {
         let descriptor = descriptor();
         let binding = descriptor.binding();
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(InvalidInputHandler), descriptor)
             .expect("register");
@@ -1006,7 +1133,7 @@ mod tests {
         let mut timeout_descriptor = descriptor();
         timeout_descriptor.limits = CapabilityLimits::new(128, 128, 5).unwrap();
         let timeout_binding = timeout_descriptor.binding();
-        let mut timeout_registry = Registry::new();
+        let mut timeout_registry = Registry::for_tests();
         timeout_registry
             .register_capability(
                 Arc::new(BehaviorHandler {
@@ -1040,7 +1167,7 @@ mod tests {
         let mut output_descriptor = descriptor();
         output_descriptor.limits = CapabilityLimits::new(128, 8, 50).unwrap();
         let output_binding = output_descriptor.binding();
-        let mut output_registry = Registry::new();
+        let mut output_registry = Registry::for_tests();
         output_registry
             .register_capability(
                 Arc::new(BehaviorHandler {
@@ -1076,7 +1203,7 @@ mod tests {
 
         let failure_descriptor = descriptor();
         let failure_binding = failure_descriptor.binding();
-        let mut failure_registry = Registry::new();
+        let mut failure_registry = Registry::for_tests();
         failure_registry
             .register_capability(
                 Arc::new(BehaviorHandler {
@@ -1122,7 +1249,7 @@ mod tests {
     /// would report itself as having nothing bound.
     #[test]
     fn registry_reports_empty_only_while_no_handler_is_registered() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         assert!(registry.is_empty());
 
         registry.register(Arc::new(EchoHandler));
@@ -1149,7 +1276,7 @@ mod tests {
 
     #[test]
     fn the_catalog_is_admitted_intersected_with_registered() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let d = descriptor();
         registry
             .register_capability(Arc::new(EchoHandler), d.clone())
@@ -1166,7 +1293,7 @@ mod tests {
 
     #[test]
     fn a_registered_capability_that_was_not_admitted_is_invisible() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .register_capability(Arc::new(EchoHandler), descriptor())
             .expect("register");
@@ -1179,7 +1306,7 @@ mod tests {
 
     #[test]
     fn an_admitted_capability_with_no_registered_handler_is_invisible() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .admit_capabilities([descriptor().binding()])
             .expect("admit");
@@ -1192,7 +1319,7 @@ mod tests {
 
     #[test]
     fn a_descriptor_that_drifted_from_its_admitted_digest_is_invisible() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let admitted = descriptor_named("echo", "echo a bounded test value");
         let registered = descriptor_named("echo", "echo a bounded test value, but wider");
         assert_ne!(
@@ -1216,7 +1343,7 @@ mod tests {
 
     #[test]
     fn the_catalog_is_ordered_deterministically() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let second = descriptor_named("echo2", "a second verb");
         let first = descriptor_named("echo", "the first verb");
         registry
@@ -1260,7 +1387,7 @@ mod tests {
     ) -> ServiceDispatchResult {
         let descriptor = descriptor_with_policy(rules);
         let binding = descriptor.binding();
-        let mut registry = Registry::new().with_capability_audit_sink(Arc::new(audit.clone()));
+        let mut registry = Registry::new(Arc::new(audit.clone()));
         registry
             .register_capability(Arc::new(EchoHandler), descriptor)
             .expect("register");
@@ -1359,9 +1486,103 @@ mod tests {
         );
     }
 
+    /// Fails to record events of one kind and counts handler runs.
+    #[derive(Clone)]
+    struct FailingAudit {
+        fails: &'static str,
+        handler_runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CapabilityAuditSink for FailingAudit {
+        fn record(&self, event: CapabilityAuditEvent) -> anyhow::Result<()> {
+            let kind = serde_json::to_value(&event)?["kind"].clone();
+            anyhow::ensure!(kind != self.fails, "signer down");
+            Ok(())
+        }
+    }
+
+    impl ServiceHandler for FailingAudit {
+        fn id(&self) -> ServiceId {
+            EchoHandler.id()
+        }
+        fn profiles(&self) -> &[AgentProfile] {
+            &[AgentProfile::Dev]
+        }
+        fn audit_durability(&self) -> AuditDurability {
+            AuditDurability::PerCall
+        }
+        fn idempotency(&self) -> Idempotency {
+            Idempotency::MintFresh
+        }
+        fn call_timeout(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+        fn dispatch<'a>(
+            &'a self,
+            _ctx: &'a ServiceCallCtx,
+            _verb: &'a str,
+            payload: serde_json::Value,
+        ) -> Pin<Box<dyn std::future::Future<Output = ServiceDispatchResult> + Send + 'a>> {
+            self.handler_runs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(payload) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_be_audited_fails_closed() {
+        let descriptor = descriptor();
+        let payload = serde_json::json!({"hello": "world"});
+        for (fails, handler_runs) in [("invoked", 0), ("completed", 1)] {
+            let audit = FailingAudit {
+                fails,
+                handler_runs: Arc::default(),
+            };
+            let mut registry = Registry::new(Arc::new(audit.clone()));
+            registry
+                .register_capability(Arc::new(audit.clone()), descriptor.clone())
+                .expect("register");
+            registry
+                .admit_capabilities([descriptor.binding()])
+                .expect("admit");
+            let invocation = CapabilityInvocation::from_payload(
+                descriptor.binding(),
+                AgentRequestId::parse("unaudited").expect("request id"),
+                &payload,
+            )
+            .expect("invocation");
+            let err = registry
+                .dispatch_capability(
+                    &ctx(),
+                    &descriptor.id.service,
+                    "echo",
+                    &invocation,
+                    payload.clone(),
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect_err("an unaudited call or outcome is refused");
+            assert_eq!(err.code, ServiceErrorCode::Unavailable, "{fails}");
+            assert_eq!(
+                audit.handler_runs.load(std::sync::atomic::Ordering::SeqCst),
+                handler_runs,
+                "{fails}"
+            );
+        }
+
+        let audit = FailingAudit {
+            fails: "admitted",
+            handler_runs: Arc::default(),
+        };
+        assert!(matches!(
+            Registry::new(Arc::new(audit)).admit_capabilities([descriptor.binding()]),
+            Err(RegistryError::AuditUnavailable(_))
+        ));
+    }
+
     #[tokio::test]
     async fn an_unbound_call_names_what_the_workload_does_have() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let d = descriptor();
         registry
             .register_capability(Arc::new(EchoHandler), d.clone())
@@ -1388,7 +1609,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unbound_call_with_an_empty_catalog_says_so_plainly() {
-        let registry = Registry::new();
+        let registry = Registry::for_tests();
         let err = registry
             .dispatch(
                 &ctx(),
@@ -1408,7 +1629,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_unbound_calls_to_one_name_become_rate_bounded() {
-        let registry = Registry::new();
+        let registry = Registry::for_tests();
         let svc = ServiceId::parse("host.time.v1").unwrap();
         let mut saw_rate_bound = false;
         for _ in 0..(MAX_UNBOUND_ATTEMPTS_PER_NAME + 2) {
@@ -1428,7 +1649,7 @@ mod tests {
 
     #[test]
     fn unbound_name_teaching_uses_the_exact_attempt_ceiling() {
-        let registry = Registry::new();
+        let registry = Registry::for_tests();
 
         for attempt in 1..=MAX_UNBOUND_ATTEMPTS_PER_NAME {
             assert!(
@@ -1444,7 +1665,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusal_tracking_cannot_be_grown_without_bound() {
-        let registry = Registry::new();
+        let registry = Registry::for_tests();
         for i in 0..(MAX_TRACKED_REFUSAL_NAMES * 3) {
             let svc = ServiceId::parse(format!("host.enum{i}.v1")).expect("service");
             let _ = registry
@@ -1461,7 +1682,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bound_call_is_unaffected_by_refusal_tracking() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry.register(Arc::new(EchoHandler));
         let svc = ServiceId::parse("host.dev.echo.v1").unwrap();
         for _ in 0..(MAX_UNBOUND_ATTEMPTS_PER_NAME + 5) {
@@ -1474,7 +1695,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_typed_call_to_an_unregistered_capability_names_the_surface() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let d = descriptor();
         registry
             .register_capability(Arc::new(EchoHandler), d.clone())
@@ -1510,7 +1731,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_capability_only_service_refuses_the_legacy_direct_call_path() {
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let handler: Arc<dyn ServiceHandler> = Arc::new(EchoHandler);
         registry.register(Arc::clone(&handler));
         registry.require_capability(handler.id());

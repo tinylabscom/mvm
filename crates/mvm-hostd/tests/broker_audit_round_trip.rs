@@ -21,6 +21,9 @@ use mvm_core::protocol::host_audit::{EmitRequest, EmitResponse};
 use mvm_hostd::audit::host_keypair;
 use mvm_hostd::audit_signer::verify::verify_workload_chain;
 
+#[path = "support/workload_chain.rs"]
+mod workload_chain;
+
 const BROKER_BIN: &str = env!("CARGO_BIN_EXE_mvm-broker");
 const AUDIT_SIGNER_BIN: &str = env!("CARGO_BIN_EXE_mvm-audit-signer");
 
@@ -172,5 +175,121 @@ fn host_audit_v1_round_trip_signs_a_verifiable_workload_chain() {
     // ── the entry is on the per-VM chain, verifiable under the host pubkey ──
     let entries =
         verify_workload_chain(&workload_chain, &signer.verifying).expect("chain must verify");
-    assert_eq!(entries, 1, "exactly one workload_audit entry was appended");
+    assert_eq!(
+        workload_chain::workload_audit_count(&workload_chain),
+        1,
+        "exactly one workload_audit entry was appended"
+    );
+    assert!(
+        entries > 1,
+        "the host's capability registrations share the chain"
+    );
+}
+
+/// The `mvm-broker` binary records typed capability events on the workload
+/// chain it already signs into: digest-only, verifiable, for an accepted and a
+/// refused call alike.
+#[test]
+fn mvm_broker_records_typed_capability_events_on_the_chain() {
+    use mvm_contract::protocol::agent_capability::CapabilityInvocation;
+    use mvm_contract::protocol::agent_session::AgentRequestId;
+    use mvm_hostd::broker::handlers::host_audit_v1::HostAuditV1Handler;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys_dir = dir.path().join("keys");
+    let signer = host_keypair::load_or_init_at(&keys_dir).expect("host signer");
+    let audit_sock = dir.path().join("audit-signer.sock");
+    let broker_sock = dir.path().join("broker.sock");
+    let workload_chain = dir.path().join("local.vm-it.workload.jsonl");
+    let _audit_guard = Kill(spawn_with_config(
+        AUDIT_SIGNER_BIN,
+        &serde_json::json!({
+            "workload_id": "wl-it",
+            "tenant_id": "local",
+            "uds_path": audit_sock,
+            "audit_jsonl_path": workload_chain,
+            "chain_head_secondary_path": dir.path().join("audit-signer.head"),
+            "software_chain_key_path": keys_dir.join(host_keypair::SECRET_FILENAME),
+        }),
+    ));
+    wait_for_path(&audit_sock, Duration::from_secs(30));
+
+    let emit = HostAuditV1Handler::capability_descriptors()
+        .into_iter()
+        .find(|descriptor| descriptor.id.verb == "emit")
+        .unwrap();
+    let _broker_guard = Kill(spawn_with_config(
+        BROKER_BIN,
+        &serde_json::json!({
+            "workload_id": "wl-it",
+            "tenant_id": "local",
+            "uds_path": broker_sock,
+            "host_signer_public_key_path": keys_dir.join(host_keypair::PUBLIC_FILENAME),
+            "audit_signer_uds_path": audit_sock,
+            "services_bindings": ["host.audit.v1"],
+            "capability_bindings": [emit.binding()],
+        }),
+    ));
+
+    let accepted = serde_json::json!({"ts": "2026-06-16T00:00:00Z", "fields": {"n": "accepted-argument-value"}});
+    let refused = serde_json::json!({"ts": "2026-06-16T00:00:00Z", "fields": {"n": "refused-argument-value"}});
+    for (id, sent, expect_ok) in [
+        ("call-ok", &accepted, true),
+        ("call-refused", &refused, false),
+    ] {
+        let invocation = CapabilityInvocation::from_payload(
+            emit.binding(),
+            AgentRequestId::parse(id).unwrap(),
+            &accepted,
+        )
+        .unwrap();
+        let mut conn = connect_uds_retry(&broker_sock, Duration::from_secs(30));
+        write_frame(
+            &mut conn,
+            &ServiceCall {
+                service: ServiceId::parse("host.audit.v1").unwrap(),
+                verb: "emit".into(),
+                correlation_id: CorrelationId::new("guest-supplied-ignored"),
+                payload: sent.clone(),
+                capability: Some(invocation),
+            },
+        );
+        let resp: ServiceResponse = read_frame(&mut conn);
+        assert_eq!(
+            matches!(resp, ServiceResponse::Ok { .. }),
+            expect_ok,
+            "{resp:?}"
+        );
+    }
+
+    let count =
+        verify_workload_chain(&workload_chain, &signer.verifying).expect("chain must verify");
+    let entries = workload_chain::entries(&workload_chain);
+    assert_eq!(count, entries.len());
+    let host: Vec<&serde_json::Value> =
+        entries.iter().filter(|e| e["category"] == "host").collect();
+    let events: Vec<&str> = host
+        .iter()
+        .map(|e| e["fields"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "capability.admitted",
+            "capability.registered",
+            "capability.registered",
+            "capability.invoked",
+            "capability.completed",
+            "capability.refused",
+        ]
+    );
+    assert!(
+        host.iter()
+            .all(|e| !e.to_string().contains("argument-value"))
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.to_string().contains("refused-argument-value"))
+    );
 }

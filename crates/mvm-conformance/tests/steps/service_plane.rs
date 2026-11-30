@@ -151,7 +151,7 @@ async fn decision_route(world: &mut CliWorld, route: String) {
 
 fn kv_registry(world: &mut CliWorld, bind: bool) {
     let dir = tempfile::tempdir().expect("kv tempdir");
-    let mut registry = Registry::default();
+    let mut registry = Registry::for_tests();
     if bind {
         registry.register(std::sync::Arc::new(HostKvV1Handler::with_root(dir.path())));
     }

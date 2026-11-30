@@ -45,16 +45,15 @@ use super::audit_client::AuditClient;
 use super::epoch::BrokerEpochGate;
 use super::handlers::host_audit_v1::HostAuditV1Handler;
 use super::handlers::register_bound_handlers;
-use super::registry::Registry;
+use super::registry::{ChainCapabilityAudit, Registry};
 use super::server::{read_frame, serve_on_listener, write_frame};
 use super::service_proxy::ControllerServiceProxy;
 
-/// Audit category for daemon-emitted health entries. Health probing is
-/// mvm-hostd lifecycle activity, so it files under the host-asserted `host`
-/// category — distinct from a workload's own `workload_audit` emissions — with
-/// the event name carried in the entry's fields. Must stay in the
-/// audit-signer allow-list.
-const HEALTH_AUDIT_CATEGORY: &str = "host";
+/// Audit category for host-asserted entries on a workload chain: health
+/// transitions and typed capability events. Distinct from a workload's own
+/// `workload_audit` emissions; the event name is carried in the entry's
+/// fields. Must stay in the audit-signer allow-list.
+pub(crate) const HOST_AUDIT_CATEGORY: &str = "host";
 
 /// Retired service name remains reserved so old signed registrations fail closed.
 const RETIRED_HOST_TOOL_SERVICE: &str = "host.tool.v1";
@@ -489,10 +488,24 @@ impl HostAgentDaemon {
 
         self.register_helper_vm(r)?;
 
-        // Per-VM registry: in daemon mode its `host.audit.v1` handler points
-        // at the resident helper with this server-derived `vm_id`; legacy
-        // per-VM broker mode still points at a per-VM audit-signer UDS.
-        let mut registry = Registry::new();
+        // Per-VM registry. Its capability events and its `host.audit.v1`
+        // handler write through the resident helper with this server-derived
+        // `vm_id`; legacy per-VM broker mode uses a per-VM audit-signer UDS.
+        let audit_client = match (&self.signer_helper_uds_path, &r.audit_signer_uds_path) {
+            (Some(helper), _) => Some(AuditClient::new_signer_helper(
+                helper.clone(),
+                r.vm_id.clone(),
+            )),
+            (None, Some(signer)) => Some(AuditClient::new(signer.clone())),
+            (None, None) => None,
+        };
+        let tenant = self.tenant_id.clone();
+        let workload_id = r.workload_id.clone().unwrap_or_else(|| r.vm_id.clone());
+        let mut registry = Registry::new(Arc::new(ChainCapabilityAudit::new(
+            audit_client.clone(),
+            workload_id.clone(),
+            tenant.clone(),
+        )));
         registry.bind_epoch_gate(epoch_gate);
         registry
             .admit_capabilities(r.capability_bindings.clone())
@@ -503,17 +516,12 @@ impl HostAgentDaemon {
             .filter(|service| !proxy_services.contains(*service))
             .cloned()
             .collect();
-        let refusals: Option<Arc<dyn crate::audit::refusal::RefusalAudit>> =
-            match (&self.signer_helper_uds_path, &r.audit_signer_uds_path) {
-                (Some(helper), _) => Some(Arc::new(AuditClient::new_signer_helper(
-                    helper.clone(),
-                    r.vm_id.clone(),
-                ))),
-                (None, Some(signer)) => Some(Arc::new(AuditClient::new(signer.clone()))),
-                (None, None) => None,
-            };
-        let _bound = register_bound_handlers(&mut registry, &local_services, refusals);
-        open_admitted_assurance_session(&_bound, r);
+        let refusals = audit_client
+            .clone()
+            .map(|client| Arc::new(client) as Arc<dyn crate::audit::refusal::RefusalAudit>);
+        let bound = register_bound_handlers(&mut registry, &local_services, refusals)
+            .context("register bound host services")?;
+        open_admitted_assurance_session(&bound, r);
         for binding in &r.service_proxies {
             if binding.service.as_str() == "host.actor.v1" {
                 registry.actor_endpoint = Some(PathBuf::from(&binding.endpoint));
@@ -533,23 +541,9 @@ impl HostAgentDaemon {
             .expect("host.audit.v1 is a valid ServiceId");
         if r.services_bindings.contains(&host_audit)
             && !proxy_services.contains(&host_audit)
-            && let Some(helper) = &self.signer_helper_uds_path
+            && let Some(client) = audit_client
         {
-            let handler = Arc::new(HostAuditV1Handler::new(AuditClient::new_signer_helper(
-                helper.clone(),
-                r.vm_id.clone(),
-            )));
-            registry.register(handler.clone());
-            for descriptor in HostAuditV1Handler::capability_descriptors() {
-                registry
-                    .register_capability(handler.clone(), descriptor)
-                    .context("register host.audit typed capability")?;
-            }
-        } else if r.services_bindings.contains(&host_audit)
-            && !proxy_services.contains(&host_audit)
-            && let Some(signer) = &r.audit_signer_uds_path
-        {
-            let handler = Arc::new(HostAuditV1Handler::new(AuditClient::new(signer.clone())));
+            let handler = Arc::new(HostAuditV1Handler::new(client));
             registry.register(handler.clone());
             for descriptor in HostAuditV1Handler::capability_descriptors() {
                 registry
@@ -559,8 +553,6 @@ impl HostAgentDaemon {
         }
         let registry = Arc::new(registry);
 
-        let tenant = self.tenant_id.clone();
-        let workload_id = r.workload_id.clone().unwrap_or_else(|| r.vm_id.clone());
         let mfb = self.max_frame_bytes;
         // `workload_id` is server-derived from registration context; the guest
         // frame carries none, and this socket only ever serves this VM.
@@ -829,7 +821,7 @@ impl HealthAuditSink {
         let req = SignerHelperRequest::AppendEntry(SignerHelperAppendEntry {
             request_id: format!("health-{vm_id}-{ts}"),
             vm_id: vm_id.to_string(),
-            category: HEALTH_AUDIT_CATEGORY.to_string(),
+            category: HOST_AUDIT_CATEGORY.to_string(),
             ts: ts.clone(),
             workload_id: workload_id.clone(),
             tenant_id: self.tenant_id.clone(),
@@ -1503,12 +1495,14 @@ mod tests {
         let resp: ServiceResponse = read_frame(&mut client, 64 * 1024).await.unwrap();
         assert!(matches!(resp, ServiceResponse::Ok { .. }));
 
-        let a_lines = std::fs::read_to_string(&chain_a).unwrap();
-        assert_eq!(a_lines.lines().count(), 1);
-        assert!(
-            !chain_b.exists() || std::fs::read_to_string(&chain_b).unwrap().is_empty(),
-            "vm-a socket must not write vm-b chain"
-        );
+        let emits = |chain: &Path| {
+            chain_entries(chain)
+                .into_iter()
+                .filter(|entry| entry["category"] == "workload_audit")
+                .count()
+        };
+        assert_eq!(emits(&chain_a), 1);
+        assert_eq!(emits(&chain_b), 0, "vm-a socket must not write vm-b chain");
 
         helper_task.abort();
     }
@@ -1557,8 +1551,13 @@ mod tests {
 
         let verifying_key = SigningKey::from_bytes(&[12u8; 32]).verifying_key();
         let count = verify_workload_chain(&chain, &verifying_key).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(std::fs::read_to_string(&chain).unwrap().lines().count(), 2);
+        let entries = chain_entries(&chain);
+        assert_eq!(count, entries.len());
+        let emits = entries
+            .iter()
+            .filter(|entry| entry["category"] == "workload_audit")
+            .count();
+        assert_eq!(emits, 2);
 
         restarted.abort();
     }
@@ -1630,6 +1629,119 @@ mod tests {
         assert_eq!(entry["fields"]["event"], "health.transition");
         assert_eq!(entry["fields"]["state"], "unhealthy");
         assert_ne!(entry["category"], "workload_audit");
+
+        helper_task.abort();
+    }
+
+    /// The decoded `canonical` entry of every line on a workload chain.
+    fn chain_entries(chain: &Path) -> Vec<serde_json::Value> {
+        use base64::Engine;
+        std::fs::read_to_string(chain)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                let canonical = base64::engine::general_purpose::STANDARD
+                    .decode(line["canonical"].as_str().unwrap())
+                    .unwrap();
+                serde_json::from_slice(&canonical).unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typed_capability_calls_reach_the_chain_without_argument_values() {
+        use mvm_contract::protocol::agent_capability::CapabilityInvocation;
+        use mvm_contract::protocol::agent_session::AgentRequestId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper_sock = dir.path().join("signer-helper.sock");
+        let key_path = dir.path().join("tenant-key.ed25519");
+        std::fs::write(&key_path, [12u8; 32]).unwrap();
+        let helper_task = start_helper(helper_sock.clone(), "local", key_path).await;
+
+        let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        let mut d = HostAgentDaemon::new("local", vk, 64 * 1024).with_signer_helper(&helper_sock);
+        let emit = HostAuditV1Handler::capability_descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.id.verb == "emit")
+            .unwrap();
+        let mut reg = register(dir.path(), "vm-a", "local", None);
+        reg.services_bindings = vec![ServiceId::parse("host.audit.v1").unwrap()];
+        reg.capability_bindings = vec![emit.binding()];
+        let sock = PathBuf::from(&reg.broker_listen_socket);
+        let chain = PathBuf::from(&reg.workload_chain_path);
+        d.apply(&register_control(reg)).unwrap();
+
+        let call = |id: &str, digested: &serde_json::Value, sent: serde_json::Value| ServiceCall {
+            service: ServiceId::parse("host.audit.v1").unwrap(),
+            verb: "emit".into(),
+            correlation_id: mvm_core::protocol::broker::CorrelationId::new("guest-picked-id"),
+            payload: sent,
+            capability: Some(
+                CapabilityInvocation::from_payload(
+                    emit.binding(),
+                    AgentRequestId::parse(id).unwrap(),
+                    digested,
+                )
+                .unwrap(),
+            ),
+        };
+        let accepted = serde_json::json!({
+            "ts": "2026-06-17T00:00:00Z",
+            "fields": {"note": "accepted-argument-value"}
+        });
+        let refused = serde_json::json!({
+            "ts": "2026-06-17T00:00:00Z",
+            "fields": {"note": "refused-argument-value"}
+        });
+        for (call, expect_ok) in [
+            (call("call-ok", &accepted, accepted.clone()), true),
+            // The digest names one payload and the frame carries another.
+            (call("call-refused", &accepted, refused), false),
+        ] {
+            let mut client = UnixStream::connect(&sock).await.unwrap();
+            write_frame(&mut client, &call).await.unwrap();
+            let resp: ServiceResponse = read_frame(&mut client, 64 * 1024).await.unwrap();
+            assert_eq!(
+                matches!(resp, ServiceResponse::Ok { .. }),
+                expect_ok,
+                "{resp:?}"
+            );
+        }
+
+        let verifying_key = SigningKey::from_bytes(&[12u8; 32]).verifying_key();
+        let entries = chain_entries(&chain);
+        assert_eq!(
+            verify_workload_chain(&chain, &verifying_key).unwrap(),
+            entries.len()
+        );
+        let capability_events: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry["category"] == "host")
+            .map(|entry| entry["fields"]["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            capability_events,
+            [
+                "capability.admitted",
+                "capability.registered",
+                "capability.registered",
+                "capability.invoked",
+                "capability.completed",
+                "capability.refused",
+            ]
+        );
+        for entry in entries.iter().filter(|entry| entry["category"] == "host") {
+            let text = entry.to_string();
+            assert!(!text.contains("argument-value"), "{text}");
+        }
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.to_string().contains("refused-argument-value")),
+            "a refused argument never reaches the chain"
+        );
 
         helper_task.abort();
     }

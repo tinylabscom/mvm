@@ -13,6 +13,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+#[path = "support/workload_chain.rs"]
+mod workload_chain;
+
 const HOST_AGENT_BIN: &str = env!("CARGO_BIN_EXE_mvm-host-agent");
 const SIGNER_HELPER_BIN: &str = env!("CARGO_BIN_EXE_mvm-signer-helper");
 
@@ -245,12 +248,14 @@ async fn per_tenant_daemon_paths_are_isolated() {
         .expect("host signer")
         .verifying;
 
-    let a_entries = verify_workload_chain(&a.chain, &verifying_key).expect("A chain verifies");
-    assert_eq!(a_entries, 1, "A chain must have exactly one entry");
+    verify_workload_chain(&a.chain, &verifying_key).expect("A chain verifies");
+    let a_entries = workload_chain::workload_audit_count(&a.chain);
+    assert_eq!(a_entries, 1, "A chain must have exactly one emit");
 
     // B's chain is opened at registration time, not at emit time.  The
     // isolation guarantee is that A's emit writes zero entries to B's chain.
-    let b_entries = verify_workload_chain(&b.chain, &verifying_key).expect("B chain verifies");
+    verify_workload_chain(&b.chain, &verifying_key).expect("B chain verifies");
+    let b_entries = workload_chain::workload_audit_count(&b.chain);
     assert_eq!(b_entries, 0, "B chain must not receive A's emit");
 
     deregister_vm(&a.control_socket, &a.key_bytes, &a.vm).expect("deregister tenant-a vm");

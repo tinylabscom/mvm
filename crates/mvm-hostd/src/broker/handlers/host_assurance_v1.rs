@@ -979,7 +979,7 @@ mod tests {
             .expect("prepare controller service");
         let proxy = Arc::new(ControllerServiceProxy::new(endpoint).expect("resident proxy"));
         let as_handler: Arc<dyn ServiceHandler> = proxy;
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         registry
             .admit_capabilities([binding.clone()])
             .expect("admit capability");
@@ -1524,16 +1524,16 @@ mod tests {
         use crate::broker::handlers::register_bound_handlers;
         use crate::broker::registry::Registry;
 
-        let mut registry = Registry::new();
-        let bound = register_bound_handlers(&mut registry, &[], None);
+        let mut registry = Registry::for_tests();
+        let bound = register_bound_handlers(&mut registry, &[], None).unwrap();
         assert!(
             bound.assurance.is_none(),
             "an unbound plan must not get the assurance handler"
         );
 
-        let mut registry = Registry::new();
+        let mut registry = Registry::for_tests();
         let service = ServiceId::parse(HOST_ASSURANCE_SERVICE).expect("service id");
-        let bound = register_bound_handlers(&mut registry, &[service], None);
+        let bound = register_bound_handlers(&mut registry, &[service], None).unwrap();
         assert!(bound.assurance.is_some());
     }
 }
