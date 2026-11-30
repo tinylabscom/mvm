@@ -40,7 +40,7 @@ If we cannot meet a 90-day window, we will negotiate an extension before day 75 
 
 Security-relevant code:
 
-- The broker subprocess set (`mvm-broker`, `mvm-host-signer`, `mvm-audit-signer`) — see [ADR-020](specs/adrs/020-host-services-broker.md).
+- The broker subprocess set (`mvm-broker`, `mvm-signer-helper`, `mvm-audit-signer`) — see [ADR-020](specs/adrs/020-host-services-broker.md).
 - The per-VM supervisors (`mvm-libkrun-supervisor`, `mvm-hvf-supervisor`) and the per-VM egress endpoint (`mvm-network-endpoint`), all under `crates/mvm-hostd/`.
 - The guest agent (`crates/mvm-agentd/`).
 - The CLI surface (`mvmctl`) including `mvmctl machine run`, `mvmctl run`, `mvmctl image pull`, `mvmctl deps`, `mvmctl trust`, `mvmctl secret`, `mvmctl doctor`.

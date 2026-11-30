@@ -18,7 +18,7 @@ protocols and security behavior.
 |---|---|
 | Per-VM supervisor | Own admitted execution state, child processes, egress, and teardown |
 | `mvm-broker` | Dispatch allow-listed guest host-service calls |
-| `mvm-host-signer` | Hold the host identity key and mint authorized signatures/grants |
+| `mvm-signer-helper` | Hold the host signer key per tenant; sign host requests and workload audit chains |
 | `mvm-audit-signer` | Append and chain-sign audit events |
 | `mvm-host-agent` | Serve host lifecycle/control requests |
 | `mvm-network-endpoint` | Mediate admitted workload network traffic |

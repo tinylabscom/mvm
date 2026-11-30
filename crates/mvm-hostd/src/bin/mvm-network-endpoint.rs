@@ -15,7 +15,7 @@
 //! 3. The endpoint binds its listener and serves until the backend kills it.
 //!
 //! All logging goes to **stderr** so stdout carries exactly the one handshake
-//! line. Sibling to `mvm-broker` / `mvm-host-signer` in the process moat.
+//! line. Sibling to `mvm-broker` in the process moat.
 //!
 //! Self-confinement: because this process simultaneously holds plaintext
 //! secrets and parses untrusted guest bytes, it applies mvm's Landlock +
