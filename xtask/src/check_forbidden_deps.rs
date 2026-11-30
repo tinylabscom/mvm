@@ -11,15 +11,12 @@
 //!    must stay out of `mvmctl`'s *default-feature* dependency closure.
 //!    They legitimately remain in `Cargo.lock` as optional packages, so a
 //!    lockfile-name check would false-positive; instead we assert they are
-//!    absent from the `cargo tree` closure. `aws-lc-rs` is no longer on the
-//!    list: the default build carries the image-set signature verifier, and
-//!    the sigstore-verify stack depends on it unconditionally.
+//!    absent from the `cargo tree` closure.
 //!
 //! 3. **Product-surface closure ban.** The `host,user` surfaces carry the
-//!    Sigstore verifier, which compiled an HTTP client stack nothing in `mvm`
-//!    calls until `third_party/sigstore-patches.md` made it optional. The
-//!    client crates must stay out of that closure; `sigstore-network` is the
-//!    off-by-default way back in.
+//!    Sigstore verifier, whose Rekor, timestamp and TUF crates can link an
+//!    HTTP client stack nothing in `mvm` calls. `mvm` enables none of their
+//!    client features, and the client crates must stay out of that closure.
 //!
 //! `tokio` staying out of `mvm-core` is covered by the separate
 //! `check-core-runtime-free` gate, not here.
@@ -38,8 +35,8 @@ const FORBIDDEN_SUBSTRINGS: &[&str] = &["mysql"];
 const FORBIDDEN_IN_DEFAULT_CLOSURE: &[&str] = &["sigstore", "opendal", "pgp"];
 
 /// Banned from `mvmctl`'s `host,user` closure: the HTTP client stack the
-/// Sigstore Rekor, timestamp and TUF crates link only behind
-/// `sigstore-network`. `mvm` talks HTTP through `mvm-http`.
+/// Sigstore Rekor, timestamp and TUF crates link only behind their client
+/// features. `mvm` talks HTTP through `mvm-http`.
 const FORBIDDEN_IN_PRODUCT_CLOSURE: &[&str] = &[
     "reqwest",
     "hyper",
@@ -89,7 +86,7 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
     if !product_hits.is_empty() {
         failures.push(format!(
             "HTTP client stack re-entered mvmctl's host,user closure: {} \
-             (allowed only behind `sigstore-network`)",
+             (mvm enables no Sigstore client feature)",
             product_hits.join(", ")
         ));
     }
@@ -231,8 +228,8 @@ rustls v0.23.37
     #[test]
     fn closure_violations_admit_the_image_set_verifier_stack() {
         // The default build verifies the signed image set, so the modular
-        // verifier and the aws-lc it links are expected in the closure.
-        let names = ["mvmctl", "sigstore-verify", "sigstore-crypto", "aws-lc-rs"];
+        // verifier is expected in the closure.
+        let names = ["mvmctl", "sigstore-verify", "sigstore-crypto"];
         assert!(closure_violations(&names, FORBIDDEN_IN_DEFAULT_CLOSURE).is_empty());
     }
 
