@@ -10,6 +10,26 @@ use mvm_core::registry_pack_boot::{
 use mvm_core::vm_backend::VmStartConfig;
 use std::path::Path;
 
+/// A local build is this checkout's own slot: never a registry pack and never
+/// an installed bundle, which keep their own signed routes. Checked before any
+/// hashing.
+pub(super) fn refuse_other_origins(assets: &[super::AssetSpec], bundle_pinned: bool) -> Result<()> {
+    if !assets.contains(&super::AssetSpec::LocalBuildBoot) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !assets
+            .iter()
+            .any(|spec| matches!(spec, super::AssetSpec::RegistryPack(_))),
+        "a plan cannot bind both a local build and a registry pack"
+    );
+    anyhow::ensure!(
+        !bundle_pinned,
+        "an installed bundle is not a local build: on HVF it runs only as an installed application"
+    );
+    Ok(())
+}
+
 /// Hash the selected slot's boot members and check its source runtime.
 ///
 /// `image_sha256` is the admitted rootfs digest; the rootfs identity reuses it
@@ -146,6 +166,24 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_bundle_is_not_a_local_build() {
+        let archive = Path::new("/nonexistent/bundle.mvmpkg");
+        let _home = isolated_home();
+        let dir = tempfile::tempdir().unwrap();
+        let (rootfs, config) = sealed_slot(dir.path());
+        let ledger = InMemoryNonceLedger::new();
+        let mut params = pinning_params(&rootfs, &ledger);
+        params.runtime_config = Some(&config);
+        params.assets = vec![AssetSpec::LocalBuildBoot];
+        params.bundle_pin = Some(super::super::BundlePin::boots(archive));
+        let error = admit_plan_for_boot(params).expect_err("installed bundle refused");
+        assert!(
+            format!("{error:#}").contains("an installed bundle is not a local build"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn a_declared_file_cannot_claim_the_local_build_kind() {
         let error = refusal(|_, assets| {
             *assets = vec![AssetSpec::File {
@@ -234,6 +272,7 @@ mod tests {
             .find(|envelope| envelope["entry"]["event"] == "plan.asset_identities")
             .expect("asset identities audited");
         let labels = entry["entry"]["labels"].as_object().unwrap();
+        assert_eq!(labels["runtime_provenance"], "source-unverified");
         for (name, digest, size) in &expected {
             let index = (0..labels.len())
                 .find(|i| {

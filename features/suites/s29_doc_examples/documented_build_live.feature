@@ -23,10 +23,11 @@ Feature: The documented flake build runs for real
   # the expensive part and this scenario reuses what the one above just built.
   # Named so it takes the cold path: an unnamed launch has to claim a prepared
   # warm standby, and nothing warms one for a freshly built flake.
-  # On HVF the sealed flake build boots through the local-build route: its
-  # boot members and source runtime are bound into the signed plan. HVF also
-  # needs an enrolled caller identity in the live home.
-  @live @release_gate_flake
+  # The release gate keeps this Linux/Firecracker positive. On HVF a sealed
+  # flake build boots through the local-build route (boot members and source
+  # runtime bound into the signed plan, enrolled caller identity required);
+  # that route's witness is a separate live run on a macOS host.
+  @live @release_gate_flake @firecracker
   Scenario: the documented entrypoint launch runs the compiled workload
     When I run mvmctl in an isolated live home with "machine run --name bdd-documented-entrypoint --entrypoint --flake examples/exit_code"
     Then the command exits with code 7

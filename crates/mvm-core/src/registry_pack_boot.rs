@@ -307,8 +307,8 @@ impl AuthenticatedBootImageExpectations {
     /// match its plan digest and the effective config.
     ///
     /// # Errors
-    /// Refuses a plan without a well-formed local-build identity set, an
-    /// unsealed config, or a root hash that differs from the plan or config.
+    /// Refuses a plan without a well-formed local-build identity set, or a
+    /// root hash that differs from the plan or config.
     pub fn for_local_build(
         plan: &ExecutionPlan,
         config: &VmStartConfig,
@@ -316,10 +316,6 @@ impl AuthenticatedBootImageExpectations {
     ) -> Result<Self> {
         let identities =
             local_build_identities(plan)?.context("plan binds no local-build boot members")?;
-        ensure!(
-            config.verity_path.is_some(),
-            "a local build boots natively only when sealed with a dm-verity pair"
-        );
         let asset = |identity: &crate::plan::AssetIdentity,
                      file: &str|
          -> Result<crate::registry_pack_image::BuiltImageAsset> {

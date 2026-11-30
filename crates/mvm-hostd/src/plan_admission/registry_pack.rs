@@ -19,10 +19,7 @@ enum CheckedBootRuntime {
     Release(Box<mvm_build::guest_runtime::evidence::VerifiedRuntimeManifest>),
     /// This checkout's source archive, accepted only for a local-build plan
     /// that recorded exactly this digest.
-    LocalBuildSource {
-        archive_sha256: String,
-        kernel_sha256: String,
-    },
+    LocalBuildSource { archive_sha256: String },
 }
 
 struct PreparedApplicationRuntime {
@@ -58,14 +55,7 @@ impl PreparedBuiltPackRuntime {
                     "built pack runtime changed after its final admission check"
                 );
             }
-            CheckedBootRuntime::LocalBuildSource {
-                archive_sha256,
-                kernel_sha256,
-            } => {
-                anyhow::ensure!(
-                    config.kernel_read_sha256.as_ref() == Some(kernel_sha256),
-                    "local-build kernel changed after its final admission check"
-                );
+            CheckedBootRuntime::LocalBuildSource { archive_sha256 } => {
                 checked_local_build_runtime(config, archive_sha256)?;
             }
         }
@@ -501,15 +491,8 @@ fn checked_local_build_runtime(
     refuse_sdk_sidecar(config)?;
     let archive_sha256 =
         mvm_runtime::runtime_evidence::verify_local_build_source_runtime(config, Some(recorded))?;
-    let kernel_sha256 = config
-        .kernel_read_sha256
-        .clone()
-        .context("a local-build boot holds the kernel its plan pinned")?;
     Ok(PreparedBuiltPackRuntime {
-        runtime: CheckedBootRuntime::LocalBuildSource {
-            archive_sha256,
-            kernel_sha256,
-        },
+        runtime: CheckedBootRuntime::LocalBuildSource { archive_sha256 },
         application: None,
         boot_images: None,
     })
@@ -623,6 +606,10 @@ mod tests {
         )
     }
 
+    // Freezing takes a required copy-on-write clone (no copy fallback, by
+    // design of the frozen-image custody); the owned HVF route runs only on
+    // macOS, where APFS provides it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_sealed_local_build_freezes_the_admitted_bytes_under_its_recorded_runtime() {
         use mvm_core::registry_pack_boot::BootImageAsset;
@@ -634,9 +621,10 @@ mod tests {
             "the native boot holds the kernel the plan pinned"
         );
         runtime.verify_config(&build.config).unwrap();
-        let mut other_kernel = build.config.clone();
-        other_kernel.kernel_read_sha256 = Some("e".repeat(64));
-        assert!(runtime.verify_config(&other_kernel).is_err());
+        // A runtime swapped under the config after freezing is refused too.
+        let mut swapped = build.config.clone();
+        swapped.source_runtime_archive_sha256 = Some("0".repeat(64));
+        assert!(runtime.verify_config(&swapped).is_err());
         let images = runtime.take_boot_images().unwrap();
         assert_eq!(
             images.sha256(BootImageAsset::Rootfs),
@@ -647,6 +635,10 @@ mod tests {
         assert!(checked_release_runtime(&build.config).is_err());
     }
 
+    // Freezing takes a required copy-on-write clone (no copy fallback, by
+    // design of the frozen-image custody); the owned HVF route runs only on
+    // macOS, where APFS provides it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_boot_member_changed_after_admission_is_refused_before_the_vmm_reads_it() {
         for file in ["rootfs.ext4", "rootfs.verity", "mvm-meta.json"] {
@@ -655,9 +647,13 @@ mod tests {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::write(&path, bytes).unwrap();
+            let error = freeze(&mut build).expect_err("rebuilt after admission");
             assert!(
-                freeze(&mut build).is_err(),
-                "{file} rebuilt after admission"
+                error.chain().any(|cause| matches!(
+                    cause.downcast_ref::<mvm_vmm::host::restore_image::RestoreImageError>(),
+                    Some(mvm_vmm::host::restore_image::RestoreImageError::DigestMismatch { .. })
+                )),
+                "{file}: {error:#}"
             );
         }
     }
@@ -675,26 +671,26 @@ mod tests {
             format!("{error:#}").contains("differs from the one the signed plan recorded"),
             "{error:#}"
         );
-        // Each fixture holds the process-wide environment lock until dropped.
-        drop(build);
-        // And after freezing, a runtime swapped under the config is refused too.
-        let mut build = local_build();
-        let runtime = freeze(&mut build).unwrap().unwrap();
-        let mut swapped = build.config.clone();
-        swapped.source_runtime_archive_sha256 = Some("0".repeat(64));
-        assert!(runtime.verify_config(&swapped).is_err());
     }
 
     #[test]
     fn a_local_build_without_its_pinned_kernel_is_refused() {
         let mut build = local_build();
         build.plan.environment = None;
-        assert!(freeze(&mut build).is_err());
+        let error = freeze(&mut build).expect_err("no kernel pin");
+        assert!(
+            format!("{error:#}").contains("needs the kernel its plan pinned"),
+            "{error:#}"
+        );
         // Each fixture holds the process-wide environment lock until dropped.
         drop(build);
         let mut build = local_build();
         build.config.kernel_read_sha256 = Some("e".repeat(64));
-        assert!(freeze(&mut build).is_err());
+        let error = freeze(&mut build).expect_err("another kernel");
+        assert!(
+            format!("{error:#}").contains("holds only the kernel its plan pinned"),
+            "{error:#}"
+        );
     }
 
     #[test]

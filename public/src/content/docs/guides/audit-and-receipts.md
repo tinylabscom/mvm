@@ -243,6 +243,15 @@ these fields remain verifiable but do not make a separate identity claim. The
 older `compute_environment` asset digest identifies the rootfs image alone,
 not the kernel.
 
+The `plan.asset_identities` entry lists every content identity in the signed
+plan as `asset_<i>_kind`, `asset_<i>_name` and `asset_<i>_digest`, plus
+`asset_<i>_size_bytes` when the plan records a size. A sealed local build booted
+on HVF records five `local_build_boot_member` identities: its rootfs, dm-verity
+tree, `mvm-meta.json` and `rootfs.roothash` (each with a size) and the source
+guest-runtime archive it booted with. That entry also carries
+`runtime_provenance=source-unverified`: the bytes are pinned, but no publisher
+vouches for them.
+
 ### The session ledger
 
 Each seal names the one before it (`seal.prev_seal`, the SHA-256 of the

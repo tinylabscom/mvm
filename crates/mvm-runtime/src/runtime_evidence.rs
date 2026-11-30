@@ -696,16 +696,17 @@ pub fn verify_local_build_source_runtime(
         config.runtime_release_proof.is_none(),
         "a local-build boot runs this checkout's source runtime, not a release"
     );
+    // `checked_source` holds the checked archive to this selection's name.
+    anyhow::ensure!(
+        config.source_runtime_archive_sha256.is_some(),
+        "selected source runtime does not name the archive it checks"
+    );
     let Some(VerifiedLaunchRuntime::Source(source)) =
         verify_runtime_for_launch(config, MIN_GUEST_RPC_PROTOCOL_VERSION)?
     else {
         bail!("a local-build boot requires this checkout's source runtime");
     };
     let checked = source.archive_sha256();
-    anyhow::ensure!(
-        config.source_runtime_archive_sha256.as_deref() == Some(checked),
-        "selected source runtime does not name the archive that was checked"
-    );
     if let Some(expected) = expected {
         anyhow::ensure!(
             expected == checked,

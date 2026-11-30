@@ -660,6 +660,7 @@ fn admit_with_runtime_evidence(
         p.configured_images_dir,
         p.rootfs_path,
     )?;
+    local_build::refuse_other_origins(&p.assets, p.bundle_pin.is_some())?;
 
     // Refuse before any hashing, bundle reads, or signing: a rejection here
     // must not have already spent the boot work it exists to avoid. Gated on
@@ -850,13 +851,6 @@ fn admit_with_runtime_evidence(
     mvm_core::launch_trace::lap("admit_plan.share_hash");
     // Caller-declared files and selected signed packs are verified here,
     // before their identities enter the signed plan.
-    anyhow::ensure!(
-        !(p.assets.contains(&AssetSpec::LocalBuildBoot)
-            && p.assets
-                .iter()
-                .any(|spec| matches!(spec, AssetSpec::RegistryPack(_)))),
-        "a plan cannot bind both a local build and a registry pack"
-    );
     let mut caller_assets = Vec::with_capacity(p.assets.len());
     for spec in &p.assets {
         match spec {

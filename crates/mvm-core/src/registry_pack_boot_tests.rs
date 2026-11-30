@@ -1127,12 +1127,15 @@ fn local_build_expectations_follow_the_plan_not_the_files_on_disk() {
 }
 
 #[test]
-fn local_build_expectations_refuse_a_config_root_hash_or_an_unsealed_slot() {
+fn local_build_expectations_refuse_a_config_root_hash_other_than_the_held_one() {
     let mut f = local_build_fixture();
     f.config.roothash = Some("e".repeat(64));
-    assert!(local_build_expectations(&f).is_err());
-    let mut f = local_build_fixture();
-    f.config.verity_path = None;
+    let error = local_build_expectations(&f).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("canonical roothash"),
+        "{error:#}"
+    );
+    f.config.roothash = None;
     assert!(local_build_expectations(&f).is_err());
 }
 

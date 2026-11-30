@@ -263,6 +263,26 @@ fn require_native_one_shot(call: &EntrypointCall) -> Result<()> {
     Ok(())
 }
 
+/// Whether an HVF entrypoint call takes the local-build route, decided before
+/// any work. A release build runs installed applications only, as before; a
+/// source build may also boot its own sealed local build.
+fn native_local_build(
+    call: &EntrypointCall,
+    has_application: bool,
+    channel: mvm_build::artifact_acquisition::DistributionChannel,
+) -> Result<bool> {
+    require_native_one_shot(call)?;
+    if has_application {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        channel.permits_automatic_builds(),
+        "native entrypoint requires a fresh installed application with original signed boot \
+         inputs and one-shot stdin"
+    );
+    Ok(true)
+}
+
 fn boot_entrypoint_with_application(
     call: EntrypointCall,
     application: Option<mvm_core::registry_pack::application_bundle::ResolvedApplication>,
@@ -270,9 +290,12 @@ fn boot_entrypoint_with_application(
     let selected_backend = mvm_client::entrypoint::backend_name_for(call.hypervisor.as_deref())?;
     let native =
         mvm_client::backend_kind_for(&selected_backend) == mvm_core::vm_backend::BackendKind::Hvf;
-    if native {
-        require_native_one_shot(&call)?;
-    }
+    let local_build = native
+        && native_local_build(
+            &call,
+            application.is_some(),
+            mvm_build::artifact_acquisition::compiled_channel(),
+        )?;
     if let Some(application) = &application {
         anyhow::ensure!(
             call.source == application.bundle_sha256,
@@ -287,10 +310,13 @@ fn boot_entrypoint_with_application(
     let producer_identity = native
         .then(crate::commands::load_enrolled_identity)
         .transpose()?;
-    // Without an installed application, the owned HVF route boots a sealed
-    // local build whose bytes and source runtime admission binds into the plan.
-    let local_build = (native && application.is_none())
-        .then_some(mvm_client::admission::AssetSpec::LocalBuildBoot);
+    if local_build {
+        ui::warn(
+            "entrypoint: booting a local build on this checkout's source runtime; it has no \
+             publisher and the audit marks it runtime_provenance=source-unverified",
+        );
+    }
+    let local_build = local_build.then_some(mvm_client::admission::AssetSpec::LocalBuildBoot);
     let mut assets: Vec<mvm_client::admission::AssetSpec> = application
         .as_ref()
         .map(|application| -> Result<_> {
@@ -2259,6 +2285,21 @@ mod native_gate_tests {
     #[test]
     fn a_fresh_one_shot_call_passes_the_native_gate() {
         require_native_one_shot(&fresh_call()).expect("one-shot call reaches admission");
+    }
+
+    #[test]
+    fn only_a_source_build_takes_the_local_build_route() {
+        use mvm_build::artifact_acquisition::DistributionChannel;
+        let call = fresh_call();
+        assert!(native_local_build(&call, false, DistributionChannel::Source).unwrap());
+        assert!(!native_local_build(&call, true, DistributionChannel::Source).unwrap());
+        assert!(!native_local_build(&call, true, DistributionChannel::Release).unwrap());
+        let error = native_local_build(&call, false, DistributionChannel::Release)
+            .expect_err("a release build runs installed applications only");
+        assert!(
+            format!("{error:#}").contains("requires a fresh installed application"),
+            "{error:#}"
+        );
     }
 
     #[test]

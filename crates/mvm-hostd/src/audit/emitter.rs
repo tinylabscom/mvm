@@ -521,6 +521,18 @@ impl AuditEmitter {
                 labels.push((format!("asset_{i}_size_bytes"), size.to_string()));
             }
         }
+        // A local build has no publisher and boots this checkout's source
+        // guest runtime: say so where its identities are recorded.
+        if plan
+            .asset_identities
+            .iter()
+            .any(|a| a.kind == mvm_core::plan::AssetKind::LocalBuildBootMember)
+        {
+            labels.push((
+                "runtime_provenance".to_string(),
+                "source-unverified".to_string(),
+            ));
+        }
         self.emit(plan, "plan.asset_identities", labels)
     }
 
@@ -2987,6 +2999,10 @@ mod asset_identities_emit_tests {
         assert_eq!(entry["event"], "plan.asset_identities");
         let labels = entry["labels"].as_object().expect("labels object");
         assert_eq!(labels["asset_count"].as_str().expect("count"), "3");
+        assert!(
+            !labels.contains_key("runtime_provenance"),
+            "only a local build is marked source-unverified"
+        );
         assert_eq!(
             labels["asset_0_kind"].as_str().expect("kind"),
             "compute_environment"
@@ -3045,6 +3061,7 @@ mod asset_identities_emit_tests {
             !labels.contains_key("asset_1_size_bytes"),
             "an identity without a size records none"
         );
+        assert_eq!(labels["runtime_provenance"], "source-unverified");
     }
 
     #[test]
