@@ -110,6 +110,21 @@ mod tests {
         assert_eq!(p, p2);
     }
 
+    /// Every signed plan carries the default policy, so these bytes are inside
+    /// every plan id; a change here moves the id of every plan.
+    #[test]
+    fn default_policy_wire_bytes_are_pinned() {
+        const WIRE: &str = r#"{"default":{"entropy":{"action":"off"},"pii":{"mode":null,"categories":[]},"names":"off","secrets":"block"},"profiles":[]}"#;
+        assert_eq!(
+            serde_json::to_string(&RedactionPolicy::default()).unwrap(),
+            WIRE
+        );
+        assert_eq!(
+            serde_json::from_str::<RedactionPolicy>(WIRE).unwrap(),
+            RedactionPolicy::default()
+        );
+    }
+
     #[test]
     fn unknown_field_is_rejected() {
         let json = r#"{ "default": {}, "bogus": 1 }"#;

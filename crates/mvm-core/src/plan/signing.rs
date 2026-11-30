@@ -477,6 +477,16 @@ mod tests {
         assert!(action_budget_from_signed_json(&json).unwrap().is_none());
     }
 
+    /// A plan with the default redaction policy keeps its content address, so
+    /// its signed payload is byte-for-byte what earlier releases signed.
+    #[test]
+    fn a_default_redaction_plan_keeps_its_plan_id() {
+        assert_eq!(
+            crate::plan::compute_plan_id(&sample_plan()).0,
+            "sha256:205ae9c8a23b7c43e5c19674f611066e98187c592fd6f13a796d7e86751cc614"
+        );
+    }
+
     #[test]
     fn plan_without_redaction_field_defaults_to_all_off() {
         // A plan JSON missing `redaction` must deserialize via #[serde(default)].
