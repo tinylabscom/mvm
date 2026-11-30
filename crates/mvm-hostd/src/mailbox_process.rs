@@ -2099,6 +2099,7 @@ mod tests {
         listener: std::os::unix::net::UnixListener,
         coordinator: PathBuf,
         destination: String,
+        expires_at_ms: i64,
     }
 
     /// The guest's messages are sealed under a template that expires them
@@ -2215,6 +2216,7 @@ mod tests {
             listener,
             coordinator,
             destination: paths.destination,
+            expires_at_ms: expires,
         }
     }
 
@@ -2370,12 +2372,20 @@ mod tests {
     }
 
     fn offline_expiry(fixture: &ProductionLoop) -> Result<offline::MailboxExpiry> {
+        offline_expiry_at(
+            fixture,
+            crate::mailbox_launch::actor_template::current_time_ms().expect("clock"),
+        )
+    }
+
+    fn offline_expiry_at(fixture: &ProductionLoop, now_ms: i64) -> Result<offline::MailboxExpiry> {
         let keys_dir = mvm_core::config::mvm_keys_dir();
         offline::expire(&offline::Store {
             keys_dir: &keys_dir,
             home: fixture.home.path(),
             state_dir: &fixture.state_path,
             coordinator: fixture.coordinator.clone(),
+            now_ms,
         })
     }
 
@@ -2391,19 +2401,23 @@ mod tests {
 
     #[test]
     fn a_quarantined_store_with_no_helper_is_expired_offline() {
-        let fixture = stopped_helper_with_a_message(2_000);
+        // Inside the signed 10 s retention, so only the template expiry is due;
+        // the expiry is judged at injected instants, not after a sleep.
+        let fixture = stopped_helper_with_a_message(5_000);
         quarantine(&fixture);
-        let early = offline_expiry(&fixture).expect("nothing is due yet");
+        let early =
+            offline_expiry_at(&fixture, fixture.expires_at_ms - 1).expect("nothing is due yet");
         assert_eq!((early.expired, early.complete), (0, true), "{early:?}");
         let before = destination_cursor(&fixture);
-        std::thread::sleep(Duration::from_millis(2_500));
-        let due = offline_expiry(&fixture).expect("the overdue message expires");
+        let due = offline_expiry_at(&fixture, fixture.expires_at_ms + 1)
+            .expect("the overdue message expires");
         assert_eq!((due.expired, due.complete), (1, true), "{due:?}");
         assert!(
             destination_cursor(&fixture) > before,
             "the expiry is ordered by the ledger"
         );
-        let again = offline_expiry(&fixture).expect("a repeat finds nothing due");
+        let again = offline_expiry_at(&fixture, fixture.expires_at_ms + 1)
+            .expect("a repeat finds nothing due");
         assert_eq!(again.expired, 0, "{again:?}");
     }
 

@@ -66,7 +66,9 @@ impl ActorEntrypoint {
     /// No request is retried; the caller still owns the original actor teardown.
     /// The callback must be bounded: cancellation interrupts socket I/O, not caller code.
     pub fn wait(mut self, on_event: impl FnMut(&EntrypointEvent)) -> Result<EntrypointEvent> {
-        self.stream.set_read_timeout(None)?;
+        // `authenticate_and_send` already cleared this socket's timeouts. Do not
+        // set them again: macOS refuses `SO_RCVTIMEO` with EINVAL once the guest
+        // has written its terminal and hung up, which would lose that terminal.
         mvm_agentd::vsock::run_with_stream_deadline(&mut self.stream, self.deadline, |stream| {
             mvm_agentd::vsock::read_entrypoint_on_authenticated_session(
                 stream,
@@ -242,15 +244,16 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let session =
             authenticate_and_send(&mut stream, &mut request, deadline, |_| Ok(())).unwrap();
-        let outcome = ActorEntrypoint {
+        // The guest has answered and hung up before the host reads: the
+        // terminal must still be read from the closed socket.
+        guest.join().unwrap();
+        ActorEntrypoint {
             stream,
             session,
             request,
             deadline,
         }
-        .wait(|_| {});
-        guest.join().unwrap();
-        outcome
+        .wait(|_| {})
     }
 
     #[test]
