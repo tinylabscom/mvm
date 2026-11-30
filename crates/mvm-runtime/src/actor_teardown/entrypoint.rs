@@ -231,7 +231,7 @@ mod tests {
     fn exercise_dispatch(terminal: Option<EntrypointEvent>) -> Result<EntrypointEvent> {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -279,7 +279,7 @@ mod tests {
     fn slow_handshake_cannot_dispatch_during_terminal_read_grace() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -317,7 +317,7 @@ mod tests {
         use std::io::Read;
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());

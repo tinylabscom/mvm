@@ -771,9 +771,10 @@ mod tests {
     #[test]
     fn a_landed_replacement_behind_its_commit_marker_revokes_within_the_grace() {
         let watched = RecordedWatch::with_grace(Duration::from_millis(300));
-        ledger_at_epoch(watched.home(), 2);
+        // The marker goes down first, as the store does: a tick between a
+        // landed ledger and its marker would read a definitive stale epoch.
         commit_marker(watched.home());
-        // Each read waits out the marker before calling the ledger unreadable.
+        ledger_at_epoch(watched.home(), 2);
         watched.recorded.recv_timeout(BOUND).unwrap();
         let revoked = watched.finish();
         assert_eq!(revoked.len(), 1, "{revoked:?}");

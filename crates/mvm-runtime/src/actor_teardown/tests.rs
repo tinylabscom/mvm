@@ -131,7 +131,7 @@ mod mock_lifecycle {
     fn explicit_entrypoint_dispatch_keeps_original_owner_available_for_stop() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -165,7 +165,7 @@ mod mock_lifecycle {
     fn entrypoint_handshake_failure_keeps_original_stop_custody_and_forbids_retry() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -194,7 +194,7 @@ mod mock_lifecycle {
     fn observed_resource_envelope_accepts_exact_boundary_and_refuses_undercharge() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -250,7 +250,7 @@ mod mock_lifecycle {
     fn observed_resource_envelope_refuses_foreign_replacement_socket() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -286,7 +286,7 @@ mod mock_lifecycle {
     fn retained_terminal_owner_can_retry_proof_after_interrupted_durable_release() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -304,7 +304,7 @@ mod mock_lifecycle {
     fn typed_start_failure_transfers_original_generation_into_unknown_owner_slot() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -369,7 +369,7 @@ mod mock_lifecycle {
     fn attachment_failure_retains_and_reaps_child_but_never_returns_terminal_proof() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -411,7 +411,7 @@ mod mock_lifecycle {
     fn reused_mock_name_is_never_stopped_by_an_older_owner() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -444,7 +444,7 @@ mod mock_lifecycle {
     fn a_mock_stop_failure_retains_the_live_original_and_cannot_mint_proof() {
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());

@@ -1338,6 +1338,10 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn a_backend_without_activation_waits_for_the_admission_sync_before_starting() {
+        // Starting takes the activation barrier under MVM_HOME.
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
         let mock = MockBackend::new();
         let backend = AnyBackend::Mock(mock.clone());
         assert!(!backend.activation_waits_for_admission());
@@ -2140,6 +2144,10 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn assert_unsupported_pause_resume(backend: AnyBackend, expected_name: &str) {
+        // Resuming takes the activation barrier under MVM_HOME.
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
         let id = VmId("nonexistent".into());
         let pause_err = backend
             .pause(&id)
@@ -2243,6 +2251,10 @@ mod tests {
 
     #[test]
     fn libkrun_warm_start_refuses_live_memory_with_recovery_hint() {
+        // Starting takes the activation barrier under MVM_HOME.
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
         // A live-memory warm-start asked of the selectable libkrun runner must
         // fail closed (no cold-boot fallback) and name a recovery action.
         // The Unsupported branch returns before any boot, so this needs
@@ -2408,6 +2420,10 @@ mod tests {
 
     #[test]
     fn warm_start_on_libkrun_refuses_live_memory_with_typed_hint() {
+        // Starting takes the activation barrier under MVM_HOME.
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
         use mvm_core::vm_backend::{SnapshotCapability, VmStartConfig, WarmStartError};
         // The selectable libkrun runner does not advertise a warm-start tier:
         // a live-memory request must fail
@@ -2440,6 +2456,10 @@ mod tests {
 
     #[test]
     fn warm_start_on_firecracker_advertises_live_memory_and_fails_closed() {
+        // Starting takes the activation barrier under MVM_HOME.
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
         use mvm_core::vm_backend::{SnapshotCapability, WarmStartError};
         // The vsock-only runner advertises the live-memory tier its fork path
         // wires. The trait-level `warm_start` seam is not that path — the same
@@ -2615,6 +2635,10 @@ mod tests {
 
         #[test]
         fn routes_firecracker_into_the_runner_not_the_trait_stub() {
+            // Claiming takes the activation barrier under MVM_HOME.
+            let home = tempfile::tempdir().unwrap();
+            let mut env = mvm_core::util::test_env::TestEnv::new();
+            env.isolate_mvm_home(home.path());
             let s = Scaffold::new();
             let backend = AnyBackend::from_hypervisor("firecracker");
             let err = backend
@@ -2635,6 +2659,10 @@ mod tests {
 
         #[test]
         fn fails_closed_for_non_workload_backends() {
+            // Claiming takes the activation barrier under MVM_HOME.
+            let home = tempfile::tempdir().unwrap();
+            let mut env = mvm_core::util::test_env::TestEnv::new();
+            env.isolate_mvm_home(home.path());
             let s = Scaffold::new();
             for name in ["qemu", "wasm", "apple-container"] {
                 let backend = AnyBackend::from_hypervisor(name);

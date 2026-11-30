@@ -745,7 +745,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
