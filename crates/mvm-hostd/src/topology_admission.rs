@@ -472,6 +472,18 @@ fn decide(
                 format_args!("{e:#}"),
             )
         })?;
+        // Cells are removed by what is in force on disk: the generation in
+        // force is made durable first (its rename may not have been), so no
+        // earlier generation can be what a power loss leaves.
+        if let Some(previous) = &previous {
+            record::rewrite_durably(&home, tenant, previous.generation).map_err(|e| {
+                refused(
+                    RefusalStage::Record,
+                    "the generation in force cannot be made durable",
+                    format_args!("{e:#}"),
+                )
+            })?;
+        }
         abandon_pending(request, &home, pending, topology.generation)?;
         crate::state_cells::remove_all_but(&home, request.tenant, previous.as_ref()).map_err(
             |e| {

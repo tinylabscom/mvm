@@ -2233,3 +2233,41 @@ fn a_standby_being_prepared_is_refused_with_a_retry_message() {
         )]
     );
 }
+
+/// Abandonment removes cells only by a generation known durable: with the
+/// generation in force renamed but not durable, a higher generation that
+/// would abandon a pending one is refused and removes nothing, so the cells
+/// of an earlier generation a power loss could bring back stay.
+#[test]
+fn abandonment_removes_cells_only_by_a_durable_generation() {
+    let host = Host::new();
+    let mut first = topology(1);
+    first.cells.push(cell("one", 16));
+    admitted(host.admit(&host.sign(&first)).unwrap());
+    let mut second = topology(2);
+    second.cells.push(cell("two", 16));
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
+    host.admit(&host.sign(&second)).expect_err("not durable");
+    let mut third = topology(3);
+    third.cells.push(cell("three", 16));
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&host.sign(&third))
+        .expect_err("the rename fails");
+    assert_eq!(cell_files(&host), 3);
+
+    // Generation 2 still cannot be made durable: nothing abandoned or removed.
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
+    let err = host
+        .admit(&host.sign(&topology(4)))
+        .expect_err("not durable yet");
+    record::FAIL_PERSIST.set(None);
+    assert_eq!(refusal(&err).stage, RefusalStage::Record);
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 0);
+    assert_eq!(cell_files(&host), 3, "generation 1's and 2's cells stay");
+    assert_eq!(pending_records(host.home.path()).unwrap().len(), 1);
+
+    // Once it is, generation 3 is abandoned with its cell.
+    admitted(host.admit(&host.sign(&topology(4))).unwrap());
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
+    assert_eq!(cell_files(&host), 0, "generation 4 declares no cell");
+}

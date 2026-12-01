@@ -213,9 +213,10 @@ declared and the new one dropped.
   over it, the directory synced once), then completes the admission and
   sends the witness its root; a write that fails again removes nothing.
 - A higher generation abandons a pending one only after every check of its
-  own, its cells' limits and sizes included; the abandonment then removes
-  the cells only the abandoned generation declared, before the new
-  generation's cells are reserved.
+  own, its cells' limits and sizes included, and only once the generation in
+  force is written durably afresh (else it is refused and nothing is
+  removed); the abandonment then removes every cell the generation in force
+  does not declare, before the new generation's cells are reserved.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
