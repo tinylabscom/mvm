@@ -1311,20 +1311,13 @@ fn report_append_only(dir: &std::path::Path, tenant: &str, vk: &ed25519_dalek::V
         Err(e) => ui::error(&format!("append-only check failed: {e:#}")),
     }
 
-    let source = match mvm_client::audit::chain::witness::configured_source() {
-        Ok(source) => source,
-        Err(invalid) => {
-            ui::error(&format!(
-                "MVM_AUDIT_WITNESS is {invalid}: no witness comparison is possible"
-            ));
-            return;
-        }
-    };
-    let Some(source) = source else {
-        // Said out loud rather than passed over in silence: without an
-        // off-host witness the roots above were all signed by this host and
-        // stored beside the log they attest, which is no evidence against
-        // this host rewriting both.
+    let source = mvm_client::audit::chain::witness::configured_source();
+    if let Err(bad) = &source {
+        ui::error(&format!("MVM_AUDIT_WITNESS is {bad}"));
+    }
+    let Some(source) = source.ok().flatten() else {
+        // Said out loud: without an off-host witness every root above is
+        // this host's word about its own log.
         ui::info(
             "No readable off-host witness configured (MVM_AUDIT_WITNESS), so a rewrite by \
              this host is undetectable from here.",
