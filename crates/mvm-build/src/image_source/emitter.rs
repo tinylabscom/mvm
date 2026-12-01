@@ -601,23 +601,8 @@ mod tests {
         )
         .unwrap();
         let images_root = fixture.temp.path().join("images");
-        let repository = gix::init(&images_root).unwrap();
-        let tree = repository.empty_tree();
-        let tree_id = tree.id;
-        let signature =
-            gix::actor::SignatureRef::from_bytes(b"Test <test@example.com> 1 +0000").unwrap();
-        repository
-            .commit_as(
-                signature,
-                signature,
-                "HEAD",
-                "fixture",
-                tree_id,
-                std::iter::empty::<gix::ObjectId>(),
-            )
-            .unwrap();
-        let mut index = repository.index_from_tree(&tree_id).unwrap();
-        index.write(gix::index::write::Options::default()).unwrap();
+        std::fs::create_dir_all(&images_root).unwrap();
+        crate::image_source::repository_fixture::commit_all(&images_root, "fixture");
 
         let mut calls = 0;
         let result = emit_observed(

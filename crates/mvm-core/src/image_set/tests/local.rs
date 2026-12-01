@@ -27,7 +27,7 @@ const EMITTED: &str = r#"{
         "commit": "d40e7ed3d340d03c7ad6910387c60943c0ff3d0d",
         "worktree": {
           "state": "dirty",
-          "fingerprint_version": 2,
+          "fingerprint_version": 3,
           "fingerprint": "62287e21e3b30dc2978c2e7e05f65e9770e6a641048161493425b0799c734bae"
         }
       }
@@ -403,7 +403,7 @@ mod wire {
             serde_json::to_value(dirty("x")).unwrap(),
             serde_json::json!({
                 "state": "dirty",
-                "fingerprint_version": 2,
+                "fingerprint_version": 3,
                 "fingerprint": sha("x").as_str()
             })
         );
@@ -413,12 +413,13 @@ mod wire {
             serde_json::json!({"state": "dirty", "fingerprint": "abc"}),
             serde_json::json!({"state": "clean", "fingerprint": sha("x").as_str()}),
             serde_json::json!({"state": "clean", "fingerprint": null}),
-            serde_json::json!({"state": "clean", "fingerprint_version": 2}),
+            serde_json::json!({"state": "clean", "fingerprint_version": 3}),
             serde_json::json!({"state": "dirty", "fingerprint_version": null, "fingerprint": sha("x").as_str()}),
             serde_json::json!({"state": "dirty", "fingerprint_version": 1, "fingerprint": sha("x").as_str()}),
-            serde_json::json!({"state": "dirty", "fingerprint_version": 3, "fingerprint": sha("x").as_str()}),
-            serde_json::json!({"state": "dirty", "fingerprint_version": "2", "fingerprint": sha("x").as_str()}),
-            serde_json::json!({"state": "dirty", "fingerprint_version": 2.0, "fingerprint": sha("x").as_str()}),
+            serde_json::json!({"state": "dirty", "fingerprint_version": 2, "fingerprint": sha("x").as_str()}),
+            serde_json::json!({"state": "dirty", "fingerprint_version": 4, "fingerprint": sha("x").as_str()}),
+            serde_json::json!({"state": "dirty", "fingerprint_version": "3", "fingerprint": sha("x").as_str()}),
+            serde_json::json!({"state": "dirty", "fingerprint_version": 3.0, "fingerprint": sha("x").as_str()}),
             serde_json::json!("clean"),
         ] {
             assert!(
@@ -426,9 +427,13 @@ mod wire {
                 "{refused} must not parse"
             );
         }
-        let legacy = serde_json::json!({"state": "dirty", "fingerprint": sha("x").as_str()});
-        let error = serde_json::from_value::<WorktreeState>(legacy).unwrap_err();
-        assert!(error.to_string().contains("rebuild the local image set"));
+        for legacy in [
+            serde_json::json!({"state": "dirty", "fingerprint": sha("x").as_str()}),
+            serde_json::json!({"state": "dirty", "fingerprint_version": 2, "fingerprint": sha("x").as_str()}),
+        ] {
+            let error = serde_json::from_value::<WorktreeState>(legacy).unwrap_err();
+            assert!(error.to_string().contains("rebuild the local image set"));
+        }
     }
 
     #[test]

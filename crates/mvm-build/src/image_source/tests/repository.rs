@@ -1,4 +1,4 @@
-//! Deterministic Git fixtures without commands, hooks, templates or config.
+//! Deterministic Git fixtures without commands, hooks, templates or an index.
 use sha1::{Digest, Sha1};
 use std::io::Write;
 use std::path::Path;
@@ -28,9 +28,7 @@ pub fn object(root: &Path, kind: &str, body: &[u8]) -> [u8; 20] {
     id
 }
 
-type Entry = (Vec<u8>, u32, [u8; 20]);
-
-fn tree(root: &Path, dir: &Path, index: &mut Vec<Entry>) -> [u8; 20] {
+fn tree(root: &Path, dir: &Path) -> [u8; 20] {
     let mut children = Vec::new();
     for child in std::fs::read_dir(dir).unwrap() {
         let child = child.unwrap();
@@ -40,7 +38,7 @@ fn tree(root: &Path, dir: &Path, index: &mut Vec<Entry>) -> [u8; 20] {
         let path = child.path();
         let meta = std::fs::symlink_metadata(&path).unwrap();
         let (mode, id) = if meta.is_dir() {
-            (0o040000, tree(root, &path, index))
+            (0o040000, tree(root, &path))
         } else if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&path).unwrap();
             (
@@ -60,18 +58,6 @@ fn tree(root: &Path, dir: &Path, index: &mut Vec<Entry>) -> [u8; 20] {
                 object(root, "blob", &std::fs::read(&path).unwrap()),
             )
         };
-        if mode != 0o040000 {
-            index.push((
-                path.strip_prefix(root)
-                    .unwrap()
-                    .components()
-                    .map(|part| part.as_os_str().as_encoded_bytes().to_vec())
-                    .collect::<Vec<_>>()
-                    .join(&b'/'),
-                mode,
-                id,
-            ));
-        }
         let name = child.file_name().as_encoded_bytes().to_vec();
         let mut sort_key = name.clone();
         if mode == 0o040000 {
@@ -90,30 +76,8 @@ fn tree(root: &Path, dir: &Path, index: &mut Vec<Entry>) -> [u8; 20] {
     object(root, "tree", &body)
 }
 
-pub fn stage(root: &Path) {
-    let mut entries = Vec::new();
-    tree(root, root, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut bytes = b"DIRC".to_vec();
-    bytes.extend(2u32.to_be_bytes());
-    bytes.extend(u32::try_from(entries.len()).unwrap().to_be_bytes());
-    for (path, mode, id) in entries {
-        let start = bytes.len();
-        bytes.extend([0; 24]);
-        bytes.extend(mode.to_be_bytes());
-        bytes.extend([0; 12]);
-        bytes.extend(id);
-        bytes.extend(u16::try_from(path.len().min(4095)).unwrap().to_be_bytes());
-        bytes.extend(path);
-        bytes.push(0);
-        bytes.resize(bytes.len() + (8 - (bytes.len() - start) % 8) % 8, 0);
-    }
-    bytes.extend(Sha1::digest(&bytes));
-    std::fs::write(root.join(".git/index"), bytes).unwrap();
-}
-
 pub fn commit(root: &Path, message: &str) {
-    commit_tree(root, tree(root, root, &mut Vec::new()), message);
+    commit_tree(root, tree(root, root), message);
 }
 
 /// Commit `tree` on `main`, for a tree the working directory cannot express.
@@ -134,7 +98,6 @@ pub fn commit_all(root: &Path, message: &str) {
     if !root.join(".git").exists() {
         init(root);
     }
-    stage(root);
     commit(root, message);
 }
 
