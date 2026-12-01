@@ -2,8 +2,10 @@ use sha2::Digest as _;
 
 mod critical;
 mod output_parent;
+mod pool;
 pub use critical::{held_cores_index_at, liveness_dir_at, state_cells_dir_at, topologies_dir_at};
 pub use output_parent::{create_output_parent, create_private_dir_resolved};
+pub use pool::pool_standby_dir_at;
 
 /// Default Firecracker version, overridable at build time via `MVM_FC_VERSION` env var.
 ///
@@ -777,21 +779,12 @@ pub fn host_agent_signer_helper_socket(tenant: &str) -> std::path::PathBuf {
 /// surfaces as an error rather than silently writing entitled processes' state to
 /// `/tmp`.
 pub fn mvm_pool_dir() -> std::io::Result<std::path::PathBuf> {
-    Ok(pool_dir_at(mvm_home_strict()?))
-}
-
-fn pool_dir_at(mvm_home: impl AsRef<std::path::Path>) -> std::path::PathBuf {
-    mvm_home.as_ref().join("pool")
+    Ok(pool::pool_dir_at(mvm_home_strict()?))
 }
 
 /// `<mvm_home>/pool/<id>/` for a single standby.
 pub fn pool_standby_dir(id: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(pool_standby_dir_at(mvm_home_strict()?, id))
-}
-
-/// [`pool_standby_dir`] under an explicit `mvm_home`.
-pub fn pool_standby_dir_at(mvm_home: impl AsRef<std::path::Path>, id: &str) -> std::path::PathBuf {
-    pool_dir_at(mvm_home).join(id)
 }
 
 /// Filename of libkrun's per-port vsock listener socket: `vsock-<port>.sock`.
