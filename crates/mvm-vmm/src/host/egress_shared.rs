@@ -28,9 +28,8 @@ fn read_plan_json_from_state(state_dir: &Path) -> Result<Option<String>> {
 
 /// Decode the admitted plan's egress secret bindings from `<state_dir>/plan.json`.
 ///
-/// `Some((secrets, redaction, tenant))` when the admitted plan carries egress
-/// secrets, else `None` (legacy / non-admitted / no-secret boot — nothing to
-/// wire). A missing `plan.json` or an undecodable placeholder plan is the no-op
+/// `Some((secrets, redaction, tenant))` for any decodable admitted plan, with
+/// or without secrets, else `None` (legacy / non-admitted boot). A missing `plan.json` or an undecodable placeholder plan is the no-op
 /// path, not an error.
 pub fn decode_plan_secrets_from_state(
     state_dir: &Path,
@@ -54,9 +53,8 @@ pub fn decode_plan_secrets_from_state(
             return Ok(None);
         }
     };
-    if plan.secrets.is_empty() {
-        return Ok(None);
-    }
+    // A plan with no secret still carries the redaction policy the endpoint
+    // must apply; returning `None` here ran it under the default instead.
     Ok(Some((plan.secrets, plan.redaction, plan.tenant.0)))
 }
 
@@ -195,6 +193,32 @@ mod tests {
             plan_stream_retention(Some(&json)),
             StreamRetention::Ephemeral
         );
+    }
+
+    /// A cold launch reads the endpoint's redaction policy from here. A plan
+    /// that binds no secret still carries one, and dropping it would run the
+    /// endpoint under the default while the signed plan says otherwise.
+    #[test]
+    fn a_plan_without_secrets_still_hands_over_its_redaction_policy() {
+        use mvm_core::policy::{RedactionAction, RedactionProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
+        plan.redaction.profiles.push(RedactionProfile {
+            host: "logs.example.com".into(),
+            action: RedactionAction::audit_only(),
+        });
+        std::fs::write(
+            dir.path().join("plan.json"),
+            serde_json::to_string(&plan).unwrap(),
+        )
+        .unwrap();
+
+        let (secrets, redaction, tenant) = decode_plan_secrets_from_state(dir.path())
+            .unwrap()
+            .expect("a decodable plan hands over its endpoint inputs");
+        assert!(secrets.is_empty());
+        assert_eq!(redaction, plan.redaction);
+        assert_eq!(tenant, plan.tenant.0);
     }
 
     #[test]

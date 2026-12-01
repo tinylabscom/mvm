@@ -184,11 +184,14 @@ impl OAuthRefreshObserver for Recorder {
 /// masked an *undeclared* secret-shaped / PII run out of an outbound request
 /// before forwarding. `categories` is the comma-joined set
 /// of rule names that fired (e.g. `openai-key,email`); the matched bytes are
-/// never recorded (claim 13).
+/// never recorded (claim 13). `masked` is `false` when the destination is
+/// audit-only (`--redact HOST=audit`): the rules fired but the bytes left as
+/// the workload wrote them.
 pub async fn emit_secret_redacted(
     recorder: &Recorder,
     destination: &str,
     categories: &str,
+    masked: bool,
 ) -> Result<(), RecorderError> {
     recorder
         .record_unbound(
@@ -197,6 +200,7 @@ pub async fn emit_secret_redacted(
             [
                 ("destination".to_string(), destination.to_string()),
                 ("categories".to_string(), categories.to_string()),
+                ("masked".to_string(), masked.to_string()),
             ],
         )
         .await
@@ -536,11 +540,17 @@ mod tests {
         let fixture = recorder_at(&file);
         let (recorder, vk) = (&fixture.recorder, &fixture.vk);
 
-        emit_secret_redacted(recorder, "api.openai.com", "openai-key,email")
+        emit_secret_redacted(recorder, "api.openai.com", "openai-key,email", true)
+            .await
+            .unwrap();
+        emit_secret_redacted(recorder, "logs.example.com", "openai-key", false)
             .await
             .unwrap();
 
         let chain = std::fs::read_to_string(&file).unwrap();
+        let mut lines = chain.lines();
+        assert!(lines.next().unwrap().contains("\"masked\":\"true\""));
+        assert!(lines.next().unwrap().contains("\"masked\":\"false\""));
         assert!(chain.contains("secret.redacted"));
         assert!(chain.contains("api.openai.com"));
         assert!(chain.contains("openai-key,email"));
@@ -550,7 +560,7 @@ mod tests {
             !payloads.contains("sk-") && !payloads.contains("XXX"),
             "audit chain must carry no matched bytes: {payloads}"
         );
-        assert_eq!(verify_audit_chain(&file, vk).unwrap(), 1);
+        assert_eq!(verify_audit_chain(&file, vk).unwrap(), 2);
     }
 
     #[tokio::test]

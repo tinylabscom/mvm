@@ -1,8 +1,8 @@
 //! `--redact HOST=audit`: downgrade one destination's egress redaction from
 //! masking to audit-only, inside the signed plan.
 
-use mvm_contract::ir::host_pattern_is_single_label_wildcard;
-use mvm_contract::policy::network_policy::canonical_pattern;
+use mvm_contract::ir::{host_pattern_is_single_label_wildcard, host_pattern_subtree};
+use mvm_contract::policy::network_policy::{canonical_pattern, is_mandatory_deny};
 use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 
 /// Parse one `--redact` value into the canonical host pattern it names.
@@ -17,12 +17,33 @@ pub(in crate::commands) fn parse_redact(value: &str) -> Result<String, String> {
     }
     canonical_pattern(host)
         .filter(|pattern| !host_pattern_is_single_label_wildcard(pattern))
+        .filter(|pattern| names_an_egress_destination(pattern))
         .ok_or_else(|| {
             format!(
                 "{value:?}: {host:?} is not a host name, an address, or a `*.` wildcard \
                  over two or more labels (no scheme, port or path)"
             )
         })
+}
+
+/// An address the endpoint never lets the guest reach, `localhost`, a name
+/// whose last label is numeric, or a label edged with `-` names no egress
+/// destination. Refusing them also keeps a loopback bind address from
+/// downgrading the declared-ingress transform that resolves by it.
+fn names_an_egress_destination(pattern: &str) -> bool {
+    let host = host_pattern_subtree(pattern);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !is_mandatory_deny(ip);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    host != "localhost"
+        && !host.ends_with(".localhost")
+        && labels
+            .last()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+        && labels
+            .iter()
+            .all(|label| !label.starts_with('-') && !label.ends_with('-'))
 }
 
 /// The per-launch policy: the default for every destination, and an
@@ -74,6 +95,19 @@ mod tests {
             "a.*.example.com=audit",
             "**.example.com=audit",
             "api example.com=audit",
+            // Never an egress destination, and a bind address would also
+            // downgrade the declared-ingress transform there.
+            "localhost=audit",
+            "app.localhost=audit",
+            "127.0.0.1=audit",
+            "[::1]=audit",
+            "169.254.169.254=audit",
+            "0.0.0.0=audit",
+            // A decimal or hyphen-edged label is not a host name.
+            "2130706433=audit",
+            "api.123=audit",
+            "-api.example.com=audit",
+            "api-.example.com=audit",
         ] {
             assert!(parse_redact(flag).is_err(), "{flag:?} was accepted");
         }

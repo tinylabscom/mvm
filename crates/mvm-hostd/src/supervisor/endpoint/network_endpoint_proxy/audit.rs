@@ -10,6 +10,14 @@ use crate::supervisor::audit::secret_audit::{
 };
 use crate::supervisor::inspection::redactor::RedactionHits;
 
+/// Whether a destination's action masks what fires: curated secrets are not
+/// audit-only and PII is not detect-only. An audit-only destination records
+/// `masked=false`, so a reader does not take an unmasked key for a masked one.
+pub(crate) fn redaction_masks(action: &mvm_core::policy::RedactionAction) -> bool {
+    action.secrets != mvm_core::policy::SecretAction::Audit
+        && action.pii.mode.as_deref() != Some("detect")
+}
+
 /// The sorted, de-duplicated category list a `secret.redacted` entry carries.
 ///
 /// Split out of `audit_redactions` so the counted channels can be asserted
@@ -162,14 +170,23 @@ impl SubstitutionService {
         .await;
         self.audit_rewrite_proofs("reinject", reinject_proofs, flow.destination.as_deref())
             .await;
-        self.audit_redactions(&flow.redaction_hits, flow.destination.as_deref())
-            .await;
+        self.audit_redactions(
+            &flow.redaction_hits,
+            flow.destination.as_deref(),
+            redaction_masks(&flow.redaction_action),
+        )
+        .await;
     }
 
     /// Emit one `secret.redacted { destination, categories }` entry when the
     /// egress redactor masked anything (claim 13 — category names + destination,
     /// never the bytes). Best-effort; no-op without a recorder or a destination.
-    async fn audit_redactions(&self, hits: &RedactionHits, destination: Option<&str>) {
+    async fn audit_redactions(
+        &self,
+        hits: &RedactionHits,
+        destination: Option<&str>,
+        masked: bool,
+    ) {
         if hits.is_empty() {
             return;
         }
@@ -177,7 +194,7 @@ impl SubstitutionService {
             return;
         };
         let categories = redaction_categories(hits);
-        if let Err(e) = emit_secret_redacted(recorder, dest, &categories.join(",")).await {
+        if let Err(e) = emit_secret_redacted(recorder, dest, &categories.join(","), masked).await {
             tracing::warn!(error = %e, "secret.redacted audit emit failed");
         }
     }
@@ -301,7 +318,8 @@ impl SubstitutionService {
         let (Some(recorder), Some(dest)) = (&self.recorder, destination) else {
             return;
         };
-        if let Err(e) = emit_secret_redacted(recorder, dest, reason).await {
+        // A refused request sent nothing, so nothing left unmasked.
+        if let Err(e) = emit_secret_redacted(recorder, dest, reason, true).await {
             tracing::warn!(error = %e, "fail-closed audit emit failed");
         }
     }
@@ -318,6 +336,14 @@ mod redaction_category_tests {
     /// Against `>= 0` every entry would name every channel, and a
     /// `secret.redacted` line that always says the same thing carries no
     /// information about the request that produced it.
+    #[test]
+    fn only_a_masking_action_records_masked() {
+        use super::redaction_masks;
+        use mvm_core::policy::RedactionAction;
+        assert!(redaction_masks(&RedactionAction::default()));
+        assert!(!redaction_masks(&RedactionAction::audit_only()));
+    }
+
     #[test]
     fn a_zero_count_names_no_category() {
         let hits = RedactionHits {

@@ -390,8 +390,9 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
 ```
 
 - Secret-shaped data and PII sent to that destination are **not masked**. The
-  endpoint still detects them and records the same `secret.redacted` entry with
-  the rules that fired, but the bytes leave as the workload wrote them.
+  endpoint still detects them and records a `secret.redacted` entry with the
+  rules that fired and `masked=false`, but the bytes leave as the workload
+  wrote them.
 - Compressed or oversize bodies to that destination are still refused.
 - An HTTPS tunnel to that destination is refused rather than relayed
   unaudited, because the endpoint only reads a tunnel it terminates. The client
@@ -400,15 +401,17 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
   there, also pass `--allow-endpoint "METHOD https://HOST/PATH/**"` for the
   requests the workload makes: that lets the host terminate and read them.
 - `HOST` is a host name, an address, or a `*.` wildcard over two or more
-  labels. It is matched in canonical form, so `Api.Example.COM.` and
+  labels. Loopback, link-local and metadata addresses, `localhost`, and names
+  ending in a numeric label are refused: none is an egress destination. It is matched in canonical form, so `Api.Example.COM.` and
   `api.example.com` are the same destination. A scheme, port, path or any mode
   other than `audit` is refused when the flag is parsed.
 - The destinations are written into the signed plan, so they are covered by its
-  signature, and `plan.egress_destinations` lists them in its
-  `redaction_audit_only` label.
+  signature. `plan.egress_destinations` lists them in its
+  `redaction_audit_only` label, and an exported receipt carries them as the
+  `mvm.redaction_audit_only` extension.
 - A destination that a bound secret may reach cannot be audit-only: the
   endpoint refuses to start, naming the secret. That includes a wildcard that
-  covers a bound host.
+  covers a bound host, and a plan whose default action is audit-only.
 - A persistent `machine run` (`-d`, `--ttl`, `--port`) refuses the flag.
 
 ## Token budget
@@ -430,7 +433,7 @@ tenant, `~/.mvm/audit/local.jsonl`, signed with the host key at
 | `plan.launched` / `plan.failed` | The VM started, or failed to | plan identity |
 | `secret.substituted` | A request carrying a substituted secret was handed to the forward leg, before any response | `name`, `destination`, `auth_type` |
 | `secret.forward_outcome` | A forward that carried a substituted secret ended: `completed`, `upstream_failed`, `request_failed`, `response_failed`, `response_refused` (a fail-closed transform refused the response) or `canceled` (the workload stopped reading) | `destination`, `outcome` |
-| `secret.redacted` | Secret-shaped or PII content was masked out of an outbound request, or a request failed or was refused fail-closed | `destination`, rule categories or reason |
+| `secret.redacted` | Secret-shaped or PII content was masked out of an outbound request, detected on an audit-only destination (`masked=false`), or a request failed or was refused fail-closed | `destination`, rule categories or reason, `masked` |
 | `secret.placeholder_dropped` | A placeholder was found where it may not travel and was dropped | `destination` |
 | `secret.reflection_scrubbed` | A response carried back a value the endpoint had substituted, and each occurrence was replaced by the binding's placeholder before the guest read it | `name`, `destination`, `count` |
 | `secret.flow_refused` | A request was refused before anything was forwarded: the network policy does not admit its destination (`policy_denied`), it names a peer (`peer_destination`), its URL has no host and port (`malformed`), it carries a placeholder outside a header (`placeholder_in_url`, `placeholder_in_body`), or, on a connection the host intercepted, it was addressed to a different host than the connection (`authority_mismatch`) or could not be framed (`unframeable_request`, `pipelined_request`). On an intercepted connection the same entry also records a request that ended before the host had it whole — the workload hung up part-way through it (`truncated_request`) or the connection failed under it (`read_failed`); those are not refusals of the destination, and the denial summary does not count them. A workload closing the connection between requests records nothing | `destination`, `reason` |

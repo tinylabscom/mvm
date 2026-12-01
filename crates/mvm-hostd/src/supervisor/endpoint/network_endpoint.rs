@@ -653,11 +653,21 @@ fn refuse_credentials_to_audit_only_destinations(
     cfg: &EndpointConfig,
     service: &SubstitutionService,
 ) -> anyhow::Result<()> {
+    use mvm_core::policy::SecretAction;
+    if cfg.redaction.default.secrets == SecretAction::Audit
+        && let Some(secret) = cfg.secrets.first()
+    {
+        anyhow::bail!(
+            "secret {} is bound, but this plan's default redaction is audit-only, so \
+             every destination would receive undeclared secret-shaped data unmasked",
+            secret.name,
+        );
+    }
     let audit_only = cfg
         .redaction
         .profiles
         .iter()
-        .filter(|profile| profile.action.secrets == mvm_core::policy::SecretAction::Audit);
+        .filter(|profile| profile.action.secrets == SecretAction::Audit);
     for profile in audit_only {
         if let Some(secret) = service.secret_reaching_pattern(&profile.host) {
             anyhow::bail!(
@@ -1601,6 +1611,60 @@ mod tests {
             };
             assert!(err.to_string().contains("audit-only"), "{host}: {err:#}");
         }
+    }
+
+    /// The cold-launch path: the runner decodes the endpoint's inputs from the
+    /// admitted plan in the VM's state dir and hands them to this assembly. A
+    /// plan with no secret and an audit-only profile must reach the endpoint
+    /// with that profile, so the opaque tunnel is refused and a key is left
+    /// unmasked, exactly as on a warm claim.
+    #[test]
+    fn a_cold_launch_without_secrets_applies_the_plans_audit_only_profile() {
+        use mvm_core::policy::{RedactionAction, RedactionProfile};
+        let dir = tempdir().unwrap();
+        let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
+        plan.redaction.profiles.push(RedactionProfile {
+            host: "logs.example.com".into(),
+            action: RedactionAction::audit_only(),
+        });
+        std::fs::write(
+            dir.path().join("plan.json"),
+            serde_json::to_string(&plan).unwrap(),
+        )
+        .unwrap();
+        let (secrets, redaction, _tenant) =
+            mvm_vmm::host::egress_shared::decode_plan_secrets_from_state(dir.path())
+                .unwrap()
+                .expect("the plan's endpoint inputs");
+
+        let mut cfg = vsock_cfg(secrets, dir.path());
+        cfg.redaction = redaction;
+        let (service, _handed) = assemble(&cfg).unwrap();
+        assert!(
+            service
+                .opaque_refusal_reason("logs.example.com")
+                .is_some_and(|reason| reason.contains("audit-only")),
+            "an opaque tunnel to an audit-only host must be refused"
+        );
+        let action = crate::supervisor::inspection::redactor::resolve_redaction(
+            service.redaction_policy(),
+            "logs.example.com",
+        );
+        let body = b"k=AKIAIOSFODNN7EXAMPLE";
+        assert_eq!(service_redact(&service, body, action), body);
+    }
+
+    /// An audit-only default makes every destination audit-only, credential
+    /// hosts included, so a bound secret refuses the endpoint too.
+    #[test]
+    fn a_credential_under_an_audit_only_default_is_refused() {
+        let dir = tempdir().unwrap();
+        let mut cfg = openai_bound_cfg(dir.path());
+        cfg.redaction.default = mvm_core::policy::RedactionAction::audit_only();
+        let Err(err) = assemble(&cfg) else {
+            panic!("a bound credential was admitted under an audit-only default");
+        };
+        assert!(err.to_string().contains("audit-only"), "{err:#}");
     }
 
     #[test]
