@@ -588,7 +588,9 @@ pub(super) fn stop_machine(cli: &Cli, args: MachineStopArgs, cfg: &MvmConfig) ->
 
     confirm_stop(args.yes, std::io::stdin().is_terminal(), || {
         let prompt = if args.all {
-            "Stop all running machines?".to_string()
+            "Stop all running machines? This also stops and removes every unclaimed standby \
+             and idle Firecracker process."
+                .to_string()
         } else if args.names.len() == 1 {
             format!("Stop machine {:?}?", args.names[0])
         } else {

@@ -405,7 +405,10 @@ pub fn unnamed_vmm_advice(state_dir: &Path) -> String {
          also skips the name and lease cleanup",
         dir = state_dir.display(),
         socket = socket.display(),
-        listening = listening.display(),
+        listening = mvm_contract::policy::approval_prompt::display_safe(
+            &listening.display().to_string(),
+            1024
+        ),
     )
 }
 

@@ -165,10 +165,67 @@ fn cache_prune_recovers_what_a_crash_left_in_the_idle_pool() {
     home.assert_recovered();
 }
 
-/// `machine rm --all` drains only once the removal is confirmed. A declined
-/// prompt (here a run with no terminal and no `--yes`) removes nothing, warm
-/// standbys and idle processes included, and a standby is not listed as a VM
-/// with no definition.
+/// `rm --all --yes` with nothing to remove but an idle entry the drain keeps
+/// (a live process its identity record does not confirm) fails, as
+/// `stop --all` does, instead of reporting a clean pool.
+#[test]
+fn rm_all_that_keeps_something_fails() {
+    let home = Home::seeded();
+    let mut live = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn a live process");
+    let kept = home.idle_pool().join("idle-unconfirmed");
+    std::fs::create_dir_all(&kept).expect("idle entry");
+    std::fs::write(kept.join("fc.pid"), live.id().to_string()).expect("pid marker");
+    std::fs::File::open(&kept)
+        .expect("open entry")
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .expect("age entry");
+
+    let out = home
+        .mvmctl(&["machine", "rm", "--all", "--yes"])
+        .output()
+        .expect("spawn mvmctl");
+
+    let _ = live.kill();
+    let _ = live.wait();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a kept entry must fail the command");
+    assert!(stderr.contains("idle-unconfirmed"), "stderr: {stderr}");
+    assert!(kept.join("fc.pid").is_file());
+}
+
+/// A confirmed `rm --all` that is then refused for one of its targets has
+/// drained nothing: every refusal comes before the drain.
+#[test]
+fn rm_all_that_is_refused_drains_nothing() {
+    let home = Home::seeded();
+    let _ = home.run(&["machine", "create", "kept", "--image", "alpine"]);
+    let spec = home.root.join("machines/kept/machine.json");
+    let text = std::fs::read_to_string(&spec).expect("spec");
+    std::fs::write(&spec, text.replace("\"kept\"", "\"gone\"")).expect("rename spec");
+
+    let out = home
+        .mvmctl(&["machine", "rm", "--all", "--yes"])
+        .output()
+        .expect("spawn mvmctl");
+
+    assert!(
+        !out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(home.standbys(), ["standby-claimed", "standby-idle"]);
+    assert_eq!(
+        Home::names(&home.idle_pool()),
+        ["claimed-idle-crashed-aabbccdd", "idle-abandoned"]
+    );
+}
+
 /// With no machine definition left to remove, `rm --all` still waits for
 /// confirmation before it drains: without `--yes` on a non-TTY it aborts and
 /// every standby and idle-pool entry stays.
@@ -187,6 +244,10 @@ fn rm_all_with_no_spec_drains_nothing_unconfirmed() {
     );
 }
 
+/// `machine rm --all` drains only once the removal is confirmed. A declined
+/// prompt (here a run with no terminal and no `--yes`) removes nothing, warm
+/// standbys and idle processes included, and a standby is not listed as a VM
+/// with no definition.
 #[test]
 fn rm_all_that_is_not_confirmed_drains_nothing() {
     let home = Home::seeded();

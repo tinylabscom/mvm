@@ -519,13 +519,14 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 fn read_private(path: &Path) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
     let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    // Pool files hold a pid, a path or a shape: a few hundred bytes at most.
+    file.take(64 * 1024).read_to_string(&mut text).ok()?;
     Some(text)
 }
 

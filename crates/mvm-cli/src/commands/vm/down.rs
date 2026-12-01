@@ -137,10 +137,6 @@ mod tests {
     #[cfg(feature = "test-support")]
     use super::*;
 
-    /// `stop --all` over a preloaded child whose `fc.pid` is gone while
-    /// something still answers on its socket: the drain keeps and reports it,
-    /// and the per-VM loop leaves it too, so its dir, socket and memory image
-    /// survive and the command fails.
     /// A stop refused because an unnamed VMM serves the machine's socket is
     /// audited as a failed stop, and records no `Stopping` milestone.
     #[cfg(feature = "test-support")]
@@ -189,6 +185,10 @@ mod tests {
         );
     }
 
+    /// `stop --all` over a preloaded child whose `fc.pid` is gone while
+    /// something still answers on its socket: the drain keeps and reports it,
+    /// and the per-VM loop leaves it too, so its dir, socket and memory image
+    /// survive and the command fails.
     #[cfg(feature = "test-support")]
     #[test]
     fn stop_all_leaves_a_child_the_drain_kept_and_fails() {
