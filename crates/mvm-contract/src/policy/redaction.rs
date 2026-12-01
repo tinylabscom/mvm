@@ -102,6 +102,25 @@ pub struct RedactionPolicy {
     pub profiles: Vec<RedactionProfile>,
 }
 
+impl RedactionPolicy {
+    /// The destinations whose action does not mask (`!masks()`), with `*`
+    /// standing for the default action. Empty when every destination masks.
+    /// The audit record, admission and the credential refusal all read this.
+    #[must_use]
+    pub fn audit_only_hosts(&self) -> Vec<&str> {
+        (!self.default.masks())
+            .then_some("*")
+            .into_iter()
+            .chain(
+                self.profiles
+                    .iter()
+                    .filter(|profile| !profile.action.masks())
+                    .map(|profile| profile.host.as_str()),
+            )
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

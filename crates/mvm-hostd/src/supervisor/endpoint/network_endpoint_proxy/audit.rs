@@ -109,17 +109,32 @@ impl SubstitutionService {
         })
     }
 
-    /// Record how a forward that carried a substituted credential ended. A
-    /// flow that substituted nothing records nothing: without a credential
-    /// there is no hand-off for the outcome to complete.
+    /// Record what fired on the request as it leaves, before the forward is
+    /// awaited, and clear it from the flow: a request future dropped while it
+    /// waits on the upstream (a guest reset, a client disconnect) still leaves
+    /// its rule names on the chain. Response hits are recorded when the flow
+    /// ends.
+    pub(super) async fn record_request_hits(&self, flow: &mut PreparedFlow) {
+        let hits = std::mem::take(&mut flow.redaction_hits);
+        self.audit_redactions(
+            &hits,
+            flow.destination.as_deref(),
+            flow.redaction_action.masks(),
+        )
+        .await;
+    }
+
+    /// Record how a forward ended: the hits the flow still holds when it did
+    /// not complete, and, for a flow that carried a substituted credential,
+    /// the outcome. A flow that substituted nothing records no outcome:
+    /// without a credential there is no hand-off for it to complete.
     pub(super) async fn audit_forward_outcome(&self, flow: &PreparedFlow, outcome: ForwardOutcome) {
         // An exit that holds a flow and ends other than `Completed` reports
-        // here once, so this is where it records what fired on bytes that may
-        // already have left; a completed flow recorded them in
-        // `audit_completed_flow`. A guest reset while the request waits on the
-        // upstream drops the whole future instead (`run_until_canceled`), so
-        // only the `guest_reset` entry naming the destination is recorded and
-        // the rule names are lost.
+        // here once, so this is where it records what fired on the response
+        // so far; a completed flow recorded it in `audit_completed_flow`. The
+        // request's hits were recorded as it left (`record_request_hits` and
+        // the body producer), so a guest reset that drops the future while it
+        // waits on the upstream loses none of them.
         if outcome != ForwardOutcome::Completed {
             self.audit_redactions(
                 &flow.redaction_hits,
