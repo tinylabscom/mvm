@@ -244,14 +244,14 @@ pub fn watch_idle(idle_timeout: Duration) {
 /// entry was kept because its live process is not the one its identity record
 /// confirms or did not stop; everything else is still released.
 pub fn drain(client: &crate::LocalBackend) -> Result<()> {
-    let mut failed = Vec::new();
+    let mut incomplete = DrainIncomplete::default();
     let pool = SupervisorStandbyPool::open()?;
     for taken in pool.take_unclaimed()? {
         let id = &taken.handle.id;
         if let Err(error) = crate::lifecycle::MachineLifecycleLock::acquire(id)
             .and_then(|gate| release_standby_vm(client, &gate))
         {
-            failed.push(format!(
+            incomplete.failed.push(format!(
                 "standby {id}: {error:#}; run `mvmctl machine stop --all` again"
             ));
         }
@@ -259,35 +259,57 @@ pub fn drain(client: &crate::LocalBackend) -> Result<()> {
             && !pool.release_preloaded_child(child)
         {
             let state_dir = mvm_core::config::vm_state_dir(child.name());
-            failed.push(format!(
+            incomplete.failed.push(format!(
                 "preloaded child {0} kept: something still answers on {1} that its fc.pid \
-                 does not name, or its Firecracker did not stop. Find it with \
+                 does not name, or its Firecracker did not stop. Find the process with \
                  `ps -o pid,args -C firecracker`: its --api-sock is {1}, or an idle-pool \
-                 socket under {2} if it came from the idle pool. Once no such process runs, \
-                 remove {3}",
+                 socket under {2} if it came from the idle pool. Stop that process first; \
+                 removing the dir while it runs orphans it. Once it has exited, remove {3}",
                 child.name(),
                 state_dir.join("fc.socket").display(),
                 mvm_core::config::fc_idle_pool_dir().display(),
                 state_dir.display()
             ));
+            incomplete.kept_vms.push(child.name().to_string());
         }
     }
     for kept in mvm_vmm::fc::idle_pool::drain() {
-        failed.push(format!(
-            "idle Firecracker entry {0} kept: a live process may still be its Firecracker. \
-             Check the pid in {0}/fc.pid with `ps -o pid,args -p <pid>`: if it is not a \
-             firecracker whose --api-sock is {1}, remove {0}; otherwise stop that process first",
+        incomplete.failed.push(format!(
+            "idle Firecracker entry {0} kept: a live process may still be its Firecracker, \
+             and its fc.pid may name another process. Find it with \
+             `ps -o pid,args -C firecracker`: its --api-sock is {1}. Stop that process \
+             first; removing {0} while it runs orphans it, and its reaper will not stop it. \
+             Once no firecracker serves {1}, remove {0}",
             kept.dir.display(),
             kept.api_socket.display()
         ));
     }
-    anyhow::ensure!(
-        failed.is_empty(),
-        "could not release standby VM(s): {}",
-        failed.join("; ")
-    );
-    Ok(())
+    if incomplete.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(incomplete.into())
+    }
 }
+
+/// What a [`drain`] could not release, each with what to do about it. The
+/// VMs it kept are named so a caller that stops every VM next leaves them.
+#[derive(Debug, Default)]
+pub struct DrainIncomplete {
+    pub kept_vms: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl std::fmt::Display for DrainIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not release standby VM(s): {}",
+            self.failed.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for DrainIncomplete {}
 
 /// The VM names unclaimed standbys hold, parents and preloaded children: what
 /// [`drain`] would release. Empty when the pool cannot be read.

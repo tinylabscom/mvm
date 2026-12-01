@@ -802,6 +802,17 @@ impl LocalBackend {
             &VmId,
         ) -> anyhow::Result<Option<mvm_runtime::workload_runner::StopTiming>>,
     ) -> Result<()> {
+        // A VMM its fc.pid does not name still serves this machine's socket:
+        // a stop would take it as already gone, talk to it, and remove the
+        // state dir that is the only trace of it.
+        let state_dir = vm_state_dir(&id.0);
+        if mvm_runtime::vm::reconcile::served_by_an_unnamed_vmm(&state_dir) {
+            return Err(backend_err(format!(
+                "machine {:?} not stopped: {}",
+                id.0,
+                mvm_runtime::vm::reconcile::unnamed_vmm_advice(&state_dir)
+            )));
+        }
         let vid = VmId(id.0.clone());
         let stopped_session = mvm_core::config::machine_spec_path(&id.0)
             .exists()

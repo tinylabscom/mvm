@@ -90,7 +90,18 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
     // Standbys and idle Firecracker processes first: a live standby is then
     // stopped by the same teardown below rather than left to outlive `--all`.
     let mut last_err = mvm_client::standby::drain(client).err();
-    for m in client.list_stop_targets() {
+    // A VM the drain kept is the only trace of a live VMM; it was reported, and
+    // stopping it here would remove that trace.
+    let kept: Vec<String> = last_err
+        .as_ref()
+        .and_then(|error| error.downcast_ref::<mvm_client::standby::DrainIncomplete>())
+        .map(|incomplete| incomplete.kept_vms.clone())
+        .unwrap_or_default();
+    for m in client
+        .list_stop_targets()
+        .into_iter()
+        .filter(|m| !kept.contains(&m.name))
+    {
         record_vm_readiness(&m.name, InstanceReadiness::Stopping);
         let stopped = runtime
             .block_on(client.stop_machine(&m.id))
@@ -110,4 +121,86 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
     };
     mvm_core::audit_emit!(VmStop, "{outcome}");
     last_err.map_or(Ok(()), Err)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    /// `stop --all` over a preloaded child whose `fc.pid` is gone while
+    /// something still answers on its socket: the drain keeps and reports it,
+    /// and the per-VM loop leaves it too, so its dir, socket and memory image
+    /// survive and the command fails.
+    #[test]
+    fn stop_all_leaves_a_child_the_drain_kept_and_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let client = LocalBackend::with_hypervisor("mock");
+        let rootfs = tmp.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"hashable-rootfs-bytes\n").unwrap();
+        runtime
+            .block_on(
+                client.launch(
+                    mvm_client::launch::LaunchRequest::builder(
+                        mvm_client::launch::LifecycleMode::Persistent,
+                        rootfs.to_string_lossy().parse().expect("test image parses"),
+                    )
+                    .name("pre-child")
+                    .build()
+                    .expect("request"),
+                ),
+            )
+            .expect("launch");
+        let standby = mvm_core::config::mvm_pool_dir()
+            .unwrap()
+            .join("standby-pre");
+        std::fs::create_dir_all(&standby).unwrap();
+        let record = serde_json::json!({
+            "id": "standby-pre",
+            "control_socket": "",
+            "pid": 0,
+            "kernel_sha256": "aa",
+            "vcpus": 1,
+            "mem_mib": 256,
+            "binding_nonce": "ab".repeat(32),
+            "spawned_unix_secs": 1,
+            "state": "idle",
+            "preloaded_child_vm_name": "pre-child",
+        });
+        std::fs::write(standby.join("standby.json"), record.to_string()).unwrap();
+        let child = mvm_core::config::vm_state_dir("pre-child");
+        std::fs::write(child.join("mem.bin"), b"plaintext").unwrap();
+        let _still_served =
+            std::os::unix::net::UnixListener::bind(child.join("fc.socket")).unwrap();
+
+        let stopped = stop_all(&client, &runtime);
+
+        let error = format!(
+            "{:#}",
+            stopped.expect_err("the kept child fails the command")
+        );
+        assert!(error.contains("preloaded child pre-child kept"), "{error}");
+        assert!(
+            !error.contains("machine \"pre-child\""),
+            "the loop tried the kept child again: {error}"
+        );
+        let still_running = runtime
+            .block_on(client.list_machines(mvm_core::client::dto::MachineFilter::all()))
+            .expect("list")
+            .into_iter()
+            .any(|m| {
+                m.name == "pre-child" && m.status == mvm_core::client::dto::MachineStatus::Running
+            });
+        assert!(still_running, "the per-VM loop stopped the kept child");
+        assert!(
+            child.join("mem.bin").is_file(),
+            "the child's memory image was removed"
+        );
+        assert!(
+            child.join("fc.socket").exists(),
+            "the child's socket was removed"
+        );
+    }
 }

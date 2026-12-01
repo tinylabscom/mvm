@@ -319,7 +319,7 @@ fn reap_orphaned_preloaded_child(
         .load_selected(owner)
         .map_err(|e| format!("{e:#}"))?
         .is_some_and(|record| record.preloaded_child_vm_name.as_deref() == child);
-    if owned || crate::standby_pool::served_by_an_unnamed_vmm(state_dir) {
+    if owned || served_by_an_unnamed_vmm(state_dir) {
         return Ok(false);
     }
     if state_dir_has_live_process(state_dir) {
@@ -350,8 +350,13 @@ pub(crate) fn reap_unowned_state_dir_locked(state_dir: &Path) -> Result<bool, St
 /// under that name dies binding it with "Address already in use".
 ///
 /// Absent directories are not an error. The caller owns the decision that
-/// nothing is still running out of them.
+/// nothing is still running out of them, except one this function makes for
+/// every caller: a dir whose API socket answers for a Firecracker its `fc.pid`
+/// does not name is refused, because it is the only trace of that VMM.
 pub fn remove_runtime_dirs(state_dir: &Path) -> Result<(), String> {
+    if served_by_an_unnamed_vmm(state_dir) {
+        return Err(unnamed_vmm_advice(state_dir));
+    }
     remove_fallback_socket_dir(state_dir).map_err(|e| {
         format!(
             "{}: {e}",
@@ -359,6 +364,42 @@ pub fn remove_runtime_dirs(state_dir: &Path) -> Result<(), String> {
         )
     })?;
     remove_state_dir(state_dir)
+}
+
+/// Whether something answers on the Firecracker API socket in `state_dir`
+/// that its `fc.pid` does not name: a VMM a stop would take as already gone,
+/// whose state dir is the only trace of it. Stopping through it or removing
+/// it orphans that VMM, with the guest's memory image still open.
+pub fn served_by_an_unnamed_vmm(state_dir: &Path) -> bool {
+    let socket = state_dir.join("fc.socket");
+    let unnamed = mvm_vmm::fc::api_socket_answers(&socket)
+        && !std::fs::read_to_string(state_dir.join("fc.pid"))
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+            .is_some_and(|pid| {
+                mvm_vmm::fc::is_firecracker_for_socket(pid, &socket).unwrap_or(false)
+            });
+    if unnamed {
+        tracing::warn!(state_dir = %state_dir.display(), "a VM's API socket answers but its fc.pid does not name that Firecracker; its state is kept");
+    }
+    unnamed
+}
+
+/// What to do about a state dir [`served_by_an_unnamed_vmm`] keeps: find and
+/// stop the process first, then remove the dir.
+pub fn unnamed_vmm_advice(state_dir: &Path) -> String {
+    let socket = state_dir.join("fc.socket");
+    format!(
+        "{} kept: something still answers on {} that its fc.pid does not name. Find the \
+         process with `ps -o pid,args -C firecracker`: its --api-sock is {}, or an idle-pool \
+         socket under {} if it came from the idle pool. Stop that process first; removing the \
+         dir while it runs orphans it. Once it has exited, remove {}",
+        state_dir.display(),
+        socket.display(),
+        socket.display(),
+        mvm_core::config::fc_idle_pool_dir().display(),
+        state_dir.display()
+    )
 }
 
 /// How long a fallback socket dir must be untouched before an unlocked reap
@@ -1816,6 +1857,32 @@ mod tests {
 
         assert_eq!(actions.reap_orphan("served-child"), Ok(false));
         assert!(dir.join("mem.bin").is_file());
+    }
+
+    /// No caller can remove a state dir an unnamed VMM still serves: the
+    /// refusal sits in the one removal every teardown ends in.
+    #[test]
+    fn no_teardown_removes_a_dir_an_unnamed_vmm_still_serves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("served");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mem.bin"), b"plaintext").unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("fc.socket")).unwrap();
+
+        let refused = remove_runtime_dirs(&dir);
+        let reaped = reap_unowned_state_dir_locked(&dir);
+
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|advice| advice.contains("Stop that process first")),
+            "{refused:?}"
+        );
+        assert!(reaped.is_err(), "{reaped:?}");
+        assert!(dir.join("mem.bin").is_file() && dir.join("fc.socket").exists());
+        drop(listener);
+        assert_eq!(remove_runtime_dirs(&dir), Ok(()), "once nothing answers");
+        assert!(!dir.exists());
     }
 
     #[test]

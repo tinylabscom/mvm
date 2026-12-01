@@ -103,7 +103,10 @@ impl RuntimeRunCustody {
             use std::os::unix::fs::MetadataExt as _;
             let held = self.directory.metadata()?;
             let current = std::fs::symlink_metadata(mvm_core::config::vm_state_dir(&self.name))
-                .context("original runtime directory is no longer present")?;
+                .context(
+                    "original runtime directory is no longer present: another command \
+                     (such as `mvmctl machine stop --all`) stopped and removed this machine",
+                )?;
             anyhow::ensure!(
                 current.is_dir() && (held.dev(), held.ino()) == (current.dev(), current.ino()),
                 "runtime directory was replaced; refusing stale foreground cleanup"
