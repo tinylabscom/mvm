@@ -479,9 +479,9 @@ mvm-client.workspace = true
 # optional in practice: a first run fetches the signed image set the image lock
 # pins, and a build that cannot check its signature refuses it, so a default
 # `cargo build` without the verifier cannot boot anything. Verification is
-# offline against an embedded trust root; the cost is the Sigstore crate stack
-# (aws-lc, plus an HTTP client this path never calls), which the release binary
-# already carries through `user`. mvmd depends on `mvm-core` and `mvm-client`
+# offline against an embedded trust root; the cost is the Sigstore verifier
+# crates (no aws-lc, no HTTP client), which the release binary already
+# carries through `user`. mvmd depends on `mvm-core` and `mvm-client`
 # directly, so nothing here reaches it.
 default = [
     "mvm-cli/manifest-verify",
