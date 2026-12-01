@@ -200,11 +200,18 @@ signer and fsynced before the broker goes on:
   correlation id;
 - `capability.refused`, `capability.failed`, `capability.timed_out` and
   `capability.canceled` at most once per kind (capability, event, code) per
-  10 s, with a `suppressed` count of the ones left out.
+  10 s, however many calls arrive at once, with a `suppressed` count of the
+  ones left out.
 
-Every typed call first spends one token of a per-registration budget of 20
-calls/s, the same budget `host.audit.v1` gives a workload's own writes; a
-call over it is refused `RateLimitExceeded` before anything else runs.
+Every typed call spends one token of a per-registration budget of 20
+calls/s. Only the lookup of the named capability and the check that the
+registration entry is on the chain come first, and neither writes
+anything; a call over budget is refused `RateLimitExceeded` before it is
+recorded or dispatched. The number matches `host.audit.v1`'s own limit, but
+a token is not one write: an admitted call writes `invoked` and
+`completed`, so a typed `host.audit.v1` emit costs up to three fsynced
+entries per token (those two plus its `workload_audit` entry), against one
+for an untyped emit.
 
 A call whose `capability.invoked` cannot be written never reaches its
 handler and is refused `Unavailable`, which is safe to retry. A call whose
@@ -212,7 +219,10 @@ handler ran but whose `capability.completed` cannot be written is refused
 `InternalError` with "not safe to retry", and its output is withheld: the
 effect may have happened. Delivery is therefore at least once from the
 guest's side. An `invoked` entry with no terminal entry for the same
-invocation id is how an operator finds a call whose outcome is unknown.
+invocation id is how an operator finds a call whose outcome is unknown; it
+can also mean the handler never ran, for example when the broker stopped in
+between. A `completed` entry proves the handler finished and its output was
+recorded, not that the guest received it.
 
 A call without a typed invocation, including every `host.time.v1` and
 `host.kv.v1` call, takes the untyped path and adds no entry.

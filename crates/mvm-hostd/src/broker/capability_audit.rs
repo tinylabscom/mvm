@@ -247,11 +247,9 @@ impl CapabilityAudit {
             event,
             suppressed: admitted.suppressed,
         };
-        match self.sink.record(&entry).await {
-            Ok(()) => self.throttle.written(admitted),
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
-            }
+        if let Err(error) = self.sink.record(&entry).await {
+            self.throttle.failed(admitted);
+            tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
         }
     }
 }
@@ -272,5 +270,107 @@ fn throttle_key(event: &CapabilityAuditEvent) -> ThrottleKey {
         | CapabilityAuditEvent::Admitted { capability, .. }
         | CapabilityAuditEvent::Invoked { capability, .. }
         | CapabilityAuditEvent::Completed { capability, .. } => (capability.clone(), "call", None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use mvm_contract::protocol::agent_session::AgentRequestId;
+    use mvm_contract::timestamp::UtcTimestamp;
+    use mvm_core::protocol::broker::ServiceId;
+
+    use super::*;
+    use crate::audit::refusal::REFUSAL_AUDIT_INTERVAL;
+
+    /// Holds the first append open until released, and keeps every entry.
+    struct GatedSink {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Notify,
+        entries: Mutex<Vec<CapabilityAuditEntry>>,
+    }
+
+    impl CapabilityAuditSink for GatedSink {
+        fn record<'a>(
+            &'a self,
+            entry: &'a CapabilityAuditEntry,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.entries.lock().unwrap().push(entry.clone());
+                let first = self.entered.lock().unwrap().take();
+                if let Some(entered) = first {
+                    let released = self.release.notified();
+                    let _ = entered.send(());
+                    released.await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    struct StepClock(Mutex<UtcTimestamp>);
+
+    impl Clock for StepClock {
+        fn now(&self) -> UtcTimestamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn refused(n: usize) -> CapabilityAuditEvent {
+        CapabilityAuditEvent::Refused {
+            capability: CapabilityId::new(ServiceId::parse("host.dev.echo.v1").unwrap(), "echo")
+                .unwrap(),
+            invocation_id: Some(AgentRequestId::parse(format!("call-{n}")).unwrap()),
+            code: CapabilityFailureCode::RateLimited,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_refusals_write_one_entry_per_window() {
+        const CALLERS: usize = 64;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(GatedSink {
+            entered: Mutex::new(Some(entered_tx)),
+            release: tokio::sync::Notify::new(),
+            entries: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(StepClock(Mutex::new(
+            UtcTimestamp::from_unix(1_800_000_000, 0).unwrap(),
+        )));
+        let audit = Arc::new(CapabilityAudit::new(sink.clone(), clock.clone()));
+
+        // The first refusal's append is held open while every other caller
+        // asks the throttle.
+        let first = tokio::spawn({
+            let audit = audit.clone();
+            async move { audit.record_outcome(refused(0)).await }
+        });
+        entered_rx.await.unwrap();
+        let others: Vec<_> = (1..CALLERS)
+            .map(|n| {
+                let audit = audit.clone();
+                tokio::spawn(async move { audit.record_outcome(refused(n)).await })
+            })
+            .collect();
+        for other in others {
+            other.await.unwrap();
+        }
+        sink.release.notify_one();
+        first.await.unwrap();
+        assert_eq!(sink.entries.lock().unwrap().len(), 1);
+
+        // The next window's entry carries every refusal left out of this one.
+        {
+            let mut now = clock.0.lock().unwrap();
+            *now = now.checked_add(REFUSAL_AUDIT_INTERVAL).unwrap();
+        }
+        audit.record_outcome(refused(CALLERS)).await;
+        let entries = sink.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries[1],
+            CapabilityAuditEntry::Event { suppressed, .. } if suppressed == (CALLERS - 1) as u64
+        ));
     }
 }
