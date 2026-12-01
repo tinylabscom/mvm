@@ -69,6 +69,14 @@ impl RedactionAction {
             ..Self::default()
         }
     }
+
+    /// Whether what fires at this destination is masked: curated secrets are
+    /// not audit-only and PII is not detect-only. The audit record and the
+    /// receipt both answer with this one predicate.
+    #[must_use]
+    pub fn masks(&self) -> bool {
+        self.secrets != SecretAction::Audit && self.pii.mode.as_deref() != Some("detect")
+    }
 }
 
 /// One host-pattern → action mapping.

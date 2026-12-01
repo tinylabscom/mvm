@@ -315,111 +315,137 @@ impl SubstitutionService {
         let action = flow.redaction_action.clone();
         let producer_destination = destination.clone();
         let producer = tokio::spawn(async move {
-            let mut redactor = StreamingRedactor::new();
-            let mut placeholders = BodyPlaceholderScan::new();
+            // What fired on bytes already handed on; recorded on every failure
+            // exit too, since an audit-only destination received them unmasked.
             let mut hits = RedactionHits::default();
-            let mut received = 0_u64;
-            loop {
-                let next = match tokio::time::timeout(HTTP_REQUEST_IDLE_TIMEOUT, body.recv()).await
-                {
-                    Ok(next) => next,
-                    Err(_) => {
+            let mut forwarded = false;
+            let masks = action.masks();
+            let result = async {
+                let mut redactor = StreamingRedactor::new();
+                let mut placeholders = BodyPlaceholderScan::new();
+                let mut received = 0_u64;
+                loop {
+                    let next =
+                        match tokio::time::timeout(HTTP_REQUEST_IDLE_TIMEOUT, body.recv()).await {
+                            Ok(next) => next,
+                            Err(_) => {
+                                service
+                                    .audit_stream_fail_closed(
+                                        producer_destination.as_deref(),
+                                        "request_body_idle_timeout",
+                                        masks || !forwarded,
+                                    )
+                                    .await;
+                                let _ = sender.send(Err("request body idle timeout".into())).await;
+                                return Err(SensitiveDetectionError);
+                            }
+                        };
+                    let Some(chunk) = next else {
+                        break;
+                    };
+                    received = received.saturating_add(chunk.len() as u64);
+                    if received > expected_len {
                         service
-                            .audit_fail_closed(
+                            .audit_stream_fail_closed(
                                 producer_destination.as_deref(),
-                                "request_body_idle_timeout",
-                            )
-                            .await;
-                        let _ = sender.send(Err("request body idle timeout".into())).await;
-                        return Err(SensitiveDetectionError);
-                    }
-                };
-                let Some(chunk) = next else {
-                    break;
-                };
-                received = received.saturating_add(chunk.len() as u64);
-                if received > expected_len {
-                    service
-                        .audit_fail_closed(
-                            producer_destination.as_deref(),
-                            "request_body_length_exceeded",
-                        )
-                        .await;
-                    let _ = sender
-                        .send(Err("request body exceeded its declared length".into()))
-                        .await;
-                    return Err(SensitiveDetectionError);
-                }
-                if placeholders.found_in(&chunk) {
-                    service
-                        .audit_flow_refused(
-                            producer_destination
-                                .as_deref()
-                                .unwrap_or(UNPARSEABLE_DESTINATION),
-                            REASON_PLACEHOLDER_IN_BODY,
-                        )
-                        .await;
-                    let _ = sender.send(Err(PLACEHOLDER_IN_BODY_MESSAGE.into())).await;
-                    return Err(SensitiveDetectionError);
-                }
-                let (ready, chunk_hits) = match redactor.push(&service.redactor, &action, &chunk) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        service
-                            .audit_fail_closed(
-                                producer_destination.as_deref(),
-                                "request_body_detector_failed",
+                                "request_body_length_exceeded",
+                                masks || !forwarded,
                             )
                             .await;
                         let _ = sender
-                            .send(Err("sensitive-data detector failed closed".into()))
+                            .send(Err("request body exceeded its declared length".into()))
+                            .await;
+                        return Err(SensitiveDetectionError);
+                    }
+                    if placeholders.found_in(&chunk) {
+                        service
+                            .audit_flow_refused(
+                                producer_destination
+                                    .as_deref()
+                                    .unwrap_or(UNPARSEABLE_DESTINATION),
+                                REASON_PLACEHOLDER_IN_BODY,
+                            )
+                            .await;
+                        let _ = sender.send(Err(PLACEHOLDER_IN_BODY_MESSAGE.into())).await;
+                        return Err(SensitiveDetectionError);
+                    }
+                    let (ready, chunk_hits) =
+                        match redactor.push(&service.redactor, &action, &chunk) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                service
+                                    .audit_stream_fail_closed(
+                                        producer_destination.as_deref(),
+                                        "request_body_detector_failed",
+                                        masks || !forwarded,
+                                    )
+                                    .await;
+                                let _ = sender
+                                    .send(Err("sensitive-data detector failed closed".into()))
+                                    .await;
+                                return Err(error);
+                            }
+                        };
+                    hits.merge(chunk_hits);
+                    forwarded |= !ready.is_empty();
+                    if !ready.is_empty() && sender.send(Ok(ready)).await.is_err() {
+                        service
+                            .audit_stream_fail_closed(
+                                producer_destination.as_deref(),
+                                "request_body_stream_canceled",
+                                masks || !forwarded,
+                            )
+                            .await;
+                        return Err(SensitiveDetectionError);
+                    }
+                }
+                if received != expected_len {
+                    service
+                        .audit_stream_fail_closed(
+                            producer_destination.as_deref(),
+                            "request_body_truncated",
+                            masks || !forwarded,
+                        )
+                        .await;
+                    let _ = sender
+                        .send(Err("request body ended before its declared length".into()))
+                        .await;
+                    return Err(SensitiveDetectionError);
+                }
+                let (tail, tail_hits) = match redactor.finish(&service.redactor, &action) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        service
+                            .audit_stream_fail_closed(
+                                producer_destination.as_deref(),
+                                "request_body_detector_failed",
+                                masks || !forwarded,
+                            )
                             .await;
                         return Err(error);
                     }
                 };
-                hits.merge(chunk_hits);
-                if !ready.is_empty() && sender.send(Ok(ready)).await.is_err() {
+                hits.merge(tail_hits);
+                forwarded |= !tail.is_empty();
+                if !tail.is_empty() && sender.send(Ok(tail)).await.is_err() {
                     service
-                        .audit_fail_closed(
+                        .audit_stream_fail_closed(
                             producer_destination.as_deref(),
                             "request_body_stream_canceled",
+                            masks || !forwarded,
                         )
                         .await;
                     return Err(SensitiveDetectionError);
                 }
+                Ok(())
             }
-            if received != expected_len {
+            .await;
+            if result.is_err() {
                 service
-                    .audit_fail_closed(producer_destination.as_deref(), "request_body_truncated")
+                    .audit_redactions(&hits, producer_destination.as_deref(), masks)
                     .await;
-                let _ = sender
-                    .send(Err("request body ended before its declared length".into()))
-                    .await;
-                return Err(SensitiveDetectionError);
             }
-            let (tail, tail_hits) = match redactor.finish(&service.redactor, &action) {
-                Ok(result) => result,
-                Err(error) => {
-                    service
-                        .audit_fail_closed(
-                            producer_destination.as_deref(),
-                            "request_body_detector_failed",
-                        )
-                        .await;
-                    return Err(error);
-                }
-            };
-            hits.merge(tail_hits);
-            if !tail.is_empty() && sender.send(Ok(tail)).await.is_err() {
-                service
-                    .audit_fail_closed(
-                        producer_destination.as_deref(),
-                        "request_body_stream_canceled",
-                    )
-                    .await;
-                return Err(SensitiveDetectionError);
-            }
-            Ok(hits)
+            result.map(|()| hits)
         });
         let upstream = match self.forwarder.forward_body_stream(request, receiver).await {
             Ok(upstream) => upstream,
@@ -681,6 +707,8 @@ impl SubstitutionService {
             // Every exit below yields how the forward ended, and the outcome is
             // recorded once, after the block, whichever exit was taken.
             let mut scrubber = scrub_set.map(StreamingScrubber::new);
+            let response_masks = flow.redaction_action.masks();
+            let mut forwarded = false;
             let outcome = async {
                 let mut redactor = StreamingRedactor::new();
                 let mut ai_body_buffer = if meter_streaming {
@@ -719,9 +747,10 @@ impl SubstitutionService {
                         Ok(result) => result,
                         Err(_) => {
                             service
-                                .audit_fail_closed(
+                                .audit_stream_fail_closed(
                                     response_destination.as_deref(),
                                     "response_body_detector_failed",
+                                    response_masks || !forwarded,
                                 )
                                 .await;
                             let _ = sender
@@ -733,11 +762,13 @@ impl SubstitutionService {
                         }
                     };
                     flow.redaction_hits.merge(hits);
+                    forwarded |= !ready.is_empty();
                     if !ready.is_empty() && sender.send(Ok(ready)).await.is_err() {
                         service
-                            .audit_fail_closed(
+                            .audit_stream_fail_closed(
                                 response_destination.as_deref(),
                                 "response_body_stream_canceled",
+                                response_masks || !forwarded,
                             )
                             .await;
                         return ForwardOutcome::Canceled;
@@ -764,9 +795,10 @@ impl SubstitutionService {
                     Ok(result) => result,
                     Err(_) => {
                         service
-                            .audit_fail_closed(
+                            .audit_stream_fail_closed(
                                 response_destination.as_deref(),
                                 "response_body_detector_failed",
+                                response_masks || !forwarded,
                             )
                             .await;
                         let _ = sender
@@ -778,11 +810,13 @@ impl SubstitutionService {
                     }
                 };
                 flow.redaction_hits.merge(hits);
+                forwarded |= !ready.is_empty();
                 if !ready.is_empty() && sender.send(Ok(ready)).await.is_err() {
                     service
-                        .audit_fail_closed(
+                        .audit_stream_fail_closed(
                             response_destination.as_deref(),
                             "response_body_stream_canceled",
+                            response_masks || !forwarded,
                         )
                         .await;
                     return ForwardOutcome::Canceled;
@@ -792,9 +826,10 @@ impl SubstitutionService {
                     Ok(result) => result,
                     Err(_) => {
                         service
-                            .audit_fail_closed(
+                            .audit_stream_fail_closed(
                                 response_destination.as_deref(),
                                 "response_body_detector_failed",
+                                response_masks || !forwarded,
                             )
                             .await;
                         let _ = sender
@@ -806,11 +841,13 @@ impl SubstitutionService {
                     }
                 };
                 flow.redaction_hits.merge(hits);
+                forwarded |= !tail.is_empty();
                 if !tail.is_empty() && sender.send(Ok(tail)).await.is_err() {
                     service
-                        .audit_fail_closed(
+                        .audit_stream_fail_closed(
                             response_destination.as_deref(),
                             "response_body_stream_canceled",
+                            response_masks || !forwarded,
                         )
                         .await;
                     return ForwardOutcome::Canceled;
@@ -824,6 +861,17 @@ impl SubstitutionService {
                 ForwardOutcome::Completed
             }
             .await;
+            // What fired on bytes already relayed is recorded on a failed exit
+            // too; a completed flow recorded it in `audit_completed_flow`.
+            if !matches!(outcome, ForwardOutcome::Completed) {
+                service
+                    .audit_redactions(
+                        &flow.redaction_hits,
+                        response_destination.as_deref(),
+                        response_masks,
+                    )
+                    .await;
+            }
             // Scrubbed occurrences are recorded on every exit, a failed or
             // canceled body included: what matters is that the destination
             // sent the value back, not whether the guest read to the end.
@@ -944,6 +992,130 @@ mod server_tests {
             "split secret crossed the request inspector"
         );
         assert_eq!(request.headers[0].1, "Bearer sk-live-zzz");
+    }
+
+    /// A service with no secret, an audit-only profile for `logs.example.com`
+    /// and a capturing audit signer.
+    fn audit_only_service() -> (
+        Arc<SubstitutionService>,
+        Arc<crate::audit::signer::CapturingAuditSigner>,
+        tempfile::TempDir,
+    ) {
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
+        let (dir, resolver) =
+            crate::supervisor::endpoint::network_endpoint_proxy::test_support::resolver_with(
+                "unused", "unused",
+            );
+        let signer = Arc::new(crate::audit::signer::CapturingAuditSigner::new());
+        let service = SubstitutionService::new(
+            Arc::new(SubstitutionRegistry::new()),
+            Arc::new(resolver),
+            Arc::new(MockForwarder {
+                seen: Mutex::new(None),
+            }),
+            gate_admitting(&[("logs.example.com", 443)]),
+        )
+        .with_redaction_policy(RedactionPolicy {
+            default: RedactionAction::default(),
+            profiles: vec![RedactionProfile {
+                host: "logs.example.com".into(),
+                action: RedactionAction::audit_only(),
+            }],
+        })
+        .with_recorder(crate::supervisor::audit::audit_recorder::Recorder::new(
+            signer.clone(),
+            mvm_core::plan::TenantId("local".into()),
+        ));
+        (Arc::new(service), signer, dir)
+    }
+
+    fn redacted_entries(
+        signer: &crate::audit::signer::CapturingAuditSigner,
+    ) -> Vec<std::collections::BTreeMap<String, String>> {
+        signer
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.event == "secret.redacted")
+            .map(|entry| entry.labels.into_iter().collect())
+            .collect()
+    }
+
+    /// A streamed body to an audit-only host that fails after a chunk carrying
+    /// a key already left must still record that hit, as unmasked.
+    #[tokio::test]
+    async fn an_audit_only_stream_that_fails_after_a_secret_left_records_it_unmasked() {
+        let (service, signer, _dir) = audit_only_service();
+        let mut first = b"key AKIAIOSFODNN7EXAMPLE ".to_vec();
+        first.extend(vec![b' '; STREAM_TRANSFORM_OVERLAP + 64]);
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        sender.send(Zeroizing::new(first.clone())).await.unwrap();
+        drop(sender);
+
+        let refused = service
+            .process_body_stream(
+                mvm_core::substitution_wire::HttpFlowHead {
+                    method: "POST".into(),
+                    url: "https://logs.example.com/ingest".into(),
+                    headers: Vec::new(),
+                    // Declared longer than what arrives: the body is truncated.
+                    body_len: first.len() as u64 + 10,
+                },
+                receiver,
+            )
+            .await;
+        assert!(refused.is_err(), "a truncated body is refused");
+
+        // The producer runs on its own task; give it time to record.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let hit = loop {
+            if let Some(hit) = redacted_entries(&signer)
+                .into_iter()
+                .find(|labels| labels.get("categories").is_some_and(|c| c.contains("aws")))
+            {
+                break hit;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no hit recorded: {:?}",
+                redacted_entries(&signer)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(hit.get("masked").map(String::as_str), Some("false"));
+        let truncated = redacted_entries(&signer)
+            .into_iter()
+            .find(|labels| {
+                labels.get("categories").map(String::as_str) == Some("request_body_truncated")
+            })
+            .expect("the truncation is recorded");
+        assert_eq!(truncated.get("masked").map(String::as_str), Some("false"));
+    }
+
+    /// A request refused before anything is sent records `masked=true`, even
+    /// for an audit-only host: nothing left.
+    #[tokio::test]
+    async fn a_request_refused_before_sending_records_masked() {
+        let (service, signer, _dir) = audit_only_service();
+        let response = service
+            .process(mvm_core::substitution_wire::WireRequest {
+                method: "POST".into(),
+                url: "https://logs.example.com/ingest".into(),
+                headers: vec![("content-encoding".into(), "gzip".into())],
+                body_b64: String::new(),
+            })
+            .await;
+        assert!(
+            matches!(response, WireResponse::Refused { .. }),
+            "{response:?}"
+        );
+        let entries = redacted_entries(&signer);
+        assert!(
+            entries.iter().any(|labels| {
+                labels.get("categories").map(String::as_str) == Some("fail_closed_compressed")
+                    && labels.get("masked").map(String::as_str) == Some("true")
+            }),
+            "{entries:?}"
+        );
     }
 
     #[tokio::test]

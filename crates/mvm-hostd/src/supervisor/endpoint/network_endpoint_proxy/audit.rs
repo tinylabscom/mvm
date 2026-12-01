@@ -10,14 +10,6 @@ use crate::supervisor::audit::secret_audit::{
 };
 use crate::supervisor::inspection::redactor::RedactionHits;
 
-/// Whether a destination's action masks what fires: curated secrets are not
-/// audit-only and PII is not detect-only. An audit-only destination records
-/// `masked=false`, so a reader does not take an unmasked key for a masked one.
-pub(crate) fn redaction_masks(action: &mvm_core::policy::RedactionAction) -> bool {
-    action.secrets != mvm_core::policy::SecretAction::Audit
-        && action.pii.mode.as_deref() != Some("detect")
-}
-
 /// The sorted, de-duplicated category list a `secret.redacted` entry carries.
 ///
 /// Split out of `audit_redactions` so the counted channels can be asserted
@@ -61,7 +53,17 @@ impl SubstitutionService {
     /// the audit record.
     pub(crate) async fn audit_http_stream_failure(&self, url: &str, reason: &str) {
         let destination = destination_host(url).ok();
-        self.audit_fail_closed(destination.as_deref(), reason).await;
+        // Canceled mid-flight: bytes may already have left, so an audit-only
+        // destination records `masked=false`.
+        let masked = destination.as_deref().is_none_or(|destination| {
+            crate::supervisor::inspection::redactor::resolve_redaction(
+                &self.redaction_policy,
+                destination,
+            )
+            .masks()
+        });
+        self.audit_stream_fail_closed(destination.as_deref(), reason, masked)
+            .await;
     }
 
     /// Record that the flow's credentials are being handed to the forward leg.
@@ -173,7 +175,7 @@ impl SubstitutionService {
         self.audit_redactions(
             &flow.redaction_hits,
             flow.destination.as_deref(),
-            redaction_masks(&flow.redaction_action),
+            flow.redaction_action.masks(),
         )
         .await;
     }
@@ -181,7 +183,7 @@ impl SubstitutionService {
     /// Emit one `secret.redacted { destination, categories }` entry when the
     /// egress redactor masked anything (claim 13 — category names + destination,
     /// never the bytes). Best-effort; no-op without a recorder or a destination.
-    async fn audit_redactions(
+    pub(super) async fn audit_redactions(
         &self,
         hits: &RedactionHits,
         destination: Option<&str>,
@@ -315,11 +317,23 @@ impl SubstitutionService {
     /// is refused fail-closed (compressed or over-cap body we can't scan in
     /// cleartext). Metadata only — the reason + destination, never the body.
     pub(super) async fn audit_fail_closed(&self, destination: Option<&str>, reason: &str) {
+        // A refused request sent nothing, so nothing left unmasked.
+        self.audit_stream_fail_closed(destination, reason, true)
+            .await;
+    }
+
+    /// The fail-closed entry for a stream that may already have sent bytes:
+    /// `masked` is false when an audit-only destination received some.
+    pub(super) async fn audit_stream_fail_closed(
+        &self,
+        destination: Option<&str>,
+        reason: &str,
+        masked: bool,
+    ) {
         let (Some(recorder), Some(dest)) = (&self.recorder, destination) else {
             return;
         };
-        // A refused request sent nothing, so nothing left unmasked.
-        if let Err(e) = emit_secret_redacted(recorder, dest, reason, true).await {
+        if let Err(e) = emit_secret_redacted(recorder, dest, reason, masked).await {
             tracing::warn!(error = %e, "fail-closed audit emit failed");
         }
     }
@@ -338,10 +352,17 @@ mod redaction_category_tests {
     /// information about the request that produced it.
     #[test]
     fn only_a_masking_action_records_masked() {
-        use super::redaction_masks;
-        use mvm_core::policy::RedactionAction;
-        assert!(redaction_masks(&RedactionAction::default()));
-        assert!(!redaction_masks(&RedactionAction::audit_only()));
+        use mvm_core::policy::{PiiPolicy, RedactionAction};
+        assert!(RedactionAction::default().masks());
+        assert!(!RedactionAction::audit_only().masks());
+        let detect_only_pii = RedactionAction {
+            pii: PiiPolicy {
+                mode: Some("detect".into()),
+                categories: Vec::new(),
+            },
+            ..Default::default()
+        };
+        assert!(!detect_only_pii.masks());
     }
 
     #[test]
