@@ -411,7 +411,9 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
   mask), and an exported receipt carries them as the `mvm.redaction_audit_only`
   extension. If a request to that destination fails after it was sent (an
   upstream reset, or a response that fails or is refused), the hits it carried
-  are still recorded, with `masked=false`.
+  are still recorded, with `masked=false`. If the guest resets the request
+  while it waits on the upstream, only an entry naming the destination with
+  `masked=false` is recorded, not which rules fired.
 - A destination that a bound secret may reach cannot be audit-only: the
   endpoint refuses to start, naming the secret. That includes a wildcard that
   covers a bound host, and a plan whose default action is audit-only.

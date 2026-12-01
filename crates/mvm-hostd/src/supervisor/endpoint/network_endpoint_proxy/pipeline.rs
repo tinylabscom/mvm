@@ -1189,10 +1189,11 @@ mod server_tests {
         );
     }
 
-    /// Every exit that is not `Completed` reports through
-    /// `audit_forward_outcome`, the unreadable-response and header-detector
-    /// refusals included, so that is where the hits of a flow that left are
-    /// recorded.
+    /// The exits that hold a flow and end other than `Completed`, the
+    /// unreadable-response and header-detector refusals included, report
+    /// through `audit_forward_outcome`, so that is where the hits of a flow
+    /// that left are recorded, once per outcome. A guest reset that drops the
+    /// request future never reaches it.
     #[tokio::test]
     async fn every_unfinished_outcome_records_the_flows_hits() {
         for outcome in [

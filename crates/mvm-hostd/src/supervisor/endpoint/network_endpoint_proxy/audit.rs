@@ -113,9 +113,13 @@ impl SubstitutionService {
     /// flow that substituted nothing records nothing: without a credential
     /// there is no hand-off for the outcome to complete.
     pub(super) async fn audit_forward_outcome(&self, flow: &PreparedFlow, outcome: ForwardOutcome) {
-        // Every exit reports here, so this is where a flow that did not finish
-        // records what fired on bytes that may already have left. A completed
-        // flow recorded them in `audit_completed_flow`.
+        // An exit that holds a flow and ends other than `Completed` reports
+        // here once, so this is where it records what fired on bytes that may
+        // already have left; a completed flow recorded them in
+        // `audit_completed_flow`. A guest reset while the request waits on the
+        // upstream drops the whole future instead (`run_until_canceled`), so
+        // only the `guest_reset` entry naming the destination is recorded and
+        // the rule names are lost.
         if outcome != ForwardOutcome::Completed {
             self.audit_redactions(
                 &flow.redaction_hits,
