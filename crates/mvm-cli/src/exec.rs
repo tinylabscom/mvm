@@ -415,7 +415,7 @@ fn run_inner(
         backend,
         start_config,
         host_budget,
-        verified_runtime: _verified_runtime,
+        verified_runtime: _,
         cli_admission,
         template_acceleration,
         root_strategy,

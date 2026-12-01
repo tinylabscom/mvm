@@ -357,7 +357,6 @@ pub struct PendingCliAdmission {
 /// Read-only CLI state retained inside the opaque host-prepared capability.
 pub struct CliColdContinuation {
     host_budget: std::sync::Arc<mvm_hostd::admission_budget::HostBudgetPermit>,
-    mailbox_posture: Option<mvm_hostd::plan_admission::MailboxLaunchPosture>,
     _built_runtime: Option<mvm_hostd::plan_admission::PreparedBuiltPackRuntime>,
 }
 
@@ -397,8 +396,6 @@ pub struct PreparedCliCold {
     pub config: mvm_core::vm_backend::VmStartConfig,
     /// Existing admission budget hold used by the CLI dispatch accounting.
     pub host_budget: std::sync::Arc<mvm_hostd::admission_budget::HostBudgetPermit>,
-    /// Existing mailbox posture used by explicit non-cold alternatives.
-    pub mailbox_posture: Option<mvm_hostd::plan_admission::MailboxLaunchPosture>,
 }
 
 /// Read-only admitted plan and its original signer for post-run accounting.
