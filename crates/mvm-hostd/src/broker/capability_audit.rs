@@ -156,10 +156,10 @@ fn entry_fields(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(super) struct NoopCapabilityAuditSink;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl CapabilityAuditSink for NoopCapabilityAuditSink {
     fn record<'a>(
         &'a self,

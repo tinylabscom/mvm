@@ -140,7 +140,7 @@ impl Registry {
     }
 
     /// A registry recording through `sink`, its throttle reading `clock`.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_sink(
         sink: Arc<dyn CapabilityAuditSink>,
         clock: Arc<dyn mvm_core::util::time::Clock>,
@@ -149,7 +149,7 @@ impl Registry {
     }
 
     /// A registry that records nothing, for tests that do not assert on audit.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn for_tests() -> Self {
         Self::with_sink(
             Arc::new(super::capability_audit::NoopCapabilityAuditSink),
