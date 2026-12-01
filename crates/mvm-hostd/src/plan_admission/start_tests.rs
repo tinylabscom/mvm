@@ -131,6 +131,16 @@ fn assert_selector_refuses_before_host_launch_preparation(persistent: bool) {
         );
         assert!(!chain.contains("\"plan.launched\""));
         assert!(chain.contains("mailbox-profile"));
+        // The stage is audited with the fixed reason, never the error chain.
+        let failed = chain
+            .lines()
+            .find(|line| line.contains("\"plan.failed\""))
+            .unwrap();
+        assert!(
+            failed.contains(super::containment_recheck::LAUNCH_FAILED),
+            "{failed}"
+        );
+        assert!(!failed.contains("service-blind"), "{failed}");
         assert_eq!(key_names(), original_keys, "no legacy key material minted");
     }
 }
@@ -3682,6 +3692,8 @@ fn a_launch_contained_after_admission_is_stopped_and_audited() {
         assert!(chain.contains("plan.failed"), "{chain}");
         assert!(chain.contains("workload-contained"), "{chain}");
         assert!(!chain.contains("plan.launched"), "{chain}");
+        // The chain gets the fixed reason, never the error chain.
+        assert!(!chain.contains("no longer admits"), "{chain}");
     }
 }
 
@@ -3812,7 +3824,12 @@ fn a_cli_transient_contained_after_admission_is_stopped() {
         ("cli-contained-replace", Containment::Replace),
     ] {
         let (result, mock, chain) = start_after_containment(name, change, true);
-        assert!(result.is_err());
+        let error = result.expect_err("a contained launch must not succeed");
+        // Its caller records the failure, with the fixed reason it carries.
+        assert_eq!(
+            super::containment_recheck::audited_reason(&error),
+            super::containment_recheck::CONTAINMENT_REASON
+        );
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
     }

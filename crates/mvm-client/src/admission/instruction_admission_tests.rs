@@ -128,6 +128,13 @@ fn deny_refuses_admission_naming_the_file_and_records_why() {
     assert!(unsigned["path"].as_str().unwrap().ends_with("CLAUDE.md"));
     let refused = entry(&entries, "plan.admission_refused");
     assert_eq!(refused["stage"], "instruction_provenance");
+    // The refusal is audited as a fixed reason; the file it names reaches the
+    // operator only.
+    assert_eq!(
+        refused["reason"],
+        super::instructions::INSTRUCTION_REFUSED,
+        "{refused}"
+    );
     assert!(
         entries.iter().all(|(e, _)| e != "plan.admitted"),
         "a refused boot is never recorded as admitted"

@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 /// The fixed reason an instruction-provenance refusal is audited with.
-const INSTRUCTION_REFUSED: &str = "an instruction file failed its provenance check";
+pub(super) const INSTRUCTION_REFUSED: &str = "an instruction file failed its provenance check";
 
 use anyhow::{Context, Result};
 use mvm_core::plan::{ExecutionPlan, HostShareGrant, ShareKind};
