@@ -61,6 +61,10 @@ pub trait WitnessSink {
         self.name()
     }
 
+    /// Whether this sink can keep what it is sent. Says nothing of whether it
+    /// is off-host.
+    fn keeps_roots(&self) -> bool;
+
     /// Record `roots`, oldest first. Must be all-or-nothing from the caller's
     /// point of view: a partial success that reported `Ok` would advance the
     /// high-water mark past roots that never arrived.
@@ -88,6 +92,11 @@ impl FileWitnessSink {
 impl WitnessSink for FileWitnessSink {
     fn name(&self) -> String {
         format!("file:{}", self.path.display())
+    }
+
+    /// An absolute path that is not a device.
+    fn keeps_roots(&self) -> bool {
+        self.path.is_absolute() && !self.path.starts_with("/dev")
     }
 
     fn witness(&self, roots: &[SignedAuditRoot]) -> Result<()> {
@@ -130,18 +139,23 @@ impl WitnessSink for FileWitnessSink {
 /// location the network decides.
 #[derive(Debug, Clone)]
 pub struct HttpWitnessSink {
-    url: String,
+    /// Parsed once, by the parser the HTTP client uses; `None` when the
+    /// configured value is no URL at all.
+    url: Option<mvm_http::Url>,
     timeout: std::time::Duration,
 }
 
 /// The longest one POST to a witness may take, connect to last byte.
 const HTTP_WITNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What a witness URL that does not parse is shown as. Never a slice of it.
+const INVALID_WITNESS_URL: &str = "<invalid witness URL>";
+
 impl HttpWitnessSink {
     /// Witness by POSTing newline-delimited JSON to `url`.
-    pub fn new(url: impl Into<String>) -> Self {
+    pub fn new(url: impl AsRef<str>) -> Self {
         Self {
-            url: url.into(),
+            url: mvm_http::Url::parse(url.as_ref()).ok(),
             timeout: HTTP_WITNESS_TIMEOUT,
         }
     }
@@ -153,24 +167,56 @@ impl HttpWitnessSink {
         self
     }
 
-    /// The URL's scheme and host, without credentials, path or query.
-    fn redacted(&self) -> String {
-        let (scheme, rest) = self.url.split_once("://").unwrap_or(("", &self.url));
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        format!("{scheme}://{host}")
+    /// The scheme, host and port the client connects to, from the parse it
+    /// sends with: no userinfo, path, query or fragment.
+    fn display(&self) -> String {
+        match &self.url {
+            Some(url) => match (url.host_str(), url.port_or_known_default()) {
+                (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+                _ => INVALID_WITNESS_URL.to_string(),
+            },
+            None => INVALID_WITNESS_URL.to_string(),
+        }
+    }
+}
+
+/// Why a POST to a witness failed, without anything the error could quote of
+/// the URL.
+fn post_failure(error: &mvm_http::Error) -> &'static str {
+    use mvm_http::Error;
+    if matches!(error, Error::Timeout(_)) {
+        "timed out"
+    } else if matches!(
+        error,
+        Error::Dns { .. } | Error::NoPermittedAddress(_) | Error::Connect { .. }
+    ) {
+        "connect failed"
+    } else if matches!(error, Error::Tls { .. }) {
+        "TLS handshake failed"
+    } else if matches!(error, Error::Url(_) | Error::Scheme(_)) {
+        "malformed URL"
+    } else {
+        "request failed"
     }
 }
 
 impl WitnessSink for HttpWitnessSink {
     fn name(&self) -> String {
-        format!("http:{}", self.redacted())
+        format!("http:{}", self.display())
     }
 
     fn mark_key(&self) -> String {
-        format!("http:{}", self.url)
+        self.url.as_ref().map_or_else(
+            || INVALID_WITNESS_URL.to_string(),
+            |url| format!("http:{url}"),
+        )
+    }
+
+    /// A parsed http(s) URL with a host.
+    fn keeps_roots(&self) -> bool {
+        self.url
+            .as_ref()
+            .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
     }
 
     fn witness(&self, roots: &[SignedAuditRoot]) -> Result<()> {
@@ -182,17 +228,27 @@ impl WitnessSink for HttpWitnessSink {
             serde_json::to_writer(&mut body, root)?;
             body.push(b'\n');
         }
+        let Some(url) = &self.url else {
+            anyhow::bail!("witness URL is malformed");
+        };
         let response = mvm_http::blocking::Client::new()
-            .post(&self.url)
+            .post(url.as_str())
             .timeout(self.timeout)
             .body(body)
             .send()
-            .with_context(|| format!("posting audit roots to {}", self.redacted()))?;
+            // The raw error can quote the URL; only its kind leaves here.
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "posting audit roots to {}: {}",
+                    self.display(),
+                    post_failure(&e)
+                )
+            })?;
         let status = response.status();
         if !status.is_success() {
             anyhow::bail!(
                 "witness at {} rejected the roots with status {}",
-                self.redacted(),
+                self.display(),
                 status.as_u16()
             );
         }
@@ -467,6 +523,9 @@ mod tests {
     }
 
     impl WitnessSink for RecordingSink {
+        fn keeps_roots(&self) -> bool {
+            true
+        }
         fn name(&self) -> String {
             "test:recording".to_string()
         }
@@ -741,5 +800,64 @@ mod tests {
         sink.witness(&[root(2), root(3)]).unwrap();
         let content = std::fs::read_to_string(&out).unwrap();
         assert_eq!(content.lines().filter(|l| !l.is_empty()).count(), 3);
+    }
+
+    /// Hostile witness values: whatever the value holds besides scheme, host
+    /// and port stays out of the sink's name and out of a failed send's
+    /// error, and the host shown is the one the client's own parser connects to.
+    #[test]
+    fn a_witness_url_is_shown_only_as_the_scheme_host_and_port_the_client_uses() {
+        let long = format!("http://127.0.0.1:1/{}", "SECRETLONG".repeat(500));
+        let cases: Vec<(String, &[&str])> = vec![
+            (
+                "http://user:SECRETPW@127.0.0.1:1/".into(),
+                &["user", "SECRETPW"],
+            ),
+            (
+                "http://127.0.0.1:1/SECRETSEG?token=SECRETQ".into(),
+                &["SECRETQ", "token", "SECRETSEG"],
+            ),
+            ("http://127.0.0.1:1/SECRETPATH/x".into(), &["SECRETPATH"]),
+            ("http://a@SECRETB@127.0.0.1:1/".into(), &["SECRETB"]),
+            (
+                "http://host\\@SECRETEVIL/".into(),
+                &["SECRETEVIL", "host\\"],
+            ),
+            // Userinfo `[::1]:80`; the client connects to the host after `@`.
+            ("http://[::1]:80@127.0.0.1:1/".into(), &["[::1]"]),
+            ("http://127.0.0.1:1/#SECRETFRAG".into(), &["SECRETFRAG"]),
+            (
+                "http://127.0.0.1:1/\tSECRETTAB\r\nSECRETLF".into(),
+                &["SECRETTAB", "SECRETLF"],
+            ),
+            ("SECRETNOSCHEME".into(), &["SECRETNOSCHEME"]),
+            (long, &["SECRETLONG"]),
+        ];
+        for (raw, secrets) in cases {
+            let sink =
+                HttpWitnessSink::new(&raw).with_timeout(std::time::Duration::from_millis(200));
+            let name = sink.name();
+            let error = if mvm_http::Url::parse(&raw)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .is_some_and(|h| h == "127.0.0.1")
+            {
+                // Only send where it cannot leave the host.
+                format!("{:#}", sink.witness(&[root(1)]).unwrap_err())
+            } else {
+                String::new()
+            };
+            for secret in secrets {
+                assert!(!name.contains(secret), "{raw:?}: {name}");
+                assert!(!error.contains(secret), "{raw:?}: {error}");
+            }
+            match mvm_http::Url::parse(&raw)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+            {
+                Some(host) => assert!(name.contains(&host), "{raw:?}: {name} vs {host}"),
+                None => assert_eq!(name, format!("http:{INVALID_WITNESS_URL}"), "{raw:?}"),
+            }
+        }
     }
 }

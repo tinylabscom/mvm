@@ -331,7 +331,7 @@ fn decide(
     let tenant = request.tenant.0.as_str();
     match request.witness {
         None => return Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, "")),
-        Some(sink) if !persistent_witness(&sink.name()) => {
+        Some(sink) if !sink.keeps_roots() => {
             return Err(refused(
                 RefusalStage::Witness,
                 WITNESS_UNUSABLE,
@@ -502,19 +502,6 @@ const WITNESS_REQUIRED: &str = "the critical-systems profile requires an off-hos
      witness; set MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite";
 const WITNESS_UNUSABLE: &str = "MVM_AUDIT_WITNESS must be an http(s) URL or an absolute path \
      to a file outside /dev";
-
-/// Whether a sink, by the name it reports, can keep what it is sent: an HTTP
-/// sink (only built for an http(s) URL), or an absolute file path that is not
-/// a device. Whether the file is off-host is not checked.
-fn persistent_witness(name: &str) -> bool {
-    if name.starts_with("http:") {
-        return true;
-    }
-    name.strip_prefix("file:").is_some_and(|path| {
-        let path = Path::new(path);
-        path.is_absolute() && !path.starts_with("/dev")
-    })
-}
 
 /// A document naming another tenant than admission is for.
 pub const OTHER_TENANT: &str = "the topology names another tenant";

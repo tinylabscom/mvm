@@ -1184,6 +1184,9 @@ struct LockProbeSink {
 }
 
 impl crate::audit::witness::WitnessSink for LockProbeSink {
+    fn keeps_roots(&self) -> bool {
+        true
+    }
     fn name(&self) -> String {
         self.witness.name()
     }
