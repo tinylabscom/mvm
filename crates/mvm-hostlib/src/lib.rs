@@ -55,6 +55,23 @@
 //! successful `mvm_hostlib_abi_is_compatible` is refused. A binding and library
 //! that disagree about the layout of the buffer they exchange would otherwise
 //! read and free memory neither of them described.
+//!
+//! ## Boundary contract
+//!
+//! Three rules keep this ABI stable for every binding built against it:
+//!
+//! 1. Error codes are append-only and stable across releases. A status value
+//!    ([`status`]) or an error-code string ([`mvm_core::error_codes`]) is
+//!    never renumbered, renamed, removed, or reused; new failures get new
+//!    entries. The tests in [`status`] and in `mvm_core::error_codes` pin the
+//!    current set so a renumber fails the build's test run.
+//! 2. Every surface takes and returns plain data records — JSON in byte
+//!    buffers. Builder types and other Rust-only shapes never cross the ABI,
+//!    so a binding in any language sees the same contract.
+//! 3. A streaming surface is a bounded queue behind a handle with a blocking
+//!    `next` and close, where dropping or closing the handle cancels the
+//!    stream (see [`stream`]). No new callbacks are added to the ABI; the
+//!    approval callback above predates this rule and stays the only one.
 
 // This crate exists to hold `extern "C"` functions, so it is the one place the
 // workspace's unsafe_code lint is lifted. Each unsafe block states what it

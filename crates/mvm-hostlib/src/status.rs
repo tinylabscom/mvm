@@ -69,6 +69,21 @@ impl Outcome {
         }
     }
 
+    /// A lock the library owns was found poisoned: a panic left the state it
+    /// guards unverified, so the call refuses rather than silently recovering
+    /// it. Never retryable — the state stays unverified for the process's
+    /// lifetime.
+    pub(crate) fn poisoned(lock: &str) -> Self {
+        Self::failure(
+            MVM_HOSTLIB_INTERNAL,
+            mvm_core::error_codes::INTERNAL,
+            &format!(
+                "the {lock} lock is poisoned by a panic; refusing to use its unverified state"
+            ),
+            false,
+        )
+    }
+
     /// The request could not be understood.
     pub(crate) fn invalid_input(message: &str) -> Self {
         Self::failure(
@@ -174,6 +189,42 @@ mod tests {
                 reason: "r".into(),
             },
         ]
+    }
+
+    /// The ABI status numbers, pinned. Bindings branch on these values, so a
+    /// renumbered or reused status is a breaking change that must fail here.
+    /// Append new statuses after 12; never reorder or reuse one.
+    #[test]
+    fn the_status_values_are_stable() {
+        assert_eq!(
+            [
+                MVM_HOSTLIB_OK,
+                MVM_HOSTLIB_NOT_FOUND,
+                MVM_HOSTLIB_INVALID_SPEC,
+                MVM_HOSTLIB_BACKEND,
+                MVM_HOSTLIB_UNAUTHORIZED,
+                MVM_HOSTLIB_CONFLICT,
+                MVM_HOSTLIB_REJECTED,
+                MVM_HOSTLIB_UNAVAILABLE,
+                MVM_HOSTLIB_INVALID_INPUT,
+                MVM_HOSTLIB_ABI_NOT_NEGOTIATED,
+                MVM_HOSTLIB_EMBEDDER,
+                MVM_HOSTLIB_INTERNAL,
+                MVM_HOSTLIB_RECOVERY_REQUIRED,
+            ],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+    }
+
+    /// A poisoned-lock refusal is typed, internal, and never retryable.
+    #[test]
+    fn a_poisoned_lock_is_a_typed_non_retryable_refusal() {
+        let outcome = Outcome::poisoned("stream table");
+        assert_eq!(outcome.status, MVM_HOSTLIB_INTERNAL);
+        let body: serde_json::Value = serde_json::from_slice(&outcome.body).unwrap();
+        assert_eq!(body["code"], mvm_core::error_codes::INTERNAL);
+        assert_eq!(body["retryable"], false);
+        assert!(body["message"].as_str().unwrap().contains("poisoned"));
     }
 
     /// Each client error has its own status, none of them success, and none
