@@ -1684,7 +1684,12 @@ fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
         witness: Some(&host.witness),
     })
     .expect_err("the audit write fails");
-    assert!(format!("{err:#}").contains("withdrawn"), "{err:#}");
+    assert!(format!("{err:#}").contains("not in force"), "{err:#}");
+    assert_eq!(
+        host.records(),
+        ["generation-00000000000000000001.json"],
+        "nothing pending is left"
+    );
 
     assert_eq!(
         placement::admitted_cores(&home, None).unwrap().to_string(),
@@ -1750,19 +1755,78 @@ fn a_failed_first_record_leaves_no_tenant_directory() {
     assert!(!host.tenant_dir().exists());
 }
 
-/// A record whose directory cannot be synced after it was written is removed:
-/// a refused admission leaves no generation in force.
+/// A new generation is written pending and put in force by a rename only
+/// after `topology.admitted` is written. A failure at any step before the
+/// rename leaves the previous generation in force and nothing pending; a
+/// pending record a crash left behind is never read, and the next admission
+/// removes it. An admission whose rename failed is completed by admitting the
+/// same generation again.
 #[test]
-fn a_record_that_cannot_be_synced_is_not_left_in_force() {
+fn a_generation_is_in_force_only_after_its_audit_and_rename() {
+    let in_force = |host: &Host| {
+        last_admitted_topology(
+            host.home.path(),
+            &TenantId(TENANT.to_string()),
+            Some(&host.keys()),
+        )
+        .unwrap()
+        .map(|topology| topology.generation)
+    };
+    let admitted_entries = |host: &Host| {
+        std::fs::read_to_string(
+            host.home
+                .path()
+                .join("audit")
+                .join(format!("{TENANT}.jsonl")),
+        )
+        .unwrap()
+        .matches(TOPOLOGY_ADMITTED_EVENT)
+        .count()
+    };
+    for (failure, audited) in [
+        (record::PersistFailure::Write, false),
+        (record::PersistFailure::Sync, false),
+        (record::PersistFailure::Activate, true),
+    ] {
+        let host = Host::new();
+        admitted(host.admit(&host.sign(&topology(1))).unwrap());
+        record::FAIL_PERSIST.set(Some(failure));
+        let err = host
+            .admit(&host.sign(&topology(2)))
+            .expect_err("the step fails");
+        record::FAIL_PERSIST.set(None);
+        assert_eq!(in_force(&host), Some(1), "{failure:?}: {err:#}");
+        assert_eq!(
+            host.records(),
+            ["generation-00000000000000000001.json"],
+            "{failure:?}"
+        );
+        assert_eq!(
+            admitted_entries(&host),
+            1 + usize::from(audited),
+            "{failure:?}"
+        );
+        // Admitting the same generation again completes it.
+        admitted(host.admit(&host.sign(&topology(2))).unwrap());
+        assert_eq!(in_force(&host), Some(2), "{failure:?}");
+    }
+
+    // A crash after the pending record was written: it is never read, and
+    // the next admission removes it.
     let host = Host::new();
     admitted(host.admit(&host.sign(&topology(1))).unwrap());
-    record::FAIL_PERSIST.set(Some(record::PersistFailure::Sync));
-    let err = host
-        .admit(&host.sign(&topology(2)))
-        .expect_err("the sync fails");
-    record::FAIL_PERSIST.set(None);
-    assert_eq!(refusal(&err).stage, RefusalStage::Record);
-    assert_eq!(host.records().len(), 1, "only generation 1 is on record");
+    let pending = host
+        .tenant_dir()
+        .join("generation-00000000000000000002.json.pending");
+    std::fs::copy(record::record_path(host.home.path(), TENANT, 1), &pending).unwrap();
+    assert_eq!(in_force(&host), Some(1));
+    assert_eq!(
+        pending_records(host.home.path()).unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    admitted(host.admit(&host.sign(&topology(3))).unwrap());
+    assert_eq!(in_force(&host), Some(3));
+    assert!(!pending.exists(), "the next admission removed it");
 }
 
 /// A record that no longer verifies when the cache is rebuilt leaves no
@@ -1866,4 +1930,27 @@ fn an_idle_preloaded_child_does_not_hold_back_an_exclusive_core_but_a_builder_do
         );
         assert!(refused.detail.contains(&builder), "{}", refused.detail);
     }
+}
+
+/// While a standby is being prepared, no topology admission runs: the
+/// preparer holds the admission lock shared until it publishes the standby.
+#[test]
+fn preparing_a_standby_holds_off_admissions() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    let lock = mvm_core::config::topologies_dir_at(host.home.path()).join("admission");
+    let (held_off, held) = hold_off_admissions(host.home.path()).unwrap();
+    assert!(!held, "topology(1) holds no core");
+    assert!(
+        mvm_core::atomic_io::FileLock::try_acquire(&lock)
+            .unwrap()
+            .is_none(),
+        "an admission's exclusive lock waits"
+    );
+    drop(held_off);
+    assert!(
+        mvm_core::atomic_io::FileLock::try_acquire(&lock)
+            .unwrap()
+            .is_some()
+    );
 }

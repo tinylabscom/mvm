@@ -48,6 +48,7 @@ pub use placement::{
     HostCpus, HostPlacementRefusal, LiveMachine, PlacementOwner, exclusive_cores_held_on_host,
 };
 pub use record::AdmittedTopologyRecord;
+pub use record::pending_records;
 
 /// Chain event for an admitted topology generation.
 pub const TOPOLOGY_ADMITTED_EVENT: &str = "topology.admitted";
@@ -278,9 +279,10 @@ fn load_host_signer(dir: Option<&Path>) -> Result<crate::audit::host_keypair::Ho
 ///
 /// A [`TopologyRefused`] for every refusal, audited. If the refusal's audit
 /// write fails too, the refusal still stands and the error says both. If the
-/// admitted entry cannot be written, the new record is withdrawn and the
-/// admission fails: no generation is admitted without its entry, unless the
-/// process dies between the two writes.
+/// admitted entry cannot be written, the admission fails and the previous
+/// generation stays in force: a new generation is written pending and put in
+/// force by a rename only after its entry is written, so no generation is in
+/// force without its entry, even across a crash.
 pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<TopologyAdmission> {
     refuse_unnamed_tenant(request.tenant)?;
     let mut known = None;
@@ -292,9 +294,17 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             reserved,
             lock,
         }) => {
-            let audited = audit_admitted(request, &admitted);
-            let result = match audited {
-                Ok(()) => {
+            let tenant = request.tenant.0.as_str();
+            let generation = admitted.topology.generation;
+            // In force only once audited, by the rename, last.
+            let committed = audit_admitted(request, &admitted).and_then(|()| {
+                record::activate(&home, tenant, generation).context(
+                    "topology.admitted is written, but the generation is not in force; \
+                     admit it again to complete it",
+                )
+            });
+            let result = match committed {
+                Ok(_) => {
                     // Only now, still under the lock, is the cache rebuilt
                     // from the records, the new one among them. Until it is,
                     // readers verify the records themselves.
@@ -314,9 +324,12 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     }
                     Ok(admitted)
                 }
-                Err(audit) => {
+                Err(error) => {
                     crate::state_cells::release(&reserved);
-                    Err(withdraw(&admitted.record_path, audit))
+                    record::discard_pending(&home, tenant, generation);
+                    // A first generation leaves no empty tenant directory.
+                    let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
+                    Err(error.context("the new generation is not in force"))
                 }
             };
             // Released before the witness is contacted: a slow witness must not
@@ -435,7 +448,9 @@ fn decide(
         crate::state_cells::release(&reserved);
         unreadable(e)
     })?;
-    let record_path = record::persist(&home, tenant, &new).map_err(|e| {
+    // Written under its pending name: not in force until it is audited and
+    // renamed, so a failure or crash before then leaves the previous one.
+    record::persist_pending(&home, tenant, &new).map_err(|e| {
         crate::state_cells::release(&reserved);
         // A first generation that failed leaves no empty tenant directory.
         let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
@@ -445,6 +460,7 @@ fn decide(
             format_args!("{e:#}"),
         )
     })?;
+    let record_path = record::record_path(&home, tenant, new.generation);
 
     Ok(Decision::New {
         admitted: AdmittedTopology {
@@ -635,11 +651,30 @@ pub(crate) fn recheck_admission(
 /// The lock is not free within [`RECHECK_LOCK_WAIT`], or the held cores cannot
 /// be read; a caller deciding whether to spawn treats either as "held".
 pub fn any_core_held(home: &Path) -> Result<bool> {
+    hold_off_admissions(home).map(|(_, held)| held)
+}
+
+/// Topology admissions are held off while this lives: it holds the admission
+/// lock shared. Empty when the host has no topology store, where there is no
+/// lock to hold; a caller that starts something then checks
+/// [`any_core_held`] again before it publishes it.
+pub struct AdmissionsHeldOff {
+    _lock: Option<mvm_core::atomic_io::FileLock>,
+}
+
+/// Hold off topology admissions, and say whether any admitted topology holds
+/// a core exclusively.
+///
+/// # Errors
+///
+/// As [`any_core_held`].
+pub fn hold_off_admissions(home: &Path) -> Result<(AdmissionsHeldOff, bool)> {
     if !mvm_core::config::topologies_dir_at(home).exists() {
-        return Ok(false);
+        return Ok((AdmissionsHeldOff { _lock: None }, false));
     }
-    let _lock = record::lock_within(home, RECHECK_LOCK_WAIT)?;
-    Ok(!placement::admitted_cores(home, None)?.is_empty())
+    let lock = record::lock_within(home, RECHECK_LOCK_WAIT)?;
+    let held = !placement::admitted_cores(home, None)?.is_empty();
+    Ok((AdmissionsHeldOff { _lock: Some(lock) }, held))
 }
 
 fn check_running_units(
@@ -853,23 +888,6 @@ fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery 
             sink.name()
         )),
         Err(_) => WitnessDelivery::Failed(format!("{} did not accept the root", sink.name())),
-    }
-}
-
-fn withdraw(record_path: &Path, audit: anyhow::Error) -> anyhow::Error {
-    let audit = audit.context("writing topology.admitted; the new generation is withdrawn");
-    match std::fs::remove_file(record_path) {
-        Ok(()) => {
-            // A withdrawn first generation leaves no tenant on record.
-            if let Some(dir) = record_path.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
-            audit
-        }
-        Err(e) => audit.context(format!(
-            "and the record at {} could not be removed: {e}",
-            record_path.display()
-        )),
     }
 }
 

@@ -65,6 +65,40 @@ fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>) -> Che
     }
 }
 
+/// Topology generations an interrupted admission left pending. None is in
+/// force; the next admission removes them.
+pub(super) fn pending_topology_records_check() -> Check {
+    let pending = mvm_core::config::mvm_home_strict()
+        .map_err(anyhow::Error::from)
+        .and_then(|home| mvm_client::diagnostics::pending_records(&home));
+    let (ok, info) = match pending {
+        Ok(pending) if pending.is_empty() => (true, "none pending".to_string()),
+        Ok(pending) => (
+            true,
+            format!(
+                "{} interrupted admission(s) left a pending record, not in force; the next \
+                 admission removes it: {}",
+                pending.len(),
+                pending
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        Err(error) => (
+            false,
+            format!("the topology store cannot be listed: {error:#}"),
+        ),
+    };
+    Check {
+        name: "topology records",
+        category: "platform",
+        ok,
+        info,
+    }
+}
+
 /// Which cores the kernel keeps off the general scheduler, and whether the
 /// cores admitted topologies hold exclusively are among them. MVM confines its
 /// own launches; anything else on the host is scheduled onto held cores unless

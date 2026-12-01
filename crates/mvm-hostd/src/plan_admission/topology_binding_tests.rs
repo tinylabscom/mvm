@@ -947,3 +947,43 @@ fn a_binding_refusal_audits_its_headline_not_the_record_error() {
         "plan refused: it does not match the admitted topology"
     );
 }
+
+/// A refusal whose own audit write fails is left for its caller to record,
+/// and the caller's fallback record holds only the fixed headline; the
+/// detail reaches the operator.
+#[test]
+fn a_refusal_whose_audit_write_fails_falls_back_to_the_fixed_headline() {
+    let host = Host::new();
+    let plan = plan();
+    // Keys that cannot be loaded: the check's own write fails.
+    let broken_keys = host.home.path().join("not-a-keys-dir");
+    std::fs::write(&broken_keys, b"").unwrap();
+    let err = super::topology_binding::audit_refusal(
+        host.home.path(),
+        &plan,
+        Some(&broken_keys),
+        super::topology_binding::AuditedRefusal::TOPOLOGY_BINDING,
+        anyhow::anyhow!("reading /secret/topologies/acme/record failed"),
+    );
+    assert!(
+        err.downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
+            .is_none(),
+        "left for the caller"
+    );
+    assert!(format!("{err:#}").contains("/secret/"), "{err:#}");
+    let fixed = super::containment_recheck::audited_reason(&err);
+    assert_eq!(
+        fixed,
+        "plan refused: it does not match the admitted topology"
+    );
+    let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+        crate::audit::host_keypair::load_or_init_at(&host.keys())
+            .unwrap()
+            .signing,
+        &host.home.path().join("audit"),
+    )
+    .unwrap();
+    emitter.emit_refused(&plan, "fallback", fixed).unwrap();
+    let entry = host.last_entry(&plan.tenant.0);
+    assert_eq!(entry["labels"]["reason"], fixed);
+}

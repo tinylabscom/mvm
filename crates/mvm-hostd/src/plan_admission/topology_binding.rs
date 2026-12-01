@@ -138,7 +138,7 @@ pub(super) struct AuditedRefusal {
 }
 
 impl AuditedRefusal {
-    const TOPOLOGY_BINDING: Self = Self {
+    pub(super) const TOPOLOGY_BINDING: Self = Self {
         stage: TOPOLOGY_BINDING_STAGE,
         headline: "plan refused: it does not match the admitted topology",
     };

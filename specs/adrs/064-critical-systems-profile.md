@@ -172,18 +172,23 @@ only when it has an entry for exactly the tenant directories in the store
 and every binding holds; otherwise it verifies the records, and it never
 writes the cache. Only an admission writes it, holding the exclusive lock: it
 removes the cache before writing a record and rebuilds it from every verified
-record only after `topology.admitted` is written, so a generation withdrawn
-for a failed audit write never reaches it. `mvmctl doctor` reports the cores
+record only after the new generation is in force, so a generation that never
+came into force never reaches it. `mvmctl doctor` reports the cores
 the cache says are held. If a trusted signer is removed, the records stop
 verifying (every launch is refused) while a still-valid cache keeps holding
 that tenant's cores, until the next admission's rebuild fails and the records
 decide; both paths keep the cores held.
 
-Limit: a process that dies after writing a record and before writing
-`topology.admitted` leaves that generation in force with no audit entry, and
-the next admission caches it; so does a refused admission whose record could
-not be removed after its directory sync failed, which the refusal reports
-(#6104).
+No generation is in force without its audit entry, across a crash too. An
+admission reserves the new generation's state cells, writes it under a
+pending name that readers never match, syncs it and its directory, writes
+`topology.admitted`, and only then renames the record to its active name. A
+failure or crash at any step before the rename leaves the previous generation
+in force: a failed step removes the pending record and releases the cells it
+reserved, and a pending record a crash left behind is ignored by readers,
+listed by `mvmctl doctor`, and removed by the next admission. An admission
+whose rename failed after its entry was written is completed by admitting
+the same generation again, which writes a second `topology.admitted` for it.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that

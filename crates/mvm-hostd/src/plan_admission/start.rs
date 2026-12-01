@@ -807,7 +807,11 @@ fn start_admitted_with_finalization(
             if !cli_transient
                 && !fork
                 && let Some(emitter) = params.emitter
-                && let Err(e) = emitter.emit_failed(admitted.plan(), stage, &format!("{err:#}"))
+                && let Err(e) = emitter.emit_failed(
+                    admitted.plan(),
+                    stage,
+                    super::containment_recheck::audited_reason(&err),
+                )
             {
                 tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
             }
@@ -849,8 +853,11 @@ fn start_admitted_with_finalization(
     {
         if (persistent || entrypoint)
             && let Some(emitter) = params.emitter
-            && let Err(e) =
-                emitter.emit_failed(admitted.plan(), "backend-start", &format!("{err:#}"))
+            && let Err(e) = emitter.emit_failed(
+                admitted.plan(),
+                "backend-start",
+                super::containment_recheck::audited_reason(&err),
+            )
         {
             tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
         }
@@ -864,7 +871,11 @@ fn start_admitted_with_finalization(
     if let Err(err) = crate::seal_gate::persist_sealed_plan(&vm_name, admitted.plan()) {
         if (persistent || entrypoint)
             && let Some(emitter) = params.emitter
-            && let Err(e) = emitter.emit_failed(admitted.plan(), "seal-plan", &format!("{err:#}"))
+            && let Err(e) = emitter.emit_failed(
+                admitted.plan(),
+                "seal-plan",
+                super::containment_recheck::audited_reason(&err),
+            )
         {
             tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
         }
@@ -879,8 +890,11 @@ fn start_admitted_with_finalization(
         super::stash_plan_for_bridge(&config).inspect_err(|err| {
             if !fork
                 && let Some(emitter) = params.emitter
-                && let Err(e) =
-                    emitter.emit_failed(admitted.plan(), "bridge-plan", &format!("{err:#}"))
+                && let Err(e) = emitter.emit_failed(
+                    admitted.plan(),
+                    "bridge-plan",
+                    super::containment_recheck::audited_reason(err),
+                )
             {
                 tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
             }
@@ -889,8 +903,11 @@ fn start_admitted_with_finalization(
     if persistent && let Err(err) = mvm_runtime::workload_backend::require_workload_backend(backend)
     {
         if let Some(emitter) = params.emitter
-            && let Err(e) =
-                emitter.emit_failed(admitted.plan(), "backend-start", &format!("{err:#}"))
+            && let Err(e) = emitter.emit_failed(
+                admitted.plan(),
+                "backend-start",
+                super::containment_recheck::audited_reason(&err),
+            )
         {
             tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
         }
@@ -903,8 +920,11 @@ fn start_admitted_with_finalization(
     // can never authorize another launch, whatever the start's outcome.
     if let Err(error) = admitted.mark_host_budget_dispatching(&config.name) {
         if let Some(emitter) = params.emitter
-            && let Err(audit_error) =
-                emitter.emit_failed(admitted.plan(), "host-budget", &format!("{error:#}"))
+            && let Err(audit_error) = emitter.emit_failed(
+                admitted.plan(),
+                "host-budget",
+                super::containment_recheck::audited_reason(&error),
+            )
         {
             tracing::warn!(error = %audit_error, "audit emit_failed failed (non-fatal)");
         }
@@ -1315,8 +1335,11 @@ fn start_admitted_with_finalization(
             if !cli_transient
                 && !fork
                 && let Some(emitter) = params.emitter
-                && let Err(e) =
-                    emitter.emit_failed(admitted.plan(), "backend-start", &format!("{err:#}"))
+                && let Err(e) = emitter.emit_failed(
+                    admitted.plan(),
+                    "backend-start",
+                    super::containment_recheck::audited_reason(&err),
+                )
             {
                 tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
             }
@@ -1429,8 +1452,11 @@ pub(crate) fn admit_synthesized_with_verified_release(
                 && err
                     .downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
                     .is_none()
-                && let Err(e) =
-                    emitter.emit_refused(&plan, "admit_plan_for_run", &format!("{err:#}"))
+                && let Err(e) = emitter.emit_refused(
+                    &plan,
+                    "admit_plan_for_run",
+                    super::containment_recheck::audited_reason(&err),
+                )
             {
                 tracing::warn!(error = %e, "audit emit_refused failed (non-fatal)");
             }

@@ -127,24 +127,39 @@ fn read(home: &Path, tenant: &str, generation: u64) -> Result<AdmittedTopologyRe
     Ok(record)
 }
 
-/// Seal `record` as a new file. Refuses to replace an existing one.
-pub(super) fn persist(
+/// The suffix of a generation written but not yet in force. Readers match
+/// only the active name, so a pending record is never read.
+const PENDING: &str = ".pending";
+
+/// Write `record` under its pending name and sync it and its directory. It is
+/// not in force until [`activate`] renames it, after its admission is
+/// audited; a pending record an earlier admission left behind is removed
+/// first.
+///
+/// # Errors
+///
+/// The directory or the record cannot be written or synced; nothing pending
+/// is left.
+pub(super) fn persist_pending(
     home: &Path,
     tenant: &str,
     record: &AdmittedTopologyRecord,
-) -> Result<PathBuf> {
+) -> Result<()> {
     let dir = tenant_dir(home, tenant);
     mvm_core::config::create_private_dir(&dir)
         .with_context(|| format!("creating {} privately", dir.display()))?;
+    for stale in pending_in(&dir)? {
+        std::fs::remove_file(&stale).with_context(|| format!("removing {}", stale.display()))?;
+    }
     #[cfg(test)]
     anyhow::ensure!(
         FAIL_PERSIST.get() != Some(PersistFailure::Write),
         "injected: the record cannot be written"
     );
-    let path = dir.join(file_name(record.generation));
+    let path = pending_path(home, tenant, record.generation);
     let bytes = serde_json::to_vec_pretty(record).context("serializing the topology record")?;
     atomic_io::atomic_write_new(&path, &bytes)
-        .with_context(|| format!("sealing {}", path.display()))?;
+        .with_context(|| format!("writing {}", path.display()))?;
     #[cfg(test)]
     let synced = if FAIL_PERSIST.get() == Some(PersistFailure::Sync) {
         Err(anyhow::anyhow!("injected: the directory cannot be synced"))
@@ -153,24 +168,84 @@ pub(super) fn persist(
     };
     #[cfg(not(test))]
     let synced = atomic_io::sync_dir(&dir);
-    // A refused admission leaves no record in force: the record is removed
-    // and the removal synced. A record that cannot be removed stays in force
-    // until the operator removes it, and the error says so.
-    if let Err(error) = synced {
-        return Err(
-            match std::fs::remove_file(&path).and_then(|()| {
-                atomic_io::sync_dir(&dir).map_err(|e| std::io::Error::other(format!("{e:#}")))
-            }) {
-                Ok(()) => error,
-                Err(removal) => error.context(format!(
-                    "the refused record could not be withdrawn and is still in force; remove {} \
-                 ({removal})",
-                    path.display()
-                )),
-            },
-        );
+    synced.inspect_err(|_| discard_pending(home, tenant, record.generation))
+}
+
+/// Put an audited generation in force: rename its pending record to its
+/// active name and sync the directory. Until this returns, readers see the
+/// previous generation.
+///
+/// # Errors
+///
+/// The rename failed; the generation stays pending, and an admission of it
+/// again completes it.
+pub(super) fn activate(home: &Path, tenant: &str, generation: u64) -> Result<PathBuf> {
+    #[cfg(test)]
+    anyhow::ensure!(
+        FAIL_PERSIST.get() != Some(PersistFailure::Activate),
+        "injected: the record cannot be put in force"
+    );
+    let active = record_path(home, tenant, generation);
+    std::fs::rename(pending_path(home, tenant, generation), &active)
+        .with_context(|| format!("putting {} in force", active.display()))?;
+    // Renamed is in force; a sync that fails after it changes nothing the
+    // caller could undo, so it is reported, not returned.
+    if let Err(error) = atomic_io::sync_dir(&tenant_dir(home, tenant)) {
+        tracing::warn!(error = %format!("{error:#}"), "syncing the topology store after a rename");
     }
-    Ok(path)
+    Ok(active)
+}
+
+/// Remove a generation's pending record, best effort: a pending record is
+/// never read, and the next admission removes any left behind.
+pub(super) fn discard_pending(home: &Path, tenant: &str, generation: u64) {
+    let _ = std::fs::remove_file(pending_path(home, tenant, generation));
+}
+
+fn pending_path(home: &Path, tenant: &str, generation: u64) -> PathBuf {
+    tenant_dir(home, tenant).join(format!("{}{PENDING}", file_name(generation)))
+}
+
+fn pending_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", dir.display()))?
+            .path();
+        if path.to_str().is_some_and(|name| name.ends_with(PENDING)) {
+            pending.push(path);
+        }
+    }
+    Ok(pending)
+}
+
+/// Pending records an interrupted admission left under `home`, for a report.
+///
+/// # Errors
+///
+/// The store or a tenant's directory cannot be listed.
+pub fn pending_records(home: &Path) -> Result<Vec<PathBuf>> {
+    let dir = mvm_core::config::topologies_dir_at(home);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("listing {}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            pending.extend(pending_in(&path)?);
+        }
+    }
+    Ok(pending)
 }
 
 /// What binds a held-cores entry to the record it came from, without reading
@@ -292,19 +367,21 @@ pub(super) fn write_held(home: &Path, index: &HeldIndex) -> Result<()> {
         .context("writing the held-cores index")
 }
 
-/// Where an injected [`persist`] failure strikes.
+/// Where an injected admission-commit failure strikes.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PersistFailure {
-    /// After the tenant's directory exists, before the record is written.
+    /// After the tenant's directory exists, before the pending record is written.
     Write,
-    /// After the record is in place, when the directory is synced.
+    /// After the pending record is written, when the directory is synced.
     Sync,
+    /// After the admission is audited, when the record is put in force.
+    Activate,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Fail [`persist`] after it has created the tenant's directory.
+    /// Fail one step of committing an admission.
     pub(super) static FAIL_PERSIST: std::cell::Cell<Option<PersistFailure>> = const { std::cell::Cell::new(None) };
 }
 

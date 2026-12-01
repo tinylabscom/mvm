@@ -161,10 +161,12 @@ fn refill_planless(
     for _ in have..target {
         // A standby is spawned unconfined, before any launch is placed, and a
         // placed launch never claims one: none is prepared while a core is
-        // held exclusively. Unreadable held cores refuse the spawn.
-        if mvm_hostd::topology_admission::any_core_held(&home)
-            .context("reading the cores held exclusively before preparing a standby")?
-        {
+        // held exclusively. Unreadable held cores refuse the spawn. No
+        // admission runs until the standby is published.
+        let (_admissions_held_off, held) =
+            mvm_hostd::topology_admission::hold_off_admissions(&home)
+                .context("reading the cores held exclusively before preparing a standby")?;
+        if held {
             result.failures.push(CORES_HELD.to_string());
             break;
         }
@@ -197,9 +199,9 @@ fn refill_planless(
                 let mut handle = handle;
                 // Held until the record naming the child is published.
                 let child_gate = preload_within_budget(backend, pool, &checkpoints, &mut handle);
-                // Again now that the standby's live marker exists: an
-                // admission that held a core meanwhile has either finished
-                // (seen here) or will see this standby.
+                // Again now that the standby is live: on a host that had no
+                // topology store at the first check, nothing held admissions
+                // off, and a first admission may have held a core since.
                 let held = mvm_hostd::topology_admission::any_core_held(&home);
                 if !matches!(held, Ok(false)) {
                     let handle = discard_unpublished_preload(pool, handle, child_gate.as_ref())?;
