@@ -11,6 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// The fixed reason an instruction-provenance refusal is audited with.
+const INSTRUCTION_REFUSED: &str = "an instruction file failed its provenance check";
+
 use anyhow::{Context, Result};
 use mvm_core::plan::{ExecutionPlan, HostShareGrant, ShareKind};
 use mvm_core::vm_backend::VmVolume;
@@ -369,18 +372,18 @@ pub(super) fn record_and_enforce(
             // The chain gets a fixed reason; the files it names reach the
             // operator only.
             emitter
-                .emit_refused(
-                    plan,
-                    "instruction_provenance",
-                    "an instruction file failed its provenance check",
-                )
+                .emit_refused(plan, "instruction_provenance", INSTRUCTION_REFUSED)
                 .with_context(|| {
                     format!(
                         "recording the instruction-provenance refusal in the audit chain \
                          for: {message}"
                     )
                 })?;
-            anyhow::bail!(message)
+            Err(
+                anyhow::anyhow!(message).context(mvm_hostd::plan_admission::AuditedReason(
+                    INSTRUCTION_REFUSED,
+                )),
+            )
         }
     }
 }

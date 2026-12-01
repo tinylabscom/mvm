@@ -32,6 +32,19 @@ pub fn audited_reason(err: &anyhow::Error) -> &'static str {
     reason_in(err).unwrap_or(LAUNCH_FAILED)
 }
 
+/// The fixed reason a failure outside a plan's chain records for `err`: the
+/// reason it carries, [`LAUNCH_FAILED`] for any launch failure type that names
+/// none, `None` for an error that is no launch failure.
+#[must_use]
+pub fn launch_failure_reason(err: &anyhow::Error) -> Option<&'static str> {
+    reason_in(err).or_else(|| {
+        (err.is::<super::start::CliStartFailure>()
+            || err.is::<super::rollback::UndoLaunchFailure>()
+            || err.is::<mvm_runtime::checkpoint::ForkStopUncertain>())
+        .then_some(LAUNCH_FAILED)
+    })
+}
+
 /// The fixed reason `err` carries: its [`AuditedReason`] context, or what a
 /// failure wrapper names. Every wrapper follows one rule: its own reason if it
 /// has one, else its inner error's. Anything else names none.

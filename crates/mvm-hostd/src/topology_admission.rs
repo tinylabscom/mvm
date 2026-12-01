@@ -626,6 +626,22 @@ pub(crate) fn recheck_admission(
     Ok(())
 }
 
+/// Whether any admitted topology holds a core exclusively, read under the
+/// admission lock shared, so an admission in progress finishes first. A host
+/// with no topology store holds none.
+///
+/// # Errors
+///
+/// The lock is not free within [`RECHECK_LOCK_WAIT`], or the held cores cannot
+/// be read; a caller deciding whether to spawn treats either as "held".
+pub fn any_core_held(home: &Path) -> Result<bool> {
+    if !mvm_core::config::topologies_dir_at(home).exists() {
+        return Ok(false);
+    }
+    let _lock = record::lock_within(home, RECHECK_LOCK_WAIT)?;
+    Ok(!placement::admitted_cores(home, None)?.is_empty())
+}
+
 fn check_running_units(
     tenant: &TenantId,
     home: &Path,

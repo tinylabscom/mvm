@@ -181,7 +181,9 @@ decide; both paths keep the cores held.
 
 Limit: a process that dies after writing a record and before writing
 `topology.admitted` leaves that generation in force with no audit entry, and
-the next admission caches it (#6104).
+the next admission caches it; so does a refused admission whose record could
+not be removed after its directory sync failed, which the refusal reports
+(#6104).
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that

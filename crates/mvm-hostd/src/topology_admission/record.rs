@@ -153,10 +153,22 @@ pub(super) fn persist(
     };
     #[cfg(not(test))]
     let synced = atomic_io::sync_dir(&dir);
-    // A refused admission leaves no record in force.
+    // A refused admission leaves no record in force: the record is removed
+    // and the removal synced. A record that cannot be removed stays in force
+    // until the operator removes it, and the error says so.
     if let Err(error) = synced {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
+        return Err(
+            match std::fs::remove_file(&path).and_then(|()| {
+                atomic_io::sync_dir(&dir).map_err(|e| std::io::Error::other(format!("{e:#}")))
+            }) {
+                Ok(()) => error,
+                Err(removal) => error.context(format!(
+                    "the refused record could not be withdrawn and is still in force; remove {} \
+                 ({removal})",
+                    path.display()
+                )),
+            },
+        );
     }
     Ok(path)
 }

@@ -158,6 +158,8 @@ pub const CORE_PLACEMENT_STAGE: &str = "core_placement";
 /// The `stage` label a liveness owner refusal carries.
 pub const LIVENESS_OWNER_STAGE: &str = "liveness_owner";
 
+use super::containment_recheck::AuditedReason;
+
 pub(super) fn audit_refusal(
     home: &Path,
     plan: &ExecutionPlan,
@@ -174,9 +176,11 @@ pub(super) fn audit_refusal(
     );
     match emit(home, plan, host_signer_keys_dir, check.stage, &reason) {
         Ok(()) => refusal.context(TopologyRefusalAudited(check.headline)),
-        Err(e) => refusal.context(check.headline).context(format!(
-            "the refusal could not be written to the audit chain: {e:#}"
-        )),
+        Err(e) => refusal
+            .context(AuditedReason(check.headline))
+            .context(format!(
+                "the refusal could not be written to the audit chain: {e:#}"
+            )),
     }
 }
 

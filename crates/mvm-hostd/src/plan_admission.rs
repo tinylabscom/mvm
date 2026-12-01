@@ -93,7 +93,9 @@ pub use cli_cold::{
     DispatchedCliCold, PrepareCliColdParams, PreparedCliCold, PreparedCliWarmClaim,
     abandon_prepared_cli_cold, claim_prepared_cli_cold, prepare_cli_cold, start_prepared_cli_cold,
 };
-pub use containment_recheck::{AuditedReason, CONTAINMENT_REASON, LAUNCH_FAILED, audited_reason};
+pub use containment_recheck::{
+    AuditedReason, CONTAINMENT_REASON, LAUNCH_FAILED, audited_reason, launch_failure_reason,
+};
 pub use extension_packs::{AdmittedExtension, ExtensionAdmissionContext};
 pub use fs_quick::{PreparedFilesystemFork, prepare_filesystem_fork};
 pub use launch_substrate::{
