@@ -312,16 +312,20 @@ fn conflict_stages_are_preserved() {
 }
 
 #[test]
-fn ignores_include_nested_negations_and_administrative_files_never_contribute() {
+fn ignores_narrow_only_what_staging_prunes_and_administrative_files_never_contribute() {
     let _env = mvm_core::util::test_env::TestEnv::new();
     let tmp = repo();
     std::fs::write(tmp.path().join(".gitignore"), b"*.log\n!keep.log\n").unwrap();
     fixture::commit_all(tmp.path(), "ignores");
-    std::fs::write(tmp.path().join("ignored.log"), b"ignored").unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::fs::write(tmp.path().join("target/ignored.log"), b"ignored").unwrap();
     std::fs::write(tmp.path().join(".git/administrative"), b"not source").unwrap();
     assert_eq!(state(tmp.path()), WorktreeState::Clean);
-    std::fs::write(tmp.path().join("keep.log"), b"included").unwrap();
+    std::fs::write(tmp.path().join("target/keep.log"), b"included").unwrap();
     assert!(state(tmp.path()).is_dirty());
+    std::fs::remove_file(tmp.path().join("target/keep.log")).unwrap();
+    std::fs::write(tmp.path().join("ignored.log"), b"staged").unwrap();
+    assert!(state(tmp.path()).is_dirty(), "staging copies ignored.log");
 }
 
 #[test]
@@ -340,16 +344,20 @@ fn active_external_transforms_are_refused_without_execution() {
 }
 
 #[test]
-fn built_in_text_and_ident_normalization_is_in_process() {
+fn text_and_ident_attributes_never_hide_a_staged_edit() {
     let _env = mvm_core::util::test_env::TestEnv::new();
     let tmp = repo();
     std::fs::write(tmp.path().join(".gitattributes"), b"a text ident\n").unwrap();
     std::fs::write(tmp.path().join("a"), b"$Id$\n").unwrap();
     fixture::commit_all(tmp.path(), "attributes");
-    std::fs::write(tmp.path().join("a"), b"$Id: expanded $\r\n").unwrap();
     assert_eq!(state(tmp.path()), WorktreeState::Clean);
-    std::fs::write(tmp.path().join("u"), b"dirty").unwrap();
+    std::fs::write(tmp.path().join("a"), b"$Id$\r\n").unwrap();
+    let crlf = state(tmp.path());
+    assert!(crlf.is_dirty());
+    std::fs::write(tmp.path().join("a"), b"$Id: expanded $\n").unwrap();
     let first = state(tmp.path());
+    assert!(first.is_dirty());
+    assert_ne!(first, crlf);
     std::fs::write(tmp.path().join("a"), b"$Id: another expansion $\n").unwrap();
     assert_ne!(first, state(tmp.path()));
 }
@@ -571,8 +579,8 @@ fn rule_observation_never_invokes_available_hostile_git() {
     std::fs::write(tmp.path().join(".gitattributes"), b"a text\n").unwrap();
     std::fs::write(tmp.path().join(".gitignore"), b"ignored\n").unwrap();
     fixture::commit_all(tmp.path(), "rules");
-    std::fs::write(tmp.path().join("ignored"), b"ignored\n").unwrap();
-    std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::fs::write(tmp.path().join("target/ignored"), b"ignored\n").unwrap();
     assert_eq!(state(tmp.path()), WorktreeState::Clean);
     config(tmp.path(), "\n[filter \"hostile\"]\nprocess=git\n");
     std::fs::write(tmp.path().join(".gitattributes"), b"a filter=hostile\n").unwrap();
@@ -727,15 +735,29 @@ fn unsupported_config_includes_fail_closed_in_root_and_contributing_sources() {
 
 #[cfg(unix)]
 #[test]
-fn symlink_placeholders_and_case_ignored_tracked_names_are_not_untracked() {
+fn symlink_placeholders_are_dirty_and_case_ignored_tracked_names_are_not_untracked() {
     let _env = mvm_core::util::test_env::TestEnv::new();
     let tmp = repo();
     std::os::unix::fs::symlink("a", tmp.path().join("link")).unwrap();
     fixture::commit_all(tmp.path(), "link");
     std::fs::remove_file(tmp.path().join("link")).unwrap();
     std::fs::write(tmp.path().join("link"), b"a").unwrap();
-    config(tmp.path(), "\n[core]\nsymlinks=false\nignorecase=true\n");
+    config(
+        tmp.path(),
+        "\n[core]\nsymlinks=false\nfilemode=false\nignorecase=true\n",
+    );
+    // Staging copies a regular file where HEAD has a link.
+    assert!(state(tmp.path()).is_dirty());
+    std::fs::remove_file(tmp.path().join("link")).unwrap();
+    std::os::unix::fs::symlink("a", tmp.path().join("link")).unwrap();
     assert_eq!(state(tmp.path()), WorktreeState::Clean);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(tmp.path().join("a"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        state(tmp.path()).is_dirty(),
+        "core.filemode hid a staged mode"
+    );
+    std::fs::set_permissions(tmp.path().join("a"), std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::rename(tmp.path().join("a"), tmp.path().join("A")).unwrap();
     // On a case-sensitive host the original tracked path is now missing, but
     // the case-folded name must not be added to the untracked snapshot.
@@ -747,6 +769,7 @@ fn symlink_placeholders_and_case_ignored_tracked_names_are_not_untracked() {
         Path::new(""),
         &distinct(&index),
         &rules,
+        (true, None),
         &mut untracked,
     )
     .unwrap();
@@ -765,8 +788,8 @@ fn deleted_cached_home_never_overrides_current_declared_rule_paths() {
         tmp.path(),
         "\n[core]\nattributesfile=~/attributes\nexcludesfile=~/ignore\n",
     );
-    std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
-    std::fs::write(tmp.path().join("ignored"), b"not source\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::fs::write(tmp.path().join("target/ignored"), b"not source\n").unwrap();
     env.remove("XDG_CONFIG_HOME");
     env.remove("GIT_CONFIG_GLOBAL");
     env.set("HOME", first.path());
@@ -819,8 +842,8 @@ fn relative_rule_resources_are_worktree_rooted_from_outside_cwd() {
         tmp.path(),
         "\n[core]\nexcludesfile=rules.ignore\nattributesfile=rules.attrs\n",
     );
-    std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
-    std::fs::write(tmp.path().join("noise.log"), b"ignored\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::fs::write(tmp.path().join("target/noise.log"), b"ignored\n").unwrap();
     assert_ne!(
         std::env::current_dir().unwrap().canonicalize().unwrap(),
         tmp.path().canonicalize().unwrap()
@@ -860,7 +883,7 @@ fn whitespace_rule_resources_and_workdir_preserve_native_bytes() {
         .unwrap();
         std::fs::write(
             tmp.path().join(format!(" attributes{suffix}").trim_end()),
-            b"a -text\n",
+            b"a filter=wrong-resource\n",
         )
         .unwrap();
         for (key, path) in [("excludesfile", &ignore), ("attributesfile", &attributes)] {
@@ -874,14 +897,14 @@ fn whitespace_rule_resources_and_workdir_preserve_native_bytes() {
             config(&root, &format!("\n[core]\n{key}=\"{quoted}\"\n"));
         }
         let before = probe_identity(&root).unwrap();
-        std::fs::write(root.join("a"), b"base\r\n").unwrap();
-        std::fs::write(root.join("ignored.txt"), b"ignored\n").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/ignored.txt"), b"ignored\n").unwrap();
         assert_eq!(state(&root), WorktreeState::Clean, "{suffix:?}");
         assert_eq!(probe_identity(&root).unwrap(), before, "{suffix:?}");
-        std::fs::write(root.join("a"), b"dirty\r\n").unwrap();
+        std::fs::write(root.join("a"), b"dirty\n").unwrap();
         let dirty = probe_identity(&root).unwrap();
         assert!(matches!(dirty.worktree, WorktreeState::Dirty { .. }));
-        std::fs::write(root.join("ignored.txt"), b"changed ignored\n").unwrap();
+        std::fs::write(root.join("target/ignored.txt"), b"changed ignored\n").unwrap();
         assert_eq!(probe_identity(&root).unwrap(), dirty, "{suffix:?}");
     }
 }
@@ -980,5 +1003,135 @@ fn prefix_rule_resources_are_expanded_without_include_prefix_semantics() {
         probe_identity(tmp.path())
             .unwrap_err()
             .contains("installation prefix")
+    );
+}
+
+fn staged_files(dir: &Path, relative: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir.join(relative)).unwrap() {
+        let path = relative.join(entry.unwrap().file_name());
+        if std::fs::symlink_metadata(dir.join(&path)).unwrap().is_dir() {
+            staged_files(dir, &path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The builder reads every file `copy_dir_filtered` stages, so each one must be
+/// part of the identity: a tree carrying any staged byte HEAD lacks is dirty,
+/// and editing any staged file changes the identity, whatever Git ignores.
+#[cfg(unix)]
+#[test]
+fn every_staged_file_is_covered_by_the_identity() {
+    let mut env = mvm_core::util::test_env::TestEnv::new();
+    let outside = tempfile::tempdir().unwrap();
+    let global = outside.path().join("global");
+    std::fs::write(outside.path().join("ignore"), b"global-only\n").unwrap();
+    std::fs::write(
+        &global,
+        format!(
+            "[core]\nexcludesfile = {}/ignore\n",
+            outside.path().display()
+        ),
+    )
+    .unwrap();
+    env.set("GIT_CONFIG_GLOBAL", &global);
+    env.set("GIT_CONFIG_NOSYSTEM", "1");
+    env.remove("XDG_CONFIG_HOME");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a"), b"$Id$\n").unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        b"gitignored\nnested-ignored/\nlink\n.mvm-home/\n",
+    )
+    .unwrap();
+    fixture::commit_all(root, "fixture");
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/exclude"), b"info-only\n").unwrap();
+    std::fs::write(root.join(".git/info/attributes"), b"a ident\n").unwrap();
+    env.set("MVM_HOME", root.join(".mvm-home"));
+    std::fs::create_dir_all(root.join(".mvm-home/vms")).unwrap();
+    std::fs::write(root.join(".mvm-home/vms/disk"), b"not staged").unwrap();
+    assert_eq!(
+        state(root),
+        WorktreeState::Clean,
+        "the active home is not staged"
+    );
+
+    for file in [
+        "gitignored",
+        "info-only",
+        "global-only",
+        "nested-ignored/deep/file",
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file).unwrap();
+    }
+    std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+    std::fs::write(root.join("a"), b"$Id: hidden edit $\n").unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    crate::source_copy::copy_dir_filtered(root, staging.path()).unwrap();
+    let mut staged = Vec::new();
+    staged_files(staging.path(), Path::new(""), &mut staged);
+    staged.sort();
+    assert_eq!(
+        staged,
+        [
+            ".gitignore",
+            "a",
+            "gitignored",
+            "global-only",
+            "info-only",
+            "link",
+            "nested-ignored/deep/file",
+        ]
+        .map(PathBuf::from)
+    );
+
+    let baseline = probe_identity(root).unwrap();
+    let mut uncovered = Vec::new();
+    for relative in &staged {
+        let path = root.join(relative);
+        let link = std::fs::read_link(&path).ok();
+        let before = std::fs::read(&path).ok();
+        std::fs::remove_file(&path).unwrap();
+        match &link {
+            Some(_) => std::os::unix::fs::symlink("elsewhere", &path).unwrap(),
+            None => std::fs::write(&path, b"edited").unwrap(),
+        }
+        if probe_identity(root).unwrap() == baseline {
+            uncovered.push(relative.clone());
+        }
+        std::fs::remove_file(&path).unwrap();
+        match (link, before) {
+            (Some(target), _) => std::os::unix::fs::symlink(target, &path).unwrap(),
+            (None, Some(bytes)) => std::fs::write(&path, bytes).unwrap(),
+            (None, None) => unreachable!(),
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "staged but outside the identity: {uncovered:?}"
+    );
+    assert!(
+        baseline.worktree.is_dirty(),
+        "ignored staged files read as clean"
+    );
+
+    for file in ["gitignored", "info-only", "global-only", "link"] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+    std::fs::remove_dir_all(root.join("nested-ignored")).unwrap();
+    assert!(
+        state(root).is_dirty(),
+        "an ident expansion hid a staged edit"
+    );
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/.GIT"), b"staged").unwrap();
+    assert!(
+        probe_identity(root).is_err(),
+        "a staged .GIT name was skipped"
     );
 }

@@ -33,8 +33,10 @@ decoded, replacement-decoded, normalized as Unicode, or quoted.
    Index stat-cache metadata and all other implementation/cache flags are absent.
 4. `W`, `u64(distinct index path count)`, then each working record:
    `field(path)`, `u32(mode)`, `field(body)`.
-5. `U`, `u64(non-ignored untracked leaf count)`, then each untracked record,
-   with the same layout as W.
+5. `U`, `u64(covered untracked leaf count)`, then each untracked record,
+   with the same layout as W. A covered untracked leaf is one Git does not
+   ignore, or one Git ignores that the builder's staging copy still copies
+   (`source_copy::is_staged`, the filter `copy_dir_filtered` uses).
 
 Modes are Git modes: regular 100644, executable 100755, symlink 120000,
 gitlink 160000, directory obstruction 040000 (all octal).
@@ -52,10 +54,9 @@ are errors.
 
 On Unix execute mode is determined by the owner's execute permission bit, as
 Git's regular/executable mode normalization does. On platforms
-without Unix execute bits the working regular-file mode is 100644. For
-cleanliness comparison only, `core.filemode=false` retains the index's regular
-mode and `core.symlinks=false` accepts a regular-file symlink placeholder.
-The dirty fingerprint retains the observed mode. Tracked name matching respects
+without Unix execute bits the working regular-file mode is 100644. Cleanliness
+compares the observed mode exactly; `core.filemode` and `core.symlinks` do not
+relax it. Tracked name matching respects
 `core.ignorecase`; case-folded tracked names are not duplicated in U.
 
 ## Repository observation
@@ -64,17 +65,18 @@ HEAD must name an existing commit. Object and index parsing, linked-worktree
 resolution, supported Git config/includes and rule matching are in-process. Ambient
 repository-location, alternate-object and index redirects do not choose the
 repository. HEAD versus index, all conflict stages, intent-to-add, tracked
-working bytes/modes, nonignored untracked leaves and recursively observed
+working bytes/modes, covered untracked leaves and recursively observed
 gitlinks determine dirty state. Assume-valid and skip-worktree do not hide
 build-visible tracked edits.
 
 Ignore rules include directory-local `.gitignore`, the common repository's
 `info/exclude`, and configured/global excludes. Tracked paths are not ignored.
-Attributes use working files then index fallback, global rules, and common
-`info/attributes`. Built-in text/auto/eol/crlf and ident normalization is
-in-process and is used **only** for cleanliness comparison. CRLF auto detection
-uses Git's printable/nonprintable/NUL/lone-CR statistics and index CRLF guard.
-Raw working bytes still distinguish two dirty builds.
+Ignore rules only ever narrow U to what staging also prunes: "clean" means the
+bytes the builder stages equal HEAD, so a file Git ignores but staging copies
+makes the checkout dirty. Attributes use working files then index fallback,
+global rules, and common `info/attributes`, and serve only to refuse external
+transforms. No text/eol/crlf/ident normalization applies: cleanliness compares
+raw working bytes with the index blob, so an attribute cannot hide an edit.
 
 No observer enters a status/filter pipeline, hook, fsmonitor command, credential
 helper, diff helper, transport, Git executable or interpreter subprocess.
@@ -192,5 +194,8 @@ are `mvm-test <mvm-test@example.invalid>`, timestamp 1700000000 UTC, message
 Rust `tests/git_identity.rs` and Python `Fingerprint` cover the four encoding
 vectors and real repositories for index edits, conflicts, stat cache, hidden
 flags, ignored paths, modes, raw paths, links, deletion, linked worktrees,
-external-transform refusal, builtin normalization and malformed submodules.
+external-transform refusal and malformed submodules. The Python observer in
+mvm-images still applies Git's ignore rules and normalization, so where the two
+disagree (an ignored but staged file, an attribute-normalized edit) the Rust
+observer reports dirty and a Python-produced manifest is refused.
 The old manifest digest survives only in the legacy-dirty refusal test.

@@ -1,6 +1,6 @@
 //! Filtered source staging shared by producers and Unix builder runtimes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Build artifacts and local state which never enter a staged source tree.
 const WORKSPACE_SNAPSHOT_SKIP: &[&str] = &[
@@ -40,28 +40,39 @@ const WORKSPACE_SNAPSHOT_SKIP: &[&str] = &[
 /// Links are preserved on Unix, never dereferenced. Other hosts refuse links
 /// rather than requiring link-creation privileges or reading host targets.
 pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let home = std::fs::canonicalize(mvm_core::config::mvm_home()).ok();
-    copy_pruned(src, dst, home.as_deref())
+    copy_pruned(src, dst, active_home().as_deref())
+}
+
+/// The canonical active mvm home, which staging never copies.
+pub(crate) fn active_home() -> Option<PathBuf> {
+    std::fs::canonicalize(mvm_core::config::mvm_home()).ok()
+}
+
+/// Whether staging copies the entry at `path`, given that it copies the parent.
+///
+/// The one decision both the staging copy and the checkout identity use, so the
+/// identity cannot miss a file the build reads.
+pub(crate) fn is_staged(path: &Path, is_dir: bool, home: Option<&Path>) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    !(WORKSPACE_SNAPSHOT_SKIP.contains(&name.as_ref())
+        || name.starts_with("result-")
+        || is_dir
+            && home.is_some_and(|home| std::fs::canonicalize(path).is_ok_and(|dir| dir == home)))
 }
 
 fn copy_pruned(src: &Path, dst: &Path, home: Option<&Path>) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let raw = entry.file_name();
-        let name = raw.to_string_lossy();
-        if WORKSPACE_SNAPSHOT_SKIP.contains(&name.as_ref()) || name.starts_with("result-") {
+        let from = entry.path();
+        let file_type = entry.file_type()?;
+        if !is_staged(&from, file_type.is_dir(), home) {
             continue;
         }
-        let from = entry.path();
-        let to = dst.join(&raw);
-        let file_type = entry.file_type()?;
+        let to = dst.join(entry.file_name());
         if file_type.is_symlink() {
             copy_link(&from, &to)?;
         } else if file_type.is_dir() {
-            if home.is_some_and(|home| std::fs::canonicalize(&from).is_ok_and(|dir| dir == home)) {
-                continue;
-            }
             copy_pruned(&from, &to, home)?;
         } else {
             std::fs::copy(&from, &to)?;

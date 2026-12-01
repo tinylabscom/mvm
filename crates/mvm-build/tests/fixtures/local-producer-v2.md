@@ -54,7 +54,7 @@ Dulwich; Rust uses the existing repository fixture and actual gix observer.
 
 | Case | Actual observations |
 | --- | --- |
-| `ignored-files` | Clean; ignored file added; ignored bytes changed; negated ignore added. First three identities equal; last differs. |
+| `ignored-files` | Clean; ignored file added; ignored bytes changed; negated ignore added. The captured Python identities make the first three equal. Rust stages the ignored file, so it checks only the first identity against the capture and reports every later step dirty and distinct. |
 | `staged-and-unstaged` | Clean; index/worktree staged; unstaged working edit; working bytes restored to HEAD while staged index differs. Adjacent identities differ. |
 | `linked-worktree` | Separate administrative HEAD/index plus commondir; linked clean then edited. Common checkout remains unchanged. |
 | `symlink-targets` | Clean; link to tracked file; changed dangling target. Adjacent identities differ. Unix-only. |
