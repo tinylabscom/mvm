@@ -252,7 +252,9 @@ export CARGO_HOME="$PWD/.mvm-test/cargo"
 ```
 
 These exports apply to commands in the current shell until it is closed or
-the variables are unset.
+the variables are unset. `scripts/dev-env.sh` also caps cargo at two jobs
+(`CARGO_BUILD_JOBS`, unless already set); agents share hosts, so source it
+before building.
 
 **Still shared between worktrees** — vary microVM names if two worktrees
 run microVMs concurrently: `.git/objects` + packed refs + hooks (the git rule
