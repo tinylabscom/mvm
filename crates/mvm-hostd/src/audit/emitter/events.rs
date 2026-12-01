@@ -1002,8 +1002,8 @@ impl AuditEmitter {
     /// stopped, or its exit and seal could not be written, so the session is
     /// deliberately left `UNSEALED`. `reason` is a short tag (`stop-failed`,
     /// `seal-failed`); `message` is what the caller chose to record: a fixed
-    /// reason for a launch's `stop-failed`, the seal error at the sites listed
-    /// in #6106. The entry is the record of why a session that ended carries
+    /// reason for a launch's `stop-failed`, the seal error at the sites not yet
+    /// moved to a fixed reason. The entry is the record of why a session that ended carries
     /// no seal.
     pub fn emit_teardown_failed(
         &self,

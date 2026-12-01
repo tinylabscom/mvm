@@ -42,8 +42,9 @@ Admit a deployment topology for a tenant.
 The host signs FILE through the tenant's signer helper and admits it. From
 then on every plan for the tenant must name a unit of the topology, and its
 units are sealed after boot. Admitting the same generation again changes
-nothing; a higher generation replaces it. A tenant cannot leave the profile.
-A unit left running across a new generation keeps running, but every
+nothing in force (it completes an interrupted admission and sends the
+witness a root); a higher generation replaces it. A tenant cannot leave the
+profile. A unit left running across a new generation keeps running, but every
 change the seal gate guards is refused for it until it is relaunched.
 FILE reaches the signer helper in one 64 KiB frame that encodes each byte
 as a number, which bounds it to about 16 KiB of compact JSON: roughly 100

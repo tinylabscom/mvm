@@ -865,7 +865,7 @@ impl AuditEmitter {
     /// and successful boot. `class` is a short tag (`backend-start`,
     /// `snapshot-restore`, etc.) the operator can grep for; `message`
     /// is what the caller chose to record: launches record a fixed reason or
-    /// a constant, never the error chain, except the sites listed in #6106
+    /// a constant, never the error chain, except sites not yet moved to one
     /// (bundle posture and environment refusals among them).
     pub fn emit_failed(&self, plan: &ExecutionPlan, class: &str, message: &str) -> Result<()> {
         self.emit(

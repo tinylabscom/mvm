@@ -305,7 +305,7 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             complete(request, &home, &lock, &admitted.topology)?;
             drop(lock);
             Ok(TopologyAdmission::AlreadyAdmitted(AdmittedTopology {
-                witness: witness_admission(request),
+                witness: witness_admission(request, true),
                 ..admitted
             }))
         }
@@ -348,7 +348,7 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             drop(lock);
             let admitted = result?;
             Ok(TopologyAdmission::Admitted(AdmittedTopology {
-                witness: witness_admission(request),
+                witness: witness_admission(request, false),
                 ..admitted
             }))
         }
@@ -1075,7 +1075,10 @@ fn audit_admitted(
 /// unreadable history, or a mark already past the root) is not a delivery.
 /// The reason names the sink only by its redacted name, never the error text,
 /// which can carry the URL.
-fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery {
+/// `repeat` is an admission of the document already in force: it sends what
+/// an interrupted earlier admission did not, and nothing left to send means
+/// the witness already holds it (not sent), not a failure.
+fn witness_admission(request: &TopologyAdmissionRequest<'_>, repeat: bool) -> WitnessDelivery {
     let tenant = &request.tenant.0;
     let Some(sink) = request.witness else {
         return WitnessDelivery::NotSent;
@@ -1086,6 +1089,7 @@ fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery 
     }
     match crate::audit::witness::flush_to_sink(request.emitter.audit_dir(), tenant, sink) {
         Ok(sent) if sent > 0 => WitnessDelivery::Sent,
+        Ok(_) if repeat => WitnessDelivery::NotSent,
         Ok(_) => WitnessDelivery::Failed(format!(
             "nothing was sent to {}: the root history is unreadable or its mark is past this root",
             sink.name()

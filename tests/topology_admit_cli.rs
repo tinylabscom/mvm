@@ -215,7 +215,9 @@ fn with_a_file_witness_generations_are_admitted_audited_and_witnessed() {
     let again = home.admit(&generation_one, true);
     assert!(again.status.success(), "{}", stderr(&again));
     assert!(String::from_utf8_lossy(&again.stdout).contains("already admitted"));
-    assert!(String::from_utf8_lossy(&again.stdout).contains("witness not sent"));
+    // A repeat publishes a root again and sends the witness what it lacks.
+    let repeat = String::from_utf8_lossy(&again.stdout);
+    assert!(!repeat.contains("NOT delivered"), "{repeat}");
     assert_eq!(home.topology_events().len(), 1, "no second entry");
 
     let next = home.admit(&topology(2), true);
@@ -225,8 +227,10 @@ fn with_a_file_witness_generations_are_admitted_audited_and_witnessed() {
         home.topology_events().pop().unwrap()["labels"]["generation"],
         "2"
     );
+    // One root per admission, the repeat's included: it may be completing an
+    // admission whose root never reached the witness.
     let witnessed = std::fs::read_to_string(home.witness()).unwrap();
-    assert_eq!(witnessed.lines().count(), 2);
+    assert_eq!(witnessed.lines().count(), 3);
 }
 
 #[test]

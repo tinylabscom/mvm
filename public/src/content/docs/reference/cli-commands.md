@@ -3266,7 +3266,8 @@ admits it; from then on every plan for that tenant must name a unit of the
 topology, and its units are sealed after boot (memory, idle timeout,
 volumes, grants and expiry are fixed; sleep, wake, pause, resume and
 checkpoint only where the unit permits them). Admitting the same generation
-again changes nothing; a higher generation replaces it. There is no
+again changes nothing in force (it completes an interrupted admission and
+sends the witness a root); a higher generation replaces it. There is no
 withdrawal: a tenant cannot leave the profile. A unit left running across a
 new generation keeps running, but every change the seal gate guards is
 refused for it until it is relaunched. FILE reaches the signer helper in one
