@@ -352,7 +352,9 @@ struct SealedSidecar {
     sealed: bool,
 }
 
-fn sidecar_declares_sealed(dir: &Path) -> Result<bool, BuilderVmError> {
+/// Whether the guest sidecar in `dir` declares the image sealed. A missing
+/// sidecar declares nothing; a link or an unparsable one is an error.
+pub fn sidecar_declares_sealed(dir: &Path) -> Result<bool, BuilderVmError> {
     let path = dir.join(crate::builder_vm::SIDECAR_FILENAME);
     let Some(path) = regular_member_if_present(&path)? else {
         return Ok(false);

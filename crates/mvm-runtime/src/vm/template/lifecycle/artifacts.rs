@@ -16,6 +16,7 @@ pub(super) fn slot_kernel_source(
     built_vmlinux: &std::path::Path,
     cache_root: &std::path::Path,
     arch: GuestArch,
+    sealed: bool,
 ) -> Result<std::path::PathBuf> {
     if built_vmlinux.is_file() {
         return Ok(built_vmlinux.to_path_buf());
@@ -56,11 +57,19 @@ pub(super) fn slot_kernel_source(
     if let Some(workload_kernel) = verified_workload_kernel() {
         return Ok(workload_kernel);
     }
+    let workload_path =
+        mvm_build::kernel_fetch::cached_kernel_path(cache_root, &arch_str, "workload");
+    // The builder kernel cannot open the dm-verity root a sealed build boots from.
+    anyhow::ensure!(
+        !sealed,
+        "a sealed build boots only on the workload kernel, which carries dm-verity, and no \
+         verified workload kernel is cached at {} (create one with `mvmctl kernel build --which \
+         workload`)",
+        workload_path.display()
+    );
     if builder_kernel.is_file() {
         return Ok(builder_kernel);
     }
-    let workload_path =
-        mvm_build::kernel_fetch::cached_kernel_path(cache_root, &arch_str, "workload");
     anyhow::bail!(
         "flake build produced no vmlinux at {} and no verified workload kernel is cached at {} \
          (create one with `mvmctl kernel build --which workload`)",
@@ -120,6 +129,7 @@ pub(super) fn install_revision_artifacts(
     }
 
     copy_artifact(&sources.rootfs, &rev_dst.join("rootfs.ext4"))?;
+    reseal_like_build(&sources.rootfs, &rev_dst.join("rootfs.ext4"))?;
 
     copy_artifact(
         &sources.sidecar,
@@ -134,6 +144,114 @@ pub(super) fn install_revision_artifacts(
         .with_context(|| format!("writing {}/fc-base.json", rev_dst.display()))?;
 
     relink_current(current_symlink, revision_hash)
+}
+
+/// Whether a build is sealed: its sidecar declares it, or it carries either
+/// half of a dm-verity pair. A link at either name counts, so the probe refuses
+/// it rather than reading it as unsealed; so does a declaration without a pair.
+pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
+    Ok(
+        mvm_build::builder_output::sidecar_declares_sealed(build_dir)?
+            || ["rootfs.verity", "rootfs.roothash"]
+                .iter()
+                .any(|name| std::fs::symlink_metadata(build_dir.join(name)).is_ok()),
+    )
+}
+
+/// Gives the installed rootfs the dm-verity pair its build carries, or none.
+///
+/// The pair is never copied by name. It is recomputed in a private directory,
+/// over a hard link to the installed bytes, and moved beside the rootfs only
+/// once its root hash equals the build's. A refused build (half a pair, a link
+/// or malformed root hash, or bytes that seal to another hash) leaves the
+/// revision with no pair; an unsealed build clears any old one. A failure while
+/// computing leaves the previous pair in place. The tree moves before the root
+/// hash, so a revision never holds a root hash without its tree.
+///
+/// A revision whose pair is byte-identical to the build's keeps it without a
+/// recompute: an earlier install verified that pair over the then-current build
+/// bytes. The rootfs is not re-read, so a change of any size to the build's
+/// rootfs after that install is kept, not refused here: dm-verity serves none
+/// of the changed blocks, and a read of one fails with EIO in the guest. A boot
+/// that never reads a changed block can still succeed.
+///
+/// The writer reads the whole rootfs into memory, so a recompute needs memory
+/// the size of the image. It runs when a build's pair differs from the
+/// revision's: a fresh build or image, never a cached launch of the same build.
+fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path) -> Result<()> {
+    let names = ["rootfs.verity", "rootfs.roothash"];
+    let (Some(built_dir), Some(dir)) = (built_rootfs.parent(), installed.parent()) else {
+        anyhow::bail!("rootfs {} has no directory", installed.display());
+    };
+    let clear = || -> Result<()> {
+        for path in names.map(|name| dir.join(name)) {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    if !build_is_sealed(built_dir)? {
+        return clear();
+    }
+    let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
+    else {
+        clear()?;
+        anyhow::bail!(
+            "build {} is sealed but its dm-verity pair is missing, incomplete or malformed; \
+             refusing to install it unsealed",
+            built_dir.display()
+        );
+    };
+    // A crashed install leaves its directory, and the link in it pins an old rootfs.
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(".reseal-")
+            && entry.file_type()?.is_dir()
+        {
+            std::fs::remove_dir_all(entry.path())
+                .with_context(|| format!("removing {}", entry.path().display()))?;
+        }
+    }
+    // A reinstall of the same build (every cached `--flake` launch) already holds
+    // the pair an earlier install verified over these build bytes: keep it.
+    if names.iter().all(|name| {
+        matches!(
+            (std::fs::read(built_dir.join(name)), std::fs::read(dir.join(name))),
+            (Ok(built), Ok(installed)) if built == installed
+        )
+    }) {
+        return Ok(());
+    }
+    let scratch = dir.join(format!(".reseal-{}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&scratch)
+        .with_context(|| format!("creating {}", scratch.display()))?;
+    let sealed = (|| -> Result<()> {
+        let staged = scratch.join("rootfs.ext4");
+        std::fs::hard_link(installed, &staged)
+            .with_context(|| format!("linking {}", staged.display()))?;
+        let resealed = mvm_build::rootfs::emit_verity_sidecars(&staged)
+            .with_context(|| format!("sealing {}", installed.display()))?;
+        if !resealed.eq_ignore_ascii_case(&built) {
+            clear()?;
+            anyhow::bail!(
+                "installed rootfs {} seals to {resealed}, not the build's root hash {built}",
+                installed.display()
+            );
+        }
+        for name in names {
+            std::fs::rename(scratch.join(name), dir.join(name))
+                .with_context(|| format!("installing {name} into {}", dir.display()))?;
+        }
+        Ok(())
+    })();
+    let removed = std::fs::remove_dir_all(&scratch)
+        .with_context(|| format!("removing {}", scratch.display()));
+    sealed.and(removed)
 }
 
 /// Installs one build output into the revision directory, owner-writable.
@@ -568,7 +686,7 @@ mod tests {
         std::fs::write(&built, b"built-kernel").unwrap();
         let cache = tmp.path().join("cache");
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, built);
     }
@@ -587,7 +705,8 @@ mod tests {
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
         let selected =
-            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::Aarch64).unwrap();
+            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::Aarch64, false)
+                .unwrap();
 
         assert_eq!(selected, workload);
     }
@@ -619,7 +738,7 @@ mod tests {
         std::fs::write(&workload, b"workload-kernel").unwrap();
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(
             selected, workload,
@@ -642,9 +761,31 @@ mod tests {
         std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
         std::fs::write(&builder, b"builder-kernel").unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, builder);
+    }
+
+    /// The builder kernel has no dm-verity, so a sealed build never falls back
+    /// to it: the install refuses and names the workload kernel.
+    #[test]
+    fn a_sealed_build_refuses_the_builder_kernel_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = tmp.path().join("build").join("vmlinux");
+        let cache = tmp.path().join("cache");
+        let builder = cache.join("builder-vm").join("x86_64").join("vmlinux");
+        std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
+        std::fs::write(&builder, b"builder-kernel").unwrap();
+
+        let error = slot_kernel_source(&built, &cache, GuestArch::X86_64, true)
+            .expect_err("a sealed build needs dm-verity")
+            .to_string();
+
+        assert!(error.contains("sealed"), "{error}");
+        assert!(
+            error.contains("mvmctl kernel build --which workload"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -657,7 +798,7 @@ mod tests {
         std::fs::write(&workload, b"workload-kernel").unwrap();
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, workload);
     }
@@ -676,7 +817,8 @@ mod tests {
         std::fs::write(&fallback, b"fallback-kernel").unwrap();
 
         let selected =
-            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64).unwrap();
+            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64, false)
+                .unwrap();
 
         assert_eq!(selected, fallback);
     }
@@ -685,7 +827,7 @@ mod tests {
     fn slot_kernel_source_errors_without_built_or_fallback_kernel() {
         let tmp = tempfile::tempdir().unwrap();
         let built = tmp.path().join("build").join("vmlinux");
-        let err = slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64)
+        let err = slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64, false)
             .unwrap_err()
             .to_string();
 
@@ -865,6 +1007,356 @@ mod tests {
 
         assert_eq!(std::fs::read(rev_dst.join("image.tar.gz")).unwrap(), b"OCI");
         assert!(!rev_dst.join("initrd").exists());
+    }
+
+    /// A sealed build directory: an image with an ext4 superblock (4 KiB
+    /// blocks), sealed by the same writer the build uses, plus the sidecar.
+    fn sealed_build(root: &std::path::Path) -> (std::path::PathBuf, String) {
+        let build = root.join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        let mut image = vec![0u8; 8192];
+        image[1048..1052].copy_from_slice(&2u32.to_le_bytes());
+        image[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
+        image[4096..4100].copy_from_slice(b"data");
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+        std::fs::write(build.join("vmlinux"), b"K").unwrap();
+        std::fs::write(build.join(mvm_build::builder_vm::SIDECAR_FILENAME), b"{}").unwrap();
+        let roothash = mvm_build::rootfs::emit_verity_sidecars(&build.join("rootfs.ext4")).unwrap();
+        (build, roothash)
+    }
+
+    fn install_sealed(
+        build: &std::path::Path,
+        root: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
+        let rev_dst = root.join("slot/artifacts/revisions/rev-1");
+        let mut sources = fake_sources(build);
+        sources.initrd = None;
+        install_revision_artifacts(&sources, &rev_dst, &root.join("slot/current"), "rev-1")?;
+        Ok(rev_dst)
+    }
+
+    /// The next build of the same slot: other rootfs bytes, sealed again.
+    fn rebuild(build: &std::path::Path) -> String {
+        let mut image = std::fs::read(build.join("rootfs.ext4")).unwrap();
+        image[4096..4100].copy_from_slice(b"next");
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+        mvm_build::rootfs::emit_verity_sidecars(&build.join("rootfs.ext4")).unwrap()
+    }
+
+    #[test]
+    fn a_revision_installed_from_a_sealed_build_exposes_the_builds_verity_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+
+        let (verity, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+        assert_eq!(
+            std::fs::read(verity.expect("tree beside the revision rootfs")).unwrap(),
+            std::fs::read(build.join("rootfs.verity")).unwrap()
+        );
+        assert!(
+            std::fs::read_dir(&rev_dst).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".reseal")),
+            "the private sealing directory is removed"
+        );
+    }
+
+    #[test]
+    fn a_tampered_or_half_verity_pair_is_refused_and_clears_a_stale_pair() {
+        type Tamper = fn(&std::path::Path);
+        let malformed = "incomplete or malformed";
+        let cases: [(&str, Tamper, &str); 5] = [
+            (
+                "foreign root hash",
+                |b| {
+                    std::fs::write(b.join("rootfs.roothash"), format!("{}\n", "a".repeat(64)))
+                        .unwrap()
+                },
+                "seals to",
+            ),
+            (
+                "malformed root hash",
+                |b| std::fs::write(b.join("rootfs.roothash"), b"not-a-hash").unwrap(),
+                malformed,
+            ),
+            (
+                "missing root hash",
+                |b| std::fs::remove_file(b.join("rootfs.roothash")).unwrap(),
+                malformed,
+            ),
+            (
+                "missing tree",
+                |b| std::fs::remove_file(b.join("rootfs.verity")).unwrap(),
+                malformed,
+            ),
+            (
+                "dangling tree link and no root hash",
+                |b| {
+                    std::fs::remove_file(b.join("rootfs.verity")).unwrap();
+                    std::fs::remove_file(b.join("rootfs.roothash")).unwrap();
+                    std::os::unix::fs::symlink(b.join("gone"), b.join("rootfs.verity")).unwrap();
+                },
+                malformed,
+            ),
+        ];
+        for (what, tamper, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (build, _) = sealed_build(tmp.path());
+            let rev_dst = tmp.path().join("slot/artifacts/revisions/rev-1");
+            std::fs::create_dir_all(&rev_dst).unwrap();
+            std::fs::write(rev_dst.join("rootfs.verity"), b"stale tree").unwrap();
+            std::fs::write(
+                rev_dst.join("rootfs.roothash"),
+                format!("{}\n", "c".repeat(64)),
+            )
+            .unwrap();
+            tamper(&build);
+
+            let error = format!("{:#}", install_sealed(&build, tmp.path()).expect_err(what));
+
+            assert!(error.contains(expected), "{what}: {error}");
+            for name in ["rootfs.verity", "rootfs.roothash"] {
+                assert!(
+                    std::fs::symlink_metadata(rev_dst.join(name)).is_err(),
+                    "{what}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reinstall_that_fails_to_write_keeps_the_previous_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let previous_tree = std::fs::read(rev_dst.join("rootfs.verity")).unwrap();
+        rebuild(&build);
+        // The private directory cannot be created, so the new pair is never written.
+        std::fs::write(rev_dst.join(format!(".reseal-{}", std::process::id())), b"").unwrap();
+
+        let error = format!(
+            "{:#}",
+            install_sealed(&build, tmp.path()).expect_err("blocked")
+        );
+
+        assert!(error.contains("creating"), "{error}");
+        let (verity, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+        assert_eq!(
+            std::fs::read(verity.expect("previous tree kept")).unwrap(),
+            previous_tree
+        );
+    }
+
+    /// A build whose sidecar declares it sealed but carries no pair (a reused
+    /// cache directory, or one from before the host sealed builds) is sealed:
+    /// it gets no builder kernel and is refused, never installed unsealed.
+    #[test]
+    fn a_build_declared_sealed_without_its_pair_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        std::fs::remove_file(build.join("rootfs.verity")).unwrap();
+        std::fs::remove_file(build.join("rootfs.roothash")).unwrap();
+        std::fs::write(
+            build.join(mvm_build::builder_vm::SIDECAR_FILENAME),
+            br#"{"sealed":true}"#,
+        )
+        .unwrap();
+        let cache = tmp.path().join("cache");
+        let builder = cache.join("builder-vm").join("x86_64").join("vmlinux");
+        std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
+        std::fs::write(&builder, b"builder-kernel").unwrap();
+
+        let sealed = build_is_sealed(&build).unwrap();
+        let kernel = slot_kernel_source(&build.join("none"), &cache, GuestArch::X86_64, sealed);
+        let install = install_sealed(&build, tmp.path());
+
+        assert!(sealed);
+        let kernel = format!("{:#}", kernel.expect_err("no builder kernel"));
+        assert!(
+            kernel.contains("mvmctl kernel build --which workload"),
+            "{kernel}"
+        );
+        let install = format!("{:#}", install.expect_err("not installed unsealed"));
+        assert!(install.contains("incomplete or malformed"), "{install}");
+    }
+
+    #[test]
+    fn a_stale_sealing_directory_is_removed_and_does_not_block_an_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let roothash = rebuild(&build);
+        let stale = rev_dst.join(format!(".reseal-{}", std::process::id()));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
+
+        install_sealed(&build, tmp.path()).expect("a crashed run's directory is cleared");
+
+        assert!(!stale.exists(), "the stale link is released");
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+    }
+
+    #[test]
+    fn a_reinstall_whose_rootfs_cannot_be_sealed_keeps_the_previous_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let previous_tree = std::fs::read(rev_dst.join("rootfs.verity")).unwrap();
+        std::fs::write(build.join("rootfs.ext4"), b"no superblock").unwrap();
+        // A different build pair, so the reseal runs and fails inside the writer.
+        std::fs::write(
+            build.join("rootfs.roothash"),
+            format!("{}\n", "d".repeat(64)),
+        )
+        .unwrap();
+
+        let error = format!(
+            "{:#}",
+            install_sealed(&build, tmp.path()).expect_err("unsealable")
+        );
+
+        assert!(error.contains("sealing"), "{error}");
+        assert_eq!(
+            std::fs::read(rev_dst.join("rootfs.verity")).unwrap(),
+            previous_tree
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev_dst.join("rootfs.roothash"))
+                .unwrap()
+                .trim(),
+            roothash
+        );
+        assert!(
+            std::fs::read_dir(&rev_dst).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".reseal")),
+            "the private sealing directory is removed"
+        );
+    }
+
+    /// A cached launch reinstalls the same build: the pair the first install
+    /// verified is kept, not recomputed; a changed build pair still reseals.
+    #[test]
+    fn reinstalling_the_same_build_keeps_its_verified_pair_without_resealing() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let inodes = |dir: &std::path::Path| {
+            ["rootfs.verity", "rootfs.roothash"]
+                .map(|name| std::fs::metadata(dir.join(name)).unwrap().ino())
+        };
+        let first = inodes(&rev_dst);
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        assert_eq!(
+            inodes(&rev_dst),
+            first,
+            "the pair is neither recomputed nor moved"
+        );
+
+        let next = rebuild(&build);
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(
+            probed.as_deref(),
+            Some(next.as_str()),
+            "a changed build reseals"
+        );
+    }
+
+    /// The trade-off of keeping the pair: a build rootfs changed after the first
+    /// install, with its pair unchanged, is installed with the kept pair, which
+    /// no longer describes the bytes; dm-verity refuses the changed blocks.
+    #[test]
+    fn a_changed_build_rootfs_under_an_unchanged_pair_keeps_the_pair() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let tree = std::fs::metadata(rev_dst.join("rootfs.verity"))
+            .unwrap()
+            .ino();
+        let mut image = std::fs::read(build.join("rootfs.ext4")).unwrap();
+        image[4096] ^= 1;
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+
+        install_sealed(&build, tmp.path()).expect("the pair is kept, not rechecked");
+
+        assert_eq!(
+            std::fs::metadata(rev_dst.join("rootfs.verity"))
+                .unwrap()
+                .ino(),
+            tree
+        );
+        let elsewhere = tmp.path().join("recompute");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::copy(rev_dst.join("rootfs.ext4"), elsewhere.join("rootfs.ext4")).unwrap();
+        let actual =
+            mvm_build::rootfs::emit_verity_sidecars(&elsewhere.join("rootfs.ext4")).unwrap();
+        assert_ne!(
+            actual, roothash,
+            "the kept root hash no longer describes the rootfs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev_dst.join("rootfs.roothash"))
+                .unwrap()
+                .trim(),
+            roothash
+        );
+    }
+
+    #[test]
+    fn a_stale_sealing_directory_is_removed_even_when_the_pair_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let stale = rev_dst.join(".reseal-1");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        assert!(!stale.exists(), "the orphaned image link is released");
+    }
+
+    #[test]
+    fn an_unsealed_build_leaves_no_pair_even_over_a_sealed_reinstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        install_sealed(&build, tmp.path()).unwrap();
+        std::fs::remove_file(build.join("rootfs.verity")).unwrap();
+        std::fs::remove_file(build.join("rootfs.roothash")).unwrap();
+
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+
+        assert_eq!(
+            crate::microvm::probe_verity_sidecar(
+                &rev_dst.join("rootfs.ext4").display().to_string()
+            ),
+            (None, None)
+        );
     }
 
     #[test]

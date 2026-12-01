@@ -1285,6 +1285,10 @@ pub enum AssetKind {
     RegistryPack,
     /// The boot environment: image + kernel pin + verity state.
     ComputeEnvironment,
+    /// One byte member of a locally built, sealed boot image, or the source
+    /// guest-runtime archive the boot was admitted with. Never a publisher
+    /// identity: it says which bytes were admitted, not who made them.
+    LocalBuildBootMember,
     /// Anything the caller did not classify.
     Other,
 }
@@ -1307,6 +1311,11 @@ pub struct AssetIdentity {
     /// Lowercase-hex SHA-256, 64 chars.
     #[serde(deserialize_with = "deserialize_sha256_hex")]
     pub digest: String,
+    /// Byte length of the hashed content, when the consumer must check it.
+    /// Skip-serialized when absent, so identities that carry none keep their
+    /// bytes; a reader that predates the field refuses one that carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 impl AssetIdentity {
@@ -1321,7 +1330,15 @@ impl AssetIdentity {
             kind,
             name: name.into(),
             digest: validate_sha256_hex(digest.into())?,
+            size_bytes: None,
         })
+    }
+
+    /// The same identity, recording the byte length of what was hashed.
+    #[must_use]
+    pub fn with_size_bytes(mut self, size_bytes: u64) -> Self {
+        self.size_bytes = Some(size_bytes);
+        self
     }
 }
 
@@ -2062,12 +2079,96 @@ mod asset_identity_tests {
             AssetKind::Policy,
             AssetKind::RegistryPack,
             AssetKind::ComputeEnvironment,
+            AssetKind::LocalBuildBootMember,
             AssetKind::Other,
         ] {
             let json = serde_json::to_string(&kind).expect("serialize kind");
             let back: AssetKind = serde_json::from_str(&json).expect("roundtrip kind");
             assert_eq!(kind, back);
         }
+    }
+
+    #[test]
+    fn an_identity_without_a_size_keeps_its_old_bytes() {
+        let id = AssetIdentity::new(AssetKind::Model, "m", HEX64).expect("valid identity");
+        assert_eq!(
+            serde_json::to_string(&id).expect("serialize"),
+            format!("{{\"kind\":\"model\",\"name\":\"m\",\"digest\":\"{HEX64}\"}}")
+        );
+    }
+
+    #[test]
+    fn a_local_build_boot_member_roundtrips_with_its_size() {
+        let id = AssetIdentity::new(AssetKind::LocalBuildBootMember, "local-build:rootfs", HEX64)
+            .expect("valid identity")
+            .with_size_bytes(4096);
+        let json = serde_json::to_string(&id).expect("serialize");
+        assert_eq!(
+            json,
+            format!(
+                "{{\"kind\":\"local_build_boot_member\",\"name\":\"local-build:rootfs\",\"digest\":\"{HEX64}\",\"size_bytes\":4096}}"
+            )
+        );
+        let back: AssetIdentity = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, id);
+        assert_eq!(back.size_bytes, Some(4096));
+    }
+
+    /// The asset shapes as they were before the local-build kind and the size
+    /// field existed: a mirror of an older reader, not a second wire type.
+    mod older_reader {
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum AssetKind {
+            Dataset,
+            Model,
+            Prompt,
+            Agent,
+            Policy,
+            RegistryPack,
+            ComputeEnvironment,
+            Other,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(super) struct AssetIdentity {
+            pub kind: AssetKind,
+            pub name: String,
+            pub digest: String,
+        }
+    }
+
+    #[test]
+    fn an_older_reader_refuses_a_local_build_identity_rather_than_dropping_it() {
+        let sized =
+            AssetIdentity::new(AssetKind::LocalBuildBootMember, "local-build:verity", HEX64)
+                .expect("valid identity")
+                .with_size_bytes(1);
+        let unsized_member = AssetIdentity::new(
+            AssetKind::LocalBuildBootMember,
+            "local-build:runtime-archive",
+            HEX64,
+        )
+        .expect("valid identity");
+        let sized_other = AssetIdentity::new(AssetKind::Model, "m", HEX64)
+            .expect("valid identity")
+            .with_size_bytes(1);
+        for id in [sized, unsized_member, sized_other] {
+            let json = serde_json::to_string(&id).expect("serialize");
+            serde_json::from_str::<older_reader::AssetIdentity>(&json)
+                .expect_err("an older reader fails closed on the new kind or field");
+        }
+        let plain = serde_json::to_string(
+            &AssetIdentity::new(AssetKind::Model, "m", HEX64).expect("valid identity"),
+        )
+        .expect("serialize");
+        let read = serde_json::from_str::<older_reader::AssetIdentity>(&plain)
+            .expect("an identity without the new kind or field still reads");
+        assert!(matches!(read.kind, older_reader::AssetKind::Model));
+        assert_eq!((read.name.as_str(), read.digest.as_str()), ("m", HEX64));
     }
 }
 
