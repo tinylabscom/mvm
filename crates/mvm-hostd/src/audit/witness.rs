@@ -399,14 +399,10 @@ pub fn configured_source() -> Option<Box<dyn WitnessSource>> {
 /// and go out on the next flush, so an outage costs delay rather than
 /// evidence.
 pub fn flush_configured(audit_dir: &Path, tenant: &str) {
-    if let Some(sink) = configured_sink() {
-        flush_fail_open(audit_dir, tenant, sink.as_ref());
-    }
-}
-
-/// Flush to `sink`, reporting failure as a warning. See [`flush_configured`].
-pub fn flush_fail_open(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) {
-    match flush_to_sink(audit_dir, tenant, sink) {
+    let Some(sink) = configured_sink() else {
+        return;
+    };
+    match flush_to_sink(audit_dir, tenant, sink.as_ref()) {
         Ok(0) => {}
         Ok(n) => tracing::debug!(tenant, sink = %sink.name(), roots = n, "witnessed audit roots"),
         Err(e) => tracing::warn!(

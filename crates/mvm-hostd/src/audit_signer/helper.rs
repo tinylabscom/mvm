@@ -261,7 +261,7 @@ impl SignerHelper {
             return Err("signer helper has no host signing key path".into());
         };
         if let SignRequest::SignTopology { bytes, request_id } = req
-            && !crate::host_signer::dispatch::plan_payload::topology_names_tenant(
+            && crate::host_signer::dispatch::plan_payload::topology_names_other_tenant(
                 bytes,
                 &self.tenant_id,
             )
@@ -741,6 +741,26 @@ mod tests {
                     "the topology names another tenant than this helper serves"
                 );
             }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_no_topology_are_refused_as_such_not_as_another_tenant() {
+        let dir = tempdir().unwrap();
+        let mut helper = SignerHelper::new("acme", Some(key_path(dir.path())));
+        let response = helper.dispatch(SignerHelperRequest::SignHost(SignerHelperSignHost {
+            request_id: "garbage".into(),
+            request: SignRequest::SignTopology {
+                bytes: b"not a topology".to_vec(),
+                request_id: "garbage".into(),
+            },
+        }));
+        match response {
+            SignerHelperResponse::HostSigned {
+                response: SignResponse::Err { message, .. },
+                ..
+            } => assert_eq!(message, "invalid topology payload"),
             other => panic!("expected a refusal, got {other:?}"),
         }
     }

@@ -40,10 +40,11 @@ pub(crate) fn is_supported_canonical_topology(bytes: &[u8]) -> bool {
         && topology.validate().is_ok()
 }
 
-/// Whether `bytes` parse as a topology for `tenant`. A signer helper serves
-/// one tenant and signs no other tenant's topology.
-pub(crate) fn topology_names_tenant(bytes: &[u8], tenant: &str) -> bool {
-    serde_json::from_slice::<Topology>(bytes).is_ok_and(|topology| topology.tenant.0 == tenant)
+/// Whether `bytes` parse as a topology for a tenant other than `tenant`. A
+/// signer helper serves one tenant and signs no other tenant's topology; bytes
+/// that are no topology at all are left to the payload check, which says so.
+pub(crate) fn topology_names_other_tenant(bytes: &[u8], tenant: &str) -> bool {
+    serde_json::from_slice::<Topology>(bytes).is_ok_and(|topology| topology.tenant.0 != tenant)
 }
 
 fn is_exact_encoding(bytes: &[u8], value: &impl serde::Serialize) -> bool {

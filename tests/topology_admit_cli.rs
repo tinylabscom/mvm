@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use mvm_contract::assurance::Sha256Digest;
 use mvm_contract::plan::topology::{
-    CoreId, CorePlacement, CryptoSuite, SealedTransitions, SignatureSuite, TOPOLOGY_SCHEMA_VERSION,
-    Topology, Unit, UnitResources, UnitRole,
+    CoreId, CorePlacement, CryptoSuite, SealedTransitions, SignatureSuite, StateCell,
+    TOPOLOGY_SCHEMA_VERSION, Topology, Unit, UnitResources, UnitRole,
 };
 use mvm_contract::timestamp::UtcTimestamp;
 use mvm_core::plan::{TenantId, WorkloadId};
@@ -198,6 +198,7 @@ fn with_a_file_witness_generations_are_admitted_audited_and_witnessed() {
     assert!(first.status.success(), "{}", stderr(&first));
     let stdout = String::from_utf8_lossy(&first.stdout);
     assert!(stdout.contains("tenant local"), "{stdout}");
+    assert!(stdout.contains("witness sent"), "{stdout}");
     assert_eq!(home.records(), 1);
     let admitted = home.topology_events().pop().unwrap();
     assert_eq!(admitted["event"], "topology.admitted");
@@ -208,6 +209,7 @@ fn with_a_file_witness_generations_are_admitted_audited_and_witnessed() {
     let again = home.admit(&generation_one, true);
     assert!(again.status.success(), "{}", stderr(&again));
     assert!(String::from_utf8_lossy(&again.stdout).contains("already admitted"));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("witness not sent"));
     assert_eq!(home.topology_events().len(), 1, "no second entry");
 
     let next = home.admit(&topology(2), true);
@@ -271,7 +273,7 @@ fn an_unparseable_document_leaves_none_of_its_content_in_the_chain() {
 #[test]
 fn every_refusal_is_audited_with_its_stage() {
     type Case = (&'static str, fn(&Home) -> Output);
-    let cases: [Case; 11] = [
+    let cases: [Case; 14] = [
         ("witness", |home| home.admit(&topology(1), false)),
         ("document", |home| {
             home.admit_file(&home.path().join("absent.json"), true)
@@ -308,13 +310,36 @@ fn every_refusal_is_audited_with_its_stage() {
             home.admit(&topology(1), true)
         }),
         ("running_units", |home| {
-            use std::os::unix::fs::PermissionsExt;
-            let vms = mvm_core::config::vms_dir_at(home.path());
-            std::fs::create_dir_all(&vms).unwrap();
-            std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let output = home.admit(&topology(1), true);
-            std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o700)).unwrap();
-            output
+            // A file where the machines dir goes: unlistable whoever runs this.
+            std::fs::write(mvm_core::config::vms_dir_at(home.path()), "x").unwrap();
+            home.admit(&topology(1), true)
+        }),
+        ("record", |home| {
+            let topologies = mvm_core::config::topologies_dir_at(home.path());
+            std::fs::create_dir_all(&topologies).unwrap();
+            std::fs::write(topologies.join(TENANT), "x").unwrap();
+            home.admit(&topology(1), true)
+        }),
+        ("budget", |home| {
+            let config = home.path().join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("config.toml"), "host_budget_memory_mib = 1\n").unwrap();
+            home.admit(&topology(1), true)
+        }),
+        ("state_cells", |home| {
+            let cells = mvm_core::config::state_cells_dir_at(home.path());
+            std::fs::create_dir_all(&cells).unwrap();
+            std::fs::write(cells.join(TENANT), "x").unwrap();
+            let mut with_cell = topology(1);
+            with_cell.cells = vec![StateCell {
+                name: "setpoint".to_string(),
+                writer: WorkloadId("worker".to_string()),
+                readers: Vec::new(),
+                size_bytes: std::num::NonZeroU64::new(64).unwrap(),
+                update: Default::default(),
+                per_write_audit: false,
+            }];
+            home.admit(&with_cell, true)
         }),
         ("generation", |home| {
             assert!(home.admit(&topology(2), true).status.success());

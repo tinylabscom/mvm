@@ -3248,28 +3248,41 @@ topology, and its units are sealed after boot (memory, idle timeout,
 volumes, grants and expiry are fixed; sleep, wake, pause, resume and
 checkpoint only where the unit permits them). Admitting the same generation
 again changes nothing; a higher generation replaces it. There is no
-withdrawal: a tenant cannot leave the profile.
+withdrawal: a tenant cannot leave the profile. A unit left running across a
+new generation keeps running, but every change the seal gate guards is
+refused for it until it is relaunched. FILE reaches the signer helper in one
+64 KiB frame that encodes each byte as a number, which bounds it to about
+16 KiB of compact JSON (roughly 100 units with no cells or edges).
 
 Admission requires an audit witness: `MVM_AUDIT_WITNESS` set to an
-`http(s)` URL or a path the host cannot rewrite. Without one it is refused
-with `topology admission refused at witness: ...`. A file on the host's own
-disk passes the check and witnesses nothing against this host. After an
-admission a root covering `topology.admitted` is published and sent to the
-witness; a failed send is retried on the next flush and does not undo the
-admission.
+`http(s)` URL or an absolute path to a file outside `/dev`. Otherwise it is
+refused at stage `witness`. A file on the host's own disk passes the check
+and witnesses nothing against this host. After an admission a root covering
+`topology.admitted` is published and sent to the witness once; the command
+prints whether it arrived (`witness sent`, or `witness NOT delivered` with
+the reason; `--json` reports `witness` as `sent`, `failed` or `not_sent`).
+A failed send does not undo the admission: the root stays queued for the
+next flush.
 
 Every refusal is written to the tenant's chain as
-`topology.admission_refused` with its `stage`, and nothing is persisted:
-`document` (FILE cannot be read or parsed), `witness`, `signature`, `tenant` (FILE names another tenant than the one
+`topology.admission_refused` with its `stage` and a fixed reason, and
+nothing is persisted: `document` (FILE cannot be read or parsed),
+`witness`, `signature`, `tenant` (FILE names another tenant than the one
 resolved from `--tenant`, `MVM_TENANT` or the config), `validity_window`,
-`running_units` (a machine of the tenant is running that is not a unit
-bound to the last admitted generation and still declared, with the same
-image, size, placement and isolation, by this one; the machines are listed; a first admission
-therefore refuses every running machine of the tenant, and a machine whose
-plan cannot be read counts), `generation`, `requirements` (including a missing or held core),
-`budget` and `state_cells`.
+`running_units`, `generation`, `requirements` (including a missing or held
+core), `budget`, `state_cells` and `record` (the topology records cannot be
+read or written).
+
+`running_units` refuses while a machine of the tenant runs that is not a
+unit bound to the last admitted generation and still declared, with the
+same image, size, placement and isolation, by the new one; the machines are
+listed. A first admission therefore refuses every running machine of the
+tenant. A running machine of any tenant whose plan cannot be read counts
+too, except the builder VMs.
 
 While any tenant on the host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
-because only Firecracker launches can be kept off the held cores. Firecracker launches of floating units run on
-the cores left over.
+because only Firecracker launches can be kept off the held cores.
+Firecracker launches of floating units run on the cores left over. On a host
+where no topology was ever admitted, launches never read the machine list
+for placement.

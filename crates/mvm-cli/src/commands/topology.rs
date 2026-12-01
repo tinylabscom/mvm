@@ -43,17 +43,23 @@ The host signs FILE through the tenant's signer helper and admits it. From
 then on every plan for the tenant must name a unit of the topology, and its
 units are sealed after boot. Admitting the same generation again changes
 nothing; a higher generation replaces it. A tenant cannot leave the profile.
+A unit left running across a new generation keeps running, but every
+change the seal gate guards is refused for it until it is relaunched.
+FILE reaches the signer helper in one 64 KiB frame that encodes each byte
+as a number, which bounds it to about 16 KiB of compact JSON: roughly 100
+units with no cells or edges.
 
 Refused, audited as topology.admission_refused, and nothing persisted:
-  - when MVM_AUDIT_WITNESS is unset (an http(s) URL or a path the host
-    cannot rewrite; a file on this host's own disk is accepted, and
+  - when MVM_AUDIT_WITNESS is not an http(s) URL or an absolute path
+    outside /dev (a file on this host's own disk is accepted, and
     witnesses nothing against this host);
   - when FILE names a tenant other than the resolved one;
   - outside FILE's validity window, or below the last admitted generation;
   - while a machine of the tenant runs that is not a unit bound to the
     last admitted generation and still declared here, listed by name: a
     first admission refuses every running machine of the tenant, and a
-    machine whose plan cannot be read counts;
+    machine of any tenant whose plan cannot be read counts (builder VMs
+    excepted);
   - when the backend cannot enforce a requirement, a core is missing or
     held, or the host budget cannot hold every unit at once.
 
@@ -79,6 +85,10 @@ struct Admitted<'a> {
     generation: u64,
     digest: String,
     record: String,
+    /// `sent`, `failed` or `not_sent` (nothing new was admitted).
+    witness: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    witness_error: Option<String>,
 }
 
 fn admit(
@@ -102,12 +112,20 @@ fn admit(
         mvm_client::topology::TopologyAdmission::Admitted(a) => ("admitted", a),
         mvm_client::topology::TopologyAdmission::AlreadyAdmitted(a) => ("already admitted", a),
     };
+    use mvm_client::topology::WitnessDelivery;
+    let (witness, witness_error) = match &admitted.witness {
+        WitnessDelivery::Sent => ("sent", None),
+        WitnessDelivery::Failed(e) => ("failed", Some(e.clone())),
+        WitnessDelivery::NotSent => ("not_sent", None),
+    };
     let row = Admitted {
         tenant: &tenant.0,
         outcome,
         generation: admitted.topology.generation,
         digest: admitted.digest.to_string(),
         record: admitted.record_path.display().to_string(),
+        witness,
+        witness_error,
     };
     if json {
         return crate::json_out::emit_json(&row);
@@ -121,5 +139,11 @@ fn admit(
         row.digest,
         row.record
     );
+    match &row.witness_error {
+        Some(e) => {
+            println!("  witness NOT delivered; the root stays queued for the next flush: {e}")
+        }
+        None => println!("  witness {}", row.witness.replace('_', " ")),
+    }
     Ok(())
 }

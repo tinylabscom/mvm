@@ -170,6 +170,18 @@ pub struct AdmittedTopology {
     pub digest: Sha256Digest,
     pub signer_id: String,
     pub record_path: PathBuf,
+    /// What became of the root covering this admission at the witness.
+    pub witness: WitnessDelivery,
+}
+
+/// Whether the root covering a new admission reached the witness. A failure
+/// does not undo the admission: the root stays queued for the next flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WitnessDelivery {
+    Sent,
+    Failed(String),
+    /// Nothing new was admitted, so nothing was sent.
+    NotSent,
 }
 
 /// How an admission succeeded.
@@ -275,13 +287,11 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     {
                         tracing::warn!("removing cells the new generation dropped: {e:#}");
                     }
-                    crate::audit::durability::publish_boundary_root(
-                        request.emitter,
-                        &request.tenant.0,
-                        "topology_admission",
-                        request.witness,
-                    );
-                    Ok(TopologyAdmission::Admitted(admitted))
+                    let witness = witness_admission(request);
+                    Ok(TopologyAdmission::Admitted(AdmittedTopology {
+                        witness,
+                        ..admitted
+                    }))
                 }
                 Err(audit) => {
                     crate::state_cells::release(&reserved);
@@ -317,8 +327,16 @@ fn decide(
     known: &mut Option<Known>,
 ) -> Result<Decision, TopologyRefused> {
     let tenant = request.tenant.0.as_str();
-    if request.witness.is_none() {
-        return Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, ""));
+    match request.witness {
+        None => return Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, "")),
+        Some(sink) if !persistent_witness(&sink.name()) => {
+            return Err(refused(
+                RefusalStage::Witness,
+                WITNESS_UNUSABLE,
+                sink.name(),
+            ));
+        }
+        Some(_) => {}
     }
     let (topology, signer_id) = verify(request)?;
     let digest = topology.digest();
@@ -351,13 +369,7 @@ fn decide(
         .map_err(unreadable)?;
     // The authoritative snapshot of running machines is this one, under the
     // record lock: the caller's probe is older than the signature.
-    let live = placement::live_machines(&home).map_err(|e| {
-        refused(
-            RefusalStage::RunningUnits,
-            MACHINES_UNREADABLE,
-            format_args!("{e:#}"),
-        )
-    })?;
+    let live = live_under_lock(&lock, &home)?;
     check_running_units(request.tenant, &home, &live, previous.as_ref(), &topology)?;
     let host_cpus = HostCpus {
         live,
@@ -385,6 +397,7 @@ fn decide(
             digest,
             signer_id: last.signer_id,
             record_path: record::record_path(&home, tenant, last.generation),
+            witness: WitnessDelivery::NotSent,
         }));
     }
     let new = AdmittedTopologyRecord {
@@ -415,6 +428,7 @@ fn decide(
             digest,
             signer_id,
             record_path,
+            witness: WitnessDelivery::NotSent,
         },
         home,
         reserved,
@@ -484,6 +498,22 @@ fn check_window(topology: &Topology, now: UtcTimestamp) -> Result<(), TopologyRe
 
 const WITNESS_REQUIRED: &str = "the critical-systems profile requires an off-host audit \
      witness; set MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite";
+const WITNESS_UNUSABLE: &str = "MVM_AUDIT_WITNESS must be an http(s) URL or an absolute path \
+     to a file outside /dev";
+
+/// Whether a sink, by the name it reports, can keep what it is sent: an HTTP
+/// sink (only built for an http(s) URL), or an absolute file path that is not
+/// a device. Whether the file is off-host is not checked.
+fn persistent_witness(name: &str) -> bool {
+    if name.starts_with("http:") {
+        return true;
+    }
+    name.strip_prefix("file:").is_some_and(|path| {
+        let path = Path::new(path);
+        path.is_absolute() && !path.starts_with("/dev")
+    })
+}
+
 /// A document naming another tenant than admission is for.
 pub const OTHER_TENANT: &str = "the topology names another tenant";
 /// The running machines, or what one of them holds, cannot be read.
@@ -501,6 +531,45 @@ const RECORDS_UNREADABLE: &str = "the admitted topology records cannot be read";
 /// running machine of the tenant. A machine whose plan cannot be read is the
 /// tenant's unless its pid-bound placement owner record names another tenant,
 /// and one whose owner record names another unit than its plan is a stray.
+/// The running machines, read while `_held`, the record lock, is held: a
+/// machine whose live marker appears after this read is one whose own launch
+/// recheck takes the lock after this admission and sees its record. The guard
+/// parameter keeps the read from moving outside the lock.
+fn live_under_lock(
+    _held: &mvm_core::atomic_io::FileLock,
+    home: &Path,
+) -> Result<Vec<LiveMachine>, TopologyRefused> {
+    placement::live_machines(home).map_err(|e| {
+        refused(
+            RefusalStage::RunningUnits,
+            MACHINES_UNREADABLE,
+            format_args!("{e:#}"),
+        )
+    })
+}
+
+/// Re-read the topology admitted for `plan`'s tenant, under the record lock,
+/// once the launch's live marker is on disk, and refuse a plan it does not
+/// bind. Closes the window between plan admission and the first admission of
+/// a topology: either this read sees the new record, or that admission, which
+/// probes under the same lock, sees this machine.
+///
+/// # Errors
+///
+/// The plan is unbound while a topology is admitted for its tenant, or bound
+/// to one that is not the latest; or the record cannot be read.
+pub(crate) fn recheck_binding(home: &Path, plan: &mvm_core::plan::ExecutionPlan) -> Result<()> {
+    // No topology store yet: no admission has taken the lock, and any later
+    // one probes after this machine's marker exists.
+    if !mvm_core::config::topologies_dir_at(home).exists() {
+        return Ok(());
+    }
+    let _lock = record::lock(home)?;
+    let admitted = last_admitted_topology(home, &plan.tenant, None)?;
+    check_topology_binding(plan, admitted.as_ref())?;
+    Ok(())
+}
+
 fn check_running_units(
     tenant: &TenantId,
     home: &Path,
@@ -529,6 +598,8 @@ fn check_running_units(
                 Ok(plan) if still_admitted(&plan, previous, topology) => None,
                 Ok(_) => Some(machine.name.clone()),
                 Err(_) if owner.is_some_and(|owner| owner.tenant != *tenant) => None,
+                // A builder VM never has a plan; one that does is checked above.
+                Err(_) if mvm_core::naming::is_builder_owned_vm_name(&machine.name) => None,
                 Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
             }
         })
@@ -538,7 +609,7 @@ fn check_running_units(
     }
     Err(refused(
         RefusalStage::RunningUnits,
-        "machines of the tenant are running that this topology would not admit",
+        "machines are running that this topology would not admit",
         format_args!("stop them first: {}", stray.join(", ")),
     ))
 }
@@ -686,6 +757,21 @@ fn audit_admitted(
             authorizer(),
         ],
     )
+}
+
+/// Publish a root covering the admission and send it to the witness once.
+fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery {
+    let tenant = &request.tenant.0;
+    if let Err(e) = request.emitter.publish_root(tenant) {
+        return WitnessDelivery::Failed(format!("publishing the root: {e:#}"));
+    }
+    let Some(sink) = request.witness else {
+        return WitnessDelivery::NotSent;
+    };
+    match crate::audit::witness::flush_to_sink(request.emitter.audit_dir(), tenant, sink) {
+        Ok(_) => WitnessDelivery::Sent,
+        Err(e) => WitnessDelivery::Failed(format!("{e:#}")),
+    }
 }
 
 fn withdraw(record_path: &Path, audit: anyhow::Error) -> anyhow::Error {

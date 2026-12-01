@@ -1,7 +1,6 @@
 //! A plan held to the topology admitted for its tenant, through the whole
 //! admission path.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use mvm_contract::assurance::Sha256Digest;
@@ -837,33 +836,49 @@ fn a_unit_without_a_liveness_period_still_launches_on_firecracker() {
     .expect("no period, nothing to own");
 }
 
-/// A launch is refused, audited at core placement, while which machines run
-/// on this host, or what one of them holds, cannot be read.
+fn corrupt_owner(home: &Path) {
+    let dir = mvm_core::config::vm_state_dir_at(home, "garbled");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+    std::fs::write(
+        dir.join(mvm_core::spawn_scope::PLACEMENT_OWNER_FILE),
+        "not json",
+    )
+    .unwrap();
+}
+
+/// A file where the machines dir goes: unlistable whoever runs the test.
+fn machines_dir_is_a_file(home: &Path) {
+    std::fs::write(mvm_core::config::vms_dir_at(home), b"not a directory").unwrap();
+}
+
+const BREAKAGES: [fn(&Path); 2] = [corrupt_owner, machines_dir_is_a_file];
+
+/// On a host that never admitted a topology nothing holds a core, so an
+/// unreadable machine entry does not refuse launches there.
 #[test]
-fn placement_refuses_while_the_running_machines_cannot_be_read() {
-    let corrupt_owner = |home: &Path| {
-        let dir = mvm_core::config::vm_state_dir_at(home, "garbled");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
-        std::fs::write(
-            dir.join(mvm_core::spawn_scope::PLACEMENT_OWNER_FILE),
-            "not json",
-        )
-        .unwrap();
-    };
-    let unreadable = |home: &Path| {
-        let vms = mvm_core::config::vms_dir_at(home);
-        std::fs::create_dir_all(&vms).unwrap();
-        std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o000)).unwrap();
-    };
-    let cases: [&dyn Fn(&Path); 2] = [&corrupt_owner, &unreadable];
-    for break_listing in cases {
+fn without_an_admitted_topology_an_unreadable_machine_list_refuses_nothing() {
+    for break_listing in BREAKAGES {
+        let host = Host::new();
+        break_listing(host.home.path());
+        host.admit(&plan())
+            .expect("admitted as on a host outside the profile");
+    }
+}
+
+/// Once a topology is admitted, a launch is refused, audited at core placement
+/// with a fixed reason, while which machines run cannot be read.
+#[test]
+fn with_an_admitted_topology_an_unreadable_machine_list_refuses_the_launch() {
+    for break_listing in BREAKAGES {
         let host = Host::new();
         let plan = plan();
+        let mut other = topology_for(&plan, 1);
+        other.tenant = TenantId("other-tenant".to_string());
+        host.admit_topology(&other);
         break_listing(host.home.path());
+
         let err = host.admit(&plan).expect_err("refused");
-        let vms = mvm_core::config::vms_dir_at(host.home.path());
-        std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             err.downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
                 .is_some(),
@@ -871,12 +886,14 @@ fn placement_refuses_while_the_running_machines_cannot_be_read() {
         );
         let entry = host.last_entry(&plan.tenant.0);
         assert_eq!(entry["labels"]["stage"], CORE_PLACEMENT_STAGE);
+        let reason = entry["labels"]["reason"].as_str().unwrap();
         assert!(
-            entry["labels"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("cannot be read"),
-            "{entry}"
+            reason.ends_with("which machines run on this host, and what they hold, cannot be read"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(host.home.path().to_str().unwrap()),
+            "{reason}"
         );
     }
 }

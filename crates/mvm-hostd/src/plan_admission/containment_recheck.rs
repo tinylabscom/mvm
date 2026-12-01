@@ -1,20 +1,25 @@
-//! Second read of the workload ledger once a launch has a live VM.
+//! Second read of the workload ledger, and of the tenant's admitted topology,
+//! once a launch has a live VM.
 //!
-//! Admission reads the ledger before the VM exists, so a quarantine or a
-//! replacement committed after that read would otherwise let the launch finish.
-//! Reading again after the VM is registered closes the gap: either the
-//! operator's stop sees the VM, or this read sees the commit.
+//! Admission reads both before the VM exists, so a quarantine, a replacement,
+//! or a first topology admission committed after that read would otherwise let
+//! the launch finish. Reading again after the VM's live marker is on disk
+//! closes the gap: either the operator's stop (or the topology admission's
+//! probe) sees the VM, or this read sees the commit.
 
 use anyhow::{Context, Result};
 use mvm_core::plan::ExecutionPlan;
 
-/// Fail closed unless the workload is still admitted at the plan's epoch.
-/// Any failure, including an unreadable ledger, refuses.
+/// Fail closed unless the workload is still admitted at the plan's epoch and
+/// the plan is still bound as the tenant's admitted topology requires. Any
+/// failure, including an unreadable ledger or topology record, refuses.
 pub(crate) fn still_admitted(plan: &ExecutionPlan) -> Result<()> {
     let home = super::host_gates::mvm_home_path();
     super::host_gates::load_gate_and_admit(plan, &home)
         .map(|_| ())
-        .context("the workload ledger no longer admits this launch")
+        .context("the workload ledger no longer admits this launch")?;
+    crate::topology_admission::recheck_binding(&home, plan)
+        .context("the topology admitted for this tenant no longer admits this launch")
 }
 
 /// A restored fork is live; stop it if contained, retaining custody on uncertain stop.
@@ -52,7 +57,8 @@ pub(super) fn undo<'a>(
         admitted,
         emitter,
         stage: "workload-contained",
-        reason: "the workload ledger stopped admitting the launch while it was in flight",
+        reason: "the workload ledger or the tenant's topology stopped admitting the launch \
+                 while it was in flight",
         err,
     }
 }

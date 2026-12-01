@@ -1,7 +1,5 @@
-//! Admitting a deployment topology on this host. The CLI calls
-//! [`admit_as_host`]; a fleet agent that carries a topology its own key signed
-//! calls [`admit`]. The checks, the record and the audit live in
-//! `mvm_hostd::topology_admission`.
+//! Admitting a deployment topology on this host, signed as this host. The
+//! checks, the record and the audit live in `mvm_hostd::topology_admission`.
 //!
 //! The host's topology signature is made by the tenant's resident signer
 //! helper, never with a key loaded here. This process still opens the tenant's
@@ -21,7 +19,9 @@ use mvm_hostd::topology_admission::{
     admit_topology, refuse_before_admission, refuse_unnamed_tenant,
 };
 
-pub use mvm_hostd::topology_admission::{AdmittedTopology, TopologyAdmission, TopologyRefused};
+pub use mvm_hostd::topology_admission::{
+    AdmittedTopology, TopologyAdmission, TopologyRefused, WitnessDelivery,
+};
 
 /// Sign `topology` as this host through `tenant`'s signer helper, starting the
 /// tenant's host-agent daemon if it is not running.
@@ -30,7 +30,7 @@ pub use mvm_hostd::topology_admission::{AdmittedTopology, TopologyAdmission, Top
 ///
 /// The daemon cannot be started, or the helper refuses: it signs only the
 /// canonical encoding of a structurally valid Ed25519 topology.
-pub fn sign_as_host(topology: &Topology, tenant: &TenantId) -> Result<SignedTopology> {
+fn sign_as_host(topology: &Topology, tenant: &TenantId) -> Result<SignedTopology> {
     refuse_unnamed_tenant(tenant)?;
     let payload = serde_json::to_vec(topology).context("encoding the topology")?;
     mvm_runtime::ensure_host_agent_daemon(&tenant.0)
@@ -59,24 +59,6 @@ pub fn sign_as_host(topology: &Topology, tenant: &TenantId) -> Result<SignedTopo
             bail!("the signer helper refused to sign the topology ({code:?}): {message}")
         }
     }
-}
-
-/// Admit `signed` for `tenant`, for units that will run on `backend`, with the
-/// witness `MVM_AUDIT_WITNESS` configures.
-///
-/// # Errors
-///
-/// A [`TopologyRefused`], audited on the tenant's chain, or a failure to open
-/// that chain.
-pub fn admit(
-    signed: &SignedTopology,
-    tenant: &TenantId,
-    backend: BackendKind,
-) -> Result<TopologyAdmission> {
-    refuse_unnamed_tenant(tenant)?;
-    let emitter = emitter()?;
-    let host_cpus = probe(&emitter, tenant, &signed.signed.payload, backend)?;
-    admit_with(signed, tenant, backend, &emitter, &host_cpus)
 }
 
 /// Admit the topology `document` holds (its JSON, as read) for `tenant`,

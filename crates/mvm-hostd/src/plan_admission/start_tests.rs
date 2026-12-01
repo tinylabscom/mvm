@@ -3563,6 +3563,8 @@ fn admit_and_start_refuses_a_grant_over_the_host_ceiling_and_boots_nothing() {
 enum Containment {
     Quarantine,
     Replace,
+    /// The tenant's first topology is admitted after the plan, unbound.
+    TopologyAdmitted,
 }
 
 /// Admit a launch, commit `change` to the ledger, then start it: the order a
@@ -3599,20 +3601,30 @@ fn start_after_containment(
     let epoch =
         mvm_contract::protocol::mailbox::ExecutionEpoch::new(admitted.plan().execution_epoch)
             .unwrap();
-    let store = crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
-        .expect("workload store");
-    store
-        .commit(&match change {
-            Containment::Quarantine => WorkloadChange::Quarantine {
-                workload: workload.clone(),
-            },
-            Containment::Replace => WorkloadChange::Replace {
-                workload: workload.clone(),
-                from_epoch: epoch,
-            },
-        })
-        .expect("containment commit");
-    drop(store);
+    let ledger_change = match change {
+        Containment::Quarantine => Some(WorkloadChange::Quarantine {
+            workload: workload.clone(),
+        }),
+        Containment::Replace => Some(WorkloadChange::Replace {
+            workload: workload.clone(),
+            from_epoch: epoch,
+        }),
+        Containment::TopologyAdmitted => {
+            crate::seal_gate::test_support::admit(&crate::seal_gate::test_support::topology_for(
+                admitted.plan(),
+                1,
+                Default::default(),
+            ))
+            .expect("the tenant's first topology is admitted");
+            None
+        }
+    };
+    if let Some(ledger_change) = ledger_change {
+        crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+            .expect("workload store")
+            .commit(&ledger_change)
+            .expect("containment commit");
+    }
     let audit_dir = dir.path().join("audit");
     let emitter = crate::audit::emitter::AuditEmitter::with_dir(
         ed25519_dalek::SigningKey::from_bytes(&[43; 32]),
@@ -3652,6 +3664,30 @@ fn a_launch_contained_after_admission_is_stopped_and_audited() {
         assert!(chain.contains("plan.failed"), "{chain}");
         assert!(chain.contains("workload-contained"), "{chain}");
         assert!(!chain.contains("plan.launched"), "{chain}");
+    }
+}
+
+/// A launch admitted unbound, whose tenant's first topology is admitted
+/// before the post-start recheck, is stopped and audited: either that
+/// admission's probe sees the machine or this recheck sees the record.
+#[cfg(unix)]
+#[test]
+fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
+    for cli_transient in [false, true] {
+        let name = format!("overtaken-{cli_transient}");
+        let (result, mock, chain) =
+            start_after_containment(&name, Containment::TopologyAdmitted, cli_transient);
+        let error = result.expect_err("an unbound launch under a topology must not succeed");
+        assert!(
+            format!("{error:#}").contains("topology admitted for this tenant no longer admits"),
+            "{error:#}"
+        );
+        assert_eq!(mock.count(), 0, "the started VM was stopped");
+        assert!(!chain.contains("plan.launched"), "{chain}");
+        // The CLI transient's caller records its own failure.
+        if !cli_transient {
+            assert!(chain.contains("plan.failed"), "{chain}");
+        }
     }
 }
 

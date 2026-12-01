@@ -99,18 +99,31 @@ pub(super) fn admit_core_placement(
     backend: Option<BackendKind>,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<Option<AdmittedPlacement>> {
-    HostCpus::probe(home)
-        .context("which machines run on this host, and what they hold, cannot be read")
-        .and_then(|host| admitted_placement(home, unit, backend, &host, host_signer_keys_dir))
-        .map_err(|refusal| {
-            super::topology_binding::audit_refusal(
-                home,
-                plan,
-                host_signer_keys_dir,
-                super::topology_binding::AuditedRefusal::CORE_PLACEMENT,
-                refusal,
-            )
-        })
+    let audit = |refusal: anyhow::Error| {
+        super::topology_binding::audit_refusal(
+            home,
+            plan,
+            host_signer_keys_dir,
+            super::topology_binding::AuditedRefusal::CORE_PLACEMENT,
+            refusal,
+        )
+    };
+    // No topology admitted on this host: nothing holds a core, and no machine
+    // entry is read, so one unreadable entry cannot refuse every launch here.
+    if crate::topology_admission::placement::admitted_topologies(home, host_signer_keys_dir)
+        .map_err(audit)?
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    // The chain gets a fixed reason; paths and io text reach the caller only.
+    let host = HostCpus::probe(home).map_err(|e| {
+        audit(anyhow::anyhow!(
+            "which machines run on this host, and what they hold, cannot be read"
+        ))
+        .context(format!("{e:#}"))
+    })?;
+    admitted_placement(home, unit, backend, &host, host_signer_keys_dir).map_err(audit)
 }
 
 /// The cores left for a floating launch while `held` are held.

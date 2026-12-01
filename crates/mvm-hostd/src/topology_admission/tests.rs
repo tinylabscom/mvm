@@ -952,12 +952,11 @@ fn a_placement_record_naming_another_unit_than_the_plan_makes_a_stray() {
 #[test]
 fn an_unreadable_machines_dir_refuses_admission() {
     let host = Host::new();
+    // A file where the dir goes: unlistable whoever runs the test.
     let vms = mvm_core::config::vms_dir_at(host.home.path());
-    mvm_core::config::create_private_dir(&vms).unwrap();
-    std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(&vms, b"not a directory").unwrap();
 
     let err = host.admit(&host.sign(&topology(1))).unwrap_err();
-    std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::RunningUnits);
@@ -1052,4 +1051,103 @@ fn placement_sees_a_machine_started_after_the_callers_probe() {
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::Requirements);
     assert!(refused.detail.contains("late-vm"), "{}", refused.detail);
+}
+
+/// A builder VM has no plan; it does not hold back any tenant's admission. A
+/// workload given a builder-like name still has a plan, and is checked.
+#[test]
+fn a_running_builder_vm_does_not_block_admission() {
+    let host = Host::new();
+    running(
+        &host,
+        &mvm_core::naming::persistent_builder_vm_name(mvm_core::naming::BuilderVmSlot::Hvf, "demo"),
+    );
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    // Each host holds the process-wide environment lock.
+    drop(host);
+
+    let host = Host::new();
+    let impostor = mvm_core::naming::builder_shell_vm_name("impostor");
+    running_plan(&host, &impostor, &plan_for(TENANT, "stray"));
+    assert_eq!(strays(&host, &topology(1)), [impostor]);
+}
+
+#[test]
+fn a_witness_that_cannot_keep_roots_is_refused() {
+    for target in ["relative/roots.jsonl", "/dev/null", "/dev/stdout"] {
+        let host = Host::new();
+        let keys = host.keys();
+        let sink = FileWitnessSink::new(target);
+        let err = admit_topology(&TopologyAdmissionRequest {
+            tenant: &TenantId(TENANT.to_string()),
+            signed: &host.sign(&topology(1)),
+            backend: BackendKind::Firecracker,
+            measured_failover: None,
+            host_cpus: &no_scope_cpuset(),
+            clock: &FixedClock(
+                t0().checked_add(std::time::Duration::from_secs(86_400))
+                    .unwrap(),
+            ),
+            host_signer_keys_dir: Some(&keys),
+            emitter: &host.emitter,
+            witness: Some(&sink),
+        })
+        .expect_err("refused");
+        assert_eq!(refusal(&err).stage, RefusalStage::Witness, "{target}");
+        assert!(host.records().is_empty());
+    }
+}
+
+/// A send that fails after the admission is reported, not hidden: the
+/// generation stays admitted and the root stays queued.
+#[test]
+fn a_failed_witness_send_is_reported_with_the_admission() {
+    let host = Host::new();
+    let blocker = host.home.path().join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    let keys = host.keys();
+    let sink = FileWitnessSink::new(blocker.join("roots.jsonl"));
+    let outcome = admit_topology(&TopologyAdmissionRequest {
+        tenant: &TenantId(TENANT.to_string()),
+        signed: &host.sign(&topology(1)),
+        backend: BackendKind::Firecracker,
+        measured_failover: None,
+        host_cpus: &no_scope_cpuset(),
+        clock: &FixedClock(
+            t0().checked_add(std::time::Duration::from_secs(86_400))
+                .unwrap(),
+        ),
+        host_signer_keys_dir: Some(&keys),
+        emitter: &host.emitter,
+        witness: Some(&sink),
+    })
+    .expect("admitted");
+    assert!(matches!(
+        admitted(outcome).witness,
+        WitnessDelivery::Failed(_)
+    ));
+    assert_eq!(host.records().len(), 1);
+}
+
+/// Signatures carry no domain tag: plans, verb grants and topologies are kept
+/// apart by their strict, disjoint shapes. Neither direction may verify.
+#[test]
+fn a_signed_plan_and_a_signed_topology_never_verify_as_each_other() {
+    let host = Host::new();
+    let trusted = trusted_topology_signers(Some(&host.keys())).unwrap();
+    let refs: Vec<(&str, &VerifyingKey)> = trusted.iter().map(|(i, k)| (i.as_str(), k)).collect();
+    let plan = plan_for(TENANT, "worker");
+    let signed_plan = mvm_core::plan::sign_plan(&plan, &host.signer.signing, &host_signer_id());
+
+    let as_topology = SignedTopology {
+        sig_alg: mvm_contract::plan::topology::SignatureSuite::Ed25519,
+        signed: signed_plan.0.clone(),
+    };
+    assert!(verify_topology(&as_topology, &refs).is_err());
+
+    let signed_topology = host.sign(&topology(1));
+    let as_plan = mvm_core::plan::SignedExecutionPlan(signed_topology.signed);
+    assert!(mvm_core::plan::verify_plan(&as_plan, &refs).is_err());
+    // The plan itself still verifies, so the refusal above is about shape.
+    assert!(mvm_core::plan::verify_plan(&signed_plan, &refs).is_ok());
 }

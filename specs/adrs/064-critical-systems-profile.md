@@ -102,25 +102,46 @@ that the new generation would not admit: under the admission lock, each
 running machine's persisted plan must be bound to the generation admitted
 before and boot, with the same image, size, placement and isolation, a unit
 the new generation still declares. A first admission therefore refuses every
-running machine of the tenant. A machine whose plan cannot be read, or whose
-machine list cannot be read at all, counts against admission unless its
-placement owner record names another tenant, and one whose owner record names
-another unit than its plan is refused. There is no override and no
-withdrawal: once admitted, a tenant stays under the profile, and a change is a
-new generation.
+running machine of the tenant. A running machine of any tenant whose plan
+cannot be read counts against admission, unless its placement owner record
+names another tenant or it is a builder VM (which never has a plan); so does a
+machine list that cannot be read at all, and a machine whose owner record
+names another unit than its plan. There is no override and no withdrawal:
+once admitted, a tenant stays under the profile, and a change is a new
+generation.
 
-Limit: plan admission reads the admitted topology without that lock. A launch
-admitted unbound just before a first admission, whose machine records its
-live marker only after the admission probed, keeps running unbound and
-unsealed. It cannot be launched again under the topology, and both actions
-are the host operator's own. The persisted plan beside a machine is not bound
-to its boot's pid, as the placement owner record is; a plan left by an earlier
-boot of the same machine name is read as the running one's.
+A unit left running across a new generation keeps running, but its plan is
+bound to the earlier digest, so the seal gate refuses every change it guards
+for that unit, including the transitions the unit permits, until it is
+relaunched under the new generation.
+
+A launch that races a first admission is closed by the post-start recheck.
+Plan admission reads the admitted topology without the admission lock, so a
+launch can be admitted unbound just before a topology. After the VM starts,
+the launch's existing recheck (cold start, warm claim and fork restore) takes
+the admission lock, reads the admitted topology again and refuses a plan it
+does not bind, which stops the VM and records `plan.failed`. Either that
+recheck sees the new record, or the admission, which reads the running
+machines under the same lock afterwards, sees the VM. This holds where the
+VM's live marker is on disk before the start returns: Firecracker writes
+`fc.pid` when it spawns the VMM, libkrun and HVF wait for their supervisor's
+marker, and QEMU writes `qemu.pid` before it daemonizes. Apple-container
+starts through the HVF supervisor, which was not checked separately.
+
+Limit: the persisted plan beside a machine is not bound to its boot's pid, as
+the placement owner record is. Firecracker, libkrun, HVF and apple-container
+write it before the start and stop the launch if the write fails, so a stale
+plan is overwritten before the new marker exists. QEMU, which is dev and test
+only, writes it after the boot and tolerates a failed write; there a plan
+left by an earlier boot of the same machine name is read as the running
+one's.
 
 While any tenant on a host holds cores exclusively, every launch there on a
 backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
 since only Firecracker's spawn scope keeps a launch off the held cores.
-Firecracker launches of floating units run on the cores left over. Scoping this to the tenant that holds the cores is open.
+Firecracker launches of floating units run on the cores left over. Scoping
+this to the tenant that holds the cores is open. A host on which no topology
+was ever admitted does not read its machine list to place a launch.
 
 The topology is a new signed format, so it names its algorithms from its first
 version (section 12).
