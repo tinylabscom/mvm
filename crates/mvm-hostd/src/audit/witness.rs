@@ -291,9 +291,10 @@ pub trait WitnessSource {
 
 impl WitnessSource for FileWitnessSink {
     fn recorded(&self, tenant: &str) -> Result<Vec<SignedAuditRoot>> {
-        let Ok(content) = std::fs::read_to_string(&self.path) else {
-            return Ok(Vec::new());
-        };
+        // A configured witness file that is missing or unreadable is not an
+        // empty history: reading it as one would report a clean comparison.
+        let content = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("reading witness file {}", self.path.display()))?;
         let mut out = Vec::new();
         for line in content.lines().filter(|l| !l.is_empty()) {
             let root: SignedAuditRoot = serde_json::from_str(line)
@@ -476,16 +477,23 @@ pub fn configured_sink() -> Option<Box<dyn WitnessSink>> {
     sink_for(&std::env::var("MVM_AUDIT_WITNESS").ok()?)
 }
 
-/// The sink a configured value names: HTTP when the client's own URL parser
-/// reads an http(s) scheme, in any case; a file otherwise.
-pub(crate) fn sink_for(raw: &str) -> Option<Box<dyn WitnessSink>> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let http =
-        mvm_http::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-    if http {
+/// Whether a configured value names an HTTP witness: the client's own URL
+/// parser reads an http(s) scheme, or the value starts with `http:` or
+/// `https:` in any case. One answer for every reader of the value, so an
+/// http-looking value that does not parse is an invalid HTTP sink, never a
+/// file named by it.
+fn is_http_value(value: &str) -> bool {
+    let lower = value.get(..6).unwrap_or(value).to_ascii_lowercase();
+    lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || mvm_http::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// The sink a configured value names. An empty value names none.
+pub(crate) fn sink_for(value: &str) -> Option<Box<dyn WitnessSink>> {
+    if value.trim().is_empty() {
+        None
+    } else if is_http_value(value) {
         Some(Box::new(HttpWitnessSink::new(value)))
     } else {
         Some(Box::new(FileWitnessSink::new(value)))
@@ -500,9 +508,8 @@ pub(crate) fn sink_for(raw: &str) -> Option<Box<dyn WitnessSink>> {
 /// comparison is possible from here".
 #[must_use]
 pub fn configured_source() -> Option<Box<dyn WitnessSource>> {
-    let raw = std::env::var("MVM_AUDIT_WITNESS").ok()?;
-    let value = raw.trim();
-    if value.is_empty() || value.starts_with("http://") || value.starts_with("https://") {
+    let value = std::env::var("MVM_AUDIT_WITNESS").ok()?;
+    if value.trim().is_empty() || is_http_value(&value) {
         return None;
     }
     Some(Box::new(FileWitnessSink::new(value)))
@@ -518,6 +525,14 @@ pub fn flush_configured(audit_dir: &Path, tenant: &str) {
     let Some(sink) = configured_sink() else {
         return;
     };
+    if !sink.keeps_roots() {
+        // The value is not echoed: it may carry credentials.
+        tracing::warn!(
+            tenant,
+            "MVM_AUDIT_WITNESS cannot keep roots; none were sent"
+        );
+        return;
+    }
     match flush_to_sink(audit_dir, tenant, sink.as_ref()) {
         Ok(0) => {}
         Ok(n) => tracing::debug!(tenant, sink = %sink.name(), roots = n, "witnessed audit roots"),
@@ -774,7 +789,9 @@ pub(crate) mod tests {
         // "verified" when nothing was compared.
         let dir = AuditDir::new();
         let key = fresh_key();
-        let sink = FileWitnessSink::new(dir.path().join("witness.jsonl"));
+        let witness = dir.path().join("witness.jsonl");
+        std::fs::write(&witness, b"").unwrap();
+        let sink = FileWitnessSink::new(&witness);
         seed_and_publish(dir.path(), &key, 2, "a");
 
         let report = detect_divergence(dir.path(), "local", &sink, &key.verifying_key()).unwrap();
@@ -906,5 +923,43 @@ pub(crate) mod tests {
         }
         assert!(!sink_for("relative/path").expect("a sink").keeps_roots());
         assert!(sink_for("  ").is_none());
+    }
+
+    /// A missing witness file is an error, never an empty, clean history.
+    #[test]
+    fn a_missing_witness_file_is_an_error_not_an_empty_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = FileWitnessSink::new(dir.path().join("absent.jsonl"));
+        assert!(sink.recorded("local").is_err());
+    }
+
+    /// An http-looking value that does not parse is an invalid HTTP sink:
+    /// refused, never a file named by it, and never echoed.
+    #[test]
+    fn an_unparseable_http_value_is_an_invalid_http_sink_not_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = format!(
+            "https://user:SECRETPW@[bad/{}?token=SECRETTOK",
+            dir.path().display()
+        );
+        for value in [
+            raw.as_str(),
+            "HTTP://user:SECRETPW@[bad",
+            "http:bad\u{7}SECRETPW",
+        ] {
+            let sink = sink_for(value).expect("a sink");
+            assert!(!sink.keeps_roots(), "{value:?}");
+            assert!(
+                !sink.name().contains("SECRET"),
+                "{value:?}: {}",
+                sink.name()
+            );
+            assert!(sink.witness(&[root(1)]).is_err());
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "no file was created"
+        );
     }
 }
