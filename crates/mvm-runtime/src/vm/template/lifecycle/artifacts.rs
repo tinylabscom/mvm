@@ -163,9 +163,13 @@ pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
 /// The dm-verity pair beside a rootfs.
 const PAIR: [&str; 2] = ["rootfs.verity", "rootfs.roothash"];
 
-/// A staged sealed rootfs enters the revision pair first and rootfs last. A
-/// crash between renames leaves the old rootfs under a newer pair, which
-/// dm-verity refuses; a new rootfs never sits beside an old pair.
+/// A staged sealed rootfs enters the revision pair first and rootfs last, so a
+/// new rootfs never sits beside an old pair. For a revision that already had a
+/// pair, a crash between renames leaves the old rootfs under a newer tree or
+/// pair: it still probes sealed, and a read of a block the pair does not
+/// describe fails with EIO in the guest. A brand-new revision can be left with
+/// a tree and no root hash, which probes unsealed, but `current` does not name
+/// it yet: the install relinks it last.
 const SEALED_PLACEMENT: [&str; 3] = ["rootfs.verity", "rootfs.roothash", "rootfs.ext4"];
 
 /// A build's rootfs and its dm-verity pair, checked before the revision is
@@ -203,13 +207,23 @@ fn stage_rootfs(built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Re
         .parent()
         .with_context(|| format!("rootfs {} has no directory", built_rootfs.display()))?;
     // A crashed install leaves its directory, and the copy in it pins an image.
+    // A live install's directory is left alone; a reused pid only keeps a stale one.
     for entry in
         std::fs::read_dir(rev_dst).with_context(|| format!("reading {}", rev_dst.display()))?
     {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(".reseal-")
-            && entry.file_type()?.is_dir()
-        {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_string_lossy()
+            .strip_prefix(".reseal-")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let live = pid
+            .parse::<libc::pid_t>()
+            .is_ok_and(|pid| pid != std::process::id() as libc::pid_t && process_is_alive(pid));
+        if entry.file_type()?.is_dir() && !live {
             std::fs::remove_dir_all(entry.path())
                 .with_context(|| format!("removing {}", entry.path().display()))?;
         }
@@ -254,11 +268,20 @@ fn stage_rootfs(built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Re
     match staged {
         Ok(()) => Ok(StagedRootfs::Sealed(scratch)),
         Err(error) => {
-            std::fs::remove_dir_all(&scratch)
-                .with_context(|| format!("removing {}", scratch.display()))?;
+            // The refusal stays the error; a leftover directory is swept next time.
+            if let Err(cleanup) = std::fs::remove_dir_all(&scratch) {
+                tracing::warn!(path = %scratch.display(), %cleanup, "could not remove a refused stage");
+            }
             Err(error)
         }
     }
+}
+
+/// Whether `pid` names a running process (one this user may not signal counts).
+fn process_is_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing; kill only checks that `pid` exists.
+    let signalled = unsafe { libc::kill(pid, 0) } == 0;
+    signalled || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 impl StagedRootfs {
@@ -266,6 +289,9 @@ impl StagedRootfs {
     fn place(self, built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Result<()> {
         match self {
             Self::Unsealed => {
+                // Rootfs first: a failure before the pair goes leaves the old
+                // pair, which refuses the new bytes, never old bytes unsealed.
+                copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4"))?;
                 for path in PAIR.map(|name| rev_dst.join(name)) {
                     match std::fs::remove_file(&path) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -274,7 +300,7 @@ impl StagedRootfs {
                         _ => {}
                     }
                 }
-                copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4"))
+                Ok(())
             }
             Self::KeptPair => copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4")),
             Self::Sealed(scratch) => {
@@ -1221,11 +1247,12 @@ mod tests {
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
     }
 
-    /// A crash at any point while a verified rootfs is placed leaves a revision
-    /// that still probes sealed: never a new rootfs beside an old pair, and never
-    /// a sealed revision without its pair.
+    /// A crash at any point while a verified rootfs is placed into a revision
+    /// that already had a pair leaves it still probing sealed, and never a new
+    /// rootfs beside an old pair. (A brand-new revision is not named by
+    /// `current` until the install relinks it last.)
     #[test]
-    fn every_intermediate_placement_still_boots_sealed() {
+    fn every_intermediate_placement_of_a_sealed_revision_still_probes_sealed() {
         for crashed_after in 0..SEALED_PLACEMENT.len() {
             let tmp = tempfile::tempdir().unwrap();
             let (build, old) = sealed_build(tmp.path());
@@ -1454,13 +1481,54 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (build, _) = sealed_build(tmp.path());
         let rev_dst = install_sealed(&build, tmp.path()).unwrap();
-        let stale = rev_dst.join(".reseal-1");
+        // A pid no process holds: what a crashed install leaves.
+        let stale = rev_dst.join(format!(".reseal-{}", libc::pid_t::MAX));
         std::fs::create_dir(&stale).unwrap();
         std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
 
         install_sealed(&build, tmp.path()).unwrap();
 
         assert!(!stale.exists(), "the orphaned image link is released");
+    }
+
+    /// A concurrent install's scratch directory, named by a live pid, is not
+    /// swept from under it.
+    #[test]
+    fn a_live_installs_sealing_directory_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        rebuild(&build);
+        let live = rev_dst.join(format!(".reseal-{}", std::os::unix::process::parent_id()));
+        std::fs::create_dir(&live).unwrap();
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        assert!(live.is_dir(), "a live install keeps its directory");
+    }
+
+    /// An unsealed build replaces the rootfs before it drops the pair, so a
+    /// failed copy leaves the old sealed rootfs with its pair, never unsealed.
+    #[test]
+    fn an_unsealed_reinstall_that_fails_to_copy_keeps_the_previous_pair() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        for name in PAIR {
+            std::fs::remove_file(build.join(name)).unwrap();
+        }
+        let rootfs = build.join("rootfs.ext4");
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = install_sealed(&build, tmp.path());
+
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o600)).unwrap();
+        result.expect_err("the build rootfs cannot be read");
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
     }
 
     #[test]
