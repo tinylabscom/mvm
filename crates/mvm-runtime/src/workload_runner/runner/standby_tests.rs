@@ -453,6 +453,9 @@ fn spawn_standby_captured_refuses_a_parent_cmdline_the_kernel_would_truncate() {
 #[test]
 fn spawn_standby_captured_refuses_without_the_launch_it_must_mirror() {
     let tmp = tempfile::tempdir().unwrap();
+    // Spawning a standby takes the activation barrier under MVM_HOME.
+    let mut env = TestEnv::new();
+    env.isolate_mvm_home(tmp.path().join("home"));
     let store = CheckpointStore::at(tmp.path().join("checkpoints"));
     let rootfs = tmp.path().join("parent-rootfs.ext4");
     std::fs::write(&rootfs, b"parent rootfs bytes").unwrap();

@@ -6,7 +6,7 @@ Validation: none — this is a proposed design; no code implements it and no tes
 **Status:** Proposed  
 **Date:** 2026-08-13  
 **Related:** ADR-001, ADR-014 (including `mvmd` production authority), ADR-020, ADR-022,
-ADR-023, ADR-035, ADR-042, ADR-063,
+ADR-023, ADR-035, ADR-003, ADR-063,
 ADR-047 (the agent memory plane); Plan 296,
 Plan 298, Plan 308, and Plan 329.  
 **Depends on:** ADR-057 for mailboxes and ADR-046 for the remaining proposed
@@ -14,9 +14,9 @@ message-fabric lanes. This ADR defines no message types of its own and consumes
 `mvm_contract::protocol::mailbox`.
 The workflow communication workstream cannot start before the fabric's local
 mailbox milestone lands.  
-**Reconciled by:** ADR-051, as amended by ADR-057, which names the shared
+**Reconciled by:** ADR-062 §0, as amended by ADR-057, which names the shared
 workload actor model, settles the vocabulary split against this ADR, and
-records the rejection of a third-party actor framework.
+records the rejection of a third-party actor framework (ADR-062 §10).
 **Research basis:**
 specs/research/intelligent-capability-secure-microvm-workflows.md (retired; recover from tag specs-archive-2026-11-02).
 
@@ -736,7 +736,7 @@ Before implementation reaches production:
 1. Amend ADR-001 with the controller, workflow, mailbox, resource-amplification,
    semantic-planning, and cross-node threat model and preview claims.
 2. Amend ADR-014's `mvmd` launch-authority rule with the precise `mvmd`-rooted delegation rule.
-3. Write a guest-host encrypted-session ADR reconciling ADR-008 and ADR-020.
+3. Write a guest-host encrypted-session ADR reconciling ADR-023's encryption layering and ADR-020.
 4. Write or finalize the mailbox transactional-storage and archive ADR.
 5. Decide private actor checkpoint semantics and classification/declassification
    policy if not fully covered by existing checkpoint decisions.

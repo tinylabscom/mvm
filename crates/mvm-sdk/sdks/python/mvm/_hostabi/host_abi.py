@@ -19,6 +19,13 @@ ApprovalHead = str
 
 
 @dataclass
+class AttestationBodyData:
+    identity_pubkey_hex: str
+    nonce_hex: str
+    schema_version: int
+
+
+@dataclass
 class AttestationExportReply:
     payload: List[int]
     signature: List[int]
@@ -28,13 +35,6 @@ class AttestationExportReply:
 @dataclass
 class AttestationExportRequest:
     pass
-
-
-@dataclass
-class AttestationProviderData:
-    compiled: bool
-    feature: str
-    name: str
 
 
 class AttestationPublicKeyFileKind(Enum):
@@ -47,7 +47,6 @@ class AttestationSelfIdentityKind(Enum):
 
 @dataclass
 class AttestationStatusReply:
-    providers: List[AttestationProviderData]
     pubkey_hex: str
     public_path: str
     secret_path: str
@@ -71,6 +70,13 @@ class AttestationTrust2:
 
 
 AttestationTrust = Union[AttestationTrust1, AttestationTrust2]
+
+
+@dataclass
+class AttestationVerifyReply:
+    body: AttestationBodyData
+    signer_id: str
+    trust: AttestationTrust
 
 
 @dataclass
@@ -464,15 +470,10 @@ class GuestProcWaitRequest:
 
 
 @dataclass
-class HardwareMeasurementData:
-    measurement_hex: str
-    provider: str
-
-
-@dataclass
 class HostPort:
     host: str
     port: int
+    cleartext: Optional[bool] = None
 
 
 @dataclass
@@ -1176,6 +1177,12 @@ class AttestationStatus:
 
 
 @dataclass
+class AttestationVerify:
+    reply: AttestationVerifyReply
+    request: AttestationVerifyRequest
+
+
+@dataclass
 class BackendCapabilities:
     reply: BackendCapabilitiesReply
     request: BackendCapabilitiesRequest
@@ -1401,22 +1408,6 @@ class TelemetryStatus:
 class AgentErrorReply:
     kind: RunEntrypointError
     message: str
-
-
-@dataclass
-class AttestationBodyData:
-    boot_measurement: str
-    identity_pubkey_hex: str
-    nonce_hex: str
-    schema_version: int
-    hw_measurement: Optional[HardwareMeasurementData] = None
-
-
-@dataclass
-class AttestationVerifyReply:
-    body: AttestationBodyData
-    signer_id: str
-    trust: AttestationTrust
 
 
 @dataclass
@@ -1758,12 +1749,6 @@ class SessionCallReply:
 class StreamEvent:
     data_b64: str
     stream: StreamName
-
-
-@dataclass
-class AttestationVerify:
-    reply: AttestationVerifyReply
-    request: AttestationVerifyRequest
 
 
 @dataclass

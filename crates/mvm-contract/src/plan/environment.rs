@@ -138,12 +138,7 @@ impl EnvironmentPolicy {
                 return Err(fail());
             }
         } else if host.len() > 253
-            || host.split('.').all(|label| {
-                label.bytes().all(|b| b.is_ascii_digit())
-                    || label.strip_prefix("0x").is_some_and(|hex| {
-                        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-            })
+            || crate::policy::network_policy::is_numeric_ipv4_spelling(host)
             || host.split('.').any(|label| {
                 label.is_empty()
                     || label.len() > 63
@@ -708,6 +703,11 @@ mod tests {
             "[::1%lo0]:443",
             "a..com:443",
             "-a.com:443",
+            // The cleartext opt-in is a user allow-host spelling, not a
+            // signed authority.
+            "http://example.com:80",
+            "http://[::1]:80",
+            "http://127.0.0.1:80",
         ] {
             assert!(EnvironmentPolicy::parse_authority(host).is_err(), "{host}");
         }

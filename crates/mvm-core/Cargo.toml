@@ -10,6 +10,10 @@ authors.workspace = true
 
 [dependencies]
 mvm-contract = { workspace = true, default-features = false, features = ["protocol", "volume"] }
+# `env_hygiene::helper_command` marks every inherited descriptor close-on-exec
+# in each host helper through its `fd_hygiene`; a libc-only leaf, so no new
+# external crate and no cycle.
+mvm-setpriv.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 # Host-only: the `did_key` module's did:key codec. Optional so guest binaries
@@ -20,7 +24,6 @@ blake3 = { workspace = true, optional = true }
 serde_jcs = "0.1"
 # Host-only: `workload_address` normalization. Optional; `host-state` pulls it.
 unicode-normalization = { version = "0.1", optional = true }
-chrono.workspace = true
 # The no_std + alloc foundation crate. `plan::validity` re-exports its
 # `FreshnessClaims`; `plan::{types,verb,verb_trust}` are module aliases
 # onto its `plan` submodules.
@@ -42,8 +45,8 @@ sha2.workspace = true
 tar = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 thiserror.workspace = true
-# Optional: the only default-build async surface left is
-# `protocol`'s hostd IPC transport, gated behind `hostd-transport`.
+# Optional: the async host framing helpers are gated behind
+# `hostd-transport`.
 # `manifest-verify` (sigstore) pulls the rest. With both off, the default
 # `mvm-core` build is runtime-free.
 tokio = { workspace = true, optional = true }
@@ -88,7 +91,7 @@ p256 = { workspace = true, optional = true }
 p384 = { workspace = true, optional = true }
 # Only under the `schema` feature (protocol-schema codegen);
 # 0.8 matches the version mvm-sdk already pins, so no new lockfile entry.
-schemars = { version = "0.8", features = ["chrono"], optional = true }
+schemars = { version = "0.8", optional = true }
 # The per-VM name-constrained egress CA lives in
 # `crypto::egress_ca`, gated behind `egress-ca` so the foundation crate's default
 # closure doesn't pull `rcgen`/`ring`/`yasna` for non-egress consumers. Sync, no
@@ -117,12 +120,6 @@ libc.workspace = true
 # (`mvmctl/hostd-transport`); `manifest-verify` pulls it independently.
 # `xtask check-core-runtime-free` asserts `cargo tree -p mvm-core
 # -e no-dev` carries no `tokio` so this can't silently regress.
-[target.'cfg(target_os = "linux")'.dependencies]
-# TPM2 TSS bindings for the `attestation-tpm2` provider. Only resolved on
-# Linux; the provider code is also `cfg(target_os = "linux")` gated so
-# macOS builds never link against the TPM libraries.
-tss-esapi = { version = "7", optional = true }
-
 [features]
 default = []
 # OS-native key storage is host-only. Guest binaries retain the encrypted
@@ -179,10 +176,8 @@ test-support = []
 hostd-transport = ["dep:tokio", "tokio/io-util"]
 # Cosign-keyless manifest verification via the modular sigstore-verify stack.
 # Verification is synchronous and offline (embedded trust root + the bundle's
-# inline transparency-log inclusion proof) and never calls an async API. The
-# upstream rekor and tsa crates compile an HTTP client unconditionally; the
-# workspace patches them (third_party/sigstore-patches.md) so that client, and
-# the reqwest/hyper stack under it, is built only with `sigstore-network`.
+# inline transparency-log inclusion proof) and never calls an async API. With
+# default features off, the stack builds no HTTP client and no aws-lc.
 manifest-verify = [
     "dep:sigstore-verify",
     "dep:sigstore-trust-root",
@@ -191,13 +186,6 @@ manifest-verify = [
     "dep:p256",
     "dep:p384",
 ]
-# Opt back into the Sigstore network clients (Rekor, timestamp authority, TUF
-# trust-root fetch) for an embedder that fetches trust material online. No
-# shipped `mvmctl` surface enables it: verification there uses the embedded
-# trust root and the bundle's inline proofs.
-sigstore-network = ["manifest-verify", "sigstore-verify/rustls"]
-# TPM2 hardware attestation provider (`crypto::attestation::tpm2`). Linux only.
-attestation-tpm2 = ["dep:tss-esapi"]
 # Derive `schemars::JsonSchema` on the protocol types the
 # host↔guest RPC surface embeds (`AgentProfile`, `BackpressureReason`), so
 # `mvm-agentd`'s `emit_protocol_schema` bin can emit the protocol schema.
@@ -289,7 +277,7 @@ ipnet = { workspace = true }
 # crypto module; kept here so a future dep-trim of the main `rand` does
 # not silently break the signed_config tests.)
 rand.workspace = true
-# The `protocol` hostd-transport `#[tokio::test]`s need a runtime +
+# The hostd-transport `#[tokio::test]`s need a runtime +
 # macros regardless of which non-dev features pull tokio. Dev-only, so
 # the `-e no-dev` runtime-free gate ignores it.
 tokio = { workspace = true, features = ["macros", "rt", "io-util"] }

@@ -991,8 +991,8 @@ pub(in crate::commands) fn run_secure_started(
         let posture = crate::exec::PostureSink::new(mvm_client::admission::BootPosture::block());
         let result = crate::exec::run_captured_started(
             req,
-            Some(crate::exec::LaunchAdmit::CliCold(&admit)),
-            Some(&admit_ctx),
+            &admit,
+            &admit_ctx,
             Some(&posture),
             startup_started,
         );
@@ -1050,7 +1050,7 @@ pub(in crate::commands) fn run_secure_started(
         network_policy,
         source_override,
         RunAudit {
-            admit: Some(&admit),
+            admit: &admit,
             ctx: &admit_ctx,
             oci_provenance: &oci_provenance,
             outputs: &outputs,
@@ -1066,7 +1066,7 @@ pub(in crate::commands) fn run_secure_started(
 /// selection and later command/output audit.
 struct RunAudit<'a> {
     startup_started: std::time::Instant,
-    admit: Option<&'a crate::exec::CliColdAdmit<'a>>,
+    admit: &'a crate::exec::CliColdAdmit<'a>,
     ctx: &'a std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     /// Filled by image resolution, read by the admission that boots it.
     oci_provenance: &'a OciProvenanceSink,
@@ -1114,8 +1114,8 @@ fn run_run_args(
     // records as launched; only a failure to run at all records as failed.
     let result = crate::exec::run_started(
         req,
-        audit.admit.map(crate::exec::LaunchAdmit::CliCold),
-        Some(audit.ctx),
+        audit.admit,
+        audit.ctx,
         Some(&posture),
         audit.startup_started,
     );
@@ -1419,7 +1419,7 @@ fn write_run_receipt(
     let payload = RunReceiptPayload {
         schema_version: 1,
         receipt_id: uuid::Uuid::new_v4().to_string(),
-        recorded_at: chrono::Utc::now().to_rfc3339(),
+        recorded_at: mvm_core::util::time::utc_now_rfc3339(),
         invocation,
         outcome: ReceiptOutcome::from_exec_output(output),
     };

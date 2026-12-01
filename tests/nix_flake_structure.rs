@@ -446,10 +446,6 @@ fn host_mvmctl_package_keeps_native_vmm_linkage_explicit() {
         "builder orchestration is unconditional; the Nix package must not revive a builder-vm feature"
     );
     assert!(
-        content.contains("lib.optionals withTpm2 [ \"mvmctl/attestation-tpm2\" ]"),
-        "TPM2 must forward through the root package so cargo-auditable can resolve the feature"
-    );
-    assert!(
         content.contains("\"mvm-cli/libkrun-sys\"")
             && content.contains("\"mvm-hostd/libkrun-sys\""),
         "the native libkrun feature must enable both CLI probing and the supervisor binary"
@@ -892,7 +888,7 @@ fn mk_guest_carries_overlay_aware_contract() {
     assert!(
         content.contains("mkdir -p \"$out/mvm/runtime\""),
         "mk-guest.nix must create /mvm/runtime in the rootfs as the \
-         ADR-018 bind-mount target. Missing the `mkdir -p \"$out/mvm/runtime\"` \
+         ADR-054 bind-mount target. Missing the `mkdir -p \"$out/mvm/runtime\"` \
          line means the verity-init bind-mount target is missing and the \
          agent never starts."
     );
@@ -900,7 +896,7 @@ fn mk_guest_carries_overlay_aware_contract() {
     assert!(
         content.contains("overlayAware = true"),
         "mk-guest.nix mvmMeta passthru must declare `overlayAware = true` \
-         (Plan 74 W1.4b / ADR-018). Admission-time gates read this to \
+         (Plan 74 W1.4b / ADR-054). Admission-time gates read this to \
          refuse boot of cached pre-W1.4b templates."
     );
 

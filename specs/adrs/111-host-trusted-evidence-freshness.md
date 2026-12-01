@@ -43,8 +43,8 @@ session generation. A checkpoint revert launches a fresh, re-admitted VM. A
 paused instance's snapshot resume verifies its snapshot and replay epoch and,
 on the sealed Firecracker path, waits for post-restore reseeding before marking
 the guest admitted; this is not the same operation as creating a new signed
-plan. The `trust attest` export is a host-signed identity report with a zero
-boot-measurement sentinel, and its verifier checks signer trust and signature,
+plan. The `trust attest` export is a host-signed identity report carrying no boot
+or hardware measurement, and its verifier checks signer trust and signature,
 not the freshness of a measured workload state.
 
 These are useful but distinct kinds of evidence. Treating any one as a
@@ -209,7 +209,8 @@ The selected owner is the existing **local host-service boundary**:
 move lifecycle policy admission and cutover coordination behind
 `mvm-hostd`, exposed to CLI and SDK through the existing client contract.
 The authored workload-policy parser and composition rules belong in one
-shared `mvm-policy` library, below both `mvm-client` and `mvm-hostd`.
+shared module, `mvm_core::policy::authored`, below both `mvm-client` and
+`mvm-hostd`.
 `mvm-client` owns caller-facing policy selection and launch folding;
 `mvm-hostd` must independently validate the immutable committed closure
 with those same rules. Moving the resolver alone does not commit policy

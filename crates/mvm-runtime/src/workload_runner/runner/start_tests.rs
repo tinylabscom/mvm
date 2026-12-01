@@ -23,7 +23,7 @@ struct FailingActorBroker;
 fn runtime_no_dispatch_proof_binds_preboot_refusal_and_is_lost_before_dispatch() {
     let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
         .lock()
-        .expect("home lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_env, _home) = isolated_runtime_home();
     let root = tempfile::tempdir().unwrap();
     let rootfs = root.path().join("rootfs.ext4");
@@ -74,7 +74,7 @@ impl BrokerRegistrar for FailingActorBroker {
 fn actor_postboot_broker_failure_retains_original_vm_without_best_effort_stop() {
     let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
         .lock()
-        .expect("home lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_env, _home) = isolated_runtime_home();
     let driver = MockDriver::default();
     let slot = Arc::new(std::sync::Mutex::new(None));
@@ -105,7 +105,7 @@ fn actor_postboot_broker_failure_retains_original_vm_without_best_effort_stop() 
 fn actor_postboot_activation_barrier_failure_retains_original_vm() {
     let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
         .lock()
-        .expect("home lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_env, _home) = isolated_runtime_home();
     let driver = MockDriver::default();
     let slot = Arc::new(std::sync::Mutex::new(None));
@@ -168,7 +168,7 @@ fn only_the_hvf_supervisor_owns_console_capture() {
 #[test]
 fn boot_and_console_start_run_concurrently() {
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
-    let booted = console_boot::boot_while_starting_console(
+    let booted = console_boot::boot_beside(
         || {
             started_rx
                 .recv_timeout(Duration::from_secs(1))
@@ -1567,51 +1567,55 @@ fn activation_waits_for_the_admission_sync() {
 }
 
 /// A traced cold start names the runner's stages in order, with the
-/// runtime check timed apart from the selection work before it.
+/// runtime check timed apart from the selection work before it. Laps are
+/// process-wide, so it runs in its own process: any other launch test running
+/// beside it would lap into the same record.
 #[test]
 fn a_traced_runner_start_laps_its_stages_in_order() {
-    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    let mut env = TestEnv::new();
-    env.set("MVM_HOME", home.path());
-    env.set(mvm_core::launch_trace::PHASE_TIMING_ENV, "1");
+    mvm_core::util::test_env::isolated_env_probe(|| {
+        let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.set("MVM_HOME", home.path());
+        env.set(mvm_core::launch_trace::PHASE_TIMING_ENV, "1");
 
-    let driver = MockDriver::default();
-    let runner = WorkloadRunner::new(
-        driver.clone(),
-        RecordingSpawner::new("/run/ep.sock"),
-        RecordingBrokerRegistrar::new(),
-    );
-    let vm = "runner-traced-start";
-    let (_image, rootfs) = overlay_aware_rootfs(vm);
-    let cfg = checked_source_config(vm, rootfs);
-    let activation = spawn_activation_guest(driver.clone(), vm);
+        let driver = MockDriver::default();
+        let runner = WorkloadRunner::new(
+            driver.clone(),
+            RecordingSpawner::new("/run/ep.sock"),
+            RecordingBrokerRegistrar::new(),
+        );
+        let vm = "runner-traced-start";
+        let (_image, rootfs) = overlay_aware_rootfs(vm);
+        let cfg = checked_source_config(vm, rootfs);
+        let activation = spawn_activation_guest(driver.clone(), vm);
 
-    let before = mvm_core::launch_trace::recorded_laps().len();
-    mvm_core::launch_trace::lap_reset(None);
-    runner
-        .start_custodied(&cfg, Vec::new())
-        .expect("the traced launch starts");
-    activation.join().expect("activation guest");
+        let before = mvm_core::launch_trace::recorded_laps().len();
+        mvm_core::launch_trace::lap_reset(None);
+        runner
+            .start_custodied(&cfg, Vec::new())
+            .expect("the traced launch starts");
+        activation.join().expect("activation guest");
 
-    let names: Vec<String> = mvm_core::launch_trace::recorded_laps()[before..]
-        .iter()
-        .map(|lap| lap.name.clone())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "start.runner_preflight",
-            "start.lifecycle_lease",
-            "runtime_evidence.provenance_and_selection",
-            "runtime_evidence.source_runtime_check",
-            "start.runtime_bind",
-            "start.kernel_bind",
-            "start.runner_boot",
-        ]
-    );
+        let names: Vec<String> = mvm_core::launch_trace::recorded_laps()[before..]
+            .iter()
+            .map(|lap| lap.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "start.runner_preflight",
+                "start.lifecycle_lease",
+                "runtime_evidence.provenance_and_selection",
+                "runtime_evidence.source_runtime_check",
+                "start.runtime_bind",
+                "start.kernel_bind",
+                "start.runner_boot",
+            ]
+        );
+    });
 }
 
 /// A sync that fails means the admission cannot be shown afterwards. The

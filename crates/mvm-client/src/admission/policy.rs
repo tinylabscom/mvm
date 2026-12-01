@@ -141,7 +141,7 @@ pub fn shares_from_volume_cfg(
 /// `NetworkPolicy` digest into the plan; nothing resolves it into a file.
 ///
 /// Refuses, before anything is signed, a destination host the endpoint's
-/// gate could never pin (see [`mvm_policy::allow_host::check_destination_host`]),
+/// gate could never pin (see [`mvm_core::policy::authored::allow_host::check_destination_host`]),
 /// whichever source supplied it. A well-formed name that does not resolve
 /// is not refused here.
 pub(crate) fn generated_policy_ref(
@@ -156,12 +156,14 @@ pub(crate) fn generated_policy_ref(
         return Ok(None);
     }
     for rule in policy.resolve_rules().unwrap_or_default() {
-        mvm_policy::allow_host::check_destination_host(&rule.host).with_context(|| {
-            format!(
-                "egress destination {}:{} cannot be enforced",
-                rule.host, rule.port
-            )
-        })?;
+        mvm_core::policy::authored::allow_host::check_destination_host(&rule.host).with_context(
+            || {
+                format!(
+                    "egress destination {}:{} cannot be enforced",
+                    rule.host, rule.port
+                )
+            },
+        )?;
     }
     if !valid_component(tenant) {
         anyhow::bail!(
@@ -176,19 +178,16 @@ pub(crate) fn generated_policy_ref(
     Ok(Some(format!("{tenant}:{vm_name}")))
 }
 
-/// The `(host, port)` destinations a launch's network policy admits, sorted
-/// and de-duplicated, for the `plan.egress_destinations` audit record.
-/// Empty for deny-all and for unrestricted egress, which names no list.
+/// The destinations a launch's network policy admits, sorted and
+/// de-duplicated, for the `plan.egress_destinations` audit record. Each keeps
+/// its cleartext opt-in so the chain names it. Empty for deny-all and for
+/// unrestricted egress, which names no list.
 pub(crate) fn egress_destinations(
     policy: &mvm_core::network_policy::NetworkPolicy,
-) -> Vec<(String, u16)> {
-    let mut destinations: Vec<(String, u16)> = policy
-        .resolve_rules()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|rule| (rule.host, rule.port))
-        .collect();
-    destinations.sort();
+) -> Vec<mvm_core::network_policy::HostPort> {
+    let mut destinations = policy.resolve_rules().unwrap_or_default();
+    destinations
+        .sort_by(|a, b| (&a.host, a.port, a.cleartext).cmp(&(&b.host, b.port, b.cleartext)));
     destinations.dedup();
     destinations
 }

@@ -101,19 +101,371 @@ fn legacy_live_charge_and_pending_hold_share_one_total() {
     assert!(HostBudgetPermit::reserve_at(home.path(), &budget(), "new", charge()).is_err());
 }
 
-#[test]
-fn malformed_legacy_accounting_is_never_proof_of_free_capacity() {
-    for corrupt_charge in [false, true] {
-        let home = tempfile::tempdir().unwrap();
-        super::super::record_charge_at(home.path(), "legacy", charge()).unwrap();
-        let directory = mvm_core::config::vm_state_dir_at(home.path(), "legacy");
-        if corrupt_charge {
-            std::fs::write(directory.join(super::super::CHARGE_FILE), b"bad").unwrap();
-        } else {
-            atomic_io::write_private(&directory.join("hvf.pid"), b"2147483647 corrupt").unwrap();
-        }
-        assert!(HostBudgetPermit::reserve_at(home.path(), &budget(), "new", charge()).is_err());
+/// What a neighbour machine leaves in its state dir for these tests.
+struct Neighbour<'a> {
+    record: Option<&'a [u8]>,
+    marker: Option<&'a [u8]>,
+    plan: bool,
+}
+
+fn neighbour(home: &Path, name: &str, evidence: Neighbour<'_>) {
+    let directory = mvm_core::config::vm_state_dir_at(home, name);
+    mvm_core::config::create_private_dir(&directory).unwrap();
+    if let Some(record) = evidence.record {
+        atomic_io::write_private(&directory.join(super::super::CHARGE_FILE), record).unwrap();
     }
+    if let Some(marker) = evidence.marker {
+        atomic_io::write_private(&directory.join("hvf.pid"), marker).unwrap();
+    }
+    if evidence.plan {
+        atomic_io::write_private(
+            &directory.join(super::super::PLAN_FILE),
+            signed_plan_json(name).as_bytes(),
+        )
+        .unwrap();
+    }
+}
+
+/// `plan.json` as the launch path stashes it: the signed envelope.
+fn signed_plan_json(name: &str) -> String {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    serde_json::to_string(&mvm_core::plan::sign_plan(&plan(name), &key, "test-host")).unwrap()
+}
+
+fn live_marker() -> Vec<u8> {
+    platform::current_owner().unwrap().into_bytes()
+}
+
+/// A start-time marker naming a process that has exited.
+fn dead_marker() -> Vec<u8> {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity =
+        mvm_vmm::host::network_endpoint_spawn::EndpointPid::of_child(child.id()).render();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    identity.into_bytes()
+}
+
+/// A live handoff: the claimed child's `hvf.pid` is a link to the marker of
+/// the standby parent whose VMM it took over. The parent's dir keeps that
+/// marker and no charge evidence; the child carries the record and plan.
+///
+/// The names are the caller's: warnings are once per process, so a test that
+/// asserts silence must not share a machine name with any other test.
+fn handed_off(home: &Path, parent_marker: &[u8], parent: &str, child: &str) {
+    neighbour(
+        home,
+        parent,
+        Neighbour {
+            record: None,
+            marker: Some(parent_marker),
+            plan: false,
+        },
+    );
+    linked_child(
+        home,
+        child,
+        &mvm_core::config::vm_state_dir_at(home, parent).join("hvf.pid"),
+    );
+}
+
+/// A charged child whose `hvf.pid` is a link to `target`.
+fn linked_child(home: &Path, child: &str, target: &Path) {
+    let record = serde_json::to_vec(&charge()).unwrap();
+    neighbour(
+        home,
+        child,
+        Neighbour {
+            record: Some(&record),
+            marker: None,
+            plan: true,
+        },
+    );
+    std::os::unix::fs::symlink(
+        target,
+        mvm_core::config::vm_state_dir_at(home, child).join("hvf.pid"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_live_handoff_child_is_counted_once_through_its_linked_marker() {
+    let home = tempfile::tempdir().unwrap();
+    handed_off(
+        home.path(),
+        &live_marker(),
+        "standby-parent",
+        "claimed-child",
+    );
+    assert!(neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn a_dead_handoff_child_is_not_counted() {
+    let home = tempfile::tempdir().unwrap();
+    handed_off(
+        home.path(),
+        &dead_marker(),
+        "standby-parent",
+        "claimed-child",
+    );
+    assert!(!neighbour_is_counted(home.path()));
+}
+
+/// Admission runs under the ledger lock, so evaluating it must never block.
+fn neighbour_is_counted_promptly(home: &Path) -> bool {
+    let home = home.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(neighbour_is_counted(&home)));
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a linked marker must never block admission")
+}
+
+#[test]
+fn a_marker_linked_to_a_fifo_neither_blocks_admission_nor_frees_its_capacity() {
+    let home = tempfile::tempdir().unwrap();
+    let fifo = home.path().join("fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    linked_child(home.path(), "linked-to-a-fifo", &fifo);
+    assert!(neighbour_is_counted_promptly(home.path()));
+}
+
+#[test]
+fn a_marker_linked_to_an_oversize_file_keeps_its_machine_counted() {
+    let home = tempfile::tempdir().unwrap();
+    let huge = home.path().join("huge");
+    std::fs::write(&huge, vec![b' '; 1 << 20]).unwrap();
+    linked_child(home.path(), "linked-to-a-huge-file", &huge);
+    assert!(neighbour_is_counted_promptly(home.path()));
+}
+
+#[test]
+fn a_stray_file_beside_the_machine_dirs_does_not_refuse_a_boot() {
+    let home = tempfile::tempdir().unwrap();
+    let vms = mvm_core::config::vms_dir_at(home.path());
+    mvm_core::config::create_private_dir(&vms).unwrap();
+    std::fs::write(vms.join(".DS_Store"), b"finder").unwrap();
+    assert!(!neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn an_absurd_charge_is_refused_by_headroom_not_by_overflow() {
+    let home = tempfile::tempdir().unwrap();
+    let held = HostBudgetPermit::reserve_at(home.path(), &budget(), "held", charge()).unwrap();
+    let plan = plan("held");
+    held.bind_plan(&plan).unwrap();
+    held.mark_dispatching(&plan).unwrap();
+    let record = serde_json::to_vec(&MachineCharge {
+        memory_mib: u64::MAX,
+        cpu_millicores: u32::MAX,
+    })
+    .unwrap();
+    let marker = live_marker();
+    neighbour(
+        home.path(),
+        "absurd",
+        Neighbour {
+            record: Some(&record),
+            marker: Some(&marker),
+            plan: false,
+        },
+    );
+    let error = HostBudgetPermit::reserve_at(home.path(), &wider(), "next", charge())
+        .expect_err("a live machine claiming the whole host leaves no headroom");
+    assert!(
+        format!("{error:#}").contains("budget"),
+        "the refusal is the headroom, not an accounting failure: {error:#}"
+    );
+}
+
+fn wider() -> HostBudget {
+    HostBudget {
+        max_total_memory_mib: Some(1024),
+        ..budget()
+    }
+}
+
+/// Whether the neighbour is counted: a 512 MiB boot fits a 1024 MiB host
+/// either way, and fits a 512 MiB host only when the neighbour is not counted.
+/// Neither answer may be a refusal that has nothing to do with headroom.
+fn neighbour_is_counted(home: &Path) -> bool {
+    HostBudgetPermit::reserve_at(home, &wider(), "unrelated", charge())
+        .expect("one neighbour's evidence must never refuse an unrelated boot that fits");
+    match HostBudgetPermit::reserve_at(home, &budget(), "second", charge()) {
+        Ok(_) => false,
+        Err(error) => {
+            assert!(
+                format!("{error:#}").contains("budget"),
+                "only the headroom may refuse: {error:#}"
+            );
+            true
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_charge_record_falls_back_to_the_machines_plan() {
+    for record in [&b"bad"[..], b""] {
+        let home = tempfile::tempdir().unwrap();
+        let marker = live_marker();
+        neighbour(
+            home.path(),
+            "torn",
+            Neighbour {
+                record: Some(record),
+                marker: Some(&marker),
+                plan: true,
+            },
+        );
+        assert!(
+            neighbour_is_counted(home.path()),
+            "a live machine whose plan names its charge stays counted"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_charge_record_with_no_plan_hides_only_that_machine() {
+    for record in [&b"bad"[..], b""] {
+        let home = tempfile::tempdir().unwrap();
+        let marker = live_marker();
+        neighbour(
+            home.path(),
+            "torn",
+            Neighbour {
+                record: Some(record),
+                marker: Some(&marker),
+                plan: false,
+            },
+        );
+        assert!(!neighbour_is_counted(home.path()));
+    }
+}
+
+#[test]
+fn a_live_machine_with_no_charge_record_is_counted_from_its_plan() {
+    let home = tempfile::tempdir().unwrap();
+    let marker = live_marker();
+    neighbour(
+        home.path(),
+        "booting",
+        Neighbour {
+            record: None,
+            marker: Some(&marker),
+            plan: true,
+        },
+    );
+    assert!(neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn a_live_machine_with_no_charge_evidence_hides_only_that_machine() {
+    let home = tempfile::tempdir().unwrap();
+    let marker = live_marker();
+    neighbour(
+        home.path(),
+        "unknown",
+        Neighbour {
+            record: None,
+            marker: Some(&marker),
+            plan: false,
+        },
+    );
+    assert!(!neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn a_charge_record_with_no_pid_marker_is_not_a_live_machine() {
+    let home = tempfile::tempdir().unwrap();
+    let record = serde_json::to_vec(&charge()).unwrap();
+    neighbour(
+        home.path(),
+        "stopped",
+        Neighbour {
+            record: Some(&record),
+            marker: None,
+            plan: true,
+        },
+    );
+    assert!(!neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn unreadable_pid_evidence_keeps_the_machine_counted() {
+    let home = tempfile::tempdir().unwrap();
+    let record = serde_json::to_vec(&charge()).unwrap();
+    neighbour(
+        home.path(),
+        "unprovable",
+        Neighbour {
+            record: Some(&record),
+            marker: Some(b"2147483647 corrupt"),
+            plan: false,
+        },
+    );
+    assert!(neighbour_is_counted(home.path()));
+}
+
+#[test]
+fn a_held_machine_with_a_torn_charge_record_is_counted_once_through_its_hold() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = HostBudgetPermit::reserve_at(home.path(), &budget(), "held", charge()).unwrap();
+    let plan = plan("held");
+    permit.bind_plan(&plan).unwrap();
+    permit.mark_dispatching(&plan).unwrap();
+    let marker = live_marker();
+    neighbour(
+        home.path(),
+        "held",
+        Neighbour {
+            record: Some(b"bad"),
+            marker: Some(&marker),
+            plan: true,
+        },
+    );
+    assert!(neighbour_is_counted(home.path()));
+    let roomier = HostBudget {
+        max_total_memory_mib: Some(1536),
+        ..budget()
+    };
+    let _unrelated =
+        HostBudgetPermit::reserve_at(home.path(), &wider(), "unrelated", charge()).unwrap();
+    assert!(
+        HostBudgetPermit::reserve_at(home.path(), &roomier, "third", charge()).is_ok(),
+        "the hold and its torn record are one machine, not two"
+    );
+}
+
+#[test]
+fn retiring_a_dead_machine_with_a_torn_charge_record_does_not_refuse_the_next_boot() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity =
+        mvm_vmm::host::network_endpoint_spawn::EndpointPid::of_child(child.id()).render();
+    let permit = HostBudgetPermit::reserve_at(home.path(), &budget(), "first", charge()).unwrap();
+    let plan = plan("first");
+    permit.bind_plan(&plan).unwrap();
+    permit.mark_dispatching(&plan).unwrap();
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "first");
+    mvm_core::config::create_private_dir(&directory).unwrap();
+    atomic_io::write_private(&directory.join("hvf.pid"), identity.as_bytes()).unwrap();
+    permit.record_started("first").unwrap();
+    drop(permit);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(directory.join(super::super::CHARGE_FILE), b"").unwrap();
+    assert!(
+        HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge()).is_ok(),
+        "a dead machine's unreadable record must not stand between the host and its next boot"
+    );
 }
 
 #[test]
@@ -429,7 +781,7 @@ fn never_dispatched_reconciliation_refuses_ordinary_dispatched_and_running_holds
 fn runtime_preboot_proof_keeps_coordinator_charged_until_durable_cancellation() {
     let _guard = mvm_runtime::base::runtime_meta::HOME_TEST_LOCK
         .lock()
-        .expect("home lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = tempfile::tempdir().unwrap();
     let mut env = mvm_core::util::test_env::TestEnv::new();
     env.isolate_mvm_home(home.path());
@@ -558,4 +910,252 @@ fn a_group_writable_config_is_refused_with_its_path_and_the_fix() {
     // Saving again replaces the file at its private mode.
     mvm_core::user_config::save(&Default::default(), Some(&config_dir)).unwrap();
     assert!(budget_at(home.path()).is_ok());
+}
+
+#[test]
+fn a_standby_and_a_handoff_child_are_normal_states_and_log_no_warning() {
+    let home = tempfile::tempdir().unwrap();
+    handed_off(
+        home.path(),
+        &live_marker(),
+        "quiet-standby-parent",
+        "quiet-claimed-child",
+    );
+    let (_, logged) = crate::test_fixtures::capturing_warnings(|| {
+        neighbour_is_counted(home.path());
+        super::super::committed_at(home.path())
+    });
+    assert!(logged.is_empty(), "{logged}");
+}
+
+#[test]
+fn a_persistently_unreadable_record_is_warned_about_once() {
+    let home = tempfile::tempdir().unwrap();
+    let marker = live_marker();
+    neighbour(
+        home.path(),
+        "torn-and-repeated",
+        Neighbour {
+            record: Some(b"bad"),
+            marker: Some(&marker),
+            plan: false,
+        },
+    );
+    let (_, logged) = crate::test_fixtures::capturing_warnings(|| {
+        neighbour_is_counted(home.path());
+        neighbour_is_counted(home.path());
+    });
+    assert_eq!(
+        logged.matches("torn-and-repeated").count(),
+        1,
+        "one warning for one bad machine, however often it is evaluated: {logged}"
+    );
+}
+
+fn dispatched(home: &Path, name: &str) -> HostBudgetPermit {
+    let permit = HostBudgetPermit::reserve_at(home, &budget(), name, charge()).unwrap();
+    let plan = plan(name);
+    permit.bind_plan(&plan).unwrap();
+    permit.mark_dispatching(&plan).unwrap();
+    permit
+}
+
+#[test]
+fn a_failed_launch_with_no_process_marker_releases_its_hold() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = dispatched(home.path(), "first");
+    permit.settle_failed_launch("first").unwrap();
+    permit.settle_failed_launch("first").unwrap();
+    drop(permit);
+    HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge()).unwrap();
+}
+
+#[test]
+fn a_failed_launch_whose_process_lives_stays_charged() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = dispatched(home.path(), "first");
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "first");
+    std::fs::create_dir_all(&directory).unwrap();
+    atomic_io::write_private(
+        &directory.join("hvf.pid"),
+        platform::current_owner().unwrap().as_bytes(),
+    )
+    .unwrap();
+    permit.settle_failed_launch("first").unwrap();
+    drop(permit);
+    assert_refused_for_the_budget(home.path());
+}
+
+/// The hold is still counted: a second full-size machine is refused because it
+/// exceeds the budget, not because some machine locked the host out.
+fn assert_refused_for_the_budget(home: &Path) {
+    let error = HostBudgetPermit::reserve_at(home, &budget(), "second", charge()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("exceed this host's budget"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_failed_launch_with_an_unprovable_marker_stays_charged() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = dispatched(home.path(), "first");
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "first");
+    std::fs::create_dir_all(&directory).unwrap();
+    // A bare PID with no start time cannot prove which process it named.
+    atomic_io::write_private(
+        &directory.join("hvf.pid"),
+        std::process::id().to_string().as_bytes(),
+    )
+    .unwrap();
+    permit.settle_failed_launch("first").unwrap();
+    drop(permit);
+    assert_refused_for_the_budget(home.path());
+}
+
+#[test]
+fn a_coordinated_hold_is_never_settled_as_an_ordinary_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = HostBudgetPermit::reserve_at(home.path(), &budget(), "first", charge()).unwrap();
+    permit.bind_coordinator(&"a".repeat(64)).unwrap();
+    assert!(permit.settle_failed_launch("first").is_err());
+    drop(permit);
+    assert_refused_for_the_budget(home.path());
+}
+
+#[test]
+fn a_launcher_that_dies_after_the_spend_leaves_its_hold_charged() {
+    let home = tempfile::tempdir().unwrap();
+    // The launcher is killed between the spend and the settle: nothing settles.
+    std::mem::forget(dispatched(home.path(), "first"));
+    assert_refused_for_the_budget(home.path());
+}
+
+/// Where a host crash can stop `record_charge_at`, by what it leaves on disk.
+///
+/// The record's data is synced before it is renamed into place, so no point
+/// leaves a torn record. With no directory sync after the rename, a crash may
+/// lose the new name even after the call returned, which is `BeforeRename`'s
+/// or `BeforeWrite`'s state reached later.
+#[derive(Clone, Copy, Debug)]
+enum CrashPoint {
+    BeforeWrite,
+    BeforeRename,
+    AfterRename,
+}
+
+const CRASH_POINTS: [CrashPoint; 3] = [
+    CrashPoint::BeforeWrite,
+    CrashPoint::BeforeRename,
+    CrashPoint::AfterRename,
+];
+
+/// A machine dir as the host finds it after rebooting from a crash at `point`.
+fn crashed_at(home: &Path, name: &str, point: CrashPoint, marker: Option<&[u8]>, plan: bool) {
+    neighbour(
+        home,
+        name,
+        Neighbour {
+            record: None,
+            marker,
+            plan,
+        },
+    );
+    let directory = mvm_core::config::vm_state_dir_at(home, name);
+    let record = serde_json::to_vec(&charge()).unwrap();
+    match point {
+        CrashPoint::BeforeWrite => {}
+        // The synced temp file the rename never moved.
+        CrashPoint::BeforeRename => {
+            atomic_io::write_private(&directory.join(".tmpcrash1"), &record).unwrap();
+        }
+        CrashPoint::AfterRename => {
+            atomic_io::write_private(&directory.join(super::super::CHARGE_FILE), &record).unwrap();
+        }
+    }
+}
+
+fn counted_after_crash(point: CrashPoint, marker: Option<&[u8]>, plan: bool) -> (bool, u64) {
+    let home = tempfile::tempdir().unwrap();
+    crashed_at(home.path(), "crashed", point, marker, plan);
+    (
+        neighbour_is_counted(home.path()),
+        super::super::committed_at(home.path()).memory_mib,
+    )
+}
+
+#[test]
+fn a_charge_record_lost_to_a_host_crash_frees_nothing_a_surviving_one_holds() {
+    // A host crash ends every VMM, so each machine's marker is dead or gone.
+    let dead = dead_marker();
+    for marker in [Some(&dead[..]), None] {
+        for plan in [true, false] {
+            for point in CRASH_POINTS {
+                assert_eq!(
+                    counted_after_crash(point, marker, plan),
+                    (false, 0),
+                    "{point:?}, marker {:?}, plan {plan}",
+                    marker.is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_charge_record_lost_to_a_host_crash_never_counts_more_than_one_that_survived() {
+    // A live marker stands for a reused bare pid after the reboot: the one
+    // way a dead machine's dir still reads as possibly running.
+    let live = live_marker();
+    for plan in [true, false] {
+        let survived = counted_after_crash(CrashPoint::AfterRename, Some(&live), plan);
+        assert_eq!(survived, (true, 512));
+        for point in [CrashPoint::BeforeWrite, CrashPoint::BeforeRename] {
+            let lost = counted_after_crash(point, Some(&live), plan);
+            assert_eq!(lost, if plan { survived } else { (false, 0) }, "{point:?}");
+        }
+    }
+}
+
+#[test]
+fn a_held_machine_counts_once_whatever_a_crash_left_of_its_record() {
+    for point in CRASH_POINTS {
+        let home = tempfile::tempdir().unwrap();
+        let permit =
+            HostBudgetPermit::reserve_at(home.path(), &budget(), "held", charge()).unwrap();
+        let plan = plan("held");
+        permit.bind_plan(&plan).unwrap();
+        permit.mark_dispatching(&plan).unwrap();
+        crashed_at(home.path(), "held", point, Some(&dead_marker()), true);
+        // Exactly one 512 MiB charge: on a 1024 MiB host one more fits, two do not.
+        let _one_more =
+            HostBudgetPermit::reserve_at(home.path(), &wider(), "one-more", charge()).unwrap();
+        let error = HostBudgetPermit::reserve_at(home.path(), &wider(), "two-more", charge())
+            .expect_err("the hold and the new boot fill the host");
+        assert!(
+            format!("{error:#}").contains("exceed this host's budget"),
+            "{point:?}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn a_charge_record_that_cannot_be_renamed_into_place_fails_the_start() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "blocked");
+    // A non-empty directory where the record goes: the temp file writes and
+    // syncs, and the rename is what fails.
+    let target = directory.join(super::super::CHARGE_FILE);
+    std::fs::create_dir_all(target.join("occupied")).unwrap();
+    assert!(
+        super::super::record_charge_at(home.path(), "blocked", charge()).is_err(),
+        "a record that did not land must fail the start"
+    );
+    assert!(target.is_dir());
+    let leftovers: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != super::super::CHARGE_FILE)
+        .collect();
+    assert!(leftovers.is_empty(), "no temp file is left: {leftovers:?}");
 }

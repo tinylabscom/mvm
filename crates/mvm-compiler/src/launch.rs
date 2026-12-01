@@ -45,8 +45,8 @@ struct LaunchPlan<'a> {
     mounts: serde_json::Value,
     network: serde_json::Value,
     source: &'a SourcePlan,
-    /// Composer's threat tier. Drives mvmd's SMT-affinity scheduler
-    /// matrix together with each addon's `[security].trust_tier`.
+    /// Composer's threat tier. Recorded in the plan; no scheduler
+    /// consumes it today.
     threat_tier: serde_json::Value,
     /// Addon-uses passed through from the IR. v1 carries the raw
     /// AddonUse list (name, alias, tier, ref, sha256, params); the

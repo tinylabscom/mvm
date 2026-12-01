@@ -9,15 +9,13 @@ Accepted.
 
 ## Amendment
 
-*2026-08-24.* The project now ships an opt-in TPM2 attestation provider
-(`mvm-core/attestation-tpm2`) that can quote PCR values from a host TPM
-or a software TPM. This reverses the earlier "hardware-backed key
-attestation is out of scope" wording, but only to the extent that the
-provider is a supported measurement source. It does **not** reverse the
-trusted-host boundary: a malicious host remains out of scope, because the
-host still owns the TPM, the TCTI connection, and the launch material.
-The "Explicit out of scope" and "Non-goals" sections below are updated
-to reflect this narrower in-scope change.
+*2026-11-30.* The opt-in TPM2 attestation provider added on 2026-08-24 is
+removed. No shipped path invoked it, and the host attestation report carried
+an all-zero boot measurement and no hardware measurement, so it bound nothing.
+`mvmctl trust attest` reports now bind only the host identity key and a fresh
+nonce; they are not evidence of a measured boot. Hardware-backed key
+attestation is out of scope again, as the "Explicit out of scope" and
+"Non-goals" sections below state.
 
 ## Context
 
@@ -50,11 +48,8 @@ A **malicious host** — the machine running `mvmctl` itself — is out of
 scope. mvmctl trusts the host with the hypervisor, the GC roots, the
 user's secrets, and the private signing keys. **Multi-tenant guests** are
 out of scope: one guest is one workload. **Hardware-backed key
-attestation against a malicious host** remains out of scope: a real TPM2
-source is now supported as an opt-in, host-measured attestation input,
-but it does not move the trusted-host boundary because the host still
-controls the TPM, the TCTI, and the launch material (see "Explicit out
-of scope" and "Amendment" above).
+attestation** is out of scope: mvm ships no hardware attestation provider
+(see "Explicit out of scope" and "Amendment" above).
 
 ### Hardware boundary, not a userspace syscall sandbox
 
@@ -373,8 +368,15 @@ not paraphrase this row without them.
    HVF resident handoff resumes the parent's own supervisor by signal — a
    process born grant-less as shared pool capacity, which binding now would
    bind the pool rather than the claim. `bind_spawn` wraps a `Command` and
-   this tree has no post-spawn attach, so on those two paths a claimed child's
-   CPU bound is a ledger entry and not a `cpu.max`. Wall clock is re-armed on an HVF
+   this tree has no post-spawn attach. On the preloaded path no grant reaches
+   that process: a launch whose signed plan carries a CPU grant does not resume
+   its reserved child. It takes the saved-state fork of another standby,
+   leaving the child intact, or, when none is ready, the reserved standby is
+   destroyed so the launch can boot cold under its admitted name. The claim
+   also refuses to resume a preloaded child under such a plan
+   (`fn:a_preloaded_child_refuses_a_plan_with_a_cpu_grant`). On the HVF
+   resident handoff a claimed child's CPU bound is a ledger entry and not a
+   `cpu.max`. Wall clock is re-armed on an HVF
    forked child from its own plan, per limit 2; it is not on a Firecracker
    restore. A claimed child is different: it
    has an admitted plan of its own, and on HVF the resident handoff carries
@@ -388,12 +390,70 @@ not paraphrase this row without them.
    racing each other can both read the same total and both be admitted,
    overshooting by one boot; closing that needs a host-wide lock held across
    measure-and-start. Its CPU arm sums only *granted* shares, so an ungranted
-   workload is uncapped and contributes nothing. And its liveness and record
-   reads fail open in the undercount direction — an unreadable charge record
-   makes one machine invisible rather than refusing every boot on the host
-   (`fn:an_unreadable_charge_record_is_skipped_rather_than_fatal`). Each is a
-   deliberate choice of the undercount failure over the lockout failure, which
-   is the same judgement limit 4's counting rule makes.
+   workload is uncapped and contributes nothing. No unreadable record, marker or
+   stray file under `vms/` turns into an accounting error that refuses
+   unrelated boots. A machine held in the configured-budget ledger counts once
+   through its hold. Any other machine counts at its charge record, or at the
+   charge its persisted admitted plan implies when that record is missing or
+   unreadable. With neither readable it is invisible rather than refusing every
+   boot on the host, and a file that exists but will not read is warned about
+   once per process (`fn:an_unreadable_charge_record_is_skipped_rather_than_fatal`,
+   `fn:an_unreadable_charge_record_with_no_plan_hides_only_that_machine`). The
+   two sums differ in their liveness test:
+   - The ledger counts a machine while any pid marker leaves it possibly
+     running. A marker that cannot be read keeps it counted until its
+     directory is removed, unless one of its markers is a link.
+   - The advisory live-machine sum (default sizing, standby room) counts only a
+     marker that names a live process.
+   - Both judge a dir holding a link (a live-handoff child's marker, linked to
+     its standby parent's) by whether some marker names a live process. So a
+     dangling link, or a malformed marker beside a link, counts nothing. In
+     the ledger, a link whose target is not a small regular file still keeps
+     the machine counted. Every marker read is non-blocking and bounded, so no
+     marker can stall an admission.
+
+   The charge record's bytes are synced before it is renamed into place, but
+   its directory is not synced afterwards. After a host crash a record may be
+   absent but is never torn, on storage that honours flushes; a FUSE or
+   virtiofs-backed `~/.mvm` gives only what its server gives. Every launch
+   path that starts a machine writes a fresh record after a fresh admission
+   (`fn:a_charge_record_lost_to_a_host_crash_never_counts_more_than_one_that_survived`).
+   A same-identity checkpoint restore takes neither, so a restored machine is
+   counted only through whatever its earlier run left in place, which a host
+   crash may have lost (issue #6046).
+
+   A charge too large to add saturates. It reads as the whole host, which the
+   headroom check then refuses. An idle standby carries no record or plan, so
+   admission does not count it, by design; the standby budget bounds it
+   instead. Each of these is a deliberate choice of the undercount failure over
+   the lockout failure, which is the same judgement limit 4's counting rule
+   makes.
+
+   A `vm_full` fork child is admitted at the memory its restore maps: the
+   saved RAM's authenticated length, which Firecracker sizes the guest from
+   and which the HVF restore refuses to be shorter than the RAM its captured
+   config maps, so the charge is never below the mapped RAM.
+   Copy-on-write sharing with the parent is not credited. Its hold is reserved
+   at admission, re-checked against the budget immediately before the restore
+   can start a VMM, and recorded once the child runs; the charge record is
+   written with or without a budget, as a cold launch writes it
+   (`fn:a_vm_full_fork_that_fits_is_charged_and_counted_by_the_next_admission`,
+   `fn:a_vm_full_fork_past_the_budget_at_dispatch_is_refused_before_restore`,
+   `fn:a_fork_is_admitted_at_the_memory_its_restore_maps_not_the_host_default`).
+   A fork that fails is settled by the ledger's liveness rule above: its hold
+   is released when no marker leaves the child possibly running, and kept
+   charged otherwise. Three gaps remain open. A launcher killed between
+   spending a hold and settling it leaves the hold `Dispatching` permanently:
+   nothing retires that phase, so it overcounts after the machine dies and
+   blocks the name under a budget. That holds for every launch kind, and
+   fs_quick forks reach the same state on every launch because they never
+   record their charge (#6015). Only `vm_full` forks settle a failed launch:
+   a cold transient that fails after spending its hold also leaves it
+   `Dispatching` (#6015). And on Firecracker, a scope or socket wait
+   that times out while the detached launcher is still pending can later exec
+   an idle Firecracker that carried no marker when the hold was released, so
+   it is not counted; before this change the fork's hold was dropped in that
+   case too.
 6. **Memory and task ceilings at spawn hold only on a Linux host with a systemd
    user session. (PARTIAL, by host.)** Where they hold, every VMM spawn —
    Firecracker cold boots and every Firecracker snapshot load (fork, pool
@@ -438,6 +498,108 @@ not paraphrase this row without them.
      rootfs-inject helper VM, spawn without a scope.
    - **Wasm has no VMM process to scope** and reports both dimensions as
      `declared`; its store limits are not reported here.
+7. **A claimed standby's process is never stopped by expiry. (OPEN, #6033.)**
+   Expiry drops a `Claimed` standby record without signalling its process,
+   because after a handoff that process is the claimed VM. On the HVF
+   resident handoff, a launcher that dies after reserving a parent and before
+   handing it off therefore leaves the parent's supervisor running, outside
+   both the standby and the host budget. Nothing stops it short of a reboot
+   or a manual kill (`mvmctl cache prune` does not), and the next refill
+   replaces the dropped record with a new parent, so each such crash leaks
+   one parent.
+
+**Preloaded warm standby limits — what a paused child costs while it waits.**
+On Firecracker, a standby may hold a child already restored from the parent's
+checkpoint and paused, so a claim resumes it instead of rebuilding it. These
+are limits, not guarantees:
+
+1. **Plaintext memory and rootfs at rest from preload until the run ends.** A
+   restored VMM reads plaintext, so the child's state dir (mode 0700) holds the
+   parent's decrypted memory image (`mem.bin`) and rootfs from preload. A claim
+   resumes that same VMM, whose guest memory is backed by that `mem.bin`, so
+   the files stay for the claimed child's whole run and go when its state dir
+   is removed at the end of the run. A saved-state claim also decrypts into the
+   child's dir and runs from it, so the in-run window exists on both paths;
+   preloading adds the window before the claim. That window ends when the
+   child is claimed, expires (the 30-minute standby TTL the launch path and
+   `mvmctl cache prune` apply), is evicted, or has its reservation
+   released. Until then a saved-state standby keeps only sealed chunks. The
+   parent is a planless factory boot: no plan, tenant, secrets or volumes, so
+   the image holds no workload's data. Expiry, budget eviction and a released
+   reservation stop the child through the identity-checked Firecracker teardown
+   the orphan sweep uses, which signals a pid only after confirming it is the
+   Firecracker serving the child's API socket, and remove that dir once
+   nothing answers that socket
+   (`fn:expiry_stops_a_preloaded_child_and_removes_its_memory_image`,
+   `fn:budget_eviction_removes_a_preloaded_childs_memory_image`). A refill that
+   dies after starting the paused VMM and before publishing its record leaves
+   a child no record names. The orphan sweep stops it and removes its dir,
+   using the owner marker written before the VMM starts
+   (`fn:a_preloaded_child_whose_standby_record_is_gone_is_stopped_and_reaped`).
+   A paused child found unusable before anything about it is checked or its
+   resume is requested (a missing state dir, a Firecracker that does not
+   answer its API socket within 2 s, or host channels that cannot be set up)
+   is stopped through the identity-checked Firecracker teardown and its
+   standby dropped; its guest never ran, so the launch keeps its admission and
+   boots cold (`cold_reason=preloaded_child_unusable`), or fails when it
+   requires a warm claim. The state-dir check and the probe run before the
+   claim spawns the child's endpoint or registers its broker, so for those no
+   plan material reaches an endpoint; a wedged child costs the probe plus its
+   stop, about 5 s. Host channels are set up after the endpoint and broker,
+   so when they fail, the endpoint has already been handed the plan's policy
+   and substitution secrets before it is reaped and the admission returned,
+   and the cold boot spawns a second endpoint. Any later failure (reading the
+   device anchors, a failed integrity check of the capture or the restored
+   layout, a late volume that cannot be attached, or the resume request itself,
+   which can take effect even when it reports failure) fails the launch with
+   its admission spent; the child is stopped and its standby dropped. The split
+   is a type (`PreloadedResumeError`), so only the first kind can return an
+   admission.
+   A child whose stop cannot be confirmed keeps its standby record `Claimed`
+   and its state dir, so nothing else boots under its name, until the TTL drops
+   the record and the orphan sweep removes the dir once its process is gone.
+   Until then its VMM holds guest memory no budget counts, and the claim's
+   endpoint (holding the plan's substitution secrets) and broker registration
+   are kept alive with it, even when the guest never ran. A failed claim after
+   host channels were armed may also leave their exit-capture thread and
+   descriptor until the launcher exits.
+   The teardown counts a missing `fc.pid` as stopped, so a wedged child whose
+   marker was removed is orphaned while the launch boots cold, until the orphan
+   sweep finds it. The probe is not repeated before the resume, so a child that
+   wedges between the two costs up to the 30-second API budget and then fails
+   the launch with its admission spent.
+   A child the teardown cannot stop keeps its dir until the sweep finds its
+   process gone. Its standby record is dropped all the same, so the paused
+   VMM holds guest memory no budget counts, and a cold boot under its name is
+   refused while the dir remains. A host with `default_cpu_millicores` set prepares no paused
+   children, because every plan there carries a CPU grant. With no idle watcher
+   running and no `mvmctl` invocation, nothing applies the TTL. `machine stop
+   --all` does not drain standbys of either kind.
+2. **Content is verified when the child is preloaded, not when it is claimed.**
+   Preload authenticates the sealed checkpoint and its lineage before it
+   decrypts it. The claim re-checks the capture manifest, the paused device
+   layout (no network interface) and the runtime evidence; it does not hash
+   `mem.bin` or the rootfs again. A process running as the same user could
+   change those files in between. That is a malicious host, which this ADR
+   places out of scope, so this is reuse of verified bytes and not cached
+   authorization only under that model.
+3. **Guest RAM is bounded by `standby_memory_mib`, not by admission.** A paused
+   child is a live standby and counts against the standby budget at its full
+   guest memory; a child that does not fit is not prepared and its standby
+   stays saved-state. The budget applies when a child is prepared: lowering
+   `standby_memory_mib` does not evict a child already paused, which the
+   30-minute standby TTL then removes. The host budget's headroom is checked only at the
+   moment a child is preloaded. Admission does not count paused children,
+   which carry no admitted charge, so guest RAM on the host can reach
+   `host_budget_memory_mib` plus `standby_memory_mib`.
+4. **Its signed identity is chosen before admission.** The launch reserves the
+   child by taking its lifecycle gate, then admits its plan under the child's
+   name, so the plan, the dispatch charge, the endpoint, the broker
+   registration and the audit entries name the VM that runs; the claim refuses
+   a plan admitted under any other name
+   (`fn:a_preloaded_child_refuses_a_plan_admitted_under_another_name`). The
+   saved-state fork still runs its child under a fresh name that differs from
+   the name its plan was admitted under.
 
 ### Explicit out of scope
 
@@ -450,11 +612,10 @@ not paraphrase this row without them.
 - **Hardware-backed key attestation against a malicious host.** Every
   trust anchor a guest verifies today — the kernel cmdline, the per-launch
   config drive, even the dm-verity roothash — remains provisioned by the
-  same trusted launcher that provisions the material it protects. A real
-  TPM2 source is now supported as an opt-in, host-measured attestation
-  input, but it does not move the trusted-host boundary: the host still
-  owns the TPM, the TCTI connection, and the launch material, so a
-  compromised host remains out of scope. Real separation against a
+  same trusted launcher that provisions the material it protects. mvm
+  ships no hardware attestation provider; a host-measured TPM quote would
+  not move the trusted-host boundary anyway, because the host owns the TPM
+  and the launch material. Real separation against a
   malicious host still requires a trust root the host cannot forge —
   confidential-computing hardware (SEV-SNP/TDX) with CPU-signed
   attestation — and a future claim binding a grant's verifying key to an
@@ -651,7 +812,7 @@ second path or socket owner fails CI, while a projection test proves all flow
 classes share the same admitted object graph.
 
 **The retired `l3-vsock` path.** Two earlier ADRs historically supplied an
-opt-in raw-packet compatibility mode. ADR-042 superseded them, and the public
+opt-in raw-packet compatibility mode. ADR-003 retired them, and the public
 mode, guest TUN and agent, packet protocol, policy branch, host forwarders,
 VMM hooks, dependencies, packaging, and temporary migration ratchets are now
 deleted. Stale serialized declarations fail at the outer compatibility
@@ -953,8 +1114,7 @@ tuning decision.
 - **Malicious host defense.**
 - **Multi-tenant guests**, at the `mvm` layer.
 - **Hardware-backed key attestation as a defense against a malicious host.**
-  TPM2 measured-boot quotes are supported as an opt-in attestation input,
-  but they do not by themselves defeat a compromised host.
+  No hardware attestation provider ships.
 - **Network policy enforcement inside the dev/test-only QEMU backend.**
   The `NetworkPolicy` type and the seccomp tier filter network syscalls,
   but QEMU's start path carries no untrusted workload and is
@@ -1006,11 +1166,11 @@ tracked separately as a follow-up audit (see "deferred follow-ups").
 | 11 | App-dep volumes are CVE-scanned and SBOM-enumerated when sealed and hash-locked, and re-verified when the build cache reuses a volume | ci:app-deps-audit, fn:verify_sealed_volume, fn:verify_detects_tampered_content, fn:verify_detects_tampered_cve, fn:verify_detects_tampered_sbom, fn:apply_install_gate, fn:prod_rejects_high_cve_finding_pip_audit_shape, fn:prod_rejects_stub_sbom_as_missing_sbom | CycloneDX + pip-audit at seal time; No launch path attaches a dependency volume or verifies one at admission (issue #5962). The severity gate has no production launch caller and is declared dormant. | Shipped |
 | 12 | Every host-side service binding is plan-gated and audited | fn:unbound_service_returns_not_bound, fn:a_policy_refusal_is_audited_without_the_argument_value, fn:service_call_rejects_unknown_envelope_fields | ExecutionPlan.services binding (ADR-020) | Shipped |
 | 13 | The managed substitution path hands the guest placeholders, never raw secret values | fn:handed_placeholders_never_contain_the_secret_value, fn:endpoint_bin_serves_substitution_and_refuses_unbound_destination, fn:substitute_bound_credential | host-side substitution endpoint (ADR-023): the endpoint-minted environment handed to the guest contains placeholders, and the real credential is resolved only on the admitted host-side request path. The placeholders reach the workload per entrypoint call, not on the kernel cmdline (the `mvm.secret_env` token was removed); the bound-credential control uniquely names the real substitution implementation | Shipped |
-| 14 | OCI image provenance is recorded in the chain-signed audit log | fn:oci_provenance_event_is_chain_signed_with_required_labels, fn:prod_pull_requires_digest_pin_before_network, fn:prod_run_image_requires_digest_pin_before_network | cosign + OCI digest (ADR-017), recorded on the claim 8 admission flow (ADR-014). Unchanged in substance by Plan 319, but a `plan.oci_provenance` entry may now sit in a retired segment, so the claim holds over the tenant's segment *set* rather than over `<tenant>.jsonl` alone — `mvmctl trust audit verify` walks the set | Shipped |
+| 14 | OCI image provenance is recorded in the chain-signed audit log | fn:oci_provenance_event_is_chain_signed_with_required_labels, fn:prod_pull_requires_digest_pin_before_network, fn:prod_run_image_requires_digest_pin_before_network | cosign + OCI digest (ADR-054), recorded on the claim 8 admission flow (ADR-014). Unchanged in substance by Plan 319, but a `plan.oci_provenance` entry may now sit in a retired segment, so the claim holds over the tenant's segment *set* rather than over `<tenant>.jsonl` alone — `mvmctl trust audit verify` walks the set | Shipped |
 | 15 | A sealed production microVM has no shell, no DevOnly guest-agent verbs, and no PTY | fn:console_refused_on_sealed_image, ci:guest-agent-runtime-boundary, fn:following_the_console_never_writes_to_it, ci:no-ssh-forwarding, ci:sealed-prod-no-ssh | runtime profile + signed VerbGrant + host accessible-gate + console policy. The host→guest input plane is deliberately *not* claimed here: its properties are policy, not absence, and are witnessed at row 17. The two no-SSH lanes witness the absence of a remote-login path: `no-ssh-forwarding` is a source grep for SSH-capability tokens, `sealed-prod-no-ssh` mounts the runtime overlay this tree assembles and scans it for `sshd`, host keys, `sshd_config` and `authorized_keys`. Neither inspects the base root filesystems, which are built and published by the image repository | Shipped |
 | 16 | Egress substitution keeps a raw secret off the guest, bound-only, no value in audit | fn:handed_placeholders_never_contain_the_secret_value, fn:network_endpoint_refuses_unbound_destination, fn:audit_chain_carries_no_secret_value, fn:substitution_is_audited_when_upstream_fails_after_send | egress substitution leak-gate; reinforces claims 12+13 on the egress delivery (ADR-023) | Preview |
 | 17 | Workload stdin is grant-gated, single-writer, secret-scanned across frames, and every refusal is audited | fn:input_is_refused_without_a_plan_grant, fn:a_second_writer_is_refused_while_the_lease_is_held, fn:secret_material_split_across_frames_is_still_refused, fn:every_refusal_is_audited, fn:a_shell_entrypoint_with_the_grant_is_refused_and_names_the_reason, fn:the_endpoint_fingerprints_what_it_resolved_and_reports_no_value, fn:the_handshakes_two_halves_go_to_two_different_places, fn:a_secret_split_across_two_frames_does_not_reassemble_in_the_workload, fn:a_fingerprint_refusal_does_not_claim_the_bytes_are_the_secret | input grant token in a signed ExecutionPlan.services + per-VM lease with TTL + fingerprint-matching sliding-window secret scan + chain-signed payload-free refusal audit + sealed-tier shell-entrypoint refusal. Read the limits note below before treating this as enforced | Preview |
-| 18 | A workload's resource consumption is bounded at admission — per workload and across the host — and its VMM process is memory- and task-bounded, and CPU-bound when a share is granted, at spawn where the host has a mechanism | fn:a_boot_past_the_headroom_is_refused, fn:budget_ignores_dead_machines, fn:budget_counts_the_configured_maximum_not_current_usage, fn:an_empty_host_admits_a_boot_within_headroom, fn:an_unreadable_charge_record_is_skipped_rather_than_fatal, fn:admission_refuses_a_grant_over_the_ceiling, fn:the_ceiling_bounds_memory_even_though_no_one_granted_it, fn:prod_refuses_a_cpu_grant_on_a_backend_that_cannot_bound_cpu, fn:the_libkrun_tier_cannot_bound_cpu_off_linux, fn:host_cpu_mechanism_gap_honors_hvf_quota_range, fn:relay_config_threads_cpu_share_to_quota_scheduler, fn:apply_grants_reads_quota_record_from_state_dir, fn:a_share_grant_binds_the_spawn_when_the_mechanism_is_present, fn:a_spawn_with_no_grant_still_gets_memory_and_task_ceilings, fn:a_vm_with_no_recorded_scope_reads_back_as_declared_not_as_an_error, fn:a_scope_with_a_resolvable_cgroup_reads_back_its_enforcement, fn:an_unresponsive_manager_fails_the_launch_instead_of_hanging_it, fn:an_admitted_boot_writes_the_achieved_tier_to_the_audit_chain, fn:a_grant_that_cannot_be_applied_undoes_the_launch, fn:a_grant_that_fails_to_apply_refuses_the_cli_boot, fn:emit_memory_limit_exceeded_names_the_ceiling_and_the_mechanism, fn:a_wall_clock_bound_needs_a_clock_that_can_stop_the_workload, fn:a_signed_plan_from_the_launch_path_arms_the_timer, fn:a_granted_cpu_share_binds_a_real_spawn_to_its_quota, fn:a_spawn_past_its_memory_ceiling_is_killed_and_the_kill_is_recorded, fn:a_vmm_pushed_past_its_memory_ceiling_is_killed_and_audited, fn:a_firecracker_restored_child_is_cpu_bounded_by_its_admitted_grant, fn:an_hvf_restored_child_is_cpu_bounded_by_its_admitted_grant, fn:a_claimed_child_over_the_host_ceiling_is_refused, fn:a_claimed_child_within_the_ceiling_is_admitted, fn:the_refusal_names_the_ceiling_and_the_request, fn:pool_matching_is_unchanged_by_the_bound | operator-configured per-workload ceiling + host-wide budget summed over live machines only (pid-marker probe, configured maximum not current usage) + cgroup v2 `cpu.max` on a systemd transient scope on Linux, or an in-process HVF run-loop scheduler on macOS, read back and written to the chain-signed audit log + cgroup v2 `memory.max` (guest RAM plus a fixed overhead margin, swap excluded) and `pids.max` on that same scope for every VMM spawn on a Linux host with a systemd user session, read back with their values and audited, with an OOM kill recorded as `plan.memory_limit_exceeded` on the waited exit-report path. CPU is declared-only for libkrun, wall clock is enforced on the tiers whose supervisor holds the admitted plan (libkrun, HVF, AppleContainer), wasm bounds via fuel and epoch, a forked child is re-bound at spawn, and a warm-claimed child is bounded by the host ceiling at admission but spawn-bound on only one of its three claim paths — read the "Preview 18 limits" note below before treating this as enforced | Preview |
+| 18 | A workload's resource consumption is bounded at admission — per workload and across the host — and its VMM process is memory- and task-bounded, and CPU-bound when a share is granted, at spawn where the host has a mechanism | fn:a_boot_past_the_headroom_is_refused, fn:budget_ignores_dead_machines, fn:budget_counts_the_configured_maximum_not_current_usage, fn:an_empty_host_admits_a_boot_within_headroom, fn:an_unreadable_charge_record_is_skipped_rather_than_fatal, fn:admission_refuses_a_grant_over_the_ceiling, fn:the_ceiling_bounds_memory_even_though_no_one_granted_it, fn:prod_refuses_a_cpu_grant_on_a_backend_that_cannot_bound_cpu, fn:the_libkrun_tier_cannot_bound_cpu_off_linux, fn:host_cpu_mechanism_gap_honors_hvf_quota_range, fn:relay_config_threads_cpu_share_to_quota_scheduler, fn:apply_grants_reads_quota_record_from_state_dir, fn:a_share_grant_binds_the_spawn_when_the_mechanism_is_present, fn:a_spawn_with_no_grant_still_gets_memory_and_task_ceilings, fn:a_vm_with_no_recorded_scope_reads_back_as_declared_not_as_an_error, fn:a_scope_with_a_resolvable_cgroup_reads_back_its_enforcement, fn:an_unresponsive_manager_fails_the_launch_instead_of_hanging_it, fn:an_admitted_boot_writes_the_achieved_tier_to_the_audit_chain, fn:a_grant_that_cannot_be_applied_undoes_the_launch, fn:a_grant_that_fails_to_apply_refuses_the_cli_boot, fn:emit_memory_limit_exceeded_names_the_ceiling_and_the_mechanism, fn:a_wall_clock_bound_needs_a_clock_that_can_stop_the_workload, fn:a_signed_plan_from_the_launch_path_arms_the_timer, fn:a_granted_cpu_share_binds_a_real_spawn_to_its_quota, fn:a_spawn_past_its_memory_ceiling_is_killed_and_the_kill_is_recorded, fn:a_vmm_pushed_past_its_memory_ceiling_is_killed_and_audited, fn:a_firecracker_restored_child_is_cpu_bounded_by_its_admitted_grant, fn:an_hvf_restored_child_is_cpu_bounded_by_its_admitted_grant, fn:a_claimed_child_over_the_host_ceiling_is_refused, fn:a_claimed_child_within_the_ceiling_is_admitted, fn:the_refusal_names_the_ceiling_and_the_request, fn:pool_matching_is_unchanged_by_the_bound, fn:a_preloaded_child_refuses_a_plan_with_a_cpu_grant | operator-configured per-workload ceiling + host-wide budget summed over live machines only (pid-marker probe, configured maximum not current usage) + cgroup v2 `cpu.max` on a systemd transient scope on Linux, or an in-process HVF run-loop scheduler on macOS, read back and written to the chain-signed audit log + cgroup v2 `memory.max` (guest RAM plus a fixed overhead margin, swap excluded) and `pids.max` on that same scope for every VMM spawn on a Linux host with a systemd user session, read back with their values and audited, with an OOM kill recorded as `plan.memory_limit_exceeded` on the waited exit-report path. CPU is declared-only for libkrun, wall clock is enforced on the tiers whose supervisor holds the admitted plan (libkrun, HVF, AppleContainer), wasm bounds via fuel and epoch, a forked child is re-bound at spawn, and a warm-claimed child is bounded by the host ceiling at admission but spawn-bound on only one of its three claim paths — read the "Preview 18 limits" note below before treating this as enforced | Preview |
 | 19 | Every workload asset and pinned host share is content-identified in the signed plan, and share drift after admission fails closed | fn:admitted_share_digest_refuses_directory_changed_after_admission, fn:synthesized_plan_records_share_and_caller_asset_identities, fn:asset_identities_event_carries_kind_name_digest_labels, fn:asset_identity_rejects_malformed_digests, fn:test_audit_asset_id_parses | content-derived AssetIdentity records inside the signed ExecutionPlan (digest validated as 64-hex at the type boundary) + admission-time share digest pins re-verified by `enforce_admitted_shares` at mount time + synthesis auto-derivation of the compute environment + chain-signed `plan.asset_identities` emission + offline digest recomputation via `trust audit asset id` | Shipped |
 | 20 | Every published release artifact is authenticated under the release workflow's identity, directly or through a signed checksum manifest, and the build, fetch, install, and self-update paths refuse an artifact whose required signature is missing or invalid | ci:verify-release, ci:release-provenance, fn:accepted_identities_are_the_versioned_release_workflow, fn:a_missing_bundle_refuses_and_names_the_asset, fn:acquire_refuses_a_root_without_a_signature, fn:the_hash_skip_hatch_does_not_waive_the_root_signature, fn:an_archive_without_a_bundle_is_refused, fn:a_real_release_bundle_verifies_under_its_tag, fn:self_update_refuses_an_unsigned_checksum_manifest_before_parsing, fn:self_update_refuses_a_checksum_manifest_signed_for_another_tag, fn:fresh_install_trust_precedes_verifier_execution, fn:fresh_install_requires_tag_pinned_bundle, fn:fresh_install_has_no_unsigned_fallback, fn:an_unsigned_release_runtime_is_refused_and_nothing_is_cached, fn:a_release_runtime_that_misses_its_digest_is_refused_before_its_signature, fn:a_release_whose_evidence_does_not_verify_publishes_nothing, fn:the_cached_files_are_the_bytes_that_were_verified, fn:bootstrap_keeps_a_hatched_download_out_of_the_install, fn:bootstrap_refuses_a_hatched_download_before_any_other_step, fn:authenticated_bundle_returns_its_actual_signer_and_refuses_wrong_identity, fn:release_proof_without_a_launch_owned_set_cannot_be_admitted, fn:release_runtime_admission_refuses_missing_or_unwritable_audit_even_in_dev, fn:admitted_runtime_identity_is_chain_signed_and_tamper_detected | keyless cosign over release archives and checksum manifests with Fulcio + Rekor bundles; raw kernels, root filesystems, and metadata are authenticated by digest entries in those signed manifests. The `verify-release` job re-verifies the signatures after publication and checks each covered blob; the build gate refuses a missing or malformed bundle and production image-set acquisition refuses an unsigned pinned root before parsing. `mvmctl env update` verifies in-process. `install.sh` uses an installed verifier or cosign when available; on a fresh host it authenticates the baked archive against its carried hash before probing its `mvmctl`. A legacy or unpinned archive uses a separately hash-pinned temporary cosign, and an unpinned archive is never executed before its mandatory exact-tag bundle verifies. Self-update verifies the checksum manifest's bundle under its exact tag before parsing it, then each tarball's own bundle; the hash-skip hatch waives neither. The guest runtime is signed as a release archive with its `.sha256` sidecar; an ordinary release launch shares one authenticated archive snapshot across attachment, signed plan admission and lifecycle custody, while a built registry pack keeps its dispatch recheck. The signed plan and chain-signed admission entry name the verified runtime, and restore, fork and warm claim verify the retained generation instead of treating fresh cache data as its authority; see "Claim 20 boundaries" for trusted-host limits | Shipped |
 | 21 | OCI base images are OS-package- and kernel-inventoried, CVE-scanned against OSV, and SBOM-enumerated at pull time, and production admission refuses a missing scan, a sidecar bound to another digest, or any high/critical finding | fn:inventory_rootfs, fn:scan_inventory, fn:apply_base_image_gate, fn:a_prod_run_refuses_a_base_image_with_no_scan, fn:a_prod_run_refuses_a_base_image_with_a_high_severity_finding | the pull pipeline inventories the unpacked rootfs (dpkg status, apk installed, os-release, in-image kernel version; rpm is a named unsupported gap) and queries OSV directly over the repo HTTP client, writing `claims/<digest>.{cve.json,sbom.cdx.json}` beside the provenance record; `resolve_or_pull_run_image` applies the gate on every `--prod` run. Limits: the sidecars live in the host-controlled cache, so the gate verifies the scan's digest binding and verdict, not its honest production — a host insider can forge a clean sidecar (the image bytes themselves remain digest-pinned and dm-verity sealed); severity is best-effort (Debian/Alpine OSV records generally carry none, and `unknown` severities are reported but never gate-refusing); the gate covers registry-pulled images — the local ingest paths are dev-only | Shipped |
@@ -1472,7 +1632,7 @@ third-party dependency, so it is in-scope for review here).
 | X-S1 | Spoofing | G | Guest spoofs another workload's session by forging a session id | `AuthenticatedFrame` signature verification under a per-workload session key minted at admission and discarded at workload stop |
 | X-S2 | Spoofing | I | Insider runs a fake broker subprocess binary | Cosign-verify at spawn; TOCTOU-resistant verify-then-exec; subprocess config signed under the release key |
 | X-T1 | Tampering | I | Insider tampers with the audit chain on disk | Append-only file descriptor held by the audit-signing subprocess; a persisted chain head is independently verified; per-tenant encryption at rest |
-| X-T2 | Tampering | I | Insider tampers with the host signer key on disk | On enclave-equipped hosts the key never leaves the enclave; on non-enclave hosts the key file is mode 0600, immutable once written, and rollback-detected by a monotonic counter |
+| X-T2 | Tampering | I | Insider tampers with the host signer key on disk | No hardware-backed key yet: on every host the key is a file under the mvm keys directory. The secret half is created without overwriting at mode 0600 in a 0700 directory, and the checked loader refuses a secret half that is not exactly 0600, a half of the wrong length, and a public half that does not match the secret. Several processes still read the file directly without that check. Nothing makes the file immutable once written and no monotonic counter detects a rollback, so an insider running as the host user can read or replace the key (see Residual risk) |
 | X-R1 | Repudiation | G | Guest denies having made a call | Every dispatch, allowed or denied, emits a chain-signed audit entry with the service, verb, outcome, and correlation id |
 | X-I1 | Information disclosure | G | Guest reads another workload's local IPC socket | Per-VM socket paths under a supervisor-owned directory, mode 0600 |
 | X-I2 | Information disclosure | G | Guest infers state from response timing | A latency floor pads responses for the sensitive service class; a per-workload call-rate budget escalates to an audited abuse signal |
@@ -1493,14 +1653,22 @@ audit noise a guest can inject. The introspection service returns only a
 workload's own bound service set, so an unbound service is invisible to
 probing.
 
-**Residual risk, named and accepted.** A non-enclave host retains a
-trust-on-first-use posture for the host signer key until hardware-enclave
-support lands; `mvmctl doctor` surfaces this as a downgrade. All
+**Residual risk, named and accepted.** No host has a hardware-backed
+host signer key yet, so the key is trusted on first use; `mvmctl doctor`
+does not report this, and the audit posture self-test checks only that
+the key file exists at mode 0600. All
 workloads on a host share one audit-signing subprocess per VM, so a
 defect there affects that workload's whole audit stream — mitigated by
-keeping that subprocess minimal and security-reviewed. The host signer is
-a single point of admission availability; loss of the key means no plan
-can be admitted, with no recovery path today.
+keeping that subprocess minimal and security-reviewed. The host signer
+key has no rotation and no revocation: each mvm home keeps one long-lived
+key, nothing re-signs or retires the plans, grants, bundles or audit
+entries made under an earlier key, and no verifier consults a revocation
+list for it. Before 1.0 the only recovery from a lost or exposed key is to
+reinstall: delete the key and the state signed under it, let the next
+admission mint a new key, and have every host that trusted the old public
+key as a bundle publisher trust the new one. Several host processes load
+the secret key rather than one signer; reducing them to one is tracked in
+#6062 and is not a claim.
 
 ## Appendix: Claim implementation notes
 
@@ -1635,6 +1803,47 @@ read nowhere (its only mention is a doc comment in `mvm-contract::stream::edge`
 saying another mechanism is shaped after it). Building one is tracked in the
 issues.
 
+**Cleartext under production (limit, not a numbered claim).** A workload
+whose signed plan carries an agent-verb grant — every sealed production run,
+and also a dev run given `--agent-verb` and an operator-admitted trial boot,
+which become stricter — is read as production by the endpoint
+(`production_posture`). Such a workload does not originate plain HTTP the
+endpoint can identify as such unless the allow-list entry for that
+destination opted in with `--allow-host http://HOST[:PORT]`. The
+`EgressGate` refuses an admitted TCP flow to port 80 without the opt-in
+(`production_refuses_a_port_80_flow_that_was_not_opted_in`,
+`a_production_port_80_connect_is_refused_and_audited_as_cleartext`), and the
+request leg refuses an `http://` upstream on any port without it
+(`production_refuses_an_http_upstream_before_forward`); both record the
+refusal with the reason "cleartext_denied". The opt-in is a field of the
+policy entry, so it is inside the policy digest admission records in the
+signed plan; that digest is the binding. The endpoint's start-up comparison
+of its policy with that digest
+(`a_cleartext_opt_in_the_plan_did_not_sign_is_refused`) is a consistency
+check between two fields of one launcher-written config, not a signature
+check. A production endpoint refuses to start when the hosts the plan lets
+a bound secret reach — its stored allowed hosts narrowed by the plan's
+destinations for it, so a stored host the plan does not admit for that
+secret does not count — cover any host plain HTTP is admitted to: an opted
+name, an
+address that name pinned to at endpoint start, or an opted address literal,
+compared as canonical identities so another spelling of the same address or
+name is the same destination
+(`production_refuses_a_secret_bound_to_a_cleartext_destination`,
+`production_refuses_a_secret_bound_to_another_spelling_of_the_destination`). Outside
+production nothing is refused: a bound credential can still be sent to a
+destination opted into cleartext.
+
+Limits. Port 80 is the only plain-HTTP signal a spliced flow carries: plain
+HTTP on any other port, spliced without termination, is not detected, so this
+is not a promise that a production workload never sends unencrypted bytes.
+The signal is the port, so TLS on port 80 and an `https://host:80` request are
+refused without the opt-in too, and a production workload under an
+unrestricted policy is refused all port 80 with no opt-in short of an
+allow-list. An endpoint already running when a host upgrades keeps the old
+behaviour until its VM restarts. A fleet-signed production plan that relies on
+port 80 is refused until the fleet side can set the opt-in.
+
 <!-- absent:begin -->
 
 `MVM_ACK_UNRESTRICTED_NETWORK`.
@@ -1768,7 +1977,7 @@ and the missing walk, not Sigstore. The published `v0.28.0-rc.2`, `rc.4` and
   and admission mechanics.
 - `specs/adrs/020-host-services-broker.md` — claims 12 and 13's broker
   architecture, and the resident-daemon trust-gradient ledger.
-- `specs/adrs/021-pid0-portability-boundary.md` — the guest control
+- `specs/adrs/004-sealed-signed-builder-image.md` — the guest control
   surface the boundary-language decision above governs.
 - `specs/adrs/023-secrets-subsystem-egress-substitution.md` — the
   substitution mechanism behind claim 13 and preview claim 16.

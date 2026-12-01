@@ -62,7 +62,8 @@ pub use retention::{
 pub(crate) use sealed::chunk_opens;
 pub use verify::{
     CheckpointChainAnchor, checkpoint_ancestry, checkpoint_children, materialize_checkpoint_blobs,
-    materialize_chunked_blobs, materialized_blob_sha256, verify_content, verify_lineage,
+    materialize_chunked_blobs, materialized_blob_len, materialized_blob_sha256, verify_content,
+    verify_lineage,
 };
 use verify::{
     ensure_same_tenant, materialize_checkpoint_manifest, verify_checkpoint_against_chain,
@@ -1726,6 +1727,9 @@ mod tests {
     #[test]
     fn fork_checkpoint_redirects_vm_full_to_fork_vm_full() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let m = CheckpointMeta::builder(CheckpointId::new("vf"), CheckpointClass::VmFull, "vm")
             .content(vec![ContentBlob {
@@ -2419,6 +2423,9 @@ mod tests {
     #[test]
     fn restore_checkpoint_verifies_then_hands_blobs_to_restore_seam() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v1");
         let restore = MockRestore {
@@ -2460,6 +2467,9 @@ mod tests {
     #[test]
     fn restore_checkpoint_refuses_a_target_other_than_authenticated_identity_before_effects() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "target-binding");
         let restore = MockRestore {
@@ -2490,6 +2500,9 @@ mod tests {
     #[test]
     fn same_identity_transaction_refuses_a_different_locked_target_before_effects() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "locked-target-binding");
 
@@ -2538,6 +2551,9 @@ mod tests {
     #[test]
     fn restore_transaction_keeps_target_bound_when_catalog_metadata_is_swapped() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "metadata-swap");
         let mut replacement = ckpt.clone();
@@ -2575,6 +2591,9 @@ mod tests {
     #[test]
     fn restore_checkpoint_refuses_a_tenant_that_did_not_create_it() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v-tenant");
         let restore = MockRestore {
@@ -2606,6 +2625,9 @@ mod tests {
     #[test]
     fn restore_checkpoint_refuses_fs_quick() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let fsq = seed_fs_quick_checkpoint(&store, tmp.path(), "p1");
         let restore = MockRestore {
@@ -2633,6 +2655,9 @@ mod tests {
     #[test]
     fn restore_checkpoint_refuses_tampered_content() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v2");
         // Tamper a blob after capture.
@@ -2943,6 +2968,9 @@ mod tests {
     #[test]
     fn fork_vm_full_rejects_parent_identity_collisions() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fc-identity-parent");
 
@@ -3074,6 +3102,30 @@ mod tests {
         )
         .expect("an explicitly coexistence-safe backend may fork a live parent");
         assert!(coexistence_safe.seen.borrow().is_some());
+    }
+
+    #[test]
+    fn a_blob_length_is_read_from_its_authenticated_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "blob-length");
+        let scratch = tempfile::tempdir().unwrap();
+        let memory = materialized_source(
+            &store,
+            &parent,
+            mvm_core::checkpoint::MEMORY_BLOB,
+            scratch.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            materialized_blob_len(&store, &parent, mvm_core::checkpoint::MEMORY_BLOB).unwrap(),
+            std::fs::metadata(memory).unwrap().len()
+        );
+        let missing = materialized_blob_len(&store, &parent, "absent.bin").unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("has no absent.bin blob"),
+            "{missing:#}"
+        );
     }
 
     #[test]
@@ -3310,6 +3362,9 @@ mod tests {
     #[test]
     fn fork_vm_full_refuses_a_child_of_another_tenant() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-tenant");
         let dest = tmp.path().join("other-tenant-child");
@@ -3348,6 +3403,9 @@ mod tests {
     #[test]
     fn fork_vm_full_does_not_inherit_the_parent_session() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-session");
         let parent = bind_to_session(&store, &parent);
@@ -3517,6 +3575,9 @@ mod tests {
     #[test]
     fn fork_vm_full_clones_triple_and_records_lineage() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv1");
         let (child_plan_json, child_tenant_id) = admitted_child_plan();
@@ -3562,6 +3623,9 @@ mod tests {
     #[test]
     fn fork_vm_full_refuses_missing_child_admission() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-missing-plan");
         let restorer = RecordedRestore::default();
@@ -3659,6 +3723,9 @@ mod tests {
         parent_grants: Option<mvm_contract::grants::Grants>,
         child_grants: Option<mvm_contract::grants::Grants>,
     ) -> Result<CheckpointMeta> {
+        // Forks take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.join(format!("{id}-home")));
         let store = CheckpointStore::at(tmp.join(format!("{id}-store")));
         let parent = seed_fc_vm_full_checkpoint_with_grants(&store, tmp, id, parent_grants);
         let (child_plan_json, child_tenant_id) = admitted_child_plan_with_grants(child_grants);
@@ -3687,6 +3754,9 @@ mod tests {
     #[test]
     fn fork_vm_full_hands_the_admitted_child_grant_to_the_restore() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint_with_grants(
             &store,
@@ -3730,6 +3800,9 @@ mod tests {
     #[test]
     fn fork_vm_full_hands_down_no_grant_when_the_child_plan_carries_none() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint_with_grants(
             &store,
@@ -3912,6 +3985,9 @@ mod tests {
         // subset check that trusts it. The grant is inside the record's
         // content-address, so the edit is caught before the comparison runs.
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let parent = seed_fc_vm_full_checkpoint_with_grants(
             &store,
@@ -3965,6 +4041,9 @@ mod tests {
     #[test]
     fn fork_vm_full_refuses_fs_quick() {
         let tmp = tempfile::tempdir().unwrap();
+        // Forks and restores take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
         let store = CheckpointStore::at(tmp.path().join("store"));
         let fsq = seed_fs_quick_checkpoint(&store, tmp.path(), "fcp1");
         let restorer = RecordedRestore::default();

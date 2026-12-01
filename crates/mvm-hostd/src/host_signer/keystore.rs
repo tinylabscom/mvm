@@ -1,17 +1,9 @@
-//! Software-fallback in-memory keystore.
+//! In-memory host signing key loaded from the host key file.
 //!
-//! Holds an Ed25519 signing key + its public form. Generated at
-//! subprocess boot via `SysRng` (or loaded from a file when the
-//! `software_key_path` config is set for dev workflows). Wrapped in
-//! `zeroize::Zeroizing` so a drop wipes the key bytes from memory.
-//!
-//! A future enclave-backed module will expose the same `Keystore` API
-//! with the inner sign call delegating to Apple Secure Enclave (P-256)
-//! on macOS or `tpm2-tss` (Ed25519 or P-256 depending on TPM) on Linux.
+//! Holds an Ed25519 signing key + its public form. `SigningKey`
+//! zeroizes on drop.
 
-use rand::Rng;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
@@ -22,8 +14,7 @@ std::thread_local! {
     static TEST_SIGNING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A software-only host signer. Threaded into the server via `Arc`;
-/// safe to share across the tokio spawn boundary.
+/// A software-only host signer.
 ///
 /// `Debug` is delegated to `SigningKey`'s redacting Debug impl —
 /// `ed25519-dalek` v2 prints `SigningKey(<redacted>)` rather than the
@@ -32,14 +23,15 @@ std::thread_local! {
 pub struct Keystore {
     /// The signing half. `SigningKey` zeroizes on drop.
     signing_key: SigningKey,
-    /// Cached public key bytes (32 for Ed25519). The supervisor caches
-    /// these at subprocess boot and re-verifies per call.
+    /// Cached public key bytes (32 for Ed25519).
     pub_key_bytes: Vec<u8>,
 }
 
 impl Keystore {
     /// Generate a fresh in-memory key from `SysRng`.
-    pub fn generate() -> Self {
+    #[cfg(test)]
+    pub(crate) fn generate() -> Self {
+        use rand::Rng;
         let signing_key = {
             let mut __ed_seed = [0u8; 32];
             rand::rng().fill_bytes(&mut __ed_seed);
@@ -52,14 +44,13 @@ impl Keystore {
         }
     }
 
-    /// Load a key from a 32-byte file (dev workflows only; tests
-    /// use it to assert deterministic signatures). Refuses any file
-    /// whose contents aren't exactly 32 bytes.
+    /// Load a key from a 32-byte file. Refuses any file whose contents
+    /// aren't exactly 32 bytes.
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
-            .with_context(|| format!("mvm-host-signer key file read failed: {}", path.display()))?;
+            .with_context(|| format!("host signer key file read failed: {}", path.display()))?;
         let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
-            anyhow::anyhow!("mvm-host-signer key file must be 32 bytes; got {}", v.len())
+            anyhow::anyhow!("host signer key file must be 32 bytes; got {}", v.len())
         })?;
         let signing_key = SigningKey::from_bytes(&arr);
         let pub_key_bytes = signing_key.verifying_key().to_bytes().to_vec();
@@ -114,12 +105,6 @@ pub struct SignResult {
     pub signature: Vec<u8>,
     pub pub_key_bytes: Vec<u8>,
 }
-
-/// Lazy wrapper that lets `server.rs` carry a `Keystore` behind an
-/// `Arc<dyn ...>` boundary without forcing the trait surface yet.
-/// (A future enclave path will define a `KeystoreProvider` trait that
-/// both this software path and the enclave path implement.)
-pub type SharedKeystore = Arc<Keystore>;
 
 // ============================================================================
 // Tests

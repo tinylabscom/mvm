@@ -31,19 +31,19 @@ nextest-version = { required = "0.9.143" }
 # whose result carries no information, and a retry budget turns a real
 # race into a green run nobody investigates.
 retries = 0
-# Warn on tests creeping toward the wall-clock budget of the VM-boot
-# paths without killing them; the warning is the signal.
-slow-timeout = { period = "60s" }
+# Warn every 60s on a slow test, and kill it after 20 minutes. The slowest
+# test in the suite runs about 170s, so 20 minutes is seven times that; what
+# runs longer is a hang. A test that deadlocked on the process-wide
+# environment lock once sat in a local run for 67 hours with no kill.
+slow-timeout = { period = "60s", terminate-after = 20 }
 fail-fast = false
 
 [profile.ci]
 retries = 0
-# Warn only, deliberately. The slowest test in the suite runs ~170s, so a
-# `terminate-after` set by feel rather than by measurement would sooner or
-# later kill a legitimately slow test and turn a passing lane red. Adding
-# a kill threshold is a separate change that should come with a number
-# behind it.
-slow-timeout = { period = "120s" }
+# The slowest test in the suite runs ~170s. Kill after 20 minutes (ten
+# 120s periods), seven times that, so a hang fails the lane instead of
+# holding it until the job timeout.
+slow-timeout = { period = "120s", terminate-after = 10 }
 # Report every failure in one run. `fail-fast = true` costs a round trip
 # per failure on a suite this size.
 fail-fast = false

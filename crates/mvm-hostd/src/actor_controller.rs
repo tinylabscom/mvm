@@ -509,7 +509,7 @@ fn workflow_deadline(bootstrap: &ActorBootstrap) -> Result<Instant> {
         .workflow_deadline_unix_ms
         .min(bootstrap.parent.valid_until.unix_millis());
     let remaining = expires
-        .checked_sub(chrono::Utc::now().timestamp_millis())
+        .checked_sub(mvm_core::util::time::utc_timestamp_now().unix_millis())
         .filter(|value| *value > 0)
         .context("actor workflow expired")?;
     Instant::now()
@@ -568,7 +568,7 @@ mod tests {
     fn root_preboot_refusal_reconciles_only_matching_original_runtime_proof() {
         let _guard = mvm_runtime::base::runtime_meta::HOME_TEST_LOCK
             .lock()
-            .expect("home lock");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(home.path());

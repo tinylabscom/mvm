@@ -77,7 +77,7 @@ pub fn resolve_run_network_policy(
     let base = if !allow_host.is_empty() {
         let rules = allow_host
             .iter()
-            .map(|s| parse_allow_host(s))
+            .map(|s| mvm_core::policy::authored::allow_host::parse_allow_host(s))
             .collect::<Result<Vec<_>>>()?;
         NetworkPolicy::allow_list(rules)
     } else if let Some(preset) = preset {
@@ -132,13 +132,6 @@ pub fn parse_peer_binding(raw: &str) -> Result<mvm_contract::peer::PeerBinding> 
     Ok(binding)
 }
 
-/// Parse one `--allow-host` entry. `HOST:PORT` is parsed strictly;
-/// `HOST` with no port defaults to `443` (https). Fails closed on a
-/// malformed port or empty host before any VM work.
-pub fn parse_allow_host(entry: &str) -> Result<mvm_core::network_policy::HostPort> {
-    mvm_policy::allow_host::parse_allow_host(entry)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +159,29 @@ mod tests {
         assert_eq!(
             p,
             NetworkPolicy::allow_list(vec![HostPort::new("api.example.com", 443)])
+        );
+    }
+
+    /// `--allow-host http://HOST` is the cleartext opt-in, on port 80 unless
+    /// one is named; the same host without the scheme opts nothing in.
+    #[test]
+    fn allow_host_http_scheme_opts_the_destination_into_cleartext() {
+        let p = resolve_run_network_policy(
+            false,
+            None,
+            &[
+                "http://mirror.example.com".to_string(),
+                "api.example.com:80".to_string(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            NetworkPolicy::allow_list(vec![
+                HostPort::new("mirror.example.com", 80).with_cleartext(),
+                HostPort::new("api.example.com", 80),
+            ])
         );
     }
 

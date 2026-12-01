@@ -17,11 +17,11 @@ and the raw VMM-console payload path. Until then ADR-035's stream plane is the
 shipped and required design for those paths. ADR-035 also remains historical rationale for
 redaction, bounded telemetry retention, explicit gaps, hash chaining, sealed
 roots, fan-out, and operator debugging.  
-**Complements:** ADR-001, ADR-014, ADR-019, ADR-020, ADR-023,
-ADR-042, and ADR-063.  
+**Complements:** ADR-001, ADR-014, ADR-054, ADR-020, ADR-023,
+ADR-003, and ADR-063.  
 **Consumed by:** ADR-045 and its plan, which depend on this fabric and define
 no message types of their own.  
-**Reconciled by:** ADR-051, then narrowed by ADR-057. ADR-057's
+**Reconciled by:** ADR-062 §0, then narrowed by ADR-057. ADR-057's
 `mvm_contract::protocol::mailbox` vocabulary is authoritative for mailboxes.
 
 ## Context

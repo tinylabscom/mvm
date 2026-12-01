@@ -28,8 +28,8 @@ mod built_pack;
 mod either;
 mod guest_command;
 pub use guest_command::{
-    ExecOutput, PostureSink, TemplateAcceleration, build_guest_wrapper, build_healthcheck, run,
-    run_captured, template_acceleration, transient_run_dev_console, transient_vm_name,
+    ExecOutput, PostureSink, TemplateAcceleration, build_guest_wrapper, build_healthcheck,
+    template_acceleration, transient_run_dev_console, transient_vm_name,
 };
 pub(crate) use guest_command::{
     quote_argv_for_exec, remove_transient_state_dir, reported_exit_code, run_captured_started,
@@ -41,9 +41,11 @@ use image_artifacts::{ResolvedImage, resolve_image_artifacts};
 mod launch_plan;
 mod mounts;
 mod oci_boot;
+mod resolved_launch;
 use either::Either;
 pub(crate) use mounts::admitted_instruction_mounts;
 use mounts::refuse_unloadable_sidecar;
+pub use resolved_launch::ResolvedLaunch;
 mod session;
 mod sidecar_selection;
 mod startup_slo;
@@ -59,7 +61,7 @@ use baked_entrypoint::{
 use baked_entrypoint::{baked_entrypoint_timeout_secs, dispatched_exit_status};
 use guest_run::{emit_guest_console_diagnostic, run_in_guest, run_wasm_module};
 pub(crate) use mvm_client::boot::{select_exec_backend, validate_image_egress_backend_name};
-pub use mvm_client::entrypoint::{AdmitInputs, SessionAdmit, SessionAuditSubstrate};
+pub use mvm_client::entrypoint::{AdmitInputs, SessionAuditSubstrate};
 pub(crate) use oci_boot::{ImageNaming, LaunchNames, boots_oci_image, oci_proxy_env};
 use session::wait_for_agent_timed;
 pub use session::{SessionVm, dispatch_in_session, wait_for_agent};
@@ -73,14 +75,10 @@ use transient::{
 };
 pub(crate) use transient::{RuntimeRunCustody, TransientStopFailure, combine_run_and_stop};
 
+use mvm_client::standby::reserve_preloaded_for_launch;
+
 pub(crate) type CliColdAdmit<'a> =
     dyn Fn(AdmitInputs<'_>) -> Result<mvm_client::admission::CliColdAdmissionResult> + 'a;
-
-#[derive(Clone, Copy)]
-pub(crate) enum LaunchAdmit<'a> {
-    Session(&'a SessionAdmit<'a>),
-    CliCold(&'a CliColdAdmit<'a>),
-}
 
 /// Exit code the CLI returns when a guest command exceeds its `--timeout`.
 /// Matches GNU `timeout(1)` so scripts can branch on it.
@@ -354,8 +352,8 @@ impl ExecRequest {
 fn run_inner(
     req: ExecRequest,
     capture: bool,
-    admit: Option<LaunchAdmit<'_>>,
-    audit_owner: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admit: &CliColdAdmit<'_>,
+    audit_owner: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     posture: Option<&PostureSink>,
     startup_started: std::time::Instant,
 ) -> Result<Either<i32, ExecOutput>> {
@@ -409,7 +407,7 @@ fn run_inner(
     let mut resolve_marks = LaunchResolveMarks::new(timing);
     let launch = resolve_launch_with_admit(
         &req.launch_shape(),
-        admit,
+        Some(admit),
         &mut resolve_marks,
         &mut sub_marks,
     )?;
@@ -417,20 +415,18 @@ fn run_inner(
         backend,
         start_config,
         host_budget,
-        verified_runtime,
-        mailbox_posture,
+        verified_runtime: _,
         cli_admission,
         template_acceleration,
         root_strategy,
-        _built_runtime,
+        preloaded,
     } = launch;
     if let Some(admission) = cli_admission {
-        let owner = audit_owner.context("prepared CLI cold launch has no audit owner")?;
         anyhow::ensure!(
-            owner.borrow().is_none(),
+            audit_owner.borrow().is_none(),
             "CLI launch already has an admission owner"
         );
-        *owner.borrow_mut() = Some(admission);
+        *audit_owner.borrow_mut() = Some(admission);
     }
     let startup_admitted = std::time::Instant::now();
     let vm_name = start_config.name.clone();
@@ -454,23 +450,26 @@ fn run_inner(
     // classified cold path. See `boot_transient_vm`.
     let mut warm_claim_marks = crate::commands::vm::phase_timing::WarmClaimMarks::default();
     let requested_vm_name = vm_name.clone();
-    let requested_lifecycle = match named_lifecycle {
-        Some(lifecycle) => lifecycle,
-        None => mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire(&vm_name)?,
+    // A reserved preloaded child's gate was taken before admission and is
+    // this name's gate; taking it again would wait on ourselves.
+    let acquired_lifecycle = match named_lifecycle {
+        Some(lifecycle) => Some(lifecycle),
+        None if preloaded.is_some() => None,
+        None => Some(mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire(&vm_name)?),
     };
-    if let Some(runtime) = &_built_runtime {
-        runtime.verify_config(&start_config)?;
-    }
+    let requested_lifecycle = acquired_lifecycle
+        .as_ref()
+        .or(preloaded.as_ref().map(|reserved| &reserved.lifecycle))
+        .context("transient launch holds no lifecycle gate")?;
     check_admitted_projection(audit_owner, &start_config)?;
     mvm_core::launch_trace::lap("gate.lifecycle_lock_and_projection");
     let mut boot_attempt = BootAttempt {
         backend: &backend,
         start_config: &start_config,
-        verified_release: verified_runtime.as_ref().map(|runtime| runtime.release()),
         admission: audit_owner,
-        mailbox_posture: mailbox_posture.as_ref(),
         user_named: req.name.is_some(),
         writable_images: &mut disk_images,
+        preloaded: preloaded.as_ref(),
     };
     if let Some(permit) = &host_budget {
         let plan = mvm_core::plan::plan_from_admitted_json(
@@ -522,13 +521,14 @@ fn run_inner(
     let custody = std::sync::Arc::new(RuntimeRunCustody::capture_or_stop(
         &backend,
         &vm_name,
-        effective_lifecycle.as_ref().unwrap_or(&requested_lifecycle),
+        effective_lifecycle.as_ref().unwrap_or(requested_lifecycle),
         exit_audit,
         &mut sub_marks,
     )?);
     mvm_core::launch_trace::lap("handoff.capture_custody");
     drop(effective_lifecycle);
-    drop(requested_lifecycle);
+    drop(acquired_lifecycle);
+    drop(preloaded);
     let launch_mode = booted.launch_mode;
     if let Some(sink) = posture {
         sink.set(mvm_client::admission::BootPosture {
@@ -1084,53 +1084,6 @@ fn finish_cli_cold_lowering<T, U>(
     Ok((owner, lowered))
 }
 
-/// One launch's boot shape, resolved without starting a VM.
-///
-/// This is the whole of what a launch knows about itself before
-/// [`boot_transient_vm`] runs: the backend it resolved against, a
-/// [`VmStartConfig`] carrying the rootfs and its verity sidecars, the runtime
-/// overlay and universal initramfs, the cmdline-bearing policy fields, and —
-/// when the caller supplied an admission hook — the tenant and signed plan.
-///
-/// Producing one without booting is what lets the warm pool spawn a parent that
-/// mirrors a real launch: `pool warm` resolves this, hands it to
-/// `warm_to_target`, and the spawn derives the parent's boot shape and the
-/// pool's compat key from the same value the launch will later be matched on.
-pub struct ResolvedLaunch {
-    /// The same one-use host hold returned by admission.
-    pub host_budget: Option<std::sync::Arc<mvm_hostd::admission_budget::HostBudgetPermit>>,
-    /// The backend the launch resolved against. Selected here rather than by
-    /// the caller so a warm spawn and the run it serves cannot disagree about
-    /// which backend's capabilities shaped the config.
-    pub backend: AnyBackend,
-    pub start_config: VmStartConfig,
-    /// Exact signed release bytes owned until the lifecycle generation is bound.
-    pub verified_runtime: Option<std::sync::Arc<mvm_runtime::runtime_evidence::VerifiedRuntimeSet>>,
-    /// Only admission may supply Dev posture for an opted-in mailbox.
-    pub mailbox_posture: Option<mvm_hostd::plan_admission::MailboxLaunchPosture>,
-    /// Opaque host-prepared owner for the admitted CLI cold alternative.
-    pub cli_admission: Option<mvm_client::admission::CliAdmission>,
-    /// Why this source cold-boots instead of using template acceleration.
-    pub template_acceleration: TemplateAcceleration,
-    /// Rootfs strategy the run-path tier gate selected — the value the run path
-    /// records as `plan.boot_posture`.
-    pub root_strategy: mvm_build::run_image::RootStrategy,
-    /// Retained until normal runtime lifecycle binding has taken ownership.
-    _built_runtime: Option<mvm_hostd::plan_admission::PreparedBuiltPackRuntime>,
-}
-
-impl ResolvedLaunch {
-    /// Consume a planless resolution into the opaque client warm-parent facade.
-    pub(crate) fn into_warm_parent(self) -> Result<mvm_client::standby::PreparedWarmParent> {
-        mvm_client::standby::PreparedWarmParent::from_resolved(
-            self.backend,
-            self.start_config,
-            self.verified_runtime,
-            self._built_runtime,
-        )
-    }
-}
-
 /// Resolve a launch's bootable [`VmStartConfig`] **without starting a VM**.
 ///
 /// Composes four steps:
@@ -1139,22 +1092,21 @@ impl ResolvedLaunch {
 /// that wants a launch's boot shape calls this; resolving it a second way is
 /// how a warm parent comes to boot a shape no claim can match.
 ///
-/// `admit` binds the run to a signed [`mvm_core::plan::ExecutionPlan`] and is
-/// what makes the config claim-eligible. A warm spawn passes `None`: a factory
-/// parent carries no workload authority, and the spawn drops the tenant and
-/// plan from the config it is handed anyway.
+/// The result is planless: a factory parent carries no workload authority,
+/// and the spawn drops the tenant and plan from the config it is handed
+/// anyway. A run binds its launch to a signed
+/// [`mvm_core::plan::ExecutionPlan`] through `run_inner` instead.
 pub fn resolve_launch(
     shape: &LaunchShape<'_>,
-    admit: Option<&SessionAdmit<'_>>,
     marks: &mut LaunchResolveMarks,
     sub: &mut crate::commands::vm::phase_timing::LaunchSubMarks,
 ) -> Result<ResolvedLaunch> {
-    resolve_launch_with_admit(shape, admit.map(LaunchAdmit::Session), marks, sub)
+    resolve_launch_with_admit(shape, None, marks, sub)
 }
 
 fn resolve_launch_with_admit(
     shape: &LaunchShape<'_>,
-    admit: Option<LaunchAdmit<'_>>,
+    admit: Option<&CliColdAdmit<'_>>,
     marks: &mut LaunchResolveMarks,
     sub: &mut crate::commands::vm::phase_timing::LaunchSubMarks,
 ) -> Result<ResolvedLaunch> {
@@ -1178,7 +1130,7 @@ fn resolve_launch_with_admit(
 
     // A transient run owns only its state directory. Host directories are
     // attached as live virtio-fs shares; no host tree is copied or staged.
-    let vm_name = shape
+    let mut vm_name = shape
         .name
         .map(str::to_string)
         .unwrap_or_else(transient_vm_name);
@@ -1213,12 +1165,16 @@ fn resolve_launch_with_admit(
         ms = t_build.elapsed().as_secs_f64() * 1000.0,
         "admit window: build_start_config"
     );
+    // Before admission, so the signed plan names the VM that will run.
+    let host_volumes = !shape.dir_shares.is_empty() || !shape.disk_volumes.is_empty();
+    let preloaded = (admit.is_some() && shape.name.is_none())
+        .then(|| reserve_preloaded_for_launch(&backend, &mut start_config, host_volumes))
+        .transpose()?
+        .flatten();
+    vm_name.clone_from(&start_config.name);
     let mut template_acceleration = boot.template_acceleration;
-    let mut built_pack_check = None;
-    let mut mailbox_posture = None;
     let mut host_budget = None;
     let mut verified_runtime = None;
-    let mut built_runtime = None;
     let mut cli_admission = None;
     let clamp_vcpus = |config: &mut VmStartConfig| {
         if let Some(granted) =
@@ -1249,7 +1205,7 @@ fn resolve_launch_with_admit(
         .map(mvm_runtime::vm::template::lifecycle::installed_bundle_archive)
         .transpose()?
         .flatten();
-    if let Some(LaunchAdmit::CliCold(admit_fn)) = admit {
+    if let Some(admit_fn) = admit {
         let sub = std::cell::RefCell::new(&mut *sub);
         let prepared = mvm_client::admission::prepare_cli_cold(
             &backend,
@@ -1365,12 +1321,11 @@ fn resolve_launch_with_admit(
         )?;
         start_config = prepared.config;
         host_budget = Some(prepared.host_budget);
-        mailbox_posture = prepared.mailbox_posture;
         cli_admission = Some(prepared.admission);
         template_acceleration = TemplateAcceleration::AdmittedRestoreDisabled;
     }
 
-    if !matches!(admit, Some(LaunchAdmit::CliCold(_))) {
+    if admit.is_none() {
         let t_overlay = std::time::Instant::now();
         sub.start(SubPhase::AttachOverlay);
         mvm_core::launch_trace::lap_reset(None);
@@ -1418,63 +1373,6 @@ fn resolve_launch_with_admit(
             })
             .transpose()?;
 
-        // Admit the transient run as a locally-signed workload. Setting
-        // tenant_id + plan_json makes the runner-backed microVM supervisor enforce
-        // `network_policy` and chain-audit the run. Force cold boot when admitted —
-        // snapshot restore is unavailable for workload admission.
-        let t_admission = std::time::Instant::now();
-        sub.start(SubPhase::AdmitPlan);
-        mvm_core::launch_trace::lap_reset(None);
-        // A run resolved from an installed bundle boots its extracted files;
-        // admission pins the bundle and checks those files against what was signed.
-        if let Some(LaunchAdmit::Session(admit_fn)) = admit
-            && let Some(sub) = admit_fn(AdmitInputs {
-                rootfs: std::path::Path::new(&image.rootfs),
-                kernel: start_config
-                    .kernel_path
-                    .as_deref()
-                    .map(std::path::Path::new),
-                backend_kind: backend.kind(),
-                vm_name: &vm_name,
-                sdk_sidecar: sdk_sidecar.as_ref(),
-                assets: shape.assets,
-                volumes: &start_config.volumes,
-                bundle_archive: bundle_archive.as_deref(),
-                runtime_config: Some(&start_config),
-                verified_runtime: verified_runtime.as_deref(),
-                verified_runtime_owner: verified_runtime.as_ref(),
-            })?
-        {
-            let mut sub = sub;
-            built_pack_check = sub.built_pack_check.take();
-            mailbox_posture = sub.mailbox_posture.take();
-            host_budget = Some(std::sync::Arc::clone(&sub.host_budget));
-            let read_only_materialized_images = sub.apply_to(&mut start_config);
-            for volume in &mut start_config.volumes {
-                if read_only_materialized_images.contains(&volume.host)
-                    || volume
-                        .materialized_image
-                        .as_ref()
-                        .is_some_and(|image| read_only_materialized_images.contains(image))
-                {
-                    volume.read_only = true;
-                }
-            }
-            template_acceleration = TemplateAcceleration::AdmittedRestoreDisabled;
-
-            refuse_unloadable_sidecar(
-                &image.rootfs,
-                &start_config.volumes,
-                start_config.plan_json.as_deref(),
-            )?;
-        }
-        mvm_core::launch_trace::lap("admit_plan.apply_and_sidecar_check");
-        sub.finish(SubPhase::AdmitPlan);
-        tracing::debug!(
-            ms = t_admission.elapsed().as_secs_f64() * 1000.0,
-            "admit window: admission"
-        );
-
         clamp_vcpus(&mut start_config);
         let t_status = std::time::Instant::now();
         crate::commands::vm::up::emit_runtime_source_status(&start_config);
@@ -1482,11 +1380,7 @@ fn resolve_launch_with_admit(
             ms = t_status.elapsed().as_secs_f64() * 1000.0,
             "admit window: runtime source status"
         );
-        built_runtime = built_pack_check
-            .map(|check| check.prepare(&mut start_config, backend.kind()))
-            .transpose()?
-            .flatten();
-        built_pack::require_handoff(shape.image, built_runtime.is_some())?;
+        built_pack::require_handoff(shape.image, false)?;
     }
     mvm_core::launch_trace::lap("admit.prepare_tail");
     marks.admitted = marks.now();
@@ -1496,11 +1390,10 @@ fn resolve_launch_with_admit(
         start_config,
         host_budget,
         verified_runtime,
-        mailbox_posture,
         cli_admission,
         template_acceleration,
         root_strategy: boot.root_strategy,
-        _built_runtime: built_runtime,
+        preloaded,
     })
 }
 
@@ -1665,7 +1558,7 @@ mod tests {
         let mut marks = LaunchResolveMarks::new(false);
         let mut sub = crate::commands::vm::phase_timing::LaunchSubMarks::default();
         let resolved =
-            resolve_launch(&shape, None, &mut marks, &mut sub).expect("wasm launch should resolve");
+            resolve_launch(&shape, &mut marks, &mut sub).expect("wasm launch should resolve");
         assert_eq!(resolved.start_config.rootfs_path, module_path);
         assert!(
             resolved.start_config.kernel_path.is_none(),
@@ -1845,7 +1738,6 @@ mod tests {
 
         let resolved = resolve_launch(
             &shape,
-            None,
             &mut LaunchResolveMarks::new(false),
             &mut crate::commands::vm::phase_timing::LaunchSubMarks::new(false),
         )

@@ -103,8 +103,9 @@ pub enum AddonRef {
     Local { path: String },
 }
 
-/// Threat-tier label on the *consumer* (App). Combines with the addon's
-/// `[security].trust_tier` to drive mvmd's SMT-affinity scheduler matrix.
+/// Threat-tier label on the *consumer* (App). Recorded in the plan
+/// alongside each addon's `[security].trust_tier`; no scheduler consumes
+/// either today.
 ///
 /// Defaults to `Untrusted` (most protective). Workloads that run only
 /// first-party reviewed code can opt into `Trusted` for finer packing.

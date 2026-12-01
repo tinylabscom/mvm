@@ -5,14 +5,14 @@ Validation: none — sections 1 to 3 and 9 are implemented and tested; the
 rest is a proposed design that no code implements.
 
 **Status:** Accepted in part — 2026-11-19. Sections 1, 2, 3 and 9 are
-Accepted. Sections 4 to 8 and 10 to 13 remain Proposed, each until its
+Accepted. Sections 4 to 8 and 10 to 14 remain Proposed, each until its
 evidence item at the end is met.
 **Date:** 2026-11-17
 **Owner:** `mvm` maintainers
 **Extends, if accepted:** ADR-062 (workload actors: epochs, residency,
 supervision, cryptographic agility) and the
 [host interface contract](../contracts/host-interface-distributed-execution.md).
-**Complements:** ADR-001, ADR-014, ADR-022, ADR-025, ADR-042,
+**Complements:** ADR-001, ADR-014, ADR-022, ADR-004, ADR-003,
 ADR-057 and ADR-059.
 **Related issues:** #5097 (host interface), #5544 (workload actors), #5292
 (shared mailbox scheduler), #5510 (density), #5676 (disconnected host
@@ -178,7 +178,7 @@ are missing. It also refuses it if the host publishes no isolated-CPU list.
 
 A unit declares a standby class and a recovery bound in milliseconds. "Standby"
 here means a failover standby for one named unit. It reuses the warm-start
-machinery but is not the anonymous launch-speed pool of ADR-025.
+machinery but is not the anonymous launch-speed pool of ADR-004.
 
 | Class | What exists while the active unit runs | Typical use |
 | --- | --- | --- |
@@ -519,7 +519,7 @@ is therefore computable from one signed document, before boot:
 - queues on every edge are bounded, with the bound in the topology;
 - `explain` renders the graph and marks each edge with its observed traffic.
 
-This adds no path. It is the existing single vsock flow path (ADR-042) with its allowed endpoints fixed in advance.
+This adds no path. It is the existing single vsock flow path (ADR-003) with its allowed endpoints fixed in advance.
 
 ### 12. Cryptographic suite
 
@@ -546,6 +546,38 @@ establishment, then hybrid signatures on long-lived artifacts. This ADR adds:
 - Relocates a unit to another host only when it is floating, with the fencing
   the host interface already requires. A core-bound unit fails over on its own
   host only.
+
+### 14. An off-host witness sink is required at admission
+
+Proposed (owner decision, 2026-11-30); nothing enforces it yet. Without a
+witness, every published audit root is signed by the host that wrote the log
+and stored beside it, so a rewrite by that host is undetectable.
+
+- **Required.** Topology admission (`admit_topology`) refuses when
+  `configured_sink` returns no sink, that is when the audit witness variable is
+  unset or empty. The refusal runs before anything is persisted, is written to
+  the tenant's chain as a `TOPOLOGY_ADMISSION_REFUSED_EVENT` entry like every
+  other stage, and reads: "topology admission refused at witness: the
+  critical-systems profile requires an off-host audit witness; set
+  MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite".
+- **Still fail-open.** Delivery of roots does not change. An unreachable
+  sink costs delay, not evidence: unsent roots stay above the per-sink mark
+  and go out on the next flush. A running unit never depends on the sink.
+- **Not checked.** Whether the sink is really off-host. A
+  `FileWitnessSink` on the host's own disk passes the check and witnesses
+  nothing. `HttpWitnessSink` is an unauthenticated POST that follows no
+  redirects.
+- **Limits.** A witness detects a host that rewrites the log after a root
+  reached the sink, nothing more. Everything before the first witnessed root
+  is unprotected. Entries appended and removed between two witnessed roots
+  leave no trace. Someone must compare what the host claims against what the
+  witness recorded. Truncating the tail past the newest witnessed root is
+  undetectable.
+- **Later, optional.** Refuse new admissions, never running units, while
+  the unwitnessed backlog exceeds a stated bound.
+- **Other profiles.** Witnessing stays opt-in.
+
+`mvmd` is the natural sink, and has none yet.
 
 ## Consequences
 
@@ -632,3 +664,6 @@ and the rest are open.
   host. Launch latency (#5746), standby memory and CPU, and the fit check are
   not yet in the report.
 - An idle unit under the profile produces no periodic host wakeups.
+- Topology admission with no witness sink configured is refused and the
+  refusal audited, through the production admission path. `admit_topology`
+  has no production caller today, so the check attaches when it is wired.

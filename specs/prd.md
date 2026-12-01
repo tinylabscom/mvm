@@ -302,8 +302,8 @@ use a `/data/cache` convention rather than a new allowed root.
   elevate to uid 0 (claim 2). Services run as their own unprivileged uids
   through `mvm-setpriv --no-new-privs`, and the rootfs is a read-only
   dm-verity mount, so passwd, group and nsswitch cannot be rewritten. The stronger requirement, that the runtime
-  never runs as root and there is no usable root account, is ADR-026, still
-  `Proposed`. It is a requirement here, not a claim; do not promote it until
+  never runs as root and there is no usable root account, is ADR-054's
+  rootless-runtime section, still `Proposed`. It is a requirement here, not a claim; do not promote it until
   its build-time no-setuid check and runtime euid witness exist.
 - **On the host.** The requirement is that `mvmctl` never needs `sudo`. Today
   that is **not true on Linux/Firecracker**: the driver starts Firecracker
@@ -600,7 +600,7 @@ moves to Shipped only with an ADR and a witness.
   and exists only to run Nix builds. The shell is a dev image booted with
   `machine run -it`.
 - **WASM as a core goal — Cut.** It remains a claim-free portability tier only.
-- **TUN/TAP over vsock — Cut.** Superseded by one flow-aware path (ADR-042).
+- **TUN/TAP over vsock — Cut.** Superseded by one flow-aware path (ADR-003).
 - **A Docker or container fallback — Cut.** Retired.
 - **Encryption of "every piece of data on the host" — Cut as a blanket
   promise.** Checkpoints are encrypted at rest; a full at-rest inventory has not

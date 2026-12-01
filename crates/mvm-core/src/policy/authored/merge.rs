@@ -23,11 +23,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::env_hygiene::classify;
+use crate::network_policy::{
+    HostPort, canonical_host, canonical_pattern, is_numeric_ipv4_spelling,
+};
 use mvm_contract::grants::EgressGrant;
 use mvm_contract::policy::routes::{EgressRoute, RouteSet};
-use mvm_core::env_hygiene::classify;
-use mvm_core::network_policy::HostPort;
 use serde::Serialize;
+use std::net::{IpAddr, Ipv6Addr};
 
 use super::model::{
     EnvSection, NetworkSection, PolicyBody, ResourcesSection, SecretGrant, SecretsSection,
@@ -138,15 +141,16 @@ impl ResolvedPolicy {
         }
         let mut allow = Vec::with_capacity(self.policy.network.allow.len());
         for requested in &self.policy.network.allow {
-            let (host, port) = split_host_port(requested);
-            let destination = HostPort::new(host, port);
-            if !owner.allow.contains(&destination) {
-                let source = self
-                    .provenance
+            let source_of = || {
+                self.provenance
                     .get(&format!("network.allow.{requested}"))
-                    .map_or("resolved policy", String::as_str);
+                    .map_or("resolved policy", String::as_str)
+            };
+            let destination = allow_destination(requested)
+                .map_err(|reason| refusal(source_of(), "network.allow", reason))?;
+            if !owner.allow.contains(&destination) {
                 return Err(refusal(
-                    source,
+                    source_of(),
                     "network.allow",
                     format!("{requested} was requested without an owner grant"),
                 ));
@@ -226,59 +230,54 @@ fn push_unique(items: &mut Vec<Sourced<String>>, value: String, from: &str) {
     }
 }
 
-/// Canonical `host:port` for an allow entry, through the one `--allow-host`
-/// parser so a policy and the flag agree on what an entry means.
+/// The typed destination of an allow entry, through the one `--allow-host`
+/// parser. Every allow and deny comparison works on this value, never on a
+/// re-rendered string, so an `http://` scheme is parsed exactly once.
+///
+/// # Errors
+///
+/// The parser's refusal, as text.
+pub fn allow_destination(entry: &str) -> Result<HostPort, String> {
+    super::allow_host::parse_destination(entry).map_err(|error| format!("{entry:?}: {error:#}"))
+}
+
+/// Canonical spelling of an allow entry: its [`allow_destination`] rendered,
+/// `http://` included when it opts into cleartext.
+///
+/// # Errors
+///
+/// The parser's refusal, as text.
 pub fn canonical_allow(entry: &str) -> Result<String, String> {
-    crate::allow_host::parse_allow_host(entry)
-        .map(|rule| rule.to_string())
-        .map_err(|error| format!("{error:#}"))
+    allow_destination(entry).map(|rule| rule.to_string())
 }
 
 /// A deny pattern: `HOST[:PORT]` or `*.suffix[:PORT]`; no port means every
-/// port.
+/// port. The host is split and canonicalised as an allow entry's is, so a
+/// deny names the same host however an allow spells it.
 fn parse_deny(entry: &str) -> Result<(String, Option<u16>), String> {
     let entry = entry.trim();
-    let (host, port) = if let Some(bracketed) = entry.strip_prefix('[') {
-        let (host, rest) = bracketed
-            .split_once(']')
-            .ok_or_else(|| format!("{entry:?}: missing closing IPv6 bracket"))?;
-        host.parse::<std::net::Ipv6Addr>()
-            .map_err(|_| format!("{entry:?}: invalid IPv6 host"))?;
-        let port = if rest.is_empty() {
-            None
-        } else {
-            Some(
-                rest.strip_prefix(':')
-                    .ok_or_else(|| format!("{entry:?}: expected a port after IPv6 host"))?,
-            )
-        };
-        (host, port)
-    } else {
-        match entry.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (entry, None),
-        }
-    };
-    let port = port
-        .map(|port| {
-            port.parse::<u16>()
-                .map_err(|_| format!("{entry:?}: {port:?} is not a port"))
-        })
-        .transpose()?;
+    let (host, port) = super::allow_host::split_host_port(entry)
+        .map_err(|error| format!("{entry:?}: {error:#}"))?;
+    if port.is_some() && !entry.starts_with('[') && entry.parse::<Ipv6Addr>().is_ok() {
+        return Err(format!(
+            "{entry:?} is ambiguous: write [ADDRESS]:PORT to deny one port or [ADDRESS] \
+             to deny the address"
+        ));
+    }
     let bare = host.strip_prefix("*.").unwrap_or(host);
     if bare.is_empty() || bare.contains(['*', '/', ' ']) {
         return Err(format!("{entry:?} must be HOST[:PORT] or *.suffix[:PORT]"));
     }
-    Ok((deny_host_identity(host), port))
-}
-
-fn deny_host_identity(host: &str) -> String {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    host.parse::<std::net::IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string())
+    if bare.parse::<IpAddr>().is_err()
+        && is_numeric_ipv4_spelling(bare.strip_suffix('.').unwrap_or(bare))
+    {
+        return Err(format!(
+            "{entry:?}: {}",
+            super::allow_host::NUMERIC_IPV4_REFUSAL
+        ));
+    }
+    let identity = canonical_pattern(host).ok_or_else(|| format!("{entry:?} names no host"))?;
+    Ok((identity, port))
 }
 
 /// Whether deny pattern `deny` covers `host:port`.
@@ -289,18 +288,12 @@ pub fn deny_covers(deny: &str, host: &str, port: u16) -> bool {
     if deny_port.is_some_and(|p| p != port) {
         return false;
     }
-    let host = deny_host_identity(host);
+    let Some(host) = canonical_host(host) else {
+        return false;
+    };
     match pattern.strip_prefix("*.") {
         Some(suffix) => host.len() > suffix.len() && host.ends_with(&format!(".{suffix}")),
         None => host == pattern,
-    }
-}
-
-/// Split a canonical `host:port`.
-pub fn split_host_port(entry: &str) -> (&str, u16) {
-    match entry.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().unwrap_or(443)),
-        None => (entry, 443),
     }
 }
 
@@ -320,7 +313,8 @@ fn validate_secret_name(layer: &Layer, key: &str, name: &str) -> Result<(), Poli
 }
 
 fn validate_host_only(layer: &Layer, key: &str, host: &str) -> Result<(), PolicyError> {
-    if host.is_empty() || host.contains([':', '/']) || host.chars().any(char::is_whitespace) {
+    // A host whose pattern names nothing would be accepted and never apply.
+    if host.contains(':') || canonical_pattern(host).is_none() {
         return Err(layer_error(
             layer,
             key,
@@ -334,7 +328,7 @@ fn validate_host_only(layer: &Layer, key: &str, host: &str) -> Result<(), Policy
 }
 
 fn validate_env_name(layer: &Layer, key: &str, name: &str) -> Result<(), PolicyError> {
-    if !mvm_core::vm_backend::is_secret_env_name(name) {
+    if !crate::vm_backend::is_secret_env_name(name) {
         return Err(layer_error(
             layer,
             key,
@@ -605,7 +599,7 @@ impl Accumulator {
         narrower(&mut self.wall_clock_secs, *wall_clock_secs, &layer.label);
         narrower(&mut self.max_cpus, *max_cpus, &layer.label);
         if let Some(raw) = max_memory {
-            let mib = mvm_core::util::parse_human_size(raw).map_err(|error| {
+            let mib = crate::util::parse_human_size(raw).map_err(|error| {
                 layer_error(layer, "resources.max_memory", format!("{error:#}"))
             })?;
             if mib == 0 {
@@ -657,23 +651,28 @@ impl Accumulator {
                 provenance.insert("network.block".to_string(), by.clone());
                 (Vec::new(), Vec::new())
             } else {
-                let allow: Vec<Sourced<String>> = self
-                    .allow
-                    .into_iter()
-                    .filter(|entry| {
-                        let (host, port) = split_host_port(&entry.value);
-                        match self.deny.iter().find(|d| deny_covers(&d.value, host, port)) {
-                            Some(deny) => {
-                                notes.push(format!(
-                                    "{} (allowed by {}) is denied by {}",
-                                    entry.value, entry.from, deny.from
-                                ));
-                                false
+                let allow: Vec<Sourced<String>> =
+                    self.allow
+                        .into_iter()
+                        .filter(|entry| {
+                            // An entry that no longer parses is dropped, not admitted.
+                            let Ok(destination) = allow_destination(&entry.value) else {
+                                return false;
+                            };
+                            match self.deny.iter().find(|d| {
+                                deny_covers(&d.value, &destination.host, destination.port)
+                            }) {
+                                Some(deny) => {
+                                    notes.push(format!(
+                                        "{} (allowed by {}) is denied by {}",
+                                        entry.value, entry.from, deny.from
+                                    ));
+                                    false
+                                }
+                                None => true,
                             }
-                            None => true,
-                        }
-                    })
-                    .collect();
+                        })
+                        .collect();
                 let routes: Vec<Sourced<EgressRoute>> =
                     self.routes
                         .into_iter()

@@ -56,11 +56,10 @@ manifest-verify = ["mvm-core/manifest-verify"]
 # their emitters. Off by default so no shipped closure carries schemars;
 # mvm-contract/schema covers policy endpoint routes and backend kinds;
 # mvm-core/schema covers secret binding metadata.
-schema = ["dep:schemars", "mvm-contract/schema", "mvm-core/schema", "mvm-policy/schema"]
+schema = ["dep:schemars", "mvm-contract/schema", "mvm-core/schema"]
 
 [dependencies]
 mvm-core = { workspace = true, features = ["client", "host-state", "os-keyring"] }
-mvm-policy.workspace = true
 # Persistent machine spec engine (`machine::persist::{load,overwrite,apply_patch,…}`)
 # + the VmBackend implementations. mvm-runtime does NOT depend on this crate, so
 # this edge is acyclic.
@@ -93,7 +92,7 @@ tokio = { workspace = true, features = ["rt"] }
 tempfile = { workspace = true }
 async-trait = { workspace = true }
 # Verified audit reader surface: ed25519 for the trusted verifying key in
-# the reader's constructor; the shared chrono/serde/serde_json/thiserror
+# the reader's constructor; the shared serde/serde_json/thiserror
 # entries below serve its filters, DTOs, and typed refusals too. Already
 # in the mvmctl closure via mvm-core/mvm-hostd.
 ed25519-dalek = { workspace = true }
@@ -120,11 +119,10 @@ secrecy = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 tar = { workspace = true }
-chrono = { workspace = true }
 ext4-view = { workspace = true }
 # The write-only secret lifecycle service (`secret` module): typed refusals
 # (thiserror) and the `host_matches` destination check (mvm-contract); the
-# shared serde/secrecy/chrono entries above serve it too. `StreamRecord` and
+# shared serde/secrecy entries above serve it too. `StreamRecord` and
 # its tags are also in this crate's re-exported public surface.
 mvm-contract = { workspace = true }
 thiserror = { workspace = true }
