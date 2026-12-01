@@ -112,6 +112,50 @@ fn unit_graph(cargo_args: &str) -> Result<String> {
     String::from_utf8(out.stdout).context("unit graph is not UTF-8")
 }
 
+/// `xtask check-single-syn`: the workspace build compiles syn, quote and
+/// proc-macro2 once. xtask links syn as a normal dependency, so its copies
+/// share the proc-macros' only while xtask/Cargo.toml asks for the same
+/// features and the root profile gives them the same debuginfo.
+pub(crate) fn check_single_syn(workspace: &Path) -> Result<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let out = unit_graph_command(&cargo, "build --locked --workspace")
+        .current_dir(workspace)
+        .output()
+        .context("spawn cargo")?;
+    if !out.status.success() {
+        bail!(
+            "cargo build --workspace --unit-graph failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let twice = compiled_twice(&Graph::parse(&String::from_utf8_lossy(&out.stdout))?);
+    if !twice.is_empty() {
+        bail!(
+            "the workspace build compiles {} more than once; align xtask/Cargo.toml's \
+             syn, quote and proc-macro2 features and the root [profile.dev.package.*] \
+             entries with what the proc-macros use",
+            twice.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// syn, quote or proc-macro2 libraries that appear as more than one unit.
+fn compiled_twice(graph: &Graph) -> Vec<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for unit in &graph.units {
+        let name = unit.package.split('@').next().unwrap_or_default();
+        if unit.kind == Kind::Lib && ["syn", "quote", "proc-macro2"].contains(&name) {
+            *counts.entry(&unit.package).or_default() += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(package, _)| package.to_string())
+        .collect()
+}
+
 /// Which side of the release build a row reports on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildKind {
@@ -689,6 +733,22 @@ mod tests {
             package_name("path+file:///w/crates/mvm-core#0.24.1"),
             "mvm-core@0.24.1"
         );
+    }
+
+    #[test]
+    fn a_second_syn_unit_is_compiled_twice_even_with_equal_features() {
+        let syn = "registry+https://github.com/rust-lang/crates.io-index#syn@2.0.0";
+        let one = graph(vec![
+            unit(syn, "lib", "build", "3", "unwind", &["full"]),
+            unit(REG, "lib", "build", "3", "unwind", &[]),
+            unit(REG, "lib", "build", "0", "unwind", &[]),
+        ]);
+        assert!(compiled_twice(&one).is_empty());
+        let two = graph(vec![
+            unit(syn, "lib", "build", "3", "unwind", &["full"]),
+            unit(syn, "lib", "build", "3", "unwind", &["full"]),
+        ]);
+        assert_eq!(compiled_twice(&two), ["syn@2.0.0"]);
     }
 
     #[test]
