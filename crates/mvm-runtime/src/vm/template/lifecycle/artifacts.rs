@@ -169,9 +169,11 @@ pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
 /// hash, so a revision never holds a root hash without its tree.
 ///
 /// A revision whose pair is byte-identical to the build's keeps it without a
-/// recompute: an earlier install verified that pair over the same build bytes.
-/// A same-size change to the build's rootfs after that install is then caught
-/// by dm-verity in the guest, not here.
+/// recompute: an earlier install verified that pair over the then-current build
+/// bytes. The rootfs is not re-read, so a change of any size to the build's
+/// rootfs after that install is kept, not refused here: dm-verity serves none
+/// of the changed blocks, and a read of one fails with EIO in the guest. A boot
+/// that never reads a changed block can still succeed.
 ///
 /// The writer reads the whole rootfs into memory, so a recompute needs memory
 /// the size of the image. It runs when a build's pair differs from the
@@ -204,16 +206,6 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
             built_dir.display()
         );
     };
-    // A reinstall of the same build (every cached `--flake` launch) already holds
-    // the pair an earlier install verified over these build bytes: keep it.
-    if names.iter().all(|name| {
-        matches!(
-            (std::fs::read(built_dir.join(name)), std::fs::read(dir.join(name))),
-            (Ok(built), Ok(installed)) if built == installed
-        )
-    }) {
-        return Ok(());
-    }
     // A crashed install leaves its directory, and the link in it pins an old rootfs.
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
@@ -223,6 +215,16 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
             std::fs::remove_dir_all(entry.path())
                 .with_context(|| format!("removing {}", entry.path().display()))?;
         }
+    }
+    // A reinstall of the same build (every cached `--flake` launch) already holds
+    // the pair an earlier install verified over these build bytes: keep it.
+    if names.iter().all(|name| {
+        matches!(
+            (std::fs::read(built_dir.join(name)), std::fs::read(dir.join(name))),
+            (Ok(built), Ok(installed)) if built == installed
+        )
+    }) {
+        return Ok(());
     }
     let scratch = dir.join(format!(".reseal-{}", std::process::id()));
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
@@ -1282,6 +1284,61 @@ mod tests {
             Some(next.as_str()),
             "a changed build reseals"
         );
+    }
+
+    /// The trade-off of keeping the pair: a build rootfs changed after the first
+    /// install, with its pair unchanged, is installed with the kept pair, which
+    /// no longer describes the bytes; dm-verity refuses the changed blocks.
+    #[test]
+    fn a_changed_build_rootfs_under_an_unchanged_pair_keeps_the_pair() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let tree = std::fs::metadata(rev_dst.join("rootfs.verity"))
+            .unwrap()
+            .ino();
+        let mut image = std::fs::read(build.join("rootfs.ext4")).unwrap();
+        image[4096] ^= 1;
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+
+        install_sealed(&build, tmp.path()).expect("the pair is kept, not rechecked");
+
+        assert_eq!(
+            std::fs::metadata(rev_dst.join("rootfs.verity"))
+                .unwrap()
+                .ino(),
+            tree
+        );
+        let elsewhere = tmp.path().join("recompute");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::copy(rev_dst.join("rootfs.ext4"), elsewhere.join("rootfs.ext4")).unwrap();
+        let actual =
+            mvm_build::rootfs::emit_verity_sidecars(&elsewhere.join("rootfs.ext4")).unwrap();
+        assert_ne!(
+            actual, roothash,
+            "the kept root hash no longer describes the rootfs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev_dst.join("rootfs.roothash"))
+                .unwrap()
+                .trim(),
+            roothash
+        );
+    }
+
+    #[test]
+    fn a_stale_sealing_directory_is_removed_even_when_the_pair_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let stale = rev_dst.join(".reseal-1");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        assert!(!stale.exists(), "the orphaned image link is released");
     }
 
     #[test]
