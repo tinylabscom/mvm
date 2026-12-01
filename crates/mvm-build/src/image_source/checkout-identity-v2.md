@@ -71,9 +71,11 @@ build-visible tracked edits.
 
 Ignore rules include directory-local `.gitignore`, the common repository's
 `info/exclude`, and configured/global excludes. Tracked paths are not ignored.
-Ignore rules only ever narrow U to what staging also prunes: "clean" means the
-bytes the builder stages equal HEAD, so a file Git ignores but staging copies
-makes the checkout dirty. Attributes use working files then index fallback,
+Ignore rules only ever narrow U to what staging also prunes: "clean" means
+every byte the builder stages is HEAD's, so a file Git ignores but staging
+copies makes the checkout dirty. Tracked files under pruned names (for example
+`.cargo/config.toml`) are still compared with HEAD although staging does not
+copy them, so the staged tree is a subset of a clean HEAD. Attributes use working files then index fallback,
 global rules, and common `info/attributes`, and serve only to refuse external
 transforms. No text/eol/crlf/ident normalization applies: cleanliness compares
 raw working bytes with the index blob, so an attribute cannot hide an edit.

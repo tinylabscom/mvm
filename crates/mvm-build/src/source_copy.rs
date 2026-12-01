@@ -12,14 +12,13 @@ const WORKSPACE_SNAPSHOT_SKIP: &[&str] = &[
     "dist",
     ".astro",
     "dev-prebuilt",
-    ".mvm-ci",
-    ".mvm-test",
     "graphify-out",
     ".ur-seed-result",
     "nixos.qcow2",
     ".git",
     ".claude",
     ".worktrees",
+    ".delta",
     ".playwright-mcp",
     "keys",
     "result",
@@ -29,6 +28,10 @@ const WORKSPACE_SNAPSHOT_SKIP: &[&str] = &[
     ".mypy_cache",
     ".ruff_cache",
 ];
+
+/// Name prefixes of the same kind: `result-*` build links, inactive `.mvm-*`
+/// homes and `target-*` build directories.
+const WORKSPACE_SNAPSHOT_SKIP_PREFIXES: &[&str] = &["result-", ".mvm-", "target-"];
 
 /// Copy a source tree, pruning local state at every depth.
 ///
@@ -54,8 +57,14 @@ pub(crate) fn active_home() -> Option<PathBuf> {
 /// identity cannot miss a file the build reads.
 pub(crate) fn is_staged(path: &Path, is_dir: bool, home: Option<&Path>) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // `.trail/cache` is hook scratch; the rest of `.trail` holds tracked notes.
+    let trail_cache = name == "cache"
+        && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".trail"));
     !(WORKSPACE_SNAPSHOT_SKIP.contains(&name.as_ref())
-        || name.starts_with("result-")
+        || WORKSPACE_SNAPSHOT_SKIP_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || trail_cache
         || is_dir
             && home.is_some_and(|home| std::fs::canonicalize(path).is_ok_and(|dir| dir == home)))
 }
@@ -110,6 +119,11 @@ mod tests {
             "nested/target/object",
             ".git/config",
             "result-build",
+            ".delta/worktrees/copy",
+            ".mvm-session/vms/disk",
+            "target-linux/object",
+            ".trail/cache/graph",
+            ".trail/learnings/note.md",
         ] {
             let path = source.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -120,7 +134,16 @@ mod tests {
             std::fs::read(destination.path().join("nested/source")).unwrap(),
             b"source"
         );
-        for path in ["nested/target", ".git", "result-build"] {
+        assert!(destination.path().join(".trail/learnings/note.md").exists());
+        for path in [
+            "nested/target",
+            ".git",
+            "result-build",
+            ".delta",
+            ".mvm-session",
+            "target-linux",
+            ".trail/cache",
+        ] {
             assert!(!destination.path().join(path).exists());
         }
     }

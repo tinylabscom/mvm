@@ -152,17 +152,54 @@ fn proven_windows_attributes_opt_in_is_separate_from_system_config() {
     env.set("LOCALAPPDATA", installation.path());
     let etc = installation.path().join("Programs/Git/etc");
     std::fs::create_dir_all(&etc).unwrap();
-    std::fs::write(etc.join("gitattributes"), b"a text\n").unwrap();
+    std::fs::write(etc.join("gitattributes"), b"a filter=trap\n").unwrap();
     std::fs::write(etc.join("gitconfig"), b"").unwrap();
     env.remove("GIT_CONFIG_NOSYSTEM");
     env.set("GIT_CONFIG_SYSTEM", etc.join("gitconfig"));
     env.remove("GIT_ATTR_NOSYSTEM");
+    // The installation's attributes are read only when explicitly opted in.
+    assert_eq!(state(tmp.path()), WorktreeState::Clean);
+    env.set("GIT_ATTR_NOSYSTEM", "false");
+    assert!(
+        probe_identity(tmp.path())
+            .unwrap_err()
+            .contains("unsupported external filter")
+    );
+    env.set("GIT_ATTR_NOSYSTEM", "true");
+    assert_eq!(state(tmp.path()), WorktreeState::Clean);
+    // A `text` attribute no longer hides a CRLF working file the builder
+    // would stage.
+    std::fs::write(etc.join("gitattributes"), b"a text\n").unwrap();
+    env.set("GIT_ATTR_NOSYSTEM", "false");
     std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
     assert!(state(tmp.path()).is_dirty());
-    env.set("GIT_ATTR_NOSYSTEM", "false");
-    assert_eq!(state(tmp.path()), WorktreeState::Clean);
-    env.set("GIT_ATTR_NOSYSTEM", "true");
-    assert!(state(tmp.path()).is_dirty());
+}
+
+#[test]
+fn an_executable_head_entry_is_clean_only_with_the_exec_bit() {
+    let _env = mvm_core::util::test_env::TestEnv::new();
+    let tmp = repo();
+    let root = tmp.path();
+    let blob = fixture::object(root, "blob", b"base\n");
+    let tree = fixture::object(root, "tree", &[b"100755 a\0".as_slice(), &blob].concat());
+    fixture::commit_tree(root, tree, "executable");
+    let entry = IndexEntry {
+        path: b"a".to_vec(),
+        mode: 0o100755,
+        stage: 0,
+        flags: 0,
+        oid: blob.to_vec(),
+    };
+    write_raw_index(root, &[entry], &[]);
+    // Staging copies the mode it reads. Windows has no exec bit and reports
+    // 100644, so there a checkout with a tracked executable is never clean.
+    assert!(state(root).is_dirty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("a"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(state(root), WorktreeState::Clean);
+    }
 }
 
 fn write_raw_index(root: &Path, entries: &[IndexEntry], extensions: &[([u8; 4], Vec<u8>)]) {
@@ -233,16 +270,20 @@ fn neutral_python_reference_vectors_exercise_rust_encoder() {
                     path: decode(&e[0]),
                     mode: e[1].as_u64().unwrap().try_into().unwrap(),
                     body: decode(&e[2]),
+                    stream: None,
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            hex::encode(fingerprint(
-                &decode(&vector["head"]),
-                &index,
-                &files("working"),
-                &files("untracked")
-            )),
+            hex::encode(
+                fingerprint(
+                    &decode(&vector["head"]),
+                    &index,
+                    &files("working"),
+                    &files("untracked")
+                )
+                .unwrap()
+            ),
             vector["output"].as_str().unwrap(),
         );
     }
@@ -937,12 +978,17 @@ fn raw_rule_resources_and_workdir_preserve_native_bytes() {
     std::fs::write(root.join(".git/config"), bytes).unwrap();
     assert_ne!(std::env::current_dir().unwrap(), root);
     let before = probe_identity(&root).unwrap();
-    std::fs::write(root.join("ignored.txt"), b"ignored\n").unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(root.join("target/ignored.txt"), b"ignored\n").unwrap();
     assert_eq!(state(&root), WorktreeState::Clean);
     assert_eq!(probe_identity(&root).unwrap(), before);
     std::fs::write(root.join("a"), b"dirty\n").unwrap();
     let dirty = probe_identity(&root).unwrap();
-    std::fs::write(root.join("ignored.txt"), b"different ignored bytes\n").unwrap();
+    std::fs::write(
+        root.join("target/ignored.txt"),
+        b"different ignored bytes\n",
+    )
+    .unwrap();
     assert_eq!(probe_identity(&root).unwrap(), dirty);
     std::fs::remove_file(&ignore).unwrap();
     std::fs::create_dir(&ignore).unwrap();
@@ -994,10 +1040,23 @@ fn prefix_rule_resources_are_expanded_without_include_prefix_semantics() {
             "\n[core]\nexcludesfile=%(prefix)/{suffix}rules.ignore\nattributesfile=%(prefix)/{suffix}rules.attrs\n"
         ),
     );
-    std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
-    std::fs::write(tmp.path().join("noise.log"), b"ignored\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    std::fs::write(tmp.path().join("target/noise.log"), b"ignored\n").unwrap();
     #[cfg(windows)]
-    assert_eq!(state(tmp.path()), WorktreeState::Clean);
+    {
+        // The prefixed excludes file is read: the ignored, pruned log is absent.
+        assert_eq!(state(tmp.path()), WorktreeState::Clean);
+        // `text` from the prefixed attributes file no longer hides CRLF.
+        std::fs::write(tmp.path().join("a"), b"base\r\n").unwrap();
+        assert!(state(tmp.path()).is_dirty());
+        // The prefixed attributes file is read: its filter refuses.
+        std::fs::write(prefix_path.join("rules.attrs"), b"a filter=trap\n").unwrap();
+        assert!(
+            probe_identity(tmp.path())
+                .unwrap_err()
+                .contains("unsupported external filter")
+        );
+    }
     #[cfg(not(windows))]
     assert!(
         probe_identity(tmp.path())
@@ -1006,23 +1065,22 @@ fn prefix_rule_resources_are_expanded_without_include_prefix_semantics() {
     );
 }
 
-fn staged_files(dir: &Path, relative: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir.join(relative)).unwrap() {
-        let path = relative.join(entry.unwrap().file_name());
-        if std::fs::symlink_metadata(dir.join(&path)).unwrap().is_dir() {
-            staged_files(dir, &path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
 /// The builder reads every file `copy_dir_filtered` stages, so each one must be
 /// part of the identity: a tree carrying any staged byte HEAD lacks is dirty,
 /// and editing any staged file changes the identity, whatever Git ignores.
 #[cfg(unix)]
 #[test]
 fn every_staged_file_is_covered_by_the_identity() {
+    fn staged_files(dir: &Path, relative: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir.join(relative)).unwrap() {
+            let path = relative.join(entry.unwrap().file_name());
+            if std::fs::symlink_metadata(dir.join(&path)).unwrap().is_dir() {
+                staged_files(dir, &path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
     let mut env = mvm_core::util::test_env::TestEnv::new();
     let outside = tempfile::tempdir().unwrap();
     let global = outside.path().join("global");
@@ -1109,6 +1167,16 @@ fn every_staged_file_is_covered_by_the_identity() {
             (Some(target), _) => std::os::unix::fs::symlink(target, &path).unwrap(),
             (None, Some(bytes)) => std::fs::write(&path, bytes).unwrap(),
             (None, None) => unreachable!(),
+        }
+        // Staging copies the exec bit too.
+        if std::fs::read_link(&path).is_err() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |bits| std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(&path, mode(0o755)).unwrap();
+            if probe_identity(root).unwrap() == baseline {
+                uncovered.push(relative.join("(exec bit)"));
+            }
+            std::fs::set_permissions(&path, mode(0o644)).unwrap();
         }
     }
     assert!(

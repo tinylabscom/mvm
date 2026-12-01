@@ -23,6 +23,9 @@ struct FileEntry {
     path: Vec<u8>,
     mode: u32,
     body: Vec<u8>,
+    /// A regular file whose body is hashed from disk in bounded chunks
+    /// instead of held in `body`.
+    stream: Option<PathBuf>,
 }
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -167,7 +170,7 @@ fn observe_repo(
         let file = if entry.mode == 0o160000 {
             submodule(root, entry, active)?
         } else {
-            read_file(root, path)?
+            read_file(root, path, false)?
         };
         if entry.mode == 0o160000 {
             dirty |= file.mode != entry.mode || file.body != [entry.oid.clone(), vec![0]].concat();
@@ -206,7 +209,7 @@ fn observe_repo(
         WorktreeState::Dirty {
             fingerprint: Sha256Hex::new(hex::encode(fingerprint(
                 &head, index, &working, &untracked,
-            )))
+            )?))
             .map_err(message)?,
         }
     } else {
@@ -222,7 +225,7 @@ fn submodule(
     let path = root.join(bytes_as_path(&entry.path)?);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-            return read_file(root, &entry.path);
+            return read_file(root, &entry.path, false);
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -262,14 +265,18 @@ fn submodule(
         path: entry.path.clone(),
         mode: 0o160000,
         body,
+        stream: None,
     })
 }
-fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
+/// Observe one working path. With `stream`, a regular file's body is left on
+/// disk for `fingerprint` to hash in bounded chunks.
+fn read_file(root: &Path, name: &[u8], stream: bool) -> Result<FileEntry, String> {
     let relative = bytes_as_path(name)?;
     let missing = || FileEntry {
         path: name.to_vec(),
         mode: 0,
         body: Vec::new(),
+        stream: None,
     };
     if let Some(parent) = relative.parent() {
         let mut ancestor = root.to_path_buf();
@@ -284,6 +291,7 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
         }
     }
     let path = root.join(relative);
+    let mut streamed = None;
     let (mode, body) = match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(missing()),
         Err(e) => return Err(message(e)),
@@ -303,10 +311,13 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
             };
             #[cfg(not(unix))]
             let executable = false;
-            (
-                if executable { 0o100755 } else { 0o100644 },
-                std::fs::read(&path).map_err(message)?,
-            )
+            let body = if stream {
+                streamed = Some(path.clone());
+                Vec::new()
+            } else {
+                std::fs::read(&path).map_err(message)?
+            };
+            (if executable { 0o100755 } else { 0o100644 }, body)
         }
         Ok(meta) if meta.is_dir() => (0o040000, Vec::new()),
         Ok(_) => return Err(format!("unsupported special file {}", path.display())),
@@ -315,6 +326,7 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
         path: name.to_vec(),
         mode,
         body,
+        stream: streamed,
     })
 }
 fn walk_untracked(
@@ -360,7 +372,7 @@ fn walk_untracked(
         if kind.is_dir() {
             walk_untracked(root, &path, index, rules, (staged, home), out)?;
         } else {
-            out.push(read_file(root, &raw)?);
+            out.push(read_file(root, &raw, true)?);
         }
     }
     Ok(())
@@ -387,7 +399,7 @@ fn fingerprint(
     index: &[IndexEntry],
     working: &[FileEntry],
     untracked: &[FileEntry],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut h = Sha256::new();
     h.update(MAGIC);
     h.update(head);
@@ -406,14 +418,47 @@ fn fingerprint(
         for e in files {
             field(&mut h, &e.path);
             h.update(e.mode.to_le_bytes());
-            field(&mut h, &e.body);
+            match &e.stream {
+                Some(path) => stream_field(&mut h, path)?,
+                None => field(&mut h, &e.body),
+            }
         }
     }
-    h.finalize().to_vec()
+    Ok(h.finalize().to_vec())
 }
 fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
+}
+/// `field` over a file's bytes, read in bounded chunks. A file that is no
+/// longer the regular file of the length first observed refuses.
+fn stream_field(h: &mut Sha256, path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let changed = || format!("{} changed while it was observed", path.display());
+    if !std::fs::symlink_metadata(path).map_err(message)?.is_file() {
+        return Err(changed());
+    }
+    let mut file = std::fs::File::open(path).map_err(message)?;
+    let length = file.metadata().map_err(message)?.len();
+    h.update(length.to_le_bytes());
+    let mut buffer = vec![0; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(message)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        if total > length {
+            return Err(changed());
+        }
+        h.update(&buffer[..read]);
+    }
+    if total == length {
+        Ok(())
+    } else {
+        Err(changed())
+    }
 }
 #[cfg(unix)]
 fn bytes_as_path(name: &[u8]) -> Result<&Path, String> {
