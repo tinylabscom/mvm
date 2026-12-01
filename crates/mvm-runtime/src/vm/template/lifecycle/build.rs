@@ -108,7 +108,7 @@ fn build_manifest_slot(
         std::path::Path::new(&result.vmlinux_path),
         std::path::Path::new(&mvm_core::config::mvm_cache_dir()),
         GuestArch::host(),
-        build_is_sealed(std::path::Path::new(&result.build_dir)),
+        build_is_sealed(std::path::Path::new(&result.build_dir))?,
     )?;
     let sidecar_src = slot_sidecar_source(std::path::Path::new(&result.build_dir))?;
 

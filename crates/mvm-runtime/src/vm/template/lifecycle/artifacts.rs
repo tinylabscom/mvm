@@ -146,13 +146,16 @@ pub(super) fn install_revision_artifacts(
     relink_current(current_symlink, revision_hash)
 }
 
-/// Whether a build directory carries either half of a dm-verity pair. A link
-/// at either name counts, so the probe refuses it rather than reading it as
-/// unsealed.
-pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> bool {
-    ["rootfs.verity", "rootfs.roothash"]
-        .iter()
-        .any(|name| std::fs::symlink_metadata(build_dir.join(name)).is_ok())
+/// Whether a build is sealed: its sidecar declares it, or it carries either
+/// half of a dm-verity pair. A link at either name counts, so the probe refuses
+/// it rather than reading it as unsealed; so does a declaration without a pair.
+pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
+    Ok(
+        mvm_build::builder_output::sidecar_declares_sealed(build_dir)?
+            || ["rootfs.verity", "rootfs.roothash"]
+                .iter()
+                .any(|name| std::fs::symlink_metadata(build_dir.join(name)).is_ok()),
+    )
 }
 
 /// Gives the installed rootfs the dm-verity pair its build carries, or none.
@@ -183,20 +186,32 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
         }
         Ok(())
     };
-    if !build_is_sealed(built_dir) {
+    if !build_is_sealed(built_dir)? {
         return clear();
     }
     let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
     else {
         clear()?;
         anyhow::bail!(
-            "build {} has an incomplete or malformed dm-verity pair; refusing to install it \
-             unsealed",
+            "build {} is sealed but its dm-verity pair is missing, incomplete or malformed; \
+             refusing to install it unsealed",
             built_dir.display()
         );
     };
+    // A crashed install leaves its directory, and the link in it pins an old rootfs.
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(".reseal-")
+            && entry.file_type()?.is_dir()
+        {
+            std::fs::remove_dir_all(entry.path())
+                .with_context(|| format!("removing {}", entry.path().display()))?;
+        }
+    }
     let scratch = dir.join(format!(".reseal-{}", std::process::id()));
-    std::fs::create_dir(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&scratch)
+        .with_context(|| format!("creating {}", scratch.display()))?;
     let sealed = (|| -> Result<()> {
         let staged = scratch.join("rootfs.ext4");
         std::fs::hard_link(installed, &staged)
@@ -1112,6 +1127,91 @@ mod tests {
         assert_eq!(
             std::fs::read(verity.expect("previous tree kept")).unwrap(),
             std::fs::read(build.join("rootfs.verity")).unwrap()
+        );
+    }
+
+    /// A build whose sidecar declares it sealed but carries no pair (a reused
+    /// cache directory, or one from before the host sealed builds) is sealed:
+    /// it gets no builder kernel and is refused, never installed unsealed.
+    #[test]
+    fn a_build_declared_sealed_without_its_pair_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        std::fs::remove_file(build.join("rootfs.verity")).unwrap();
+        std::fs::remove_file(build.join("rootfs.roothash")).unwrap();
+        std::fs::write(
+            build.join(mvm_build::builder_vm::SIDECAR_FILENAME),
+            br#"{"sealed":true}"#,
+        )
+        .unwrap();
+        let cache = tmp.path().join("cache");
+        let builder = cache.join("builder-vm").join("x86_64").join("vmlinux");
+        std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
+        std::fs::write(&builder, b"builder-kernel").unwrap();
+
+        let sealed = build_is_sealed(&build).unwrap();
+        let kernel = slot_kernel_source(&build.join("none"), &cache, GuestArch::X86_64, sealed);
+        let install = install_sealed(&build, tmp.path());
+
+        assert!(sealed);
+        let kernel = format!("{:#}", kernel.expect_err("no builder kernel"));
+        assert!(
+            kernel.contains("mvmctl kernel build --which workload"),
+            "{kernel}"
+        );
+        let install = format!("{:#}", install.expect_err("not installed unsealed"));
+        assert!(install.contains("incomplete or malformed"), "{install}");
+    }
+
+    #[test]
+    fn a_stale_sealing_directory_is_removed_and_does_not_block_an_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let stale = rev_dst.join(format!(".reseal-{}", std::process::id()));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
+
+        install_sealed(&build, tmp.path()).expect("a crashed run's directory is cleared");
+
+        assert!(!stale.exists(), "the stale link is released");
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+    }
+
+    #[test]
+    fn a_reinstall_whose_rootfs_cannot_be_sealed_keeps_the_previous_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let previous_tree = std::fs::read(rev_dst.join("rootfs.verity")).unwrap();
+        std::fs::write(build.join("rootfs.ext4"), b"no superblock").unwrap();
+
+        let error = format!(
+            "{:#}",
+            install_sealed(&build, tmp.path()).expect_err("unsealable")
+        );
+
+        assert!(error.contains("sealing"), "{error}");
+        assert_eq!(
+            std::fs::read(rev_dst.join("rootfs.verity")).unwrap(),
+            previous_tree
+        );
+        assert_eq!(
+            std::fs::read_to_string(rev_dst.join("rootfs.roothash"))
+                .unwrap()
+                .trim(),
+            roothash
+        );
+        assert!(
+            std::fs::read_dir(&rev_dst).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".reseal")),
+            "the private sealing directory is removed"
         );
     }
 
