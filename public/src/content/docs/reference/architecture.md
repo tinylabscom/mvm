@@ -136,10 +136,34 @@ process per guest size and two in all, under `$MVM_HOME/fc-idle`; it is off unde
 So a launch can leave three processes behind after `mvmctl` exits: the idle `firecracker`
 (its socket under `$MVM_HOME/fc-idle/idle-*`), and its reaper, a detached
 `sh -c … mvm-fc-idle-reaper` with a `sleep 1200` child. They are not a machine: they hold
-no guest, `machine ps` does not list them, the admission budget does not count them, and
-`machine stop`/`machine rm` leave them alone. When the sleep ends the reaper stops the
-idle process unless a launch claimed it first (a claim kills the reaper), then removes its
-directory; deleting `$MVM_HOME/fc-idle` makes the reaper stop it at that point regardless.
+no guest, `machine ps` does not list them, and the admission budget does not count them.
+When the sleep ends the reaper stops the idle process unless a launch claimed it first (a
+claim kills the reaper), then removes its directory; a reaper whose `$MVM_HOME/fc-idle`
+has been deleted stops its process at that point regardless.
+
+`machine stop --all` and `machine rm --all` drain the pool together with every unclaimed
+standby: each idle process and its reaper are stopped through the identity checks a claim
+uses, and each standby VM goes through the same teardown as a machine. The drain leaves
+two things to their owners: a standby another launch has claimed, and an idle process a
+refill is still starting. `machine stop --all` then stops every running VM, as it always
+has, and a claimed standby's VM is a running VM by then: a launch that claimed one a moment
+before fails, saying another command stopped its machine. An idle entry that may still
+hold a live Firecracker its identity record does not confirm (the record is missing or
+names no start time, or confirms the pid while another process serves the socket), or
+whose process did not stop, keeps its files and is reported with how to find that process.
+An entry whose record names a different start time than the live process at that pid is
+retired without a signal: the pid has been reused. A preloaded child is released through
+the same teardown expiry and eviction use. No teardown, stop or sweep removes a VM's state
+dir while something its `fc.pid` does not name still answers on its API socket: the dir
+is kept and reported, `stop --all` leaves that VM alone and exits non-zero, and every
+report says how to find the listening process (`ss -xlp`, `lsof`, or `ps -C firecracker`),
+to stop it, and then to run the same command again, which removes the state, deregisters
+the name and releases volume leases (it does not seal the session of a VM whose process
+exited outside a stop); removing the dir by hand skips that cleanup too. The registry reconcile pass that runs before lifecycle commands, and
+`mvmctl cache prune`, take only what a crashed process left: an entry whose process never
+came up and a claim whose launcher died mid-adoption. The tenant host agent and its
+signer are shared, not per-launch, and exit on their own 300 s after their last
+registration.
 
 ## Workspace Structure
 

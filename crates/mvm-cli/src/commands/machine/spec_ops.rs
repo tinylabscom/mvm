@@ -162,17 +162,27 @@ pub(super) fn inspect_machine(args: MachineInspectArgs) -> Result<()> {
     Ok(())
 }
 
+/// Drain the unclaimed standbys and idle Firecracker processes for `rm --all`.
+/// Anything it keeps fails the command, as it does `stop --all`.
+fn drain_standbys() -> Result<()> {
+    mvm_client::standby::drain(&mvm_client::LocalBackend::new())
+        .and_then(mvm_client::standby::DrainReport::into_result)
+}
+
 pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     let json = args.json;
     let targets = resolve_remove_targets(args.all, &args.names)?;
-    // `--all` removes definitions, so a live VM that has none (a standby, an
-    // unnamed run) is not a target; it must not be passed over as absent.
+    // `--all` removes definitions, so a live VM that has none (an unnamed run)
+    // is not a target; it must not be passed over as absent. An unclaimed
+    // standby is neither: `--all` drains it once the removal is confirmed.
     let undefined = if args.all {
+        let standbys = mvm_client::standby::unclaimed_standby_vms();
         let live: Vec<String> = mvm_client::LocalBackend::new()
             .list_stop_targets()
             .into_iter()
             .filter(|machine| machine.status != mvm_core::client::dto::MachineStatus::Stopped)
             .map(|machine| machine.name)
+            .filter(|name| !standbys.contains(name))
             .collect();
         undefined_live_vms(&targets, &live)
     } else {
@@ -183,7 +193,11 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     {
         anyhow::bail!(msg);
     }
-    if targets.is_empty() && undefined.is_empty() {
+    let nothing_to_remove = targets.is_empty() && undefined.is_empty();
+    // The drain kills processes and removes state, so it waits for the same
+    // confirmation as a removal, even when no definition is left to remove.
+    let drains = args.all && mvm_client::standby::has_anything_to_drain();
+    if nothing_to_remove && !drains {
         if json {
             println!("[]");
         } else {
@@ -193,7 +207,9 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     }
     if !args.yes {
         use std::io::IsTerminal as _;
-        let prompt = if !undefined.is_empty() {
+        let prompt = if nothing_to_remove {
+            "Stop and remove every unclaimed standby and idle Firecracker process?".to_string()
+        } else if !undefined.is_empty() {
             format!(
                 "Remove {} machine(s) and stop {} VM(s) with no definition ({})?",
                 targets.len(),
@@ -209,10 +225,37 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
                 targets.join(", ")
             )
         };
+        let prompt = if drains && !nothing_to_remove {
+            format!(
+                "{prompt} This also stops and removes every unclaimed standby and idle \
+                 Firecracker process."
+            )
+        } else {
+            prompt
+        };
         let confirmed = std::io::stdin().is_terminal() && crate::ui::confirm(&prompt);
         if !confirmed {
             println!("aborted");
             return Ok(());
+        }
+    }
+    // Every refusal comes before anything changes; the drain runs last.
+    for name in &targets {
+        validate_machine_name(name)?;
+        if !config::machine_state_dir(name).exists() {
+            anyhow::bail!(
+                "machine {name:?} does not exist. Run `mvmctl machine ps` to list machines."
+            );
+        }
+    }
+    if !args.force {
+        let running: Vec<String> = targets
+            .iter()
+            .filter(|name| lifecycle::machine_is_running(name))
+            .cloned()
+            .collect();
+        if let Some(msg) = rm_running_refusal(&running) {
+            anyhow::bail!(msg);
         }
     }
     // Only reached with `--force`: there is no definition to remove, so the
@@ -231,24 +274,6 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
             Ok(()) if !json => println!("stopped {name} (no machine definition to remove)"),
             Ok(()) => {}
             Err(error) => crate::ui::warn(&format!("could not stop {name}: {error:#}")),
-        }
-    }
-    for name in &targets {
-        validate_machine_name(name)?;
-        if !config::machine_state_dir(name).exists() {
-            anyhow::bail!(
-                "machine {name:?} does not exist. Run `mvmctl machine ps` to list machines."
-            );
-        }
-    }
-    if !args.force {
-        let running: Vec<String> = targets
-            .iter()
-            .filter(|name| lifecycle::machine_is_running(name))
-            .cloned()
-            .collect();
-        if let Some(msg) = rm_running_refusal(&running) {
-            anyhow::bail!(msg);
         }
     }
     let mut summaries = Vec::with_capacity(targets.len());
@@ -283,6 +308,11 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&summaries)?);
+    } else if nothing_to_remove {
+        println!("no machines");
+    }
+    if drains {
+        drain_standbys()?;
     }
     Ok(())
 }

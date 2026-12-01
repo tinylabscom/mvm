@@ -67,6 +67,13 @@ impl SupervisorStandbyPool {
         &self.root
     }
 
+    /// The lock every change of a record's claim state takes: a claim's
+    /// reservation, eviction and the drain. Holding it, a record read as
+    /// unclaimed stays unclaimed until it is released.
+    pub fn claim_lock(&self) -> Result<mvm_core::atomic_io::FileLock> {
+        mvm_core::atomic_io::FileLock::acquire(&self.root.join("claim"))
+    }
+
     /// Persist (or update) a standby's handle under `<root>/<id>/standby.json`,
     /// creating the dir `0700`.
     pub fn record(&self, h: &StandbyHandle) -> Result<()> {
@@ -155,7 +162,7 @@ impl SupervisorStandbyPool {
         &self,
         want: &StandbyCompat,
     ) -> Result<Option<(StandbyHandle, MachineLifecycleLock)>> {
-        let _claim_guard = mvm_core::atomic_io::FileLock::acquire(&self.root.join("claim"))?;
+        let _claim_guard = self.claim_lock()?;
         for h in self.list()? {
             let Some(child) = h.preloaded_child_vm_name.as_deref() else {
                 continue;
@@ -179,7 +186,7 @@ impl SupervisorStandbyPool {
         reserved: &StandbyHandle,
         lifecycle: &MachineLifecycleLock,
     ) -> Result<()> {
-        let _claim_guard = mvm_core::atomic_io::FileLock::acquire(&self.root.join("claim"))?;
+        let _claim_guard = self.claim_lock()?;
         let Some(current) = self.load_selected(&reserved.id)? else {
             return Ok(());
         };
@@ -199,7 +206,7 @@ impl SupervisorStandbyPool {
     /// and must be removed after the backend consumes its one-shot control
     /// channel.
     pub fn claim_idle_compatible(&self, want: &StandbyCompat) -> Result<Option<StandbyHandle>> {
-        let _claim_guard = mvm_core::atomic_io::FileLock::acquire(&self.root.join("claim"))?;
+        let _claim_guard = self.claim_lock()?;
         let Some(mut handle) = self
             .list()?
             .into_iter()
@@ -282,14 +289,80 @@ impl SupervisorStandbyPool {
             .fold(0u64, |total, h| total.saturating_add(u64::from(h.mem_mib))))
     }
 
+    /// Remove every unclaimed record and hand back what it named, for the
+    /// caller to tear down. A claimed record belongs to the launcher consuming
+    /// it and stays, and so does one whose preloaded child's lifecycle gate is
+    /// held: a claim reserves a preloaded child by holding that gate. Each
+    /// taken child's gate is held from before its record goes. Nothing is
+    /// signalled here.
+    ///
+    /// The records go before their VMs are torn down, so a teardown that fails
+    /// or is cut short leaves a standby VM with no record; the per-VM loop of
+    /// the next `machine stop --all` finds it under `vms/`.
+    pub fn take_unclaimed(&self) -> Result<Vec<TakenStandby>> {
+        // A home that never kept a standby has nothing to take, and needs no lock file.
+        if !self.root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let gates = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let mut taken = Vec::new();
+        self.take_oldest_where(
+            None,
+            |h| match h.preloaded_child_vm_name.as_deref() {
+                None => true,
+                Some(child) => match MachineLifecycleLock::try_acquire(child) {
+                    Ok(Some(gate)) => {
+                        gates.borrow_mut().insert(h.id.clone(), gate);
+                        true
+                    }
+                    Ok(None) | Err(_) => false,
+                },
+            },
+            |handle| {
+                self.remove(&handle.id)?;
+                let child_gate = gates.borrow_mut().remove(&handle.id);
+                taken.push(TakenStandby {
+                    handle: handle.clone(),
+                    child_gate,
+                });
+                Ok(true)
+            },
+        )?;
+        Ok(taken)
+    }
+
     fn evict_oldest_where(
         &self,
         max_memory_mib: u64,
         selects: impl Fn(&StandbyHandle) -> bool,
     ) -> Result<Vec<String>> {
-        // Share the claim lock with reservation so a parent cannot be selected
-        // for eviction from an idle listing while another launcher claims it.
-        let _budget_guard = mvm_core::atomic_io::FileLock::acquire(&self.root.join("claim"))?;
+        let mut evicted = Vec::new();
+        self.take_oldest_where(Some(max_memory_mib), selects, |h| {
+            let taken = if h.is_saved_state() {
+                self.remove(&h.id)?;
+                true
+            } else {
+                self.release_live(h, None)?
+            };
+            if taken {
+                evicted.push(h.id.clone());
+            }
+            Ok(taken)
+        })?;
+        Ok(evicted)
+    }
+
+    /// Hand the oldest selected idle or parked records to `take`, under the
+    /// claim lock, until those left hold at most `max_memory_mib` (all of them
+    /// with `None`). `take` removes the record and says whether it did; a
+    /// record it leaves still counts against the budget.
+    fn take_oldest_where(
+        &self,
+        max_memory_mib: Option<u64>,
+        mut selects: impl FnMut(&StandbyHandle) -> bool,
+        mut take: impl FnMut(&StandbyHandle) -> Result<bool>,
+    ) -> Result<()> {
+        let _claim_guard = self.claim_lock()?;
         let mut candidates: Vec<_> = self
             .list()?
             .into_iter()
@@ -300,20 +373,15 @@ impl SupervisorStandbyPool {
             .fold(0u64, |total, h| total.saturating_add(u64::from(h.mem_mib)));
         candidates.sort_by_key(|h| h.spawned_unix_secs);
 
-        let mut evicted = Vec::new();
         for h in candidates {
-            if memory_mib <= max_memory_mib {
+            if max_memory_mib.is_some_and(|max| memory_mib <= max) {
                 break;
             }
-            if h.is_saved_state() {
-                self.remove(&h.id)?;
-            } else if !self.release_live(&h, None)? {
-                continue;
+            if take(&h)? {
+                memory_mib = memory_mib.saturating_sub(u64::from(h.mem_mib));
             }
-            memory_mib = memory_mib.saturating_sub(u64::from(h.mem_mib));
-            evicted.push(h.id);
         }
-        Ok(evicted)
+        Ok(())
     }
 
     /// Mark a standby `Claimed` (persisted) — so a concurrent launch won't double-claim.
@@ -444,41 +512,55 @@ impl SupervisorStandbyPool {
             }
             return Ok(true);
         };
-        // The sweep's teardown: it signals only a process it confirms is the
-        // Firecracker serving this child's socket, and waits for it to exit.
-        let stopped = (self.stop_child)(&mvm_core::config::vm_state_dir(gate.name()))
-            .inspect_err(|error| {
-                tracing::warn!(child = gate.name(), error = %format!("{error:#}"), "stopping a released preloaded child failed");
-            })
-            .is_ok()
-            && !api_socket_answers(gate.name());
-        if stopped {
-            remove_preloaded_child_state(gate.name());
-        }
+        self.release_preloaded_child(gate);
         self.remove(&h.id)?;
         Ok(true)
     }
-}
 
-/// Whether something still serves the child's Firecracker API socket. The
-/// teardown treats a missing or foreign `fc.pid` as already stopped; a VMM that
-/// still answers must not lose the dir that is the only trace of it.
-fn api_socket_answers(child: &str) -> bool {
-    std::os::unix::net::UnixStream::connect(mvm_core::config::vm_state_dir(child).join("fc.socket"))
-        .is_ok()
+    /// Stop the preloaded child `gate` holds and remove its state dir,
+    /// plaintext memory image included: the one teardown for a released
+    /// child, whatever releases it. Returns whether the child is gone.
+    ///
+    /// The stop signals only a process it confirms is the Firecracker serving
+    /// the child's socket. The dir is kept (`false`) when that stop fails, or
+    /// when something still serves the socket that the child's `fc.pid` does
+    /// not name: the stop would treat it as already gone and unlink the
+    /// socket, leaving a live VMM with no trace on disk.
+    pub fn release_preloaded_child(&self, gate: &MachineLifecycleLock) -> bool {
+        let child = gate.name();
+        let state_dir = mvm_core::config::vm_state_dir(child);
+        if crate::vm::reconcile::served_by_an_unnamed_vmm(&state_dir) {
+            return false;
+        }
+        let stopped = (self.stop_child)(&state_dir)
+            .inspect_err(|error| {
+                tracing::warn!(child, error = %format!("{error:#}"), "stopping a released preloaded child failed");
+            })
+            .is_ok()
+            && !mvm_vmm::fc::api_socket_answers(&state_dir.join("fc.socket"));
+        stopped && remove_preloaded_child_state(child)
+    }
 }
 
 /// Remove a released preloaded child's state dir, plaintext memory image
-/// included. The caller holds the child's lifecycle gate.
-fn remove_preloaded_child_state(child: &str) {
+/// included, and say whether it is gone. The caller holds the child's
+/// lifecycle gate.
+fn remove_preloaded_child_state(child: &str) -> bool {
     let state_dir = mvm_core::config::vm_state_dir(child);
     match crate::vm::reconcile::reap_unowned_state_dir_locked(&state_dir) {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(
-            child,
-            "preloaded child still running after release; the orphan sweep removes its state"
-        ),
-        Err(error) => tracing::warn!(%error, child, "removing a released preloaded child failed"),
+        Ok(removed) => {
+            if !removed {
+                tracing::warn!(
+                    child,
+                    "preloaded child still running after release; the orphan sweep removes its state"
+                );
+            }
+            removed
+        }
+        Err(error) => {
+            tracing::warn!(%error, child, "removing a released preloaded child failed");
+            false
+        }
     }
 }
 
@@ -492,6 +574,13 @@ pub fn stop_stand_in(state_dir: &Path) -> Result<()> {
     terminate_standby_process(pid);
     std::fs::remove_file(marker)?;
     Ok(())
+}
+
+/// A standby a drain took out of the pool, with the lifecycle gate of its
+/// preloaded child when it has one, held from the moment its record went.
+pub struct TakenStandby {
+    pub handle: StandbyHandle,
+    pub child_gate: Option<MachineLifecycleLock>,
 }
 
 /// Ask a standby's process to stop. For a standby whose pool record is gone,
@@ -604,6 +693,76 @@ mod tests {
             preloaded_child_vm_name: None,
             vsock_egress: false,
         }
+    }
+
+    /// A claim that holds a preloaded child's lifecycle gate owns that
+    /// standby even while its record still reads `Idle`. The drain skips it
+    /// rather than waiting on the gate and stopping the machine the claim is
+    /// about to commit.
+    #[test]
+    fn draining_skips_a_standby_whose_child_a_claim_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path());
+        let pool = SupervisorStandbyPool::at(tmp.path().join("pool"));
+        let mut held = handle("held", "k", StandbyState::Idle);
+        held.preloaded_child_vm_name = Some("held-child".into());
+        let mut free = handle("free", "k", StandbyState::Idle);
+        free.preloaded_child_vm_name = Some("free-child".into());
+        pool.record(&held).unwrap();
+        // The claim reserves first, through the production reservation.
+        let (reserved, _claim) = pool
+            .reserve_preloaded_compatible(&compat("k"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved.id, "held");
+        pool.record(&free).unwrap();
+
+        let taken = pool.take_unclaimed().unwrap();
+
+        let names: Vec<_> = taken.iter().map(|t| t.handle.id.as_str()).collect();
+        assert_eq!(names, ["free"]);
+        assert_eq!(
+            taken[0].child_gate.as_ref().map(|g| g.name()),
+            Some("free-child"),
+            "the drain keeps the child's gate for its teardown"
+        );
+        let left: Vec<_> = pool.list().unwrap().into_iter().map(|h| h.id).collect();
+        assert_eq!(left, ["held"]);
+        // The drain took `free` first: a later reservation cannot reach it.
+        assert!(
+            pool.reserve_preloaded_compatible(&compat("k"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Draining takes every unclaimed record and leaves a claimed one to the
+    /// launcher consuming it. It signals nothing: the records name this test's
+    /// own pid, which a drain that killed through the record would end.
+    #[test]
+    fn draining_takes_unclaimed_records_and_signals_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = SupervisorStandbyPool::at(tmp.path());
+        for (id, state) in [
+            ("idle", StandbyState::Idle),
+            ("parked", StandbyState::Parked),
+            ("claimed", StandbyState::Claimed),
+        ] {
+            pool.record(&handle(id, "k", state)).unwrap();
+        }
+
+        let mut taken: Vec<_> = pool
+            .take_unclaimed()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.handle.id)
+            .collect();
+        taken.sort();
+
+        assert_eq!(taken, ["idle", "parked"]);
+        let left: Vec<_> = pool.list().unwrap().into_iter().map(|h| h.id).collect();
+        assert_eq!(left, ["claimed"]);
     }
 
     /// A fully populated `StandbyHandle` for tests that don't care about the

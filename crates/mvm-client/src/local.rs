@@ -751,6 +751,23 @@ pub(crate) fn cleanup_confirmed_launch_abort(
 }
 
 impl LocalBackend {
+    /// Refuse to stop a machine whose API socket is served by a VMM its
+    /// `fc.pid` does not name: a stop would take that VMM as already gone,
+    /// talk to it, and remove the state dir that is the only trace of it.
+    /// Callers that record anything about a stop ask this first, so a
+    /// refused stop changes nothing.
+    pub fn ensure_stoppable(&self, id: &MachineId) -> Result<()> {
+        let state_dir = vm_state_dir(&id.0);
+        if mvm_runtime::vm::reconcile::served_by_an_unnamed_vmm(&state_dir) {
+            return Err(backend_err(format!(
+                "machine {:?} not stopped: {}",
+                id.0,
+                mvm_runtime::vm::reconcile::unnamed_vmm_advice(&state_dir)
+            )));
+        }
+        Ok(())
+    }
+
     /// Stop while the caller retains the machine's lifecycle transition.
     ///
     /// An automatic restart supplies the exact authenticated instance; a
@@ -802,6 +819,7 @@ impl LocalBackend {
             &VmId,
         ) -> anyhow::Result<Option<mvm_runtime::workload_runner::StopTiming>>,
     ) -> Result<()> {
+        self.ensure_stoppable(id)?;
         let vid = VmId(id.0.clone());
         let stopped_session = mvm_core::config::machine_spec_path(&id.0)
             .exists()
