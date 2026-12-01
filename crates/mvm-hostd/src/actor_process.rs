@@ -89,7 +89,6 @@ fn prepare_helpers(
         "mvm-broker",
         "mvm-network-endpoint",
         "mvm-audit-signer",
-        "mvm-host-signer",
         "mvm-signer-helper",
     ]);
     let binary = resolve(&spec)?;

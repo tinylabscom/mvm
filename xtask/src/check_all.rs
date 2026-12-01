@@ -220,6 +220,10 @@ pub(crate) const GATES: &[Gate] = &[
     ),
     ("check-duplicate-majors", crate::check_duplicate_majors::run),
     (
+        "check-single-syn",
+        crate::report_compile_units::check_single_syn,
+    ),
+    (
         "check-deny-ignore-expiry",
         crate::check_deny_ignore_expiry::run,
     ),

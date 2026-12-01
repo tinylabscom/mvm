@@ -30,8 +30,6 @@ pub struct ResolvedLaunch {
     pub start_config: VmStartConfig,
     /// Exact signed release bytes owned until the lifecycle generation is bound.
     pub verified_runtime: Option<std::sync::Arc<mvm_runtime::runtime_evidence::VerifiedRuntimeSet>>,
-    /// Only admission may supply Dev posture for an opted-in mailbox.
-    pub mailbox_posture: Option<mvm_hostd::plan_admission::MailboxLaunchPosture>,
     /// Opaque host-prepared owner for the admitted CLI cold alternative.
     pub cli_admission: Option<mvm_client::admission::CliAdmission>,
     /// Why this source cold-boots instead of using template acceleration.
@@ -42,8 +40,6 @@ pub struct ResolvedLaunch {
     /// The paused child reserved before admission, whose name this launch was
     /// admitted under.
     pub(crate) preloaded: Option<mvm_client::standby::PreloadedReservation>,
-    /// Retained until normal runtime lifecycle binding has taken ownership.
-    pub(super) _built_runtime: Option<mvm_hostd::plan_admission::PreparedBuiltPackRuntime>,
 }
 
 impl ResolvedLaunch {
@@ -53,7 +49,7 @@ impl ResolvedLaunch {
             self.backend,
             self.start_config,
             self.verified_runtime,
-            self._built_runtime,
+            None,
         )
     }
 }

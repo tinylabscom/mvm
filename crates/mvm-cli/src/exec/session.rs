@@ -10,7 +10,7 @@ pub use mvm_client::entrypoint::SessionVm;
 
 /// Dispatch a single command into an already-booted session VM,
 /// capturing stdout/stderr. Equivalent to the dispatch step of
-/// [`run_captured`] without any boot/teardown.
+/// [`run_captured_started`] without any boot/teardown.
 pub fn dispatch_in_session(
     vm: &SessionVm,
     code: String,

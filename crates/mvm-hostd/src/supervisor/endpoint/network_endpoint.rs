@@ -2,7 +2,7 @@
 //!
 //! The substitution endpoint is the one host process that ever holds a
 //! workload's secrets in the clear. It is spawned per-VM as its own process
-//! (a moat, sibling to `mvm-broker` / `mvm-host-signer`): the backend hands it
+//! (a moat, sibling to `mvm-broker`): the backend hands it
 //! the workload's secret bindings on stdin, it opens the host's encrypted
 //! secret + binding stores, builds a `SubstitutionService`, and serves the
 //! guest→host substitution channel. Raw secrets exist only in this process's

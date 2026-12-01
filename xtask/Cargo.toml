@@ -12,7 +12,13 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
+# The proc-macros in the workspace build ask for syn, quote and proc-macro2
+# with these features. Matching them lets cargo build one copy of each for
+# both; any difference compiles syn a second time, and `xtask check-single-syn`
+# fails. quote and proc-macro2 are listed only for that.
+syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+proc-macro2 = "1"
+quote = "1"
 mvm-core = { workspace = true, features = ["host-state"] }
 mvm-fs.workspace = true
 tempfile.workspace = true

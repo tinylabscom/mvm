@@ -31,7 +31,6 @@ COMPONENTS = (
     "mvm-mailbox",
     "mvm-host-agent",
     "mvm-signer-helper",
-    "mvm-host-signer",
     "mvm-audit-signer",
     "mvm-broker",
     "mvmctl",
