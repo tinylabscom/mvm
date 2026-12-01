@@ -135,9 +135,7 @@ pub(super) fn emit_cmd_outcome<T>(
 /// launch failure its fixed reason or the launch constant, anything else a
 /// constant for the command. The error itself reaches the operator's stderr.
 fn failure_label(error: &anyhow::Error) -> String {
-    mvm_hostd::plan_admission::topology_refusal_reason(error)
-        .or_else(|| mvm_hostd::plan_admission::launch_failure_reason(error).map(str::to_string))
-        .unwrap_or_else(|| COMMAND_FAILED.to_string())
+    mvm_client::audit::fixed_failure_reason(error).unwrap_or_else(|| COMMAND_FAILED.to_string())
 }
 
 /// What `cmd.<verb>.failed` records for a failure with no fixed reason.
