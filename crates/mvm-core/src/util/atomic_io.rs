@@ -843,15 +843,25 @@ impl FileLock {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let file = Self::open_options()
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file: {}", lock_path.display()))?;
         file.lock()
             .with_context(|| format!("failed to acquire lock: {}", lock_path.display()))?;
         Ok(Self { _file: file })
+    }
+
+    /// How a lock file is opened: created owner-only, an existing one reused
+    /// as it is.
+    fn open_options() -> fs::OpenOptions {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = fs::OpenOptions::new();
+        options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(PRIVATE_FILE_MODE);
+        options
     }
 
     /// Try to acquire the lock without blocking.
@@ -875,10 +885,7 @@ impl FileLock {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let file = Self::open_options()
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file: {}", lock_path.display()))?;
         // std distinguishes contention from a real error in the type, so
@@ -1184,6 +1191,33 @@ mod tests {
         }
         // Lock released on drop — should be acquirable again
         let _lock2 = FileLock::acquire(&path).expect("lock again");
+    }
+
+    /// A new lock file is owner-only; an existing one is reused as it is.
+    #[test]
+    fn a_new_lock_file_is_private_and_an_existing_one_is_kept_as_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        drop(FileLock::acquire(&dir.path().join("new")).unwrap());
+        drop(FileLock::try_acquire(&dir.path().join("tried")).unwrap());
+        assert_eq!(mode("new.lock"), 0o600);
+        assert_eq!(mode("tried.lock"), 0o600);
+        let old = dir.path().join("old.lock");
+        fs::write(&old, b"").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(FileLock::acquire(&dir.path().join("old")).unwrap());
+        assert_eq!(
+            mode("old.lock"),
+            0o644,
+            "an existing lock file is not changed"
+        );
     }
 
     #[test]

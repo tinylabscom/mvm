@@ -155,7 +155,9 @@ fn describe_firecracker(
             FirecrackerOrigin::Override => (
                 true,
                 format!(
-                    "{} — {} — named by MVM_FIRECRACKER_BIN, not checked against the pin",
+                    "{} — {} — named by MVM_FIRECRACKER_BIN, not checked against the pin; it applies \
+                     to Firecracker processes started from now on, not to a warm standby or \
+                     idle Firecracker already running",
                     found.path.display(),
                     override_version().unwrap_or_else(|| "version unknown".into())
                 ),
