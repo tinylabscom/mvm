@@ -55,3 +55,101 @@ fn a_stale_epoch_is_refused() {
     );
     assert!(still_admitted(&p, None).is_err());
 }
+
+/// Every failure type on the launch, recheck, fork, warm-claim and
+/// CLI-transient paths audits a fixed reason, and one that names none audits
+/// the generic constant: never the chain, whatever wraps it.
+#[test]
+fn every_launch_failure_audits_a_fixed_reason_or_the_generic_constant() {
+    use super::containment_recheck::{AuditedReason, LAUNCH_FAILED, audited_reason};
+    use super::rollback::UndoLaunchFailure;
+    use super::start::CliStartFailure;
+    use mvm_runtime::checkpoint::ForkStopUncertain;
+    const R: &str = "a fixed reason";
+    let secret = || anyhow::anyhow!("reading /secret/path failed");
+    let fixed = || secret().context(AuditedReason(R));
+    /// A wrapper added later that names no reason and hides its source.
+    #[derive(Debug, thiserror::Error)]
+    #[error("new wrapper: {0:#}")]
+    struct NewWrapper(anyhow::Error);
+    let cases: Vec<(&str, anyhow::Error, &str)> = vec![
+        ("plain", secret(), LAUNCH_FAILED),
+        ("context", fixed(), R),
+        ("context under context", fixed().context("outer"), R),
+        (
+            "contained",
+            CliStartFailure::Contained {
+                reason: R,
+                error: secret(),
+            }
+            .into(),
+            R,
+        ),
+        ("unrecorded", CliStartFailure::Unrecorded(fixed()).into(), R),
+        (
+            "unrecorded, none",
+            CliStartFailure::Unrecorded(secret()).into(),
+            LAUNCH_FAILED,
+        ),
+        (
+            "recorded, none",
+            CliStartFailure::Recorded(secret()).into(),
+            LAUNCH_FAILED,
+        ),
+        (
+            "state not owned",
+            CliStartFailure::StateNotOwned(fixed()).into(),
+            R,
+        ),
+        (
+            "uncertain stop",
+            CliStartFailure::UncertainStop(anyhow::Error::new(UndoLaunchFailure::undone(
+                secret(),
+                secret(),
+                R,
+            )))
+            .into(),
+            R,
+        ),
+        (
+            "undo, reason from its primary",
+            anyhow::Error::new(UndoLaunchFailure::unconfirmed(fixed(), secret())),
+            R,
+        ),
+        (
+            "undo, none",
+            anyhow::Error::new(UndoLaunchFailure::unconfirmed(secret(), secret())),
+            LAUNCH_FAILED,
+        ),
+        (
+            "fork stop",
+            anyhow::Error::new(ForkStopUncertain {
+                name: "child".into(),
+                primary: secret(),
+                stop: secret(),
+                reason: Some(R),
+            }),
+            R,
+        ),
+        (
+            "fork stop, none",
+            anyhow::Error::new(ForkStopUncertain {
+                name: "child".into(),
+                primary: fixed(),
+                stop: secret(),
+                reason: None,
+            }),
+            LAUNCH_FAILED,
+        ),
+        (
+            "a new wrapper",
+            anyhow::Error::new(NewWrapper(fixed())),
+            LAUNCH_FAILED,
+        ),
+    ];
+    for (what, error, want) in cases {
+        let audited = audited_reason(&error);
+        assert_eq!(audited, want, "{what}");
+        assert!(!audited.contains("/secret"), "{what}");
+    }
+}

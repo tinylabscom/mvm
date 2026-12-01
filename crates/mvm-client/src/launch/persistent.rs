@@ -829,7 +829,7 @@ fn audit_detached_readiness_failure(
         crate::launch::record_unsealed_end(
             Some((&admission.emitter, admission.admitted.plan())),
             crate::launch::UnsealedEnd::new(name, crate::launch::UnsealedReason::StopFailed)
-                .error(mvm_hostd::plan_admission::audited_reason(error)),
+                .error(mvm_hostd::plan_admission::audited_reason(error).to_string()),
         );
     } else {
         emit_failed(admission, stage, error);

@@ -108,7 +108,7 @@ pub fn record_uncertain_restore_stop(ctx: &AdmissionContext, name: &str, err: &a
     crate::launch::record_unsealed_end(
         Some((&ctx.emitter, ctx.admitted.plan())),
         crate::launch::UnsealedEnd::new(name, crate::launch::UnsealedReason::StopFailed)
-            .error(mvm_hostd::plan_admission::audited_reason(err)),
+            .error(mvm_hostd::plan_admission::audited_reason(err).to_string()),
     );
 }
 
@@ -150,8 +150,9 @@ pub(crate) fn seal_recorded_failure(emitter: &AuditEmitter, plan: &ExecutionPlan
 }
 
 fn emit_failure(emitter: &AuditEmitter, plan: &ExecutionPlan, class: &str, err: &anyhow::Error) {
-    let msg = mvm_hostd::plan_admission::audited_reason(err);
-    if let Err(e) = emitter.emit_failed(plan, class, &msg) {
+    // The fixed reason only; the error itself reaches the operator.
+    if let Err(e) = emitter.emit_failed(plan, class, mvm_hostd::plan_admission::audited_reason(err))
+    {
         tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
     }
     // A failed boot is the end of its session.

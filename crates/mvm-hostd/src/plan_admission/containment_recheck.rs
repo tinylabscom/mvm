@@ -20,23 +20,46 @@ pub const CONTAINMENT_REASON: &str = "the workload ledger or the tenant's topolo
 #[error("{0}")]
 pub struct AuditedReason(pub &'static str);
 
-/// What a failure audit records for `err`: its fixed reason when it carries
-/// one, else its whole chain.
-#[must_use]
-pub fn audited_reason(err: &anyhow::Error) -> String {
-    use super::start::CliStartFailure;
-    let fixed = match err.downcast_ref::<CliStartFailure>() {
-        Some(CliStartFailure::Contained { reason, .. }) => Some(*reason),
-        Some(CliStartFailure::UncertainStop(inner)) => fixed_reason(inner),
-        _ => fixed_reason(err),
-    };
-    fixed.map_or_else(|| format!("{err:#}"), str::to_string)
+impl mvm_core::audit_sink::AuditedFailure for AuditedReason {
+    fn audited_reason(&self) -> Option<&'static str> {
+        Some(self.0)
+    }
 }
 
-fn fixed_reason(err: &anyhow::Error) -> Option<&'static str> {
-    err.downcast_ref::<super::rollback::UndoLaunchFailure>()
-        .and_then(super::rollback::UndoLaunchFailure::reason)
-        .or_else(|| err.downcast_ref::<AuditedReason>().map(|reason| reason.0))
+/// What a failure audit records for a launch that failed with no fixed reason
+/// of its own. The error chain is never audited.
+pub const LAUNCH_FAILED: &str = "the launch failed";
+
+/// What a failure audit records for `err`: the fixed reason the first failure
+/// type in it names, else [`LAUNCH_FAILED`]. Never the chain, so a wrapper
+/// added later that names no reason audits the constant, not its text.
+#[must_use]
+pub fn audited_reason(err: &anyhow::Error) -> &'static str {
+    reason_in(err).unwrap_or(LAUNCH_FAILED)
+}
+
+/// The fixed reason a failure type in `err` names, outermost first.
+pub(super) fn reason_in(err: &anyhow::Error) -> Option<&'static str> {
+    use mvm_core::audit_sink::AuditedFailure;
+    // A context layer is found only through anyhow's own downcast.
+    if let Some(reason) = err.downcast_ref::<AuditedReason>() {
+        return Some(reason.0);
+    }
+    err.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<super::start::CliStartFailure>()
+            .and_then(AuditedFailure::audited_reason)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<super::rollback::UndoLaunchFailure>()
+                    .and_then(AuditedFailure::audited_reason)
+            })
+            .or_else(|| {
+                cause
+                    .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+                    .and_then(AuditedFailure::audited_reason)
+            })
+    })
 }
 
 /// Fail closed unless the workload is still admitted at the plan's epoch and
@@ -75,6 +98,7 @@ pub(super) fn recheck_live_fork(
                 name: child_name.to_string(),
                 primary: error,
                 stop,
+                reason: Some(CONTAINMENT_REASON),
             }
             .into(),
         });

@@ -987,7 +987,7 @@ fn audit_entrypoint_dispatch_failure(
         crate::launch::record_unsealed_end(
             Some((emitter, plan)),
             crate::launch::UnsealedEnd::new(name, crate::launch::UnsealedReason::StopFailed)
-                .error(mvm_hostd::plan_admission::audited_reason(error)),
+                .error(mvm_hostd::plan_admission::audited_reason(error).to_string()),
         );
     } else {
         crate::admission::seal_recorded_failure(emitter, plan);

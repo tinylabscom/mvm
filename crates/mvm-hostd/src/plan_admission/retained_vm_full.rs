@@ -173,6 +173,7 @@ fn record_child_charge(
             name: child_name.to_string(),
             primary: error,
             stop,
+            reason: None,
         }
         .into(),
     })

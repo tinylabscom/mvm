@@ -376,6 +376,14 @@ pub struct ForkStopUncertain {
     pub name: String,
     pub primary: anyhow::Error,
     pub stop: anyhow::Error,
+    /// The fixed reason the child was stopped, audited in place of the chain.
+    pub reason: Option<&'static str>,
+}
+
+impl mvm_core::audit_sink::AuditedFailure for ForkStopUncertain {
+    fn audited_reason(&self) -> Option<&'static str> {
+        self.reason
+    }
 }
 
 type ForkStopCallback<'a> = dyn Fn(&str) -> Result<()> + 'a;
@@ -547,6 +555,7 @@ fn fork_vm_full_with_verified_runtime(
                         name: child_name,
                         primary: error,
                         stop,
+                        reason: None,
                     }
                     .into());
                 }

@@ -3756,6 +3756,53 @@ fn a_contained_launch_whose_stop_fails_audits_only_the_fixed_reason() {
     }
 }
 
+/// A restored fork the recheck refuses, whose stop fails: custody stays
+/// uncertain and the audited reason is the fixed one, through the fork's own
+/// failure type.
+#[cfg(unix)]
+#[test]
+fn a_contained_fork_whose_stop_fails_audits_only_the_fixed_reason() {
+    use mvm_core::host_interface::workload::WorkloadChange;
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().expect("test directory");
+    let backend = mvm_runtime::AnyBackend::Mock(mvm_runtime::mock::MockBackend::new());
+    let config = VmStartConfig {
+        name: "fork-contained".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("admitted before the containment");
+    crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+        .expect("workload store")
+        .commit(&WorkloadChange::Quarantine {
+            workload: admitted.plan().workload.0.clone(),
+        })
+        .expect("containment commit");
+    let error = super::containment_recheck::recheck_live_fork(&admitted, "fork-child", &|_| {
+        anyhow::bail!("stopping /secret/fork-child failed")
+    })
+    .expect_err("a contained fork must not survive");
+    assert!(
+        error
+            .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("/secret/fork-child"));
+    assert_eq!(
+        super::containment_recheck::audited_reason(&error),
+        super::containment_recheck::CONTAINMENT_REASON
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_cli_transient_contained_after_admission_is_stopped() {

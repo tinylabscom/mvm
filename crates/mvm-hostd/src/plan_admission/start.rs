@@ -170,6 +170,18 @@ pub(super) fn cli_rollback_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+impl mvm_core::audit_sink::AuditedFailure for CliStartFailure {
+    fn audited_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Contained { reason, .. } => Some(reason),
+            Self::Recorded(inner)
+            | Self::Unrecorded(inner)
+            | Self::StateNotOwned(inner)
+            | Self::UncertainStop(inner) => super::containment_recheck::reason_in(inner),
+        }
+    }
+}
+
 /// [`cli_rollback_error`] for a launch the post-start recheck stopped: the
 /// fixed `reason` travels in the type, for the caller's audit.
 fn cli_contained_error(error: anyhow::Error, reason: &'static str) -> anyhow::Error {
