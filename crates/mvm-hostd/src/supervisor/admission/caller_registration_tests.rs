@@ -1517,3 +1517,42 @@ fn checked_startup_admits_only_the_checked_initramfs_shape() {
         "the checked shape boots"
     );
 }
+
+/// A standby parent's supervisor starts without a caller registration; it
+/// still reads a checked initramfs only against its verified digest.
+#[test]
+fn an_unregistered_boot_checks_a_checked_initramfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("Image");
+    std::fs::write(&kernel, b"kernel").unwrap();
+    let initramfs = private_initramfs(dir.path(), b"verified initramfs");
+    let config = |initramfs: &mvm_vmm::host::hvf_supervisor::HvfInitramfs| {
+        serde_json::from_value::<mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig>(
+            serde_json::json!({
+                "console_capture":"encrypted", "vm_name":"standby-fixture",
+                "kernel": kernel, "timeout_secs":0, "disks": [],
+                "initramfs": initramfs,
+                "console_log":"/unused/console.log", "pid_file":"/unused/hvf.pid",
+                "workload_exit":"/unused/workload.exit"
+            }),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(
+        load_boot_inputs(&config(&initramfs)).unwrap().as_deref(),
+        Some(&b"verified initramfs"[..])
+    );
+    let mismatched = mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked {
+        path: initramfs.path().to_path_buf(),
+        sha256: "0".repeat(64),
+    };
+    let error = format!(
+        "{:#}",
+        load_boot_inputs(&config(&mismatched)).expect_err("refused")
+    );
+    assert!(
+        error.contains("differs from its verified runtime declaration"),
+        "{error}"
+    );
+}

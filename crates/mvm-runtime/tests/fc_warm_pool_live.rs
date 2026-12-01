@@ -662,6 +662,7 @@ fn fc_warm_pool_spawn_and_claim() {
         .spawn_standby_parent(&StandbyParentSpawn {
             spec: &spec,
             boot: &boot,
+            initramfs_sha256: None,
         })
         .expect("spawn Firecracker standby parent");
     assert_eq!(handle.id, parent_id);

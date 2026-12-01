@@ -238,7 +238,7 @@ pub(super) fn capture_supervisor_config(
     #[derive(serde::Deserialize)]
     struct Config {
         kernel: Option<std::path::PathBuf>,
-        initramfs: Option<std::path::PathBuf>,
+        initramfs: Option<mvm_vmm::host::hvf_supervisor::HvfInitramfs>,
         disks: Vec<Disk>,
         cmdline: Option<String>,
     }
@@ -256,9 +256,23 @@ pub(super) fn capture_supervisor_config(
         );
     }
     ensure!(
-        config.initramfs.as_ref() == actual.initramfs.as_ref().map(|artifact| &artifact.path),
+        config.initramfs.as_ref().map(|initramfs| initramfs.path())
+            == actual
+                .initramfs
+                .as_ref()
+                .map(|artifact| artifact.path.as_path()),
         "saved supervisor initramfs differs from the paused runtime"
     );
+    if let (
+        Some(mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked { sha256, .. }),
+        Some(loaded),
+    ) = (&config.initramfs, &actual.initramfs)
+    {
+        ensure!(
+            *sha256 == loaded.sha256,
+            "saved supervisor initramfs digest differs from the bytes the supervisor measured"
+        );
+    }
     // Full HVF snapshots support only read-only disks. Keeping every slot
     // makes vector position the actual /dev/vd device identity, rather than
     // losing writable slots while comparing a filtered or unordered set.
@@ -477,6 +491,33 @@ mod tests {
             assert!(capture_supervisor_config(&source, &destination, &observed).is_err());
             assert_eq!(std::fs::read(&destination).unwrap(), matching);
         }
+    }
+
+    /// A standby parent's saved config names its initramfs with the digest its
+    /// supervisor checked. Capture keeps it only when the supervisor's own
+    /// measurement of the bytes it loaded agrees with that digest.
+    #[test]
+    fn a_checked_initramfs_is_captured_only_beside_its_matching_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("supervisor.json");
+        let destination = dir.path().join("captured.json");
+        let mut observed = baked();
+        observed.initramfs = Some(RuntimeArtifact {
+            path: "/gen/initramfs".into(),
+            sha256: "ab".repeat(32),
+        });
+        let config = |sha256: &str| {
+            format!(
+                r#"{{"initramfs":{{"path":"/gen/initramfs","sha256":"{sha256}"}},"disks":[],"cmdline":null}}"#
+            )
+        };
+        std::fs::write(&source, config(&"ab".repeat(32))).unwrap();
+        capture_supervisor_config(&source, &destination, &observed).unwrap();
+
+        std::fs::write(&source, config(&"cd".repeat(32))).unwrap();
+        let error = capture_supervisor_config(&source, &destination, &observed)
+            .expect_err("a checked digest the supervisor did not measure");
+        assert!(error.to_string().contains("measured"), "{error:#}");
     }
 
     #[test]

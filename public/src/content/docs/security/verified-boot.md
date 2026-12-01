@@ -23,6 +23,21 @@ dm-verity rootfs and runtime overlay from fixed block slots, pivots into the
 verified root, and drops to the workload UID before serving operational RPCs.
 See [Boot flow](/architecture/boot-flow/) for the full sequence.
 
+On HVF, the supervisor reads the initramfs of a checked (caller-registered)
+startup and of a warm-pool standby parent once, checks those bytes against the
+digest the verified guest runtime declares, and loads that same buffer, so a
+file swapped after the check never reaches the guest. It also records the
+digest of the bytes it loaded. A warm claim compares that record, authenticated
+in the parent's checkpoint, with the verified runtime generation the admitted
+plan names, and refuses a parent whose loaded initramfs differs.
+
+Intended exceptions: the builder VM, which is trusted-tier and runs no admitted
+workload, and restore and resident handoff, which resume saved or live memory
+and never execute the initramfs again; a restore keeps the form its captured
+launch configuration recorded. Ordinary HVF workload launches outside
+checked startup still hand the supervisor the path without a digest. A standby
+parent's kernel is read by path: kernel descriptor custody is cold-only.
+
 ## What varies by backend
 
 | Backend | Posture |
