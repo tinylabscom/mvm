@@ -39,7 +39,11 @@ const BUDGET_TARGET: &str = "x86_64-unknown-linux-gnu";
 // Includes dev-only tools: Cucumber's existing closure is now counted when
 // conformance's optional bdd dependency is enabled, not in ordinary tests.
 // Direct coordinator observation uses the existing Unix socket dependencies.
-const FEATURE_CLOSURE_BUDGET: usize = 526;
+// 526 -> 542: mvm-crypto's opt-in `fips` feature adds aws-lc-rs 1.17.x +
+// aws-lc-fips-sys (the validated AWS-LC-FIPS module binding) plus their
+// build-only toolchain crates (cmake/cc/bindgen family). None of it is in a
+// default closure — the dependency is Linux-target-gated and off by default.
+const FEATURE_CLOSURE_BUDGET: usize = 542;
 
 /// The two gates measure nested sets — everything in the default closure is
 /// reachable with all features on — so a feature budget at or below the default

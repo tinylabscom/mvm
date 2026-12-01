@@ -9,8 +9,24 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Opt-in FIPS 140-3 profile: route the at-rest AEAD through the embedded
+# validated module (AWS-LC-FIPS, statically linked). Linux-only — enabling it
+# anywhere else is a compile error. Building the module from source requires
+# cmake3 and a Go toolchain on the build host; the default build fetches and
+# compiles none of it.
+fips = ["dep:aws-lc-rs"]
+
 [dependencies]
 aes-gcm.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pinned below 1.18: aws-lc-rs 1.17.x binds the AWS-LC-FIPS 3.1.0 module
+# (CMVP certs 5298 and 5314); 1.18.0 and later bind the uncertified 4.x module
+# branch. Declared under the Linux target table so non-Linux builds never
+# fetch or build it. Default features off: they would also compile the
+# non-FIPS aws-lc-sys library and the ring-compat io helpers.
+aws-lc-rs = { version = ">=1.17, <1.18", optional = true, default-features = false, features = ["fips"] }
 
 [lints]
 workspace = true
