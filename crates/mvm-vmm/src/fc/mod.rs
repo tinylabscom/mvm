@@ -20,6 +20,8 @@ pub mod observe;
 pub mod runtime_artifacts;
 pub mod snapshot;
 pub mod snapshot_decode;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod stand_in;
 
 pub use capabilities::{FcCapabilities, running_version};
 pub use control::{balloon_set_target, balloon_state, pause_vm, resume_vm, stop_vm};
@@ -36,9 +38,10 @@ pub use fc_api::{FcResponse, FcSession, call};
 pub use fork_devices::ForkDevices;
 pub use guards::{FirecrackerGuard, SlotReservationGuard};
 pub use host::{
-    FC_VMSTATE_FILENAME, FcForkRestorer, FcVmFullControl, download_assets, has_base_assets,
-    has_kernel, has_squashfs, install, is_firecracker_for_socket, is_firecracker_pid_running,
-    is_installed, is_running, is_vm_running, prepare_rootfs, validate_rootfs_squashfs, write_state,
+    FC_VMSTATE_FILENAME, FcForkRestorer, FcVmFullControl, api_socket_answers, download_assets,
+    has_base_assets, has_kernel, has_squashfs, install, is_firecracker_for_socket,
+    is_firecracker_pid_running, is_installed, is_running, is_vm_running, prepare_rootfs,
+    validate_rootfs_squashfs, write_state,
 };
 pub use io::{FirecrackerIO, RestoreBound};
 pub use lifecycle::{start, stop};
