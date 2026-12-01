@@ -162,10 +162,9 @@ pub fn cli_start_failure_kind(error: &anyhow::Error) -> Option<CliStartFailureKi
         Some(mvm_hostd::plan_admission::CliStartFailure::Recorded(_)) => {
             Some(CliStartFailureKind::Recorded)
         }
-        Some(
-            mvm_hostd::plan_admission::CliStartFailure::Unrecorded(_)
-            | mvm_hostd::plan_admission::CliStartFailure::Contained { .. },
-        ) => Some(CliStartFailureKind::Unrecorded),
+        Some(mvm_hostd::plan_admission::CliStartFailure::Unrecorded(_)) => {
+            Some(CliStartFailureKind::Unrecorded)
+        }
         Some(mvm_hostd::plan_admission::CliStartFailure::StateNotOwned(_)) => {
             Some(CliStartFailureKind::StateNotOwned)
         }

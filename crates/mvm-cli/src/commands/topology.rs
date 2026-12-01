@@ -47,7 +47,9 @@ A unit left running across a new generation keeps running, but every
 change the seal gate guards is refused for it until it is relaunched.
 FILE reaches the signer helper in one 64 KiB frame that encodes each byte
 as a number, which bounds it to about 16 KiB of compact JSON: roughly 100
-units with no cells or edges.
+units with no cells or edges. `machine run` launches always run as tenant
+local, so a topology admitted for another tenant binds only launches whose
+signed plan names that tenant, such as a fleet controller's.
 
 Refused, audited as topology.admission_refused, and nothing persisted:
   - when MVM_AUDIT_WITNESS is not an http(s) URL or an absolute path to a
@@ -62,7 +64,11 @@ Refused, audited as topology.admission_refused, and nothing persisted:
     and idle warm standbys excepted, a Firecracker preloaded standby child
     included, by the pool's own record);
   - when the backend cannot enforce a requirement, a core is missing or
-    held, or the host budget cannot hold every unit at once.
+    held, or the host budget cannot hold every unit at once. A running
+    machine counts as holding every core it may use: a floating unit started
+    before any core was held is unconfined, so `mvmctl machine stop <unit>`
+    it before admitting a generation that adds an exclusive core (an idle
+    standby, which executes nothing, does not count; a builder VM does).
 
 While any tenant on this host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU, HVF, apple-container,

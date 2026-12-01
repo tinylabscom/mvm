@@ -153,13 +153,6 @@ pub enum CliStartFailure {
     StateNotOwned(anyhow::Error),
     #[error("{0:#}")]
     UncertainStop(anyhow::Error),
-    /// Stopped by the post-start recheck and not yet recorded: the caller owes
-    /// `plan.failed` with `reason`, never the error chain.
-    #[error("{error:#}")]
-    Contained {
-        reason: &'static str,
-        error: anyhow::Error,
-    },
 }
 
 pub(super) fn cli_rollback_error(error: anyhow::Error) -> anyhow::Error {
@@ -167,28 +160,6 @@ pub(super) fn cli_rollback_error(error: anyhow::Error) -> anyhow::Error {
         CliStartFailure::UncertainStop(error).into()
     } else {
         CliStartFailure::Unrecorded(error).into()
-    }
-}
-
-impl mvm_core::audit_sink::AuditedFailure for CliStartFailure {
-    fn audited_reason(&self) -> Option<&'static str> {
-        match self {
-            Self::Contained { reason, .. } => Some(reason),
-            Self::Recorded(inner)
-            | Self::Unrecorded(inner)
-            | Self::StateNotOwned(inner)
-            | Self::UncertainStop(inner) => super::containment_recheck::reason_in(inner),
-        }
-    }
-}
-
-/// [`cli_rollback_error`] for a launch the post-start recheck stopped: the
-/// fixed `reason` travels in the type, for the caller's audit.
-fn cli_contained_error(error: anyhow::Error, reason: &'static str) -> anyhow::Error {
-    if error.is::<UndoLaunchFailure>() {
-        CliStartFailure::UncertainStop(error).into()
-    } else {
-        CliStartFailure::Contained { reason, error }.into()
     }
 }
 
@@ -1020,9 +991,8 @@ fn start_admitted_with_finalization(
                 let emitter = params.emitter.filter(|_| !(cli_transient || fork));
                 let undo =
                     super::containment_recheck::undo(backend, &vm_id, &admitted, emitter, err);
-                let reason = undo.reason;
                 return Err(if cli_transient || fork {
-                    cli_contained_error(undo_cli_launch(undo), reason)
+                    cli_rollback_error(undo_cli_launch(undo))
                 } else if entrypoint {
                     entrypoint_rollback_error(undo_cli_launch(undo))
                 } else {

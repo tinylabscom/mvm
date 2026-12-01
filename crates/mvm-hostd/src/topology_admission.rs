@@ -633,25 +633,6 @@ fn check_running_units(
     previous: Option<&Topology>,
     topology: &Topology,
 ) -> Result<(), TopologyRefused> {
-    let pid_of = |name: &str| {
-        use mvm_vmm::host::process_liveness::{live_process_pid_file, read_pid_file};
-        live_process_pid_file(&mvm_core::config::vm_state_dir_at(home, name))
-            .and_then(|marker| read_pid_file(&marker))
-    };
-    // The processes some machine with a readable plan runs. A planless dir
-    // whose process is one of these (a warm parent after its claim) is that
-    // machine, and is judged by its plan.
-    let planned: std::collections::BTreeSet<i32> = live
-        .iter()
-        .filter(|machine| {
-            crate::audit::plan_persist::read_plan_at(
-                &mvm_core::config::vm_state_dir_at(home, &machine.name)
-                    .join(crate::audit::plan_persist::PLAN_FILENAME),
-            )
-            .is_ok()
-        })
-        .filter_map(|machine| pid_of(&machine.name))
-        .collect();
     let stray: Vec<String> = live
         .iter()
         .filter_map(|machine| {
@@ -673,19 +654,9 @@ fn check_running_units(
                 Ok(plan) if still_admitted(&plan, previous, topology) => None,
                 Ok(_) => Some(machine.name.clone()),
                 Err(_) if owner.is_some_and(|owner| owner.tenant != *tenant) => None,
-                // No plan at all and no owner: a builder VM (its marker), an idle
-                // warm standby (its pool record, at this pid), or the process of
-                // a machine judged by its own plan. A name alone proves nothing.
-                Err(_)
-                    if owner.is_none()
-                        && plan_absent(&plan_path)
-                        && (is_builder(home, &machine.name)
-                            || pid_of(&machine.name).is_some_and(|pid| {
-                                planned.contains(&pid) || is_idle_standby(home, &machine.name, pid)
-                            })) =>
-                {
-                    None
-                }
+                // A machine that runs no workload: a builder VM, an idle warm
+                // standby, or the process of a machine judged by its own plan.
+                Err(_) if machine.runs_no_workload.is_some() => None,
                 Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
             }
         })
@@ -698,50 +669,6 @@ fn check_running_units(
         "machines are running that this topology would not admit",
         format_args!("stop them first: {}", stray.join(", ")),
     ))
-}
-
-fn plan_absent(plan_path: &Path) -> bool {
-    matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
-fn is_builder(home: &Path, name: &str) -> bool {
-    mvm_core::naming::is_builder_owned_vm_name(name)
-        && mvm_core::config::vm_state_dir_at(home, name)
-            .join(mvm_core::naming::BUILDER_STATE_MARKER)
-            .is_file()
-}
-
-/// An idle warm standby, by the pool's own record, at this process and not
-/// claimed (a claimed standby becomes a workload with a plan). A standby
-/// parent runs under its standby id. A Firecracker preloaded child runs under
-/// a random name; its reservation file names the standby whose record names
-/// it back.
-fn is_idle_standby(home: &Path, name: &str, pid: i32) -> bool {
-    let reservation = mvm_core::config::vm_state_dir_at(home, name)
-        .join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE);
-    let reserved_by = crate::audit::witness::read_regular(&reservation, 256)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let id = reserved_by.as_deref().unwrap_or(name);
-    // The reservation is read from disk: it must name one path component.
-    if crate::audit::prune_pins::validate_tenant(id).is_err() {
-        return false;
-    }
-    crate::audit::witness::read_regular(
-        &mvm_core::config::pool_standby_dir_at(home, id)
-            .join(mvm_runtime::standby_pool::HANDLE_FILE),
-        64 * 1024,
-    )
-    .ok()
-    .and_then(|bytes| {
-        serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
-    })
-    .is_some_and(|record| {
-        record.id == id
-            && i64::from(record.pid) == i64::from(pid)
-            && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
-            && (reserved_by.is_none() || record.preloaded_child_vm_name.as_deref() == Some(name))
-    })
 }
 
 /// Whether `plan` is bound to `previous` and would be admitted, unchanged but

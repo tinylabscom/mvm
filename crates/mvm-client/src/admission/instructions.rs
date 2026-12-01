@@ -366,8 +366,14 @@ pub(super) fn record_and_enforce(
             Ok(())
         }
         Decision::Refuse(message) => {
+            // The chain gets a fixed reason; the files it names reach the
+            // operator only.
             emitter
-                .emit_refused(plan, "instruction_provenance", &message)
+                .emit_refused(
+                    plan,
+                    "instruction_provenance",
+                    "an instruction file failed its provenance check",
+                )
                 .with_context(|| {
                     format!(
                         "recording the instruction-provenance refusal in the audit chain \

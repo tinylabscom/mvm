@@ -7,13 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::{ExecutionPlan, TenantId};
 
-/// A failure that names the fixed reason an audit entry records for it. The
-/// error chain never reaches the audit: it can carry host paths and io text.
-pub trait AuditedFailure {
-    /// The fixed reason, or `None` when this layer adds none of its own.
-    fn audited_reason(&self) -> Option<&'static str>;
-}
-
 /// The host's explicit audit identity for an endpoint.
 ///
 /// This is launch configuration, not a new authorization source. Workload

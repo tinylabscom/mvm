@@ -3311,6 +3311,19 @@ post-start recheck if the topology does not bind it, or holds cores it may
 use; a Wasm launch is the exception, because it leaves no live marker and has
 already run when the recheck fires.
 
+`requirements` refuses an exclusive core any running machine may use, by
+the same classification: an idle warm standby, which is paused and executes
+nothing, does not count; a builder VM does. A floating unit started before
+any core was held is unconfined: `mvmctl machine stop <unit>` it, then admit
+the generation that adds an exclusive core. While any core is held
+exclusively, no warm standby is prepared and no Firecracker launch claims
+one; launches boot cold on their granted cores.
+
+`mvmctl machine run` launches always run as tenant `local`. A topology
+admitted for another tenant (`--tenant`, `MVM_TENANT`) binds the launches
+whose signed plan names that tenant, such as a fleet controller's; its
+exclusive cores are held host-wide either way.
+
 While any tenant on the host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU, HVF, apple-container, Wasm)
 is refused, for every tenant,

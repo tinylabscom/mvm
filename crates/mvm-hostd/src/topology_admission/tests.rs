@@ -1741,13 +1741,50 @@ fn a_tenant_directory_with_no_record_does_not_disable_the_cache() {
 #[test]
 fn a_failed_first_record_leaves_no_tenant_directory() {
     let host = Host::new();
-    record::FAIL_PERSIST.set(true);
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Write));
     let err = host
         .admit(&host.sign(&topology(1)))
         .expect_err("the record write fails");
-    record::FAIL_PERSIST.set(false);
+    record::FAIL_PERSIST.set(None);
     assert_eq!(refusal(&err).stage, RefusalStage::Record);
     assert!(!host.tenant_dir().exists());
+}
+
+/// A record whose directory cannot be synced after it was written is removed:
+/// a refused admission leaves no generation in force.
+#[test]
+fn a_record_that_cannot_be_synced_is_not_left_in_force() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Sync));
+    let err = host
+        .admit(&host.sign(&topology(2)))
+        .expect_err("the sync fails");
+    record::FAIL_PERSIST.set(None);
+    assert_eq!(refusal(&err).stage, RefusalStage::Record);
+    assert_eq!(host.records().len(), 1, "only generation 1 is on record");
+}
+
+/// A record that no longer verifies when the cache is rebuilt leaves no
+/// cache: the tenant's cores are never read as free.
+#[test]
+fn an_unverifiable_record_at_rebuild_leaves_no_cache() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    // Signed by a key the host does not trust.
+    let path = record::record_path(&home, TENANT, 1);
+    let mut record: record::AdmittedTopologyRecord =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let mut forged = placed(1, &[2, 3]);
+    forged.tenant = TenantId(TENANT.to_string());
+    record.signed =
+        mvm_contract::plan::topology::sign_topology(&forged, &stranger, "stranger").unwrap();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    admitted(host.admit_for("globex", &topology(1)).unwrap());
+    assert!(record::read_held(&home).is_none(), "no cache is written");
+    assert!(placement::admitted_cores(&home, None).is_err());
 }
 
 /// The cache and a preloaded child's reservation are read without following
@@ -1791,4 +1828,42 @@ fn a_fifo_or_a_link_in_place_of_the_cache_or_a_reservation_hangs_nothing() {
         [format!("{child} (its plan cannot be read)")]
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// Every stage that looks at running machines reads one classification: an
+/// idle preloaded standby child, unconfined but paused, holds back neither
+/// `running_units` nor the exclusive-core check at `requirements`; a builder
+/// VM, which executes, still holds back an exclusive core it may use.
+#[test]
+fn an_idle_preloaded_child_does_not_hold_back_an_exclusive_core_but_a_builder_does() {
+    use mvm_contract::protocol::vm_backend::StandbyState;
+    let (standby, child) = ("standby-00000000000000cc", "vm-51959d49");
+    {
+        let host = Host::with_cpus("0-7");
+        let dir = mvm_core::config::vm_state_dir_at(host.home.path(), child);
+        mvm_core::config::create_private_dir(&dir).unwrap();
+        std::fs::write(dir.join("fc.pid"), std::process::id().to_string()).unwrap();
+        std::fs::write(
+            dir.join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE),
+            standby,
+        )
+        .unwrap();
+        pool_record(&host, standby, Some(child), StandbyState::Idle);
+        admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    }
+    {
+        let host = Host::with_cpus("0-7");
+        let builder = mvm_core::naming::builder_shell_vm_name("build");
+        let dir = running(&host, &builder);
+        mvm_core::naming::mark_builder_state_dir(&dir).unwrap();
+        let err = host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap_err();
+        let refused = refusal(&err);
+        assert_eq!(
+            refused.stage,
+            RefusalStage::Requirements,
+            "{}",
+            refused.detail
+        );
+        assert!(refused.detail.contains(&builder), "{}", refused.detail);
+    }
 }

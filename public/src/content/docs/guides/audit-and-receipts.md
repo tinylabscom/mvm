@@ -162,7 +162,8 @@ session remains unsealed:
   is an admitted plan and the chain accepts the write. Its `reason` label is
   `stop-failed` (the VM could not be shown to be stopped) or `seal-failed` (the
   exit record or the seal could not be written), and `error_message` carries
-  the error. It is synced to disk before the call returns, like every
+  a fixed reason, never the error text: the error itself is printed to the
+  operator. It is synced to disk before the call returns, like every
   terminal event.
 - **`session_unsealed`** in the local audit log, which
   `mvmctl trust audit tail` reads without `--chain`, when there is no verified

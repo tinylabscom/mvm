@@ -98,6 +98,24 @@ fn decide(
     Ok(check_topology_binding(plan, admitted.as_ref())?.cloned())
 }
 
+/// The fixed text of a refusal by the topology checks, a topology admission's
+/// or a launch's, for a record outside the plan's chain: its stage and fixed
+/// reason, never the detail. `None` for any other error.
+#[must_use]
+pub fn topology_refusal_reason(err: &anyhow::Error) -> Option<String> {
+    if let Some(refused) = err.downcast_ref::<crate::topology_admission::TopologyRefused>() {
+        return Some(format!(
+            "topology admission refused at {}: {}",
+            refused.stage.as_str(),
+            refused.reason
+        ));
+    }
+    if let Some(audited) = err.downcast_ref::<TopologyRefusalAudited>() {
+        return Some(audited.0.to_string());
+    }
+    super::containment_recheck::reason_in(err).map(str::to_string)
+}
+
 /// Context on a refusal this check, or the core placement check after it, has
 /// already written to the chain. A caller that audits admission failures
 /// itself skips an error carrying it, so each refusal is recorded once. A
@@ -147,7 +165,13 @@ pub(super) fn audit_refusal(
     check: AuditedRefusal,
     refusal: anyhow::Error,
 ) -> anyhow::Error {
-    let reason = format!("{}: {refusal:#}", check.headline);
+    // The chain gets the fixed headline, and the fixed reason the refusal
+    // carries if any; the refusal itself, which can carry record paths and
+    // verification text, goes to the caller only.
+    let reason = super::containment_recheck::reason_in(&refusal).map_or_else(
+        || check.headline.to_string(),
+        |reason| format!("{}: {reason}", check.headline),
+    );
     match emit(home, plan, host_signer_keys_dir, check.stage, &reason) {
         Ok(()) => refusal.context(TopologyRefusalAudited(check.headline)),
         Err(e) => refusal.context(check.headline).context(format!(

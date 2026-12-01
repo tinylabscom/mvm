@@ -133,7 +133,7 @@ pub(super) fn run_refill(
     let policy = mvm_core::residency::resolve_residency().0;
     let target = policy.standby_target();
     let idle_timeout = policy.standby_idle_timeout();
-    if target == 0 {
+    if target == 0 || !refill_allowed(mvm_client::diagnostics::exclusive_cores_held_on_host()) {
         return Ok(());
     }
     let result = refill_one(pool, cfg, refill, target, idle_timeout);
@@ -142,6 +142,14 @@ pub(super) fn run_refill(
     }
     mvm_client::standby::watch_idle(idle_timeout);
     result
+}
+
+/// Whether a standby may be prepared: not while any core is held exclusively.
+/// A standby is spawned unconfined before any launch is placed, and a placed
+/// launch never claims one, so it would only sit on the held cores. A host
+/// whose held cores cannot be read gets none either.
+fn refill_allowed(held: anyhow::Result<mvm_contract::protocol::cpu_set::CpuSet>) -> bool {
+    held.is_ok_and(|held| held.is_empty())
 }
 
 fn refill_one(
@@ -203,6 +211,14 @@ fn refill_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_standby_is_prepared_while_a_core_is_held_or_unknown() {
+        use mvm_contract::protocol::cpu_set::CpuSet;
+        assert!(refill_allowed(Ok(CpuSet::default())));
+        assert!(!refill_allowed(Ok(CpuSet::parse("2-3").unwrap())));
+        assert!(!refill_allowed(Err(anyhow::anyhow!("unreadable"))));
+    }
 
     #[test]
     fn the_helper_is_started_with_the_run_shape() {

@@ -116,6 +116,29 @@ names another unit than its plan. There is no override and no withdrawal:
 once admitted, a tenant stays under the profile, and a change is a new
 generation.
 
+Every check that looks at running machines reads one classification of the
+machines that run no tenant's workload, made when the machines are listed:
+the running-units check above, and the exclusive-core check, which refuses a
+core any running machine may use. The exclusive-core check lets an idle
+standby and a second entry for a planned machine's process through, since
+neither executes on its own account, and still counts a builder VM, which
+executes builds on any core. An idle standby executes nothing: a Firecracker
+preloaded child is restored paused, and the pool records it only after that.
+It stays paused: a launch placed on host cores (every Firecracker launch
+while any core is held exclusively) never claims a warm standby and boots
+cold on its granted cores, and no standby is prepared while any core is held
+exclusively. A child that was idle when cores were admitted therefore sits
+paused on every core until the pool retires it; it costs memory, not
+isolation. A floating unit that was running before any core was held is
+unconfined, so it blocks a generation that adds an exclusive core until it
+is stopped and relaunched.
+
+Launches started by `mvmctl` run as the local tenant (`local`): a topology
+admitted for another tenant (`--tenant`, `MVM_TENANT`) binds the launches
+that carry that tenant in their signed plan, such as a fleet controller's;
+tenants are bound by the signed plan, not by an environment variable. Its
+exclusive cores are held host-wide either way.
+
 A unit left running across a new generation keeps running, but its plan is
 bound to the earlier digest, so the seal gate refuses every change it guards
 for that unit, including the transitions the unit permits, until it is
@@ -136,8 +159,12 @@ the VM and records `plan.failed`.
 The other tenants' cores come from a cache, `topologies-held-cores.json`
 beside the store. It is a staleness guard, not tamper evidence: an unsigned
 input to an isolation decision, trusted to the operator's uid exactly as the
-records are (that uid can also read the host signing key). It cannot widen
-what the signed records allow, because every reader falls back to them. Each
+records are. Every reader falls back to the records when a binding fails; a
+cache whose bindings hold is believed, so a cache that same uid wrote with
+valid bindings and fewer cores would let launches onto cores the records
+hold. It is trusted only as far as the operator's uid, which can read the
+host signing key and sign records itself, so it adds no capability that uid
+lacked. Each
 entry is bound to the inode, size and change time of the tenant's record
 directory (a record added or removed changes them) and of its last record (a
 record rewritten or replaced in place changes them). A reader uses the cache

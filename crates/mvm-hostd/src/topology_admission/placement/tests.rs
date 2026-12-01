@@ -51,6 +51,7 @@ fn running(name: &str, cpus: Option<&str>, owner: Option<(&str, &str, bool)>) ->
             workload: wid(w),
             exclusive,
         }),
+        runs_no_workload: None,
     }
 }
 

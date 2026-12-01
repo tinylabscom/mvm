@@ -1389,25 +1389,26 @@ fn cli_cold_preparation_orders_attach_and_admission_without_starting_backend() {
         .expect("stop prepared CLI cold fixture");
 }
 
-#[test]
-fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
-    struct NoAnchor;
-    impl mvm_runtime::checkpoint::CheckpointChainAnchor for NoAnchor {
-        fn recorded_creation_digest(
-            &self,
-            _meta: &mvm_core::checkpoint::CheckpointMeta,
-        ) -> anyhow::Result<Option<mvm_core::checkpoint::CheckpointDigest>> {
-            Ok(None)
-        }
-
-        fn recorded_creation_tenant(
-            &self,
-            _meta: &mvm_core::checkpoint::CheckpointMeta,
-        ) -> anyhow::Result<Option<String>> {
-            Ok(None)
-        }
+/// A checkpoint chain with no recorded creation, for claim fixtures.
+struct NoAnchor;
+impl mvm_runtime::checkpoint::CheckpointChainAnchor for NoAnchor {
+    fn recorded_creation_digest(
+        &self,
+        _meta: &mvm_core::checkpoint::CheckpointMeta,
+    ) -> anyhow::Result<Option<mvm_core::checkpoint::CheckpointDigest>> {
+        Ok(None)
     }
 
+    fn recorded_creation_tenant(
+        &self,
+        _meta: &mvm_core::checkpoint::CheckpointMeta,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
     let (_env, _home) = host_with_ceiling(Default::default());
     let keys = tempfile::tempdir().expect("keys");
     let audit = tempfile::tempdir().expect("audit");
@@ -3702,12 +3703,12 @@ fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
         // The CLI transient's caller records its own failure, and what it
-        // records is the fixed reason, carried by the error's own type.
+        // records is the fixed reason its context carries.
         if cli_transient {
             assert!(
                 matches!(
                     error.downcast_ref::<CliStartFailure>(),
-                    Some(CliStartFailure::Contained { .. })
+                    Some(CliStartFailure::Unrecorded(_))
                 ),
                 "{error:#}"
             );
@@ -3815,4 +3816,73 @@ fn a_cli_transient_contained_after_admission_is_stopped() {
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
     }
+}
+
+/// A launch placed on host cores (every Firecracker launch while a topology
+/// holds a core) never claims a warm standby, preloaded child included: the
+/// standby's scope was created unconfined. The claim is refused before
+/// anything starts, and the launch boots cold on its granted cores instead.
+#[cfg(unix)]
+#[test]
+fn a_placed_launch_never_claims_a_warm_standby() {
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().expect("test directory");
+    let mock = mvm_runtime::mock::MockBackend::new().with_standby();
+    let backend = mvm_runtime::AnyBackend::Mock(mock.clone());
+    let config = VmStartConfig {
+        name: "placed-claim".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("one admission")
+    .with_allowed_cpus_for_test(mvm_contract::protocol::cpu_set::CpuSet::parse("4-7").unwrap());
+    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(home.path().join("pool"));
+    let checkpoints = mvm_runtime::checkpoint::CheckpointStore::at(home.path().join("checkpoints"));
+    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(home.path().join("snapshots"))
+        .expect("snapshot store");
+    let parent_checkpoint = mvm_core::checkpoint::CheckpointId::new("parent");
+    let registry_path = home.path().join("names.json");
+    let ctx = mvm_runtime::workload_runner::ClaimContext {
+        pool: &pool,
+        checkpoints: &checkpoints,
+        snapshots: &snapshots,
+        anchor: &NoAnchor,
+        parent_checkpoint: &parent_checkpoint,
+        registry_path: &registry_path,
+        grant_issuer: None,
+        preloaded_child_lifecycle: None,
+    };
+    let handle = mvm_core::vm_backend::StandbyHandle {
+        id: "standby-preloaded".into(),
+        template_id: None,
+        control_socket: String::new(),
+        pid: 0,
+        kernel_sha256: String::new(),
+        vcpus: 1,
+        mem_mib: 128,
+        binding_nonce: String::new(),
+        spawned_unix_secs: 0,
+        state: mvm_core::vm_backend::StandbyState::Idle,
+        image_sha256: None,
+        root_strategy: Default::default(),
+        parent_checkpoint: Some(parent_checkpoint.to_string()),
+        preloaded_child_vm_name: Some("vm-preloaded".into()),
+        vsock_egress: false,
+    };
+    let Err(error) = claim_cli_transient(&backend, admitted, config, None, &ctx, &handle) else {
+        panic!("a placed launch claimed a warm standby");
+    };
+    assert!(
+        format!("{error:#}").contains("cannot claim a warm standby"),
+        "{error:#}"
+    );
+    assert_eq!(mock.count(), 0, "nothing was started or resumed");
 }

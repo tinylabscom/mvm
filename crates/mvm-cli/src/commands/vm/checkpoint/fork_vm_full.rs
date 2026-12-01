@@ -442,7 +442,6 @@ fn stop_child_after_restore_failure(child_vm_name: &str, error: anyhow::Error) -
             name: child_vm_name.to_string(),
             primary: error,
             stop,
-            reason: None,
         }
         .into(),
     }
@@ -459,7 +458,6 @@ fn stop_fc_child_after_restore_failure(child_vm_name: &str, error: anyhow::Error
             name: child_vm_name.to_string(),
             primary: error,
             stop,
-            reason: None,
         }
         .into(),
     }

@@ -926,3 +926,24 @@ fn a_workload_under_a_builder_name_is_refused_at_admission() {
         );
     }
 }
+
+/// A binding refusal is audited as its fixed headline: a record that does not
+/// verify names its path and the verification error to the caller only.
+#[test]
+fn a_binding_refusal_audits_its_headline_not_the_record_error() {
+    let host = Host::new();
+    let plan = plan();
+    host.admit_topology_on(&topology_for(&plan, 1), false);
+    let record = mvm_core::config::topologies_dir_at(host.home.path())
+        .join(&plan.tenant.0)
+        .join("generation-00000000000000000001.json");
+    std::fs::write(&record, b"{\"not\": \"a record\"}").unwrap();
+    let err = host.admit(&plan).expect_err("an unreadable record refuses");
+    assert!(format!("{err:#}").contains("generation-"), "{err:#}");
+    let entry = host.last_entry(&plan.tenant.0);
+    assert_eq!(entry["event"], "plan.admission_refused");
+    assert_eq!(
+        entry["labels"]["reason"],
+        "plan refused: it does not match the admitted topology"
+    );
+}

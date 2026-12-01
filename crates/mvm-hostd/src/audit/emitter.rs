@@ -864,7 +864,8 @@ impl AuditEmitter {
     /// Emit `plan.failed` — fires on any error path between admission
     /// and successful boot. `class` is a short tag (`backend-start`,
     /// `snapshot-restore`, etc.) the operator can grep for; `message`
-    /// is the underlying error chain rendered.
+    /// is what the caller chose to record: client launches record a fixed
+    /// reason or a constant, never the error chain.
     pub fn emit_failed(&self, plan: &ExecutionPlan, class: &str, message: &str) -> Result<()> {
         self.emit(
             plan,

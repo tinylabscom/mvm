@@ -112,19 +112,10 @@ fn last_generation(home: &Path, tenant: &str) -> Result<Option<u64>> {
 }
 
 fn read(home: &Path, tenant: &str, generation: u64) -> Result<AdmittedTopologyRecord> {
-    use std::io::Read as _;
     let path = record_path(home, tenant, generation);
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)
+    // Never a link, never a FIFO, never more than a record can be.
+    let bytes = crate::audit::witness::read_regular(&path, MAX_RECORD_BYTES)
         .with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= MAX_RECORD_BYTES,
-        "{} is larger than any topology record",
-        path.display()
-    );
     let record: AdmittedTopologyRecord =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     ensure!(
@@ -147,14 +138,26 @@ pub(super) fn persist(
         .with_context(|| format!("creating {} privately", dir.display()))?;
     #[cfg(test)]
     anyhow::ensure!(
-        !FAIL_PERSIST.get(),
+        FAIL_PERSIST.get() != Some(PersistFailure::Write),
         "injected: the record cannot be written"
     );
     let path = dir.join(file_name(record.generation));
     let bytes = serde_json::to_vec_pretty(record).context("serializing the topology record")?;
     atomic_io::atomic_write_new(&path, &bytes)
         .with_context(|| format!("sealing {}", path.display()))?;
-    atomic_io::sync_dir(&dir)?;
+    #[cfg(test)]
+    let synced = if FAIL_PERSIST.get() == Some(PersistFailure::Sync) {
+        Err(anyhow::anyhow!("injected: the directory cannot be synced"))
+    } else {
+        atomic_io::sync_dir(&dir)
+    };
+    #[cfg(not(test))]
+    let synced = atomic_io::sync_dir(&dir);
+    // A refused admission leaves no record in force.
+    if let Err(error) = synced {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(path)
 }
 
@@ -277,10 +280,20 @@ pub(super) fn write_held(home: &Path, index: &HeldIndex) -> Result<()> {
         .context("writing the held-cores index")
 }
 
+/// Where an injected [`persist`] failure strikes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersistFailure {
+    /// After the tenant's directory exists, before the record is written.
+    Write,
+    /// After the record is in place, when the directory is synced.
+    Sync,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Fail [`persist`] after it has created the tenant's directory.
-    pub(super) static FAIL_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_PERSIST: std::cell::Cell<Option<PersistFailure>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

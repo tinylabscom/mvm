@@ -76,15 +76,6 @@ fn every_launch_failure_audits_a_fixed_reason_or_the_generic_constant() {
         ("plain", secret(), LAUNCH_FAILED),
         ("context", fixed(), R),
         ("context under context", fixed().context("outer"), R),
-        (
-            "contained",
-            CliStartFailure::Contained {
-                reason: R,
-                error: secret(),
-            }
-            .into(),
-            R,
-        ),
         ("unrecorded", CliStartFailure::Unrecorded(fixed()).into(), R),
         (
             "unrecorded, none",
@@ -122,12 +113,11 @@ fn every_launch_failure_audits_a_fixed_reason_or_the_generic_constant() {
             LAUNCH_FAILED,
         ),
         (
-            "fork stop",
+            "fork stop, reason from its primary",
             anyhow::Error::new(ForkStopUncertain {
                 name: "child".into(),
-                primary: secret(),
+                primary: fixed(),
                 stop: secret(),
-                reason: Some(R),
             }),
             R,
         ),
@@ -135,11 +125,15 @@ fn every_launch_failure_audits_a_fixed_reason_or_the_generic_constant() {
             "fork stop, none",
             anyhow::Error::new(ForkStopUncertain {
                 name: "child".into(),
-                primary: fixed(),
+                primary: secret(),
                 stop: secret(),
-                reason: None,
             }),
             LAUNCH_FAILED,
+        ),
+        (
+            "unrecorded under context",
+            anyhow::Error::new(CliStartFailure::Unrecorded(fixed())).context("starting"),
+            R,
         ),
         (
             "a new wrapper",

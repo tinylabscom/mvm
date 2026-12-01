@@ -20,12 +20,6 @@ pub const CONTAINMENT_REASON: &str = "the workload ledger or the tenant's topolo
 #[error("{0}")]
 pub struct AuditedReason(pub &'static str);
 
-impl mvm_core::audit_sink::AuditedFailure for AuditedReason {
-    fn audited_reason(&self) -> Option<&'static str> {
-        Some(self.0)
-    }
-}
-
 /// What a failure audit records for a launch that failed with no fixed reason
 /// of its own. The error chain is never audited.
 pub const LAUNCH_FAILED: &str = "the launch failed";
@@ -38,28 +32,28 @@ pub fn audited_reason(err: &anyhow::Error) -> &'static str {
     reason_in(err).unwrap_or(LAUNCH_FAILED)
 }
 
-/// The fixed reason a failure type in `err` names, outermost first.
+/// The fixed reason `err` carries: its [`AuditedReason`] context, or what a
+/// failure wrapper names. Every wrapper follows one rule: its own reason if it
+/// has one, else its inner error's. Anything else names none.
 pub(super) fn reason_in(err: &anyhow::Error) -> Option<&'static str> {
-    use mvm_core::audit_sink::AuditedFailure;
-    // A context layer is found only through anyhow's own downcast.
+    use super::start::CliStartFailure;
     if let Some(reason) = err.downcast_ref::<AuditedReason>() {
         return Some(reason.0);
     }
-    err.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<super::start::CliStartFailure>()
-            .and_then(AuditedFailure::audited_reason)
-            .or_else(|| {
-                cause
-                    .downcast_ref::<super::rollback::UndoLaunchFailure>()
-                    .and_then(AuditedFailure::audited_reason)
-            })
-            .or_else(|| {
-                cause
-                    .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
-                    .and_then(AuditedFailure::audited_reason)
-            })
-    })
+    if let Some(
+        CliStartFailure::Recorded(inner)
+        | CliStartFailure::Unrecorded(inner)
+        | CliStartFailure::StateNotOwned(inner)
+        | CliStartFailure::UncertainStop(inner),
+    ) = err.downcast_ref::<CliStartFailure>()
+    {
+        return reason_in(inner);
+    }
+    if let Some(undo) = err.downcast_ref::<super::rollback::UndoLaunchFailure>() {
+        return undo.reason().or_else(|| reason_in(undo.primary()));
+    }
+    err.downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+        .and_then(|fork| reason_in(&fork.primary))
 }
 
 /// Fail closed unless the workload is still admitted at the plan's epoch and
@@ -98,7 +92,6 @@ pub(super) fn recheck_live_fork(
                 name: child_name.to_string(),
                 primary: error,
                 stop,
-                reason: Some(CONTAINMENT_REASON),
             }
             .into(),
         });

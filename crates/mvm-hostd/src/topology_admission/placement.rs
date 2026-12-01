@@ -241,7 +241,8 @@ fn check_other_tenants(
 }
 
 /// Refuse cores a running machine may use, unless it runs this unit or the
-/// other member of its standby pair.
+/// other member of its standby pair, or executes nothing (an idle standby, or
+/// a second dir of a planned machine's process, judged through that machine).
 fn check_live_machines(
     tenant: &TenantId,
     topology: &Topology,
@@ -254,6 +255,7 @@ fn check_live_machines(
             .owner
             .as_ref()
             .is_some_and(|owner| owns_pair(tenant, topology, unit, owner))
+            || machine.runs_no_workload.is_some_and(|why| !why.executes())
         {
             continue;
         }
@@ -433,17 +435,21 @@ pub(crate) fn rebuild_held(
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<()> {
-    let mut cores: BTreeMap<String, CpuSet> = admitted_topologies(home, host_signer_keys_dir)?
-        .into_iter()
-        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
-        .collect();
+    let trusted = super::trusted_topology_signers(host_signer_keys_dir)?;
     let mut tenants = BTreeMap::new();
-    // A directory with no record holds no core; its entry binds it by its
-    // directory, so a record written there later invalidates the cache.
+    // Per tenant: stamp, verify, then require the stamp still holds, so an
+    // entry binds exactly the bytes that verified. A directory with no record
+    // holds no core and is bound by its directory alone.
     for tenant in tenants_on_record(home)? {
-        let held = cores.remove(&tenant.0).unwrap_or_default();
         let stamp = super::record::stamp(home, &tenant.0)?;
-        tenants.insert(tenant.0, super::record::HeldEntry::new(stamp, &held));
+        let cores = super::verified_last_record(home, &tenant, &trusted)?
+            .map(|topology| exclusive_cores(&topology))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            super::record::stamp_holds(home, &tenant.0, &stamp),
+            "a tenant's records changed while the held-cores cache was rebuilt"
+        );
+        tenants.insert(tenant.0, super::record::HeldEntry::new(stamp, &cores));
     }
     super::record::write_held(home, &super::record::HeldIndex { tenants })
 }

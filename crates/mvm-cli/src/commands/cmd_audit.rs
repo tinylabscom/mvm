@@ -108,15 +108,13 @@ pub(super) fn emit_cmd_invoked(recorder: Option<&Recorder>, verb: &'static str) 
 }
 
 /// Emit `cmd.<verb>.completed` or `cmd.<verb>.failed` after the
-/// dispatch arm returns. The error message is captured in the
-/// `error` label on failure; success carries no extras.
-pub(super) fn emit_cmd_outcome<T, E>(
+/// dispatch arm returns. On failure the `error` label carries
+/// [`failure_label`]; success carries no extras.
+pub(super) fn emit_cmd_outcome<T>(
     recorder: Option<&Recorder>,
     verb: &'static str,
-    outcome: &Result<T, E>,
-) where
-    E: std::fmt::Display,
-{
+    outcome: &anyhow::Result<T>,
+) {
     let Some(rec) = recorder else { return };
     let (phase, extras) = match outcome {
         Ok(_) => ("completed", vec![("verb".to_string(), verb.to_string())]),
@@ -124,12 +122,24 @@ pub(super) fn emit_cmd_outcome<T, E>(
             "failed",
             vec![
                 ("verb".to_string(), verb.to_string()),
-                ("error".to_string(), e.to_string()),
+                ("error".to_string(), failure_label(verb, e)),
             ],
         ),
     };
     let event = format!("cmd.{verb}.{phase}");
     emit_unbound(rec, event, extras);
+}
+
+/// What `cmd.<verb>.failed` records. A refusal by the topology checks, from
+/// `topology admit` or a launch, records its fixed stage and reason, and any
+/// other `topology` failure a constant: the detail names machines and paths
+/// and reaches the operator's stderr only. Other verbs record their message.
+fn failure_label(verb: &str, error: &anyhow::Error) -> String {
+    match mvm_hostd::plan_admission::topology_refusal_reason(error) {
+        Some(fixed) => fixed,
+        None if verb == "topology" => "topology admission failed".to_string(),
+        None => error.to_string(),
+    }
 }
 
 fn emit_unbound(recorder: &Recorder, event: String, extras: Vec<(String, String)>) {
@@ -382,6 +392,34 @@ mod tests {
         assert_eq!(
             entries[0].labels.get("error"),
             Some(&"policy refused".to_string())
+        );
+    }
+
+    #[test]
+    fn a_topology_refusal_records_its_fixed_reason_never_its_detail() {
+        use mvm_hostd::topology_admission::{RefusalStage, TopologyRefused};
+        let refused = || TopologyRefused {
+            stage: RefusalStage::Requirements,
+            reason: "an exclusive core is missing, held, or not isolated",
+            detail: "running machine vm-51959d49 may use them".into(),
+        };
+        for verb in ["topology", "machine"] {
+            let (rec, signer) = recorder_with_capturing_signer();
+            let r: anyhow::Result<()> = Err(anyhow::Error::new(refused()).context("admitting"));
+            emit_cmd_outcome(Some(&rec), verb, &r);
+            let label = signer.entries()[0].labels["error"].clone();
+            assert_eq!(
+                label,
+                "topology admission refused at requirements: an exclusive core is missing, \
+                 held, or not isolated"
+            );
+        }
+        let (rec, signer) = recorder_with_capturing_signer();
+        let r: anyhow::Result<()> = Err(anyhow::anyhow!("reading /secret/topo.json failed"));
+        emit_cmd_outcome(Some(&rec), "topology", &r);
+        assert_eq!(
+            signer.entries()[0].labels["error"],
+            "topology admission failed"
         );
     }
 

@@ -57,6 +57,38 @@ pub struct LiveMachine {
     pub cpus: Option<CpuSet>,
     /// The unit it runs, when its placement was recorded.
     pub owner: Option<PlacementOwner>,
+    /// Why it runs no tenant's workload, when it runs none.
+    pub runs_no_workload: Option<NoWorkload>,
+}
+
+/// A running machine that runs no tenant's workload, by evidence only the
+/// path that started it writes; a name alone proves nothing. Each has no
+/// owner record and no plan file. Every check that looks at running machines
+/// reads this one classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoWorkload {
+    /// A builder VM: a builder-reserved name and the marker only the builder
+    /// launch path writes. It executes builds, so it may use any core.
+    Builder,
+    /// An idle warm standby, by the pool's own record at this process: a
+    /// parent under its standby id, or a Firecracker preloaded child, whose
+    /// reservation names the standby whose record names it back. It is paused
+    /// before the pool records it and executes nothing until claimed, and a
+    /// launch placed on host cores never claims it.
+    IdleStandby,
+    /// A second dir for the process of a machine with a plan (a warm parent
+    /// after its claim): that machine's own entry is what is judged.
+    SameProcessAsPlanned,
+}
+
+impl NoWorkload {
+    /// Whether the machine may run code on a core: a builder does, a paused
+    /// standby does not, and a second dir of a planned machine's process is
+    /// judged through that machine.
+    #[must_use]
+    pub fn executes(self) -> bool {
+        matches!(self, Self::Builder)
+    }
 }
 
 /// Every machine running under `home`. A host with no machines dir has none.
@@ -83,7 +115,85 @@ pub(in crate::topology_admission) fn live_machines(home: &Path) -> Result<Vec<Li
         }
     }
     live.sort_by(|a, b| a.name.cmp(&b.name));
+    classify(home, &mut live);
     Ok(live)
+}
+
+/// Set [`LiveMachine::runs_no_workload`] on every machine in `live`.
+fn classify(home: &Path, live: &mut [LiveMachine]) {
+    let plan_path = |name: &str| {
+        mvm_core::config::vm_state_dir_at(home, name)
+            .join(crate::audit::plan_persist::PLAN_FILENAME)
+    };
+    let pid_of = |name: &str| live_pid(&mvm_core::config::vm_state_dir_at(home, name));
+    // The processes some machine with a readable plan runs.
+    let planned: std::collections::BTreeSet<i32> = live
+        .iter()
+        .filter(|machine| {
+            crate::audit::plan_persist::read_plan_at(&plan_path(&machine.name)).is_ok()
+        })
+        .filter_map(|machine| pid_of(&machine.name))
+        .collect();
+    for machine in live.iter_mut() {
+        if machine.owner.is_some() || !plan_absent(&plan_path(&machine.name)) {
+            continue;
+        }
+        machine.runs_no_workload = if is_builder(home, &machine.name) {
+            Some(NoWorkload::Builder)
+        } else {
+            match pid_of(&machine.name) {
+                Some(pid) if planned.contains(&pid) => Some(NoWorkload::SameProcessAsPlanned),
+                Some(pid) if is_idle_standby(home, &machine.name, pid) => {
+                    Some(NoWorkload::IdleStandby)
+                }
+                _ => None,
+            }
+        };
+    }
+}
+
+fn plan_absent(plan_path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_builder(home: &Path, name: &str) -> bool {
+    mvm_core::naming::is_builder_owned_vm_name(name)
+        && mvm_core::config::vm_state_dir_at(home, name)
+            .join(mvm_core::naming::BUILDER_STATE_MARKER)
+            .is_file()
+}
+
+/// An idle warm standby, by the pool's own record, at this process and not
+/// claimed (a claimed standby becomes a workload with a plan). A standby
+/// parent runs under its standby id. A Firecracker preloaded child runs under
+/// a random name; its reservation file names the standby whose record names
+/// it back.
+fn is_idle_standby(home: &Path, name: &str, pid: i32) -> bool {
+    let reservation = mvm_core::config::vm_state_dir_at(home, name)
+        .join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE);
+    let reserved_by = crate::audit::witness::read_regular(&reservation, 256)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let id = reserved_by.as_deref().unwrap_or(name);
+    // The reservation is read from disk: it must name one path component.
+    if crate::audit::prune_pins::validate_tenant(id).is_err() {
+        return false;
+    }
+    crate::audit::witness::read_regular(
+        &mvm_core::config::pool_standby_dir_at(home, id)
+            .join(mvm_runtime::standby_pool::HANDLE_FILE),
+        64 * 1024,
+    )
+    .ok()
+    .and_then(|bytes| {
+        serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
+    })
+    .is_some_and(|record| {
+        record.id == id
+            && i64::from(record.pid) == i64::from(pid)
+            && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
+            && (reserved_by.is_none() || record.preloaded_child_vm_name.as_deref() == Some(name))
+    })
 }
 
 fn machine_at(dir: &Path) -> Result<LiveMachine> {
@@ -102,7 +212,12 @@ fn machine_at(dir: &Path) -> Result<LiveMachine> {
         OwnerReading::Owner(owner) => (mvm_core::spawn_scope::recorded_cpus(dir), Some(owner)),
         OwnerReading::Untrusted => (None, None),
     };
-    Ok(LiveMachine { name, cpus, owner })
+    Ok(LiveMachine {
+        name,
+        cpus,
+        owner,
+        runs_no_workload: None,
+    })
 }
 
 /// The pid the state dir's live marker names, if any.
@@ -185,6 +300,7 @@ mod tests {
                 name: "running".into(),
                 cpus: Some(CpuSet::parse("2-3").unwrap()),
                 owner: Some(owner()),
+                runs_no_workload: None,
             }]
         );
     }
@@ -221,6 +337,7 @@ mod tests {
                 name: "reused".into(),
                 cpus: None,
                 owner: None,
+                runs_no_workload: None,
             }]
         );
     }

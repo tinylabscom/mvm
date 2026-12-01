@@ -88,12 +88,14 @@ impl UndoLaunchFailure {
             reason: Some(reason),
         }
     }
-}
 
-impl mvm_core::audit_sink::AuditedFailure for UndoLaunchFailure {
-    fn audited_reason(&self) -> Option<&'static str> {
+    /// The fixed reason the launch was undone for, when it has one.
+    pub(super) fn reason(&self) -> Option<&'static str> {
         self.reason
-            .or_else(|| super::containment_recheck::reason_in(&self.primary))
+    }
+
+    pub(super) fn primary(&self) -> &anyhow::Error {
+        &self.primary
     }
 }
 
