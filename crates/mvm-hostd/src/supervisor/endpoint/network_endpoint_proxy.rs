@@ -83,8 +83,8 @@ pub struct SubstitutionService {
     /// per-SNI leaves under. `None` ⇒ no TLS leg (`http`-only). Set from
     /// `EndpointConfig.tls_intermediate` at assemble.
     tls_intermediate: Option<Arc<mvm_core::crypto::egress_ca::VmEgressCa>>,
-    /// Per-destination redaction policy. Default = curated baseline (entropy +
-    /// names off); a profile opts a destination into entropy/name redaction.
+    /// Per-destination redaction policy. Default masks curated secrets and PII;
+    /// a profile can downgrade a destination to audit-only.
     redaction_policy: mvm_core::policy::RedactionPolicy,
     /// Per-destination reversible replacement policy. Default = disabled.
     reversible_replacement_policy: mvm_core::policy::ReversibleReplacementPolicy,

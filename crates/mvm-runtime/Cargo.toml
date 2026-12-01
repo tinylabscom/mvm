@@ -49,9 +49,19 @@ secrecy.workspace = true
 # The lean S3 client for the fleet-operated template registry. Production
 # tenant object-store volume providers are constructed by the fleet
 # orchestrator, which implements this crate's `VolumeBackend` contract.
+# `aws` minus its aws-lc-rs provider: ring signs requests and backs TLS, and
+# the registry installs the rustls ring provider before it builds a client.
 object_store = { version = "0.14", optional = true, default-features = false, features = [
-    "aws",
+    "aws-base",
+    "reqwest",
+    "ring",
 ] }
+# object_store's own transport, named here only to give it rustls without a
+# bundled provider (a feature list cannot reach a dependency's dependency).
+reqwest = { version = "0.13", optional = true, default-features = false, features = [
+    "rustls-no-provider",
+] }
+rustls = { workspace = true, optional = true }
 # `wasm_backend`'s host engine: instantiates a user-supplied WASI module.
 # Optional + off by default (`wasm-backend` feature) so the default workspace
 # build carries no wasmtime — it is a large dependency tree, like
@@ -102,7 +112,7 @@ nix = { version = "0.29", features = ["mount", "sched"] }
 [features]
 default = []
 manifest-verify = ["mvm-core/manifest-verify"]
-template-registry-s3 = ["dep:object_store"]
+template-registry-s3 = ["dep:object_store", "dep:reqwest", "dep:rustls"]
 # The claim-free host-wasmtime portability tier (`WasmBackend`). Off by
 # default; pulls the wasmtime + wasmtime-wasi closure only when enabled.
 wasm-backend = ["dep:wasmtime", "dep:wasmtime-wasi"]

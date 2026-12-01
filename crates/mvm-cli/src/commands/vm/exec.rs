@@ -228,6 +228,9 @@ pub(in crate::commands) struct RunArgs {
     /// Allow one HTTP endpoint only, e.g. GET https://h/p/**.
     #[arg(long = "allow-endpoint", value_name = "[METHOD ]URL")]
     pub allow_endpoint: Vec<String>,
+    /// Audit-only redaction to HOST
+    #[arg(long = "redact", value_name = "HOST=audit", value_parser = super::redaction_flags::parse_redact)]
+    pub redact: Vec<String>,
     /// Answer `ask` rules with tty, deny, or webhook=URL (repeatable).
     #[arg(long = "approval", value_name = "BACKEND")]
     pub approval: Vec<crate::approval::ApprovalSpec>,
@@ -772,6 +775,7 @@ pub(in crate::commands) fn run_secure_started(
     let (admit_cpus, admit_bundle_sizing) = (args.cpus, args.explicit_resources.bundle);
     let admit_mem_mib = u64::from(parse_human_size(&args.memory).context("Invalid --memory")?);
     let admit_network_policy = network_policy.clone();
+    let admit_redaction = super::redaction_flags::redaction_policy(&args.redact);
     let admit_agent_verb = args.agent_verb.clone();
     let admit_caller_commitment = args.caller_commitment.clone();
     let committed_policy_asset = args
@@ -879,7 +883,7 @@ pub(in crate::commands) fn run_secure_started(
             // plan names exactly what the backend will mount and every
             // attachment has something to be checked against (claim 1).
             shares: mvm_client::admission::policy::admitted_shares_for_boot(volumes, sdk_sidecar),
-            redaction: mvm_core::policy::RedactionPolicy::default(),
+            redaction: admit_redaction.clone(),
             network_policy: admit_network_policy.clone(),
             agent_verb_override: admit_agent_verb.clone(),
             restrict_agent_verbs: crate::commands::vm::agent_verbs::grant_eligible(
@@ -991,8 +995,8 @@ pub(in crate::commands) fn run_secure_started(
         let posture = crate::exec::PostureSink::new(mvm_client::admission::BootPosture::block());
         let result = crate::exec::run_captured_started(
             req,
-            Some(crate::exec::LaunchAdmit::CliCold(&admit)),
-            Some(&admit_ctx),
+            &admit,
+            &admit_ctx,
             Some(&posture),
             startup_started,
         );
@@ -1050,7 +1054,7 @@ pub(in crate::commands) fn run_secure_started(
         network_policy,
         source_override,
         RunAudit {
-            admit: Some(&admit),
+            admit: &admit,
             ctx: &admit_ctx,
             oci_provenance: &oci_provenance,
             outputs: &outputs,
@@ -1066,7 +1070,7 @@ pub(in crate::commands) fn run_secure_started(
 /// selection and later command/output audit.
 struct RunAudit<'a> {
     startup_started: std::time::Instant,
-    admit: Option<&'a crate::exec::CliColdAdmit<'a>>,
+    admit: &'a crate::exec::CliColdAdmit<'a>,
     ctx: &'a std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     /// Filled by image resolution, read by the admission that boots it.
     oci_provenance: &'a OciProvenanceSink,
@@ -1114,8 +1118,8 @@ fn run_run_args(
     // records as launched; only a failure to run at all records as failed.
     let result = crate::exec::run_started(
         req,
-        audit.admit.map(crate::exec::LaunchAdmit::CliCold),
-        Some(audit.ctx),
+        audit.admit,
+        audit.ctx,
         Some(&posture),
         audit.startup_started,
     );

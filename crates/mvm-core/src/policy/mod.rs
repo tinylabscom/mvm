@@ -35,9 +35,7 @@ pub use projection::{CanonicalEgress, CanonicalRule, ProjectionError, Proto};
 pub use protected_paths::{
     ProtectedPath, ProtectedPathSet, ProtectedPathsMode, ProtectedPathsPolicy,
 };
-pub use redaction::{
-    EntropyMode, NameMode, RedactionAction, RedactionPolicy, RedactionProfile, SecretAction,
-};
+pub use redaction::{RedactionAction, RedactionPolicy, RedactionProfile, SecretAction};
 pub use resolver::EffectivePolicy;
 pub use reversible_replacement::{
     OpaqueRewriteToken, ReversibleFallback, ReversibleReplacementAction,

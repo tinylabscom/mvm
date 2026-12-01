@@ -79,10 +79,12 @@ impl StreamRedaction {
     /// tests.
     ///
     /// The policy is the same one the launch already hands the substitution
-    /// endpoint, so a workload that narrows PII categories gets one answer on
-    /// egress and the same answer in its transcript. Only `default` applies:
-    /// the per-host profiles select by destination, and recorded output has no
-    /// destination to select on.
+    /// endpoint, so a workload that narrows PII categories gets the same
+    /// categories in its transcript. The transcript always masks: a
+    /// `pii.mode = "detect"` that only reports on egress still masks here,
+    /// so the operator's copy is never less redacted than what left. Only
+    /// `default` applies: the per-host profiles select by destination, and
+    /// recorded output has no destination to select on.
     ///
     /// **It can only ever install curated rules.** A policy naming categories
     /// picks among them; a policy that would leave nothing scanning —

@@ -153,35 +153,18 @@ pub struct AttestationReportData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct HardwareMeasurementData {
-    pub provider: String,
-    pub measurement_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct AttestationBodyData {
     pub schema_version: u32,
-    pub boot_measurement: String,
     pub identity_pubkey_hex: String,
     pub nonce_hex: String,
-    pub hw_measurement: Option<HardwareMeasurementData>,
 }
 
 impl From<client::AttestationBody> for AttestationBodyData {
     fn from(body: client::AttestationBody) -> Self {
         Self {
             schema_version: body.schema_version,
-            boot_measurement: body.boot_measurement,
             identity_pubkey_hex: body.identity_pubkey_hex,
             nonce_hex: body.nonce_hex,
-            hw_measurement: body
-                .hw_measurement
-                .map(|measurement| HardwareMeasurementData {
-                    provider: measurement.provider.as_str().into(),
-                    measurement_hex: measurement.measurement_hex,
-                }),
         }
     }
 }
@@ -198,21 +181,11 @@ pub struct AttestationVerificationData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct AttestationProviderData {
-    pub name: String,
-    pub feature: String,
-    pub compiled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct AttestationStatusData {
     pub signer_id: String,
     pub pubkey_hex: String,
     pub secret_path: String,
     pub public_path: String,
-    pub providers: Vec<AttestationProviderData>,
 }
 
 pub(crate) fn dispatch(method: &str, request: &[u8]) -> Outcome {
@@ -256,15 +229,6 @@ fn answer(method: &str, request: &[u8]) -> Result<Outcome, Outcome> {
                 pubkey_hex: status.pubkey_hex,
                 secret_path: status.secret_path.to_string_lossy().into_owned(),
                 public_path: status.public_path.to_string_lossy().into_owned(),
-                providers: status
-                    .providers
-                    .into_iter()
-                    .map(|provider| AttestationProviderData {
-                        name: provider.name.into(),
-                        feature: provider.feature.into(),
-                        compiled: provider.compiled,
-                    })
-                    .collect(),
             }))
         }
         _ => Err(Outcome::invalid_input("unknown attestation method")),
@@ -345,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn export_and_verification_delegate_and_preserve_v0_data() {
+    fn export_and_verification_delegate_and_preserve_report_data() {
         let root = tempfile::tempdir().unwrap();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(root.path());
@@ -363,12 +327,13 @@ mod tests {
         let verified = dispatch(VERIFY, &request);
         assert_eq!(verified.status, 0);
         let value: serde_json::Value = serde_json::from_slice(&verified.body).unwrap();
+        let mut fields: Vec<_> = value["body"].as_object().unwrap().keys().collect();
+        fields.sort();
         assert_eq!(
-            value["body"]["boot_measurement"],
-            client::PLACEHOLDER_BOOT_MEASUREMENT
+            fields,
+            ["identity_pubkey_hex", "nonce_hex", "schema_version"],
+            "the report carries no measurement fields"
         );
-        assert!(value["body"]["hw_measurement"].is_null());
-        assert!(value["body"].get("hw_measurement").is_some());
         let decoded: AttestationVerificationData = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
         assert!(!report.payload.is_empty());

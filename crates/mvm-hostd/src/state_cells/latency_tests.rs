@@ -180,7 +180,7 @@ fn serve_broker(
     let listener = runtime
         .block_on(async { tokio::net::UnixListener::bind(&socket) })
         .expect("bind the broker socket");
-    let mut registry = Registry::new();
+    let mut registry = Registry::for_tests();
     registry.bind_epoch_gate(Some(BrokerEpochGate::new(
         home.to_path_buf(),
         CallEpoch {
@@ -192,7 +192,8 @@ fn serve_broker(
         &mut registry,
         &[ServiceId::parse(HOST_CELL_SERVICE).unwrap()],
         Some(audit as Arc<dyn RefusalAudit>),
-    );
+    )
+    .unwrap();
     runtime.spawn(crate::broker::server::serve_on_listener(
         listener,
         Arc::new(registry),

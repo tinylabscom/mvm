@@ -116,7 +116,7 @@ const ALLOWLIST: &[(&str, &[Below])] = &[
     ("exec/mounts.rs", HOSTD),
     ("exec/resolved_launch.rs", ALL_THREE),
     ("exec/sidecar_selection.rs", BUILD),
-    ("exec/transient.rs", ALL_THREE),
+    ("exec/transient.rs", BOTH),
     ("host_binaries/manifest.rs", BUILD),
     ("host_binaries/mod.rs", BUILD),
     ("host_binaries/source.rs", BUILD_RUNTIME),

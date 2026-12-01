@@ -446,10 +446,6 @@ fn host_mvmctl_package_keeps_native_vmm_linkage_explicit() {
         "builder orchestration is unconditional; the Nix package must not revive a builder-vm feature"
     );
     assert!(
-        content.contains("lib.optionals withTpm2 [ \"mvmctl/attestation-tpm2\" ]"),
-        "TPM2 must forward through the root package so cargo-auditable can resolve the feature"
-    );
-    assert!(
         content.contains("\"mvm-cli/libkrun-sys\"")
             && content.contains("\"mvm-hostd/libkrun-sys\""),
         "the native libkrun feature must enable both CLI probing and the supervisor binary"

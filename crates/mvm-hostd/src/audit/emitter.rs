@@ -434,15 +434,30 @@ impl AuditEmitter {
     }
 
     /// Emit `plan.egress_destinations` — records the (host, port) allowlist
-    /// admitted for this workload, and which entries admit plain HTTP, so a
-    /// receipt can name the network boundary without resolving policy refs
-    /// again. No-op when the list is empty.
+    /// admitted for this workload, which entries admit plain HTTP, and which
+    /// destinations the plan set to audit-only redaction, so a receipt can name
+    /// the network boundary without resolving policy refs again. No-op when
+    /// there is nothing to record.
     pub fn emit_egress_destinations(
         &self,
         plan: &ExecutionPlan,
         destinations: &[mvm_core::network_policy::HostPort],
     ) -> Result<()> {
-        if destinations.is_empty() {
+        // `*` stands for the default action, which covers every destination
+        // no profile names. One predicate decides this and the
+        // `secret.redacted` `masked` label.
+        let audit_only: Vec<&str> = (!plan.redaction.default.masks())
+            .then_some("*")
+            .into_iter()
+            .chain(
+                plan.redaction
+                    .profiles
+                    .iter()
+                    .filter(|profile| !profile.action.masks())
+                    .map(|profile| profile.host.as_str()),
+            )
+            .collect();
+        if destinations.is_empty() && audit_only.is_empty() {
             return Ok(());
         }
         let mut labels: Vec<(String, String)> = vec![(
@@ -458,6 +473,9 @@ impl AuditEmitter {
             if destination.cleartext {
                 labels.push((format!("destination_{i}_cleartext"), "true".to_string()));
             }
+        }
+        if !audit_only.is_empty() {
+            labels.push(("redaction_audit_only".to_string(), audit_only.join(",")));
         }
         self.emit(plan, "plan.egress_destinations", labels)
     }
@@ -2465,6 +2483,70 @@ mod tests {
         assert!(content.contains("\"443\""));
         assert!(content.contains("\"8443\""));
         assert_eq!(verify_audit_chain(&path, &vk).unwrap(), 1);
+    }
+
+    /// An audit-only redaction destination is named on the egress record, even
+    /// for a plan whose allow-list records no destination.
+    #[test]
+    fn emit_egress_destinations_names_audit_only_redaction_destinations() {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let emitter =
+            AuditEmitter::with_dir(SigningKey::from_bytes(&[3u8; 32]), dir.path()).unwrap();
+        let mut plan = fixture_plan("local", "plan-RA");
+        for host in ["api.example.com", "*.corp.example"] {
+            plan.redaction
+                .profiles
+                .push(mvm_core::policy::RedactionProfile {
+                    host: host.into(),
+                    action: mvm_core::policy::RedactionAction::audit_only(),
+                });
+        }
+        emitter.emit_egress_destinations(&plan, &[]).unwrap();
+
+        let content = std::fs::read_to_string(dir.path().join("local.jsonl")).unwrap();
+        assert!(
+            content.contains("\"redaction_audit_only\":\"api.example.com,*.corp.example\""),
+            "{content}"
+        );
+    }
+
+    /// An audit-only default action is recorded as `*`, and a destination
+    /// whose PII is detect-only is listed too, so the receipt discloses both.
+    #[test]
+    fn an_audit_only_default_and_detect_only_pii_reach_the_receipt() {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let key = SigningKey::from_bytes(&[4u8; 32]);
+        let emitter = AuditEmitter::with_dir(key.clone(), dir.path()).unwrap();
+        let mut plan = fixture_plan("local", "plan-RD");
+        plan.redaction.default = mvm_core::policy::RedactionAction::audit_only();
+        plan.redaction
+            .profiles
+            .push(mvm_core::policy::RedactionProfile {
+                host: "pii.example.com".into(),
+                action: mvm_core::policy::RedactionAction {
+                    pii: mvm_core::policy::PiiPolicy {
+                        mode: Some("detect".into()),
+                        categories: Vec::new(),
+                    },
+                    ..Default::default()
+                },
+            });
+        emitter.emit_egress_destinations(&plan, &[]).unwrap();
+        emitter.emit_exited(&plan, 0, "mock").unwrap();
+
+        let receipts =
+            crate::audit::receipt_export::export_receipts(dir.path(), "local", None, &key).unwrap();
+        let exited = receipts
+            .iter()
+            .find(|r| r.payload.receipt_type == mvm_core::receipt::receipt_type::PLAN_EXITED)
+            .expect("exit receipt");
+        assert_eq!(
+            exited
+                .payload
+                .extensions
+                .get(mvm_core::receipt::extension_key::REDACTION_AUDIT_ONLY),
+            Some(&serde_json::json!(["*", "pii.example.com"]))
+        );
     }
 
     #[test]

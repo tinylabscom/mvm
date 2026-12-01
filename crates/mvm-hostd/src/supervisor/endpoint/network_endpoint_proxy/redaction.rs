@@ -45,14 +45,12 @@ pub(crate) fn redact_request(
 }
 
 /// True when `action` requires body protection or observation. The default
-/// action protects curated secrets and PII, so it arms the cleartext-scan gate
-/// even when entropy and name scanning are off. Only an explicit audit-only
-/// secrets action paired with disabled PII and no optional detectors is inactive.
+/// action protects curated secrets and PII, and an audit-only action still
+/// observes them, so both arm the cleartext-scan gate. Only an audit-only
+/// secrets action paired with disabled PII is inactive.
 pub(crate) fn redaction_active(action: &mvm_core::policy::RedactionAction) -> bool {
     !matches!(action.secrets, mvm_core::policy::SecretAction::Audit)
         || action.pii.mode.as_deref() != Some("disabled")
-        || !matches!(action.entropy, mvm_core::policy::EntropyMode::Off)
-        || !matches!(action.names, mvm_core::policy::NameMode::Off)
 }
 
 /// The fail-closed scan-gate run before substitute/forward:
@@ -160,7 +158,7 @@ mod redaction_gate_tests {
         }
     }
 
-    // `redaction_active` is a four-way OR, and the two cases above are
+    // `redaction_active` is a two-way OR, and the two cases above are
     // all-on and all-off — which an AND satisfies identically. So neither
     // test could tell the gate from its own inversion, and a mutation to
     // `&&` survived: a request protected by exactly one channel would have
@@ -185,21 +183,11 @@ mod redaction_gate_tests {
         assert!(redaction_active(&action));
     }
 
+    /// `--redact HOST=audit` still observes secrets and PII, so a compressed
+    /// or oversize body to that destination is refused, not forwarded unscanned.
     #[test]
-    fn entropy_alone_arms_the_gate() {
-        let mut action = all_channels_off();
-        action.entropy = mvm_core::policy::EntropyMode::Audit {
-            min_bits_per_char: 3.5,
-            min_run_len: 20,
-        };
-        assert!(redaction_active(&action));
-    }
-
-    #[test]
-    fn names_alone_arms_the_gate() {
-        let mut action = all_channels_off();
-        action.names = mvm_core::policy::NameMode::Audit;
-        assert!(redaction_active(&action));
+    fn the_audit_only_action_arms_the_gate() {
+        assert!(redaction_active(&RedactionAction::audit_only()));
     }
 
     #[test]

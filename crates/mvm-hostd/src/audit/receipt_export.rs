@@ -78,6 +78,17 @@ pub fn audit_entry_to_receipt(
         );
     }
 
+    // Named on the receipt so a reader holding only the receipt knows that
+    // secret-shaped data to these destinations was audited, not masked.
+    if let Some(hosts) = context.map(|c| &c.redaction_audit_only)
+        && !hosts.is_empty()
+    {
+        extensions.insert(
+            mvm_core::receipt::extension_key::REDACTION_AUDIT_ONLY.to_string(),
+            Value::from(hosts.clone()),
+        );
+    }
+
     // Where this execution sits in the tenant-wide tree, so a verifier can
     // bound its scan instead of walking every leaf.
     if let (Some(first), Some(last)) = (
@@ -197,6 +208,9 @@ pub struct ReceiptContext {
     /// Network destinations admitted for this workload, collected from
     /// `plan.egress_destinations` entries.
     pub network_destinations: Vec<(String, u16)>,
+    /// Destinations whose redaction the plan set to audit-only, from the
+    /// `redaction_audit_only` label of `plan.egress_destinations`.
+    pub redaction_audit_only: Vec<String>,
     /// Ciphertext-manifest root of the sealed output transcript, from the
     /// `gateway.transcript_sealed` anchor. `None` until the transcript seals.
     pub transcript_root: Option<String>,
@@ -607,6 +621,9 @@ fn build_context_map(entries: &[PlanAuditEntry]) -> BTreeMap<String, ReceiptCont
             }
             if !destinations.is_empty() {
                 ctx.network_destinations = destinations;
+            }
+            if let Some(hosts) = entry.labels.get("redaction_audit_only") {
+                ctx.redaction_audit_only = hosts.split(',').map(str::to_owned).collect();
             }
         }
     }
@@ -1118,6 +1135,51 @@ mod tests {
                 ("example.com".to_string(), 443),
                 ("api.example.com".to_string(), 8443),
             ]
+        );
+        exit_receipt.verify().unwrap();
+    }
+
+    /// A receipt names the destinations whose redaction was audit-only, so an
+    /// auditor reading it alone does not take an unmasked key for a masked one.
+    #[test]
+    fn audit_only_redaction_destinations_reach_the_exported_receipt() {
+        let dir = AuditDir::new();
+        let signing_key = SigningKey::from_bytes(&[14u8; 32]);
+        let signer = FileAuditSigner::open(signing_key.clone(), dir.path()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let egress = {
+            let mut labels = BTreeMap::new();
+            labels.insert("destination_count".into(), "0".into());
+            labels.insert(
+                "redaction_audit_only".into(),
+                "logs.example.com,*.corp.example".into(),
+            );
+            sample_audit_entry("plan.egress_destinations", labels)
+        };
+        let exited = {
+            let mut labels = BTreeMap::new();
+            labels.insert("exit_code".into(), "0".into());
+            sample_audit_entry("plan.exited", labels)
+        };
+        rt.block_on(signer.sign_and_emit(&sample_audit_entry("plan.admitted", BTreeMap::new())))
+            .unwrap();
+        rt.block_on(signer.sign_and_emit(&egress)).unwrap();
+        rt.block_on(signer.sign_and_emit(&exited)).unwrap();
+
+        let receipts = export_receipts(dir.path(), "local", None, &signing_key).unwrap();
+        let exit_receipt = receipts
+            .iter()
+            .find(|r| r.payload.receipt_type == receipt_type::PLAN_EXITED)
+            .expect("exit receipt exists");
+        assert_eq!(
+            exit_receipt
+                .payload
+                .extensions
+                .get(mvm_core::receipt::extension_key::REDACTION_AUDIT_ONLY),
+            Some(&serde_json::json!(["logs.example.com", "*.corp.example"]))
         );
         exit_receipt.verify().unwrap();
     }

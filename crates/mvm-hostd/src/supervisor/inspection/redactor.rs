@@ -8,7 +8,8 @@
 //! match.
 
 use mvm_contract::ir::host_matches;
-use mvm_core::policy::{RedactionAction, RedactionPolicy};
+use mvm_contract::policy::network_policy::canonical_host;
+use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 use zeroize::Zeroizing;
 
 use crate::supervisor::inspection::pii_redactor::{PiiRedactor, REDACTION_MASK};
@@ -38,12 +39,6 @@ pub struct RedactingSubstitution {
 pub struct RedactionHits {
     pub secrets: Vec<&'static str>,
     pub pii: Vec<&'static str>,
-    /// Count of high-entropy runs that fired (entropy carries no stable rule
-    /// name — it's a shape, not a labeled pattern — so it's a count, not a
-    /// `Vec<&'static str>`).
-    pub entropy: usize,
-    /// Count of name spans that fired.
-    pub names: usize,
     /// Count of detector invariant failures. Callers refuse the request or
     /// stream when this is non-zero.
     pub detector_failures: usize,
@@ -51,11 +46,7 @@ pub struct RedactionHits {
 
 impl RedactionHits {
     pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
-            && self.pii.is_empty()
-            && self.entropy == 0
-            && self.names == 0
-            && self.detector_failures == 0
+        self.secrets.is_empty() && self.pii.is_empty() && self.detector_failures == 0
     }
 
     /// Fold another pass's categories in (used when redacting several fields —
@@ -63,8 +54,6 @@ impl RedactionHits {
     pub fn merge(&mut self, other: RedactionHits) {
         self.secrets.extend(other.secrets);
         self.pii.extend(other.pii);
-        self.entropy += other.entropy;
-        self.names += other.names;
         self.detector_failures += other.detector_failures;
     }
 }
@@ -84,9 +73,9 @@ impl RedactingSubstitution {
     /// payload is clean (the caller forwards it unchanged). Secret-shaped first,
     /// then PII; both mask to [`REDACTION_MASK`].
     ///
-    /// This is the destination-independent pass, with no entropy or name
-    /// detection. The endpoint and the ingress transform call
-    /// [`Self::redact_bytes_for`] with the destination's resolved action.
+    /// This is the destination-independent pass. The endpoint and the ingress
+    /// transform call [`Self::redact_bytes_for`] with the destination's
+    /// resolved action.
     pub fn redact_bytes(&self, payload: &[u8]) -> Option<(Vec<u8>, RedactionHits)> {
         let (after_supplemental, mut secrets, detector_failures) =
             self.supplemental_pass(payload, true);
@@ -98,7 +87,6 @@ impl RedactingSubstitution {
             secrets,
             pii,
             detector_failures,
-            ..Default::default()
         };
         if hits.is_empty() {
             return None; // clean payload — pass through unchanged.
@@ -136,19 +124,16 @@ impl RedactingSubstitution {
         }
     }
 
-    /// Per-destination redaction. Curated secrets always run; entropy and names
-    /// run only when the resolved action opts in. Returns `None` when nothing
-    /// fired. `secrets`/`pii` come from the existing curated rulesets; entropy
-    /// + names from the new detectors.
+    /// Per-destination redaction. Curated secrets and structured PII always
+    /// run; the destination's action decides whether each masks or only
+    /// reports. Returns `None` when nothing fired.
     pub fn redact_bytes_for(
         &self,
         payload: &[u8],
         action: &mvm_core::policy::RedactionAction,
     ) -> Option<(Vec<u8>, RedactionHits)> {
-        use crate::supervisor::inspection::entropy_scanner::EntropyScanner;
-        use crate::supervisor::inspection::name_scanner::NameScanner;
         use crate::supervisor::inspection::pii_redactor::PiiRedactor;
-        use mvm_core::policy::{EntropyMode, NameMode, SecretAction};
+        use mvm_core::policy::SecretAction;
 
         // Curated secrets: default Block masks (today's behavior); a per-destination
         // Audit downgrade observes a trusted sink without masking.
@@ -168,96 +153,35 @@ impl RedactingSubstitution {
             }
         };
 
-        // The name detector's co-occurrence signal needs the positions of other
-        // PII. Compute them on the current (pre-PII-mask) buffer, then run the name
-        // pass BEFORE masking PII so the offsets line up. Always the curated
-        // ruleset — co-occurrence is a detection signal, independent of the
-        // per-destination PII masking policy.
-        let names_active = !matches!(action.names, NameMode::Off);
-        let pii_spans = if names_active {
-            self.pii
-                .match_spans(&buf)
-                .into_iter()
-                .map(|span| (span.start, span.end))
-                .collect()
-        } else {
-            Vec::new()
+        // Structured PII: a default (empty) action masks with the always-on
+        // ruleset; an explicit per-destination policy overrides it — `disabled`
+        // skips PII, `detect` reports without masking, a category list
+        // restricts it. A malformed policy fails safe to always-on masking.
+        // Only an explicit `detect` reports without masking: a category list
+        // with no mode masks those categories.
+        let pii_is_default = action.pii.mode.is_none() && action.pii.categories.is_empty();
+        let detect_only = action.pii.mode.as_deref() == Some("detect");
+        let pii = match (!pii_is_default).then(|| PiiRedactor::from_policy(&action.pii)) {
+            Some(Ok(None)) => Vec::new(),
+            Some(Ok(Some(r))) if detect_only => r.scan(&buf),
+            Some(Ok(Some(r))) => {
+                let (out, fired) = r.redact(&buf);
+                buf = out;
+                fired
+            }
+            None | Some(Err(_)) => {
+                let (out, fired) = self.pii.redact(&buf);
+                buf = out;
+                fired
+            }
         };
 
-        let mut hits = RedactionHits {
+        let hits = RedactionHits {
             secrets,
-            pii: Vec::new(),
-            entropy: 0,
-            names: 0,
+            pii,
             detector_failures,
         };
-
-        // Names first, on the pre-PII-mask buffer with real PII spans. Names and
-        // structured PII never overlap, so masking names here doesn't disturb the
-        // PII re-scan below.
-        match action.names {
-            NameMode::Off => {}
-            NameMode::Audit => {
-                let (_, n) = NameScanner::with_defaults().redact(&buf, &pii_spans);
-                hits.names += n;
-            }
-            NameMode::Redact => {
-                let (out, n) = NameScanner::with_defaults().redact(&buf, &pii_spans);
-                buf = out;
-                hits.names += n;
-            }
-        }
-
-        // Structured PII: a default (empty) action runs the always-on ruleset;
-        // an explicit per-destination policy overrides — `disabled` skips it, a
-        // category list restricts it. A malformed policy fails safe to always-on.
-        let pii_is_default = action.pii.mode.is_none() && action.pii.categories.is_empty();
-        hits.pii = if pii_is_default {
-            let (out, p) = self.pii.redact(&buf);
-            buf = out;
-            p
-        } else {
-            match PiiRedactor::from_policy(&action.pii) {
-                Ok(None) => Vec::new(),
-                Ok(Some(r)) => {
-                    let (out, p) = r.redact(&buf);
-                    buf = out;
-                    p
-                }
-                Err(_) => {
-                    let (out, p) = self.pii.redact(&buf);
-                    buf = out;
-                    p
-                }
-            }
-        };
-
-        match &action.entropy {
-            EntropyMode::Off => {}
-            EntropyMode::Audit {
-                min_bits_per_char,
-                min_run_len,
-            } => {
-                // Audit: counted, not masked.
-                hits.entropy += EntropyScanner::new(*min_run_len, *min_bits_per_char)
-                    .scan(&buf)
-                    .len();
-            }
-            EntropyMode::Redact {
-                min_bits_per_char,
-                min_run_len,
-            } => {
-                let (out, n) = EntropyScanner::new(*min_run_len, *min_bits_per_char).redact(&buf);
-                buf = out;
-                hits.entropy += n;
-            }
-        }
-
-        if hits.is_empty() {
-            None
-        } else {
-            Some((buf, hits))
-        }
+        (!hits.is_empty()).then_some((buf, hits))
     }
 }
 
@@ -297,8 +221,16 @@ impl StreamingRedactor {
 
         let safe_len = self.pending.len() - STREAM_TRANSFORM_OVERLAP;
         let (prefix, prefix_hits) = redact_or_copy(redactor, action, &self.pending[..safe_len])?;
-        let (whole, _) = redact_or_copy(redactor, action, &self.pending)?;
-        if whole.starts_with(&prefix) {
+        let (whole, whole_hits) = redact_or_copy(redactor, action, &self.pending)?;
+        if whole.starts_with(&prefix)
+            && !cut_splits_a_match(
+                redactor,
+                action,
+                &self.pending[safe_len..],
+                &prefix_hits,
+                &whole_hits,
+            )?
+        {
             let suffix = self.pending.split_off(safe_len);
             *self.pending = suffix;
             return Ok((prefix, prefix_hits));
@@ -319,6 +251,30 @@ impl StreamingRedactor {
     }
 }
 
+/// Whether the whole buffer fired a rule that neither side of the cut fires
+/// alone, i.e. the cut would split a match. A pass that masks shows this in
+/// its output, but an audit-only pass leaves the bytes unchanged, so only the
+/// hits can. Hits are compared by rule name, which is all an audit record
+/// carries: a rule the prefix already reports loses nothing.
+fn cut_splits_a_match(
+    redactor: &RedactingSubstitution,
+    action: &mvm_core::policy::RedactionAction,
+    suffix: &[u8],
+    prefix_hits: &RedactionHits,
+    whole_hits: &RedactionHits,
+) -> Result<bool, SensitiveDetectionError> {
+    let unseen = |hits: &RedactionHits, seen: &RedactionHits| {
+        hits.secrets.iter().any(|rule| !seen.secrets.contains(rule))
+            || hits.pii.iter().any(|rule| !seen.pii.contains(rule))
+    };
+    if !unseen(whole_hits, prefix_hits) {
+        return Ok(false);
+    }
+    let (_, mut seen) = redact_or_copy(redactor, action, suffix)?;
+    seen.merge(prefix_hits.clone());
+    Ok(unseen(whole_hits, &seen))
+}
+
 fn redact_or_copy(
     redactor: &RedactingSubstitution,
     action: &mvm_core::policy::RedactionAction,
@@ -334,12 +290,20 @@ fn redact_or_copy(
 /// First profile whose `host` pattern matches `dest` wins; else the policy
 /// default. First-match-wins gives operators precedence control by ordering.
 pub fn resolve_redaction<'a>(policy: &'a RedactionPolicy, dest: &str) -> &'a RedactionAction {
-    policy
-        .profiles
-        .iter()
-        .find(|p| host_matches(&p.host, dest))
+    matching_profile(policy, dest)
         .map(|p| &p.action)
         .unwrap_or(&policy.default)
+}
+
+/// The first profile whose `host` pattern covers `dest`, compared by the
+/// destination's canonical identity so no spelling of it slips past.
+pub(crate) fn matching_profile<'a>(
+    policy: &'a RedactionPolicy,
+    dest: &str,
+) -> Option<&'a RedactionProfile> {
+    let dest = canonical_host(dest);
+    let dest = dest.as_deref()?;
+    policy.profiles.iter().find(|p| host_matches(&p.host, dest))
 }
 
 #[cfg(test)]
@@ -416,27 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn redact_bytes_for_applies_entropy_when_action_opts_in() {
-        use mvm_core::policy::{EntropyMode, RedactionAction};
-        let r = RedactingSubstitution::with_default_rules();
-        let body = b"k=Xa9Kf2pQ7vL0mZ3rT8wB1nC4yH6dJ5sG2eU0iO9 e";
-        // default action: entropy off → no hit
-        let off = RedactionAction::default();
-        assert!(r.redact_bytes_for(body, &off).is_none());
-        // opt in → entropy redacts the run
-        let on = RedactionAction {
-            entropy: EntropyMode::Redact {
-                min_bits_per_char: 4.0,
-                min_run_len: 20,
-            },
-            ..Default::default()
-        };
-        let (out, hits) = r.redact_bytes_for(body, &on).expect("entropy hit");
-        assert_eq!(hits.entropy, 1);
-        assert!(!String::from_utf8_lossy(&out).contains("Xa9Kf2pQ7vL0mZ3rT8wB1nC4yH6dJ5sG2eU0iO9"));
-    }
-
-    #[test]
     fn default_action_still_masks_email_and_curated_secrets() {
         // Regression guard: a default (no-profile) action preserves today's
         // always-on behavior — structured PII + curated secrets are masked.
@@ -478,32 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn name_co_occurrence_fires_on_the_live_path() {
-        // "Zephyr Quibblesworth" is neither labeled nor in the gazetteer, so it
-        // only gets masked via the co-occurrence signal — a capitalized pair next
-        // to other PII (the SSN). This proves the live path now threads real PII
-        // spans into the name detector (it would survive with empty spans).
-        use mvm_core::policy::{NameMode, RedactionAction};
-        let r = RedactingSubstitution::with_default_rules();
-        let body = b"Zephyr Quibblesworth ssn 123-45-6789 end";
-        let action = RedactionAction {
-            names: NameMode::Redact,
-            ..Default::default()
-        };
-        let (out, hits) = r
-            .redact_bytes_for(body, &action)
-            .expect("name + ssn should fire");
-        let s = String::from_utf8_lossy(&out);
-        assert!(
-            !s.contains("Zephyr Quibblesworth"),
-            "co-occurrence name not masked: {s}"
-        );
-        assert!(hits.names >= 1, "expected a name hit, got {hits:?}");
-        // The SSN is still masked by the PII pass.
-        assert!(!s.contains("123-45-6789"), "ssn not masked: {s}");
-    }
-
-    #[test]
     fn secrets_audit_counts_without_masking() {
         // A per-destination secrets=audit downgrade observes but does not mask.
         use mvm_core::policy::{RedactionAction, SecretAction};
@@ -527,99 +444,93 @@ mod tests {
     }
 
     /// `merge` folds two passes' counts together, and the counters are what
-    /// the audit record reports. Every arithmetic mutation of the five
-    /// folds survived, because nothing merged two non-trivial hit sets.
+    /// the audit record reports.
     #[test]
     fn merging_redaction_hits_sums_every_category() {
         let mut a = RedactionHits {
             secrets: vec!["a"],
             pii: vec!["p1"],
-            entropy: 2,
-            names: 3,
             detector_failures: 11,
         };
         a.merge(RedactionHits {
             secrets: vec!["b"],
             pii: vec!["p2"],
-            entropy: 5,
-            names: 7,
             detector_failures: 13,
         });
 
         assert_eq!(a.secrets, vec!["a", "b"]);
         assert_eq!(a.pii, vec!["p1", "p2"]);
-        // Sums, not differences and not products: 2+5 and 3+7 are distinct
-        // from 2-5, 2*5, 3-7 and 3*7.
-        assert_eq!(a.entropy, 7);
-        assert_eq!(a.names, 10);
+        // A sum, not a difference or a product.
         assert_eq!(a.detector_failures, 24);
 
-        // Merging an empty set is the identity.
-        let before = (
-            a.entropy,
-            a.names,
-            a.detector_failures,
-            a.secrets.len(),
-            a.pii.len(),
-        );
+        let before = a.clone();
         a.merge(RedactionHits::default());
-        assert_eq!(
-            (
-                a.entropy,
-                a.names,
-                a.detector_failures,
-                a.secrets.len(),
-                a.pii.len(),
-            ),
-            before,
-            "folding in an empty set must change nothing"
-        );
+        assert_eq!(a, before, "folding in an empty set must change nothing");
     }
 
-    /// Audit mode counts without masking, and it is a separate arm from
-    /// Redact — the existing entropy test opts into Redact, so the Audit
-    /// arm's counter had no coverage and every arithmetic mutation of it
-    /// survived. The distinguishing assertion is that the payload comes
-    /// back *unmasked* while the count still rises.
+    /// Only an explicit `detect` mode reports without masking. A category list
+    /// with no mode masks those categories, as it always has.
     #[test]
-    fn audit_mode_counts_entropy_and_names_without_masking() {
-        use mvm_core::policy::{EntropyMode, NameMode, RedactionAction};
+    fn a_pii_category_list_without_a_mode_still_masks() {
+        use mvm_core::policy::{PiiPolicy, RedactionAction};
         let r = RedactingSubstitution::with_default_rules();
-
-        let body = b"k=Xa9Kf2pQ7vL0mZ3rT8wB1nC4yH6dJ5sG2eU0iO9 e";
-        let audit_entropy = RedactionAction {
-            entropy: EntropyMode::Audit {
-                min_bits_per_char: 4.0,
-                min_run_len: 20,
+        let body = b"contact alice@example.com end";
+        let pii = |mode: Option<&str>| RedactionAction {
+            pii: PiiPolicy {
+                mode: mode.map(str::to_owned),
+                categories: vec!["email".into()],
             },
             ..Default::default()
         };
-        let (out, hits) = r
-            .redact_bytes_for(body, &audit_entropy)
-            .expect("an audited entropy run is still a hit");
-        assert_eq!(hits.entropy, 1, "the audit arm must count the run");
-        assert!(
-            String::from_utf8_lossy(&out).contains("Xa9Kf2pQ7vL0mZ3rT8wB1nC4yH6dJ5sG2eU0iO9"),
-            "audit counts but must not mask"
-        );
 
-        let named = b"a message from Alice Johnson to Bob Smith";
-        let audit_names = RedactionAction {
-            names: NameMode::Audit,
-            ..Default::default()
-        };
-        // `expect`, not `if let`: a zeroed counter makes `hits` empty, which
-        // makes `redact_bytes_for` return None — so an `if let` skips the
-        // assertions entirely and the test passes for the very mutation it
-        // is meant to catch.
+        let (out, hits) = r.redact_bytes_for(body, &pii(None)).expect("email fires");
+        assert!(!String::from_utf8_lossy(&out).contains("alice@example.com"));
+        assert_eq!(hits.pii, vec!["email"]);
+
         let (out, hits) = r
-            .redact_bytes_for(named, &audit_names)
-            .expect("an audited name span is still a hit");
-        assert!(hits.names > 0, "the audit arm must count name spans");
-        assert!(
-            String::from_utf8_lossy(&out).contains("Alice Johnson"),
-            "audit counts but must not mask"
-        );
+            .redact_bytes_for(body, &pii(Some("detect")))
+            .expect("email fires");
+        assert_eq!(out, body);
+        assert_eq!(hits.pii, vec!["email"]);
+    }
+
+    /// An audit-only stream leaves bytes unchanged, so the output cannot show
+    /// that a secret straddles the cut; the hit must still be reported, once.
+    #[test]
+    fn an_audit_only_secret_split_across_the_cut_is_reported_once() {
+        let secret = b"AKIAIOSFODNN7EXAMPLE";
+        let redactor = RedactingSubstitution::with_default_rules();
+        let action = mvm_core::policy::RedactionAction::audit_only();
+        let mut stream = StreamingRedactor::new();
+        // The cut lands ten bytes into the key.
+        let mut input = vec![b'x'; 99];
+        input.push(b' ');
+        input.extend_from_slice(secret);
+        input.extend(vec![b' '; STREAM_TRANSFORM_OVERLAP - 10]);
+        let (_, whole) = redactor
+            .redact_bytes_for(&input, &action)
+            .expect("the key is detected in one pass");
+        assert!(!whole.secrets.is_empty());
+
+        let (ready, mut hits) = stream.push(&redactor, &action, &input).unwrap();
+        let (tail, tail_hits) = stream.finish(&redactor, &action).unwrap();
+        hits.merge(tail_hits);
+        assert_eq!([ready, tail].concat(), input);
+        assert_eq!(hits.secrets, whole.secrets, "hits={hits:?}");
+    }
+
+    /// The `--redact HOST=audit` action reports curated secrets and PII but
+    /// masks neither.
+    #[test]
+    fn the_audit_only_action_reports_secrets_and_pii_without_masking() {
+        let r = RedactingSubstitution::with_default_rules();
+        let body = b"contact alice@example.com key AKIAIOSFODNN7EXAMPLE end";
+        let (out, hits) = r
+            .redact_bytes_for(body, &mvm_core::policy::RedactionAction::audit_only())
+            .expect("audit still reports the hits");
+        assert_eq!(out, body, "audit-only must not rewrite the payload");
+        assert!(!hits.secrets.is_empty(), "hits={hits:?}");
+        assert_eq!(hits.pii, vec!["email"]);
     }
 
     /// `redact_bytes` reports both categories it fired. Dropping the `pii`
@@ -700,18 +611,12 @@ mod tests {
 #[cfg(test)]
 mod resolve_tests {
     use super::*;
-    use mvm_core::policy::{
-        EntropyMode, NameMode, RedactionAction, RedactionPolicy, RedactionProfile,
-    };
+    use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 
-    fn entropy_redact() -> RedactionAction {
-        RedactionAction {
-            entropy: EntropyMode::Redact {
-                min_bits_per_char: 4.0,
-                min_run_len: 20,
-            },
-            names: NameMode::Redact,
-            ..Default::default()
+    fn profile(host: &str) -> RedactionProfile {
+        RedactionProfile {
+            host: host.into(),
+            action: RedactionAction::audit_only(),
         }
     }
 
@@ -719,21 +624,16 @@ mod resolve_tests {
     fn first_matching_wildcard_wins_else_default() {
         let pol = RedactionPolicy {
             default: RedactionAction::default(),
-            profiles: vec![RedactionProfile {
-                host: "*.openai.com".into(),
-                action: entropy_redact(),
-            }],
+            profiles: vec![profile("*.openai.com")],
         };
-        // matches the wildcard
-        assert!(matches!(
-            resolve_redaction(&pol, "api.openai.com").entropy,
-            EntropyMode::Redact { .. }
-        ));
-        // no match → default (Off)
-        assert!(matches!(
-            resolve_redaction(&pol, "example.com").entropy,
-            EntropyMode::Off
-        ));
+        assert_eq!(
+            resolve_redaction(&pol, "api.openai.com"),
+            &RedactionAction::audit_only()
+        );
+        assert_eq!(
+            resolve_redaction(&pol, "example.com"),
+            &RedactionAction::default()
+        );
     }
 
     #[test]
@@ -741,19 +641,37 @@ mod resolve_tests {
         let pol = RedactionPolicy {
             default: RedactionAction::default(),
             profiles: vec![
-                RedactionProfile {
-                    host: "api.openai.com".into(),
-                    action: entropy_redact(),
-                },
+                profile("api.openai.com"),
                 RedactionProfile {
                     host: "*.openai.com".into(),
                     action: RedactionAction::default(),
                 },
             ],
         };
-        assert!(matches!(
-            resolve_redaction(&pol, "api.openai.com").entropy,
-            EntropyMode::Redact { .. }
-        ));
+        assert_eq!(
+            resolve_redaction(&pol, "api.openai.com"),
+            &RedactionAction::audit_only()
+        );
+    }
+
+    /// A destination is compared by its canonical identity, so a spelling with
+    /// a different case or a root dot resolves to the same profile.
+    #[test]
+    fn a_destination_matches_its_profile_in_any_spelling() {
+        let pol = RedactionPolicy {
+            default: RedactionAction::default(),
+            profiles: vec![profile("api.example.com")],
+        };
+        for spelling in ["api.example.com", "Api.Example.COM.", "API.EXAMPLE.COM"] {
+            assert_eq!(
+                resolve_redaction(&pol, spelling),
+                &RedactionAction::audit_only(),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            resolve_redaction(&pol, "api.example.com.evil"),
+            &RedactionAction::default()
+        );
     }
 }

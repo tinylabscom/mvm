@@ -14,6 +14,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+#[path = "support/workload_chain.rs"]
+mod workload_chain;
+
 const HOST_AGENT_BIN: &str = env!("CARGO_BIN_EXE_mvm-host-agent");
 const SIGNER_HELPER_BIN: &str = env!("CARGO_BIN_EXE_mvm-signer-helper");
 const BROKER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -188,8 +191,12 @@ impl HostAgentFixture {
         );
     }
 
+    /// Workload emits on a chain that verifies. The host's own capability
+    /// registrations, written again on every restored registration, are not
+    /// counted.
     fn chain_entries(&self) -> usize {
-        verify_workload_chain(&self.workload_chain, &self.verifying_key).expect("chain verifies")
+        verify_workload_chain(&self.workload_chain, &self.verifying_key).expect("chain verifies");
+        workload_chain::workload_audit_count(&self.workload_chain)
     }
 
     fn deregister(&self) {

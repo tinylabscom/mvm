@@ -120,12 +120,6 @@ libc.workspace = true
 # (`mvmctl/hostd-transport`); `manifest-verify` pulls it independently.
 # `xtask check-core-runtime-free` asserts `cargo tree -p mvm-core
 # -e no-dev` carries no `tokio` so this can't silently regress.
-[target.'cfg(target_os = "linux")'.dependencies]
-# TPM2 TSS bindings for the `attestation-tpm2` provider. Only resolved on
-# Linux; the provider code is also `cfg(target_os = "linux")` gated so
-# macOS builds never link against the TPM libraries.
-tss-esapi = { version = "7", optional = true }
-
 [features]
 default = []
 # OS-native key storage is host-only. Guest binaries retain the encrypted
@@ -182,10 +176,8 @@ test-support = []
 hostd-transport = ["dep:tokio", "tokio/io-util"]
 # Cosign-keyless manifest verification via the modular sigstore-verify stack.
 # Verification is synchronous and offline (embedded trust root + the bundle's
-# inline transparency-log inclusion proof) and never calls an async API. The
-# upstream rekor and tsa crates compile an HTTP client unconditionally; the
-# workspace patches them (third_party/sigstore-patches.md) so that client, and
-# the reqwest/hyper stack under it, is built only with `sigstore-network`.
+# inline transparency-log inclusion proof) and never calls an async API. With
+# default features off, the stack builds no HTTP client and no aws-lc.
 manifest-verify = [
     "dep:sigstore-verify",
     "dep:sigstore-trust-root",
@@ -194,13 +186,6 @@ manifest-verify = [
     "dep:p256",
     "dep:p384",
 ]
-# Opt back into the Sigstore network clients (Rekor, timestamp authority, TUF
-# trust-root fetch) for an embedder that fetches trust material online. No
-# shipped `mvmctl` surface enables it: verification there uses the embedded
-# trust root and the bundle's inline proofs.
-sigstore-network = ["manifest-verify", "sigstore-verify/rustls"]
-# TPM2 hardware attestation provider (`crypto::attestation::tpm2`). Linux only.
-attestation-tpm2 = ["dep:tss-esapi"]
 # Derive `schemars::JsonSchema` on the protocol types the
 # host↔guest RPC surface embeds (`AgentProfile`, `BackpressureReason`), so
 # `mvm-agentd`'s `emit_protocol_schema` bin can emit the protocol schema.

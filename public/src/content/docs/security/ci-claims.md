@@ -60,10 +60,9 @@ covering them:
 - A malicious **host**. mvm trusts the host with the hypervisor and the private
   build keys.
 - **Multi-tenant guests.** One guest is one workload.
-- **Hardware-backed key attestation against a malicious host.** An opt-in TPM2
-  provider ships and its quotes are a real host-measured attestation input, but
-  the host still owns the TPM and the launch material, so a compromised host
-  remains out of scope.
+- **Hardware-backed key attestation.** No hardware attestation provider ships;
+  `mvmctl trust attest` reports bind the host identity key and a nonce, not a
+  measured boot.
 
 ## How to use this page
 

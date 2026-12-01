@@ -420,7 +420,7 @@ impl CapabilityInvocation {
 }
 
 /// Closed failure vocabulary safe to expose to an agent and to audit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum CapabilityFailureCode {
@@ -437,6 +437,8 @@ pub enum CapabilityFailureCode {
     Canceled,
     Replay,
     HandlerFailed,
+    /// The registration's typed-call budget is spent for now.
+    RateLimited,
 }
 
 /// Digest-only evidence of capability lifecycle and invocation outcomes.

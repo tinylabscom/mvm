@@ -479,9 +479,9 @@ mvm-client.workspace = true
 # optional in practice: a first run fetches the signed image set the image lock
 # pins, and a build that cannot check its signature refuses it, so a default
 # `cargo build` without the verifier cannot boot anything. Verification is
-# offline against an embedded trust root; the cost is the Sigstore crate stack
-# (aws-lc, plus an HTTP client this path never calls), which the release binary
-# already carries through `user`. mvmd depends on `mvm-core` and `mvm-client`
+# offline against an embedded trust root; the cost is the Sigstore verifier
+# crates (no aws-lc, no HTTP client), which the release binary already
+# carries through `user`. mvmd depends on `mvm-core` and `mvm-client`
 # directly, so nothing here reaches it.
 default = [
     "mvm-cli/manifest-verify",
@@ -527,10 +527,6 @@ libkrun-live = ["mvm-cli/libkrun-live"]
 
 # Platform-native caller custody, included in the standard user surface only.
 native-caller-identity = ["mvm-cli/native-caller-identity"]
-
-# Platform: link the TPM2 TSS provider. Kept root-owned so source-built host
-# packages remain cargo-auditable while selecting the Linux TPM dependency.
-attestation-tpm2 = ["mvm-core/attestation-tpm2"]
 
 # Internal library knob (NOT a product surface): compile mvm-core's gated hostd
 # IPC transport. `host` already includes it; exposed standalone so a downstream
@@ -698,12 +694,17 @@ opt-level = 0
 [profile.dev.package.mvm-crypto]
 opt-level = 2
 
+# Proc-macros build these three without debuginfo. xtask links syn too, and
+# its copies must match or cargo compiles them a second time.
 [profile.dev.package.syn]
 opt-level = 3
+debug = 0
 [profile.dev.package.quote]
 opt-level = 3
+debug = 0
 [profile.dev.package.proc-macro2]
 opt-level = 3
+debug = 0
 [profile.dev.package.serde_derive]
 opt-level = 3
 [profile.dev.package.sha2]
