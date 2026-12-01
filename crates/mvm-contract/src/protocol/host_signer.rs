@@ -1,20 +1,14 @@
-//! Host-signer subprocess wire protocol.
+//! Host-key signing requests.
 //!
-//! The supervisor delegates **all** signing operations that touch the host
-//! signer key to `mvm-host-signer` over a per-VM UDS. The key never enters
-//! the supervisor's address space (or the broker / secrets-dispatcher /
-//! audit-signer subprocesses). The host-signer holds the key alone —
-//! today as a software in-memory key; eventually as a hardware-enclave
-//! handle (Apple Secure Enclave / Linux TPM 2.0).
+//! A caller asks the resident signer helper (`mvm-signer-helper`) to sign
+//! with the host signer key by wrapping a [`SignRequest`] in the helper's
+//! `SignHost` request; the helper answers with a [`SignResponse`].
 //!
 //! The wire envelope is intentionally **different** from the broker's
-//! `ServiceCall`. The host-signer is not a
-//! `ServiceHandler`-shaped multiplexer: it implements a small fixed verb
-//! set (`sign_plan`, `sign_telemetry_handshake`) and the supervisor calls it
-//! directly. Keeping the wire shape distinct from `ServiceCall` makes the
-//! parser surface smaller and the audit-log boundary clearer (host-signer
-//! events have their own `EventCategory` — they're not `ServiceCall`
-//! entries).
+//! `ServiceCall`. It is not a `ServiceHandler`-shaped multiplexer: it
+//! carries a small fixed verb set (`sign_plan`, `sign_telemetry_handshake`).
+//! Keeping the wire shape distinct from `ServiceCall` makes the parser
+//! surface smaller and the audit-log boundary clearer.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -37,12 +31,12 @@ pub struct TelemetryHandshake {
 }
 
 // ============================================================================
-// SignRequest — supervisor → mvm-host-signer
+// SignRequest — caller → signer helper
 // ============================================================================
 
-/// What the supervisor is asking the host-signer to sign.
+/// What the caller is asking the signer helper to sign with the host key.
 ///
-/// `SignPlan` carries size-bounded `ExecutionPlan` bytes. The host-signer checks
+/// `SignPlan` carries size-bounded `ExecutionPlan` bytes. The signer helper checks
 /// the supported schema, content ID and exact current `serde_json` signing
 /// encoding before signing the original bytes. This encoding differs from the
 /// content ID's `Value` encoding. These checks do not independently authorize
@@ -82,12 +76,11 @@ impl SignRequest {
 }
 
 // ============================================================================
-// SignResponse — mvm-host-signer → supervisor
+// SignResponse — signer helper → caller
 // ============================================================================
 
 /// The response. `Ok` carries the signature bytes + the public key the
-/// supervisor should use to verify (echo of what the host-signer
-/// generated at boot). `Err` carries a typed code so callers can branch.
+/// caller should use to verify. `Err` carries a typed code so callers can branch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SignResponse {

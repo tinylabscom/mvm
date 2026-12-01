@@ -259,7 +259,7 @@ impl IntegrityChecker for SignedBinaryChecker {
 
         // mmap-read the binary. `memmap2` would be the more efficient
         // path; we stay dep-light and read the full file into
-        // memory. mvm-broker / mvm-host-signer / mvm-audit-signer
+        // memory. mvm-broker / mvm-audit-signer
         // binaries are all small (single-digit MB), so the read is
         // cheap relative to the spawn cost.
         let file_bytes = std::fs::read(binary).map_err(|source| IntegrityError::OpenBinary {

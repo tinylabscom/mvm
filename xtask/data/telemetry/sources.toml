@@ -60,15 +60,6 @@ gap = "Per-binary stderr JSON subscriber without env filtering; no shared host c
 required_witness = "Host-local collection receives host-agent diagnostics with authoritative correlation labels."
 
 [[subscriber_init]]
-file = "crates/mvm-hostd/src/bin/mvm-host-signer.rs"
-anchor = "tracing_subscriber::fmt()"
-scope = "global"
-role = "host"
-owner = "mvm-hostd signer supervision"
-gap = "Per-binary stderr JSON subscriber without env filtering; no shared host collection or correlation."
-required_witness = "Host-local collection receives host-signer diagnostics with authoritative correlation labels."
-
-[[subscriber_init]]
 file = "crates/mvm-hostd/src/bin/mvm-audit-signer.rs"
 anchor = "tracing_subscriber::fmt()"
 scope = "global"
