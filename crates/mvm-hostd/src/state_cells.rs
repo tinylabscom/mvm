@@ -379,6 +379,35 @@ pub(crate) fn reserve(home: &Path, topology: &Topology) -> Result<Vec<PathBuf>> 
     Ok(created)
 }
 
+/// Whether [`reserve`] of `topology` would succeed once every cell `in_force`
+/// does not declare is removed: its limits, and no cell `in_force` holds at
+/// another size. Changes nothing.
+///
+/// # Errors
+///
+/// What [`reserve`] would refuse.
+pub(crate) fn check_reservable(
+    home: &Path,
+    topology: &Topology,
+    in_force: Option<&Topology>,
+) -> Result<()> {
+    check_limits(topology)?;
+    let Some(in_force) = in_force else {
+        return Ok(());
+    };
+    for cell in &topology.cells {
+        if let Some(held) = in_force.cells.iter().find(|held| held.name == cell.name) {
+            let path = cell_path(home, &topology.tenant, &cell.name);
+            ensure!(
+                held.size_bytes == cell.size_bytes || !path.exists(),
+                "reserving cell {}: it is already reserved at another size",
+                cell.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Returns whether the file was created.
 fn reserve_one(path: &Path, cell: &StateCell) -> Result<bool> {
     let size = cell.size_bytes.get();
@@ -418,16 +447,27 @@ pub(crate) fn release(created: &[PathBuf]) {
 /// starts it empty. Lock files are left in place, since removing one would
 /// let two holders lock different inodes.
 pub(crate) fn remove_undeclared(home: &Path, topology: &Topology) -> Result<()> {
-    let dir = tenant_dir(home, &topology.tenant);
+    remove_all_but(home, &topology.tenant, Some(topology))
+}
+
+/// Remove the cells of `tenant` that `in_force` does not declare (every cell
+/// when no generation is in force), as [`remove_undeclared`] does.
+pub(crate) fn remove_all_but(
+    home: &Path,
+    tenant: &TenantId,
+    in_force: Option<&Topology>,
+) -> Result<()> {
+    let dir = tenant_dir(home, tenant);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
     };
-    let declared: std::collections::BTreeSet<PathBuf> = topology
-        .cells
+    let declared: std::collections::BTreeSet<PathBuf> = in_force
+        .map(|topology| topology.cells.as_slice())
+        .unwrap_or_default()
         .iter()
-        .map(|c| cell_path(home, &topology.tenant, &c.name))
+        .map(|c| cell_path(home, tenant, &c.name))
         .collect();
     for entry in entries {
         let path = entry

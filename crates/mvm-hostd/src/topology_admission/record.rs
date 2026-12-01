@@ -239,6 +239,26 @@ pub(super) fn activate(
     synced.map(|()| active).map_err(ActivateError::NotDurable)
 }
 
+/// Write the active record of `generation` afresh: a new inode with the same
+/// bytes, synced, renamed over the old one, and the directory synced once.
+///
+/// # Errors
+///
+/// The record cannot be read, written or synced.
+pub(super) fn rewrite_durably(home: &Path, tenant: &str, generation: u64) -> Result<()> {
+    let path = record_path(home, tenant, generation);
+    let bytes = crate::audit::witness::read_regular(&path, MAX_RECORD_BYTES)
+        .with_context(|| format!("reading {}", path.display()))?;
+    atomic_io::atomic_write(&path, &bytes)
+        .with_context(|| format!("rewriting {}", path.display()))?;
+    #[cfg(test)]
+    anyhow::ensure!(
+        FAIL_PERSIST.get() != Some(PersistFailure::SyncAfterRename),
+        "injected: the directory cannot be synced"
+    );
+    atomic_io::sync_dir(&tenant_dir(home, tenant))
+}
+
 /// Why [`activate`] did not commit.
 #[derive(Debug)]
 pub(super) enum ActivateError {

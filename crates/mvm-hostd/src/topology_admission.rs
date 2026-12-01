@@ -300,9 +300,14 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             lock,
         }) => {
             // Finish what an earlier admission of this document may have left
-            // undone (a rename it could not confirm, or one not yet durable).
+            // undone (a rename it could not confirm, or one not yet durable),
+            // then send the witness the root, as a fresh admission does.
             complete(request, &home, &lock, &admitted.topology)?;
-            Ok(TopologyAdmission::AlreadyAdmitted(admitted))
+            drop(lock);
+            Ok(TopologyAdmission::AlreadyAdmitted(AdmittedTopology {
+                witness: witness_admission(request),
+                ..admitted
+            }))
         }
         Ok(Decision::New {
             admitted,
@@ -456,9 +461,27 @@ fn decide(
             lock,
         });
     }
-    // Every check passed: only now may a lower pending generation go.
+    // Every check passed, the cells' among them: only now may a lower
+    // pending generation go, and with it the cells only it declared, before
+    // this generation's own are reserved.
     if let Settlement::Abandon(pending) = &settlement {
+        crate::state_cells::check_reservable(&home, &topology, previous.as_ref()).map_err(|e| {
+            refused(
+                RefusalStage::StateCells,
+                "the state cells cannot be reserved",
+                format_args!("{e:#}"),
+            )
+        })?;
         abandon_pending(request, &home, pending, topology.generation)?;
+        crate::state_cells::remove_all_but(&home, request.tenant, previous.as_ref()).map_err(
+            |e| {
+                refused(
+                    RefusalStage::StateCells,
+                    "the abandoned generation's cells cannot be removed",
+                    format_args!("{e:#}"),
+                )
+            },
+        )?;
     }
     let new = AdmittedTopologyRecord {
         generation: topology.generation,
@@ -810,18 +833,19 @@ fn finish(
 }
 
 /// Complete the generation in force when its document is admitted again:
-/// make the rename durable, then [`finish`].
+/// write its record afresh, durably (a sync that succeeds after one that
+/// failed proves nothing), then [`finish`].
 ///
 /// # Errors
 ///
-/// The tenant's directory still cannot be synced: nothing is removed.
+/// The record cannot be written durably: nothing is removed.
 fn complete(
     request: &TopologyAdmissionRequest<'_>,
     home: &Path,
     lock: &mvm_core::atomic_io::FileLock,
     topology: &Topology,
 ) -> Result<()> {
-    mvm_core::atomic_io::sync_dir(&record::tenant_dir(home, &request.tenant.0)).context(
+    record::rewrite_durably(home, &request.tenant.0, topology.generation).context(
         "the generation is in force but may not survive a power loss; nothing the previous \
          generation declared was removed",
     )?;

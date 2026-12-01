@@ -1905,6 +1905,84 @@ fn a_rename_that_is_not_durable_removes_nothing() {
     record::FAIL_PERSIST.set(None);
     assert!(format!("{err:#}").contains("power loss"), "{err:#}");
     assert_eq!(count(), 1, "the dropped cell is kept");
+
+    // Completing it with a sync that fails again removes nothing either;
+    // completing it durably removes the dropped cell.
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
+    let err = host
+        .admit(&host.sign(&topology(2)))
+        .expect_err("still not durable");
+    record::FAIL_PERSIST.set(None);
+    assert!(format!("{err:#}").contains("power loss"), "{err:#}");
+    assert_eq!(cell_files(&host), 1, "the dropped cell is kept");
+    assert!(matches!(
+        host.admit(&host.sign(&topology(2))).unwrap(),
+        TopologyAdmission::AlreadyAdmitted(_)
+    ));
+    assert_eq!(cell_files(&host), 0, "removed once durable");
+}
+
+/// The state cells of `TENANT` on disk.
+fn cell_files(host: &Host) -> usize {
+    std::fs::read_dir(mvm_core::config::state_cells_dir_at(host.home.path()).join(TENANT)).map_or(
+        0,
+        |entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "cell"))
+                .count()
+        },
+    )
+}
+
+fn cell(name: &str, size: u64) -> StateCell {
+    StateCell {
+        name: name.to_string(),
+        writer: WorkloadId("controller".to_string()),
+        readers: Vec::new(),
+        size_bytes: NonZeroU64::new(size).unwrap(),
+        update: Default::default(),
+        per_write_audit: false,
+    }
+}
+
+/// Abandoning a pending generation removes the cells only it declared, and a
+/// higher generation refused for its cells abandons and removes nothing.
+#[test]
+fn abandoning_a_pending_generation_removes_its_cells_only_after_every_check() {
+    let host = Host::new();
+    let mut first = topology(1);
+    first.cells.push(cell("held", 16));
+    admitted(host.admit(&host.sign(&first)).unwrap());
+    let mut second = first.clone();
+    second.generation = 2;
+    second.cells.push(cell("pending-only", 16));
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&host.sign(&second))
+        .expect_err("the rename fails");
+    record::FAIL_PERSIST.set(None);
+    assert_eq!(cell_files(&host), 2, "the pending generation's cells stay");
+
+    // The in-force cell redeclared at another size: refused at its cells,
+    // nothing abandoned, nothing removed.
+    let mut conflicting = topology(3);
+    conflicting.cells.push(cell("held", 32));
+    let err = host
+        .admit(&host.sign(&conflicting))
+        .expect_err("another size");
+    assert_eq!(refusal(&err).stage, RefusalStage::StateCells);
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 0);
+    assert_eq!(cell_files(&host), 2);
+    assert_eq!(pending_records(host.home.path()).unwrap().len(), 1);
+
+    // A cell only the abandoned generation declared is removed before this
+    // one's cells are reserved, so it may declare that name at another size.
+    let mut third = first.clone();
+    third.generation = 3;
+    third.cells.push(cell("pending-only", 32));
+    admitted(host.admit(&host.sign(&third)).unwrap());
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
+    assert_eq!(cell_files(&host), 2, "the in-force cell and the new one");
 }
 
 /// A record that no longer verifies when the cache is rebuilt leaves no
@@ -2123,11 +2201,16 @@ fn admitting_the_same_document_again_completes_it() {
         .expect_err("not durable");
     record::FAIL_PERSIST.set(None);
     assert!(record::read_held(&home).is_none(), "nothing rebuilt yet");
-    assert!(matches!(
-        host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap(),
-        TopologyAdmission::AlreadyAdmitted(_)
-    ));
+    let roots = || std::fs::read_to_string(host.witness_path()).map_or(0, |s| s.lines().count());
+    let before = roots();
+    let TopologyAdmission::AlreadyAdmitted(completed) =
+        host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap()
+    else {
+        panic!("expected the admission in force");
+    };
     assert!(record::read_held(&home).is_some(), "completed");
+    assert_eq!(completed.witness, WitnessDelivery::Sent);
+    assert!(roots() > before, "the witness got the root");
 }
 
 /// A standby still being prepared (its pool directory exists, its record not

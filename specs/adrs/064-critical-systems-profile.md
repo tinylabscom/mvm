@@ -209,7 +209,13 @@ declared and the new one dropped.
   attempt: a failed fsync can clear its error, so a later success would
   prove nothing): the record is in force on disk, the cells stay reserved,
   and nothing the previous generation declared is removed. Admitting the
-  same document again syncs the directory and completes the admission.
+  same document again writes the record afresh (a new inode, synced, renamed
+  over it, the directory synced once), then completes the admission and
+  sends the witness its root; a write that fails again removes nothing.
+- A higher generation abandons a pending one only after every check of its
+  own, its cells' limits and sizes included; the abandonment then removes
+  the cells only the abandoned generation declared, before the new
+  generation's cells are reserved.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
