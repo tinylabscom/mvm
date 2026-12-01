@@ -368,6 +368,30 @@ pub fn is_firecracker_for_socket(pid: u32, api_socket: &Path) -> Result<bool> {
         .with_context(|| format!("confirming which VM pid {pid} serves"))
 }
 
+/// Whether something listens on the Unix socket at `api_socket`. Never waits:
+/// a blocking connect to a wedged VMM with a full accept queue would hang its
+/// caller. A full queue still means a listener, so it answers `true`; a probe
+/// that cannot be made answers `true` too, the direction that keeps state.
+pub fn api_socket_answers(api_socket: &Path) -> bool {
+    let Ok(address) = socket2::SockAddr::unix(api_socket) else {
+        return false;
+    };
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+    else {
+        return true;
+    };
+    if socket.set_nonblocking(true).is_err() {
+        return true;
+    }
+    match socket.connect(&address) {
+        Ok(()) => true,
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == Some(libc::EINPROGRESS)
+        }
+    }
+}
+
 /// [`identity_from`] against the VM's socket, or the pool socket its VMM was
 /// claimed from.
 fn identity_from_any(view: ProcessView, api_socket: &Path, origin: Option<&Path>) -> Result<bool> {
@@ -1012,6 +1036,43 @@ impl FcForkRestorer {
 
 #[cfg(test)]
 mod tests {
+    /// The socket probe answers for a listener, not for a stale socket file,
+    /// and returns at once even when the listener's accept queue is full.
+    #[test]
+    fn the_socket_probe_never_waits_on_a_full_accept_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fc.socket");
+        assert!(!api_socket_answers(&path), "no socket");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .unwrap();
+        assert!(!api_socket_answers(&path), "bound, not listening");
+        listener.listen(0).unwrap();
+        assert!(api_socket_answers(&path), "a listener answers");
+        let mut queued = Vec::new();
+        for _ in 0..1024 {
+            let client =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            client.set_nonblocking(true).unwrap();
+            if client
+                .connect(&socket2::SockAddr::unix(&path).unwrap())
+                .is_err()
+            {
+                break;
+            }
+            queued.push(client);
+        }
+
+        let started = std::time::Instant::now();
+        let answers = api_socket_answers(&path);
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        if cfg!(target_os = "linux") {
+            assert!(answers, "a full queue is still a listener");
+        }
+    }
 
     /// Run the mkfs.ext4 resolution under `path`, with `fallbacks` standing in
     /// for /usr/sbin and /sbin, and return (exit code, stdout).

@@ -546,7 +546,7 @@ impl SupervisorStandbyPool {
 /// The teardown treats a missing or foreign `fc.pid` as already stopped; a VMM
 /// that still answers must not lose the dir that is the only trace of it.
 fn api_socket_answers(state_dir: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(state_dir.join("fc.socket")).is_ok()
+    mvm_vmm::fc::api_socket_answers(&state_dir.join("fc.socket"))
 }
 
 /// Whether something answers on the API socket in `state_dir` that its
