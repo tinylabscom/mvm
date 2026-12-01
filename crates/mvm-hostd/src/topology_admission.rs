@@ -294,6 +294,15 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             let audited = audit_admitted(request, &admitted);
             let result = match audited {
                 Ok(()) => {
+                    // Only now, still under the lock, is the cache rebuilt
+                    // from the records, the new one among them. Until it is,
+                    // readers verify the records themselves.
+                    if !matches!(
+                        placement::rebuild_held(&home, request.host_signer_keys_dir),
+                        Ok((_, true))
+                    ) {
+                        tracing::warn!("the held-cores index was not rebuilt");
+                    }
                     // The generation is admitted; a cell it dropped is now
                     // refused to every caller, and its storage can go.
                     if let Err(e) = crate::state_cells::remove_undeclared(&home, &admitted.topology)
@@ -419,12 +428,10 @@ fn decide(
             format_args!("{e:#}"),
         )
     })?;
-    let mut held = placement::held_by_tenant(&home, request.host_signer_keys_dir)
-        .and_then(|held| record::remove_held(&home).map(|()| held))
-        .map_err(|e| {
-            crate::state_cells::release(&reserved);
-            unreadable(e)
-        })?;
+    record::remove_held(&home).map_err(|e| {
+        crate::state_cells::release(&reserved);
+        unreadable(e)
+    })?;
     let record_path = record::persist(&home, tenant, &new).map_err(|e| {
         crate::state_cells::release(&reserved);
         refused(
@@ -433,12 +440,7 @@ fn decide(
             format_args!("{e:#}"),
         )
     })?;
-    held.insert(tenant.to_string(), placement::exclusive_cores(&topology));
-    if let Err(error) = record::write_held(&home, &held) {
-        // The records still decide; launches verify them all until the next
-        // admission writes the index.
-        tracing::warn!(error = %format!("{error:#}"), "the held-cores index was not written");
-    }
+
     Ok(Decision::New {
         admitted: AdmittedTopology {
             topology,

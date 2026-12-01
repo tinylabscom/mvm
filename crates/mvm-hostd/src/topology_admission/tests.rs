@@ -1321,7 +1321,10 @@ fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
     // The cores come from the index the admission wrote; without it, the
     // verified records decide the same way.
     assert_eq!(
-        record::read_held(&home).unwrap().unwrap()[TENANT].to_string(),
+        record::read_held(&home).unwrap()[TENANT]
+            .cores()
+            .unwrap()
+            .to_string(),
         "2-3"
     );
     record::remove_held(&home).unwrap();
@@ -1540,4 +1543,86 @@ impl crate::audit::witness::WitnessSink for FailingSink {
     fn witness(&self, _roots: &[mvm_contract::merkle::SignedAuditRoot]) -> Result<()> {
         anyhow::bail!("unreachable")
     }
+}
+
+/// The held-cores index is a cache of the records: a launch never trusts one
+/// that is missing, truncated, stale or edited, and reads the records instead.
+#[test]
+fn the_held_cores_index_is_only_a_cache_of_the_records() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    admitted(host.admit_for("globex", &topology(1)).unwrap());
+    let held = || placement::admitted_cores(&home, None).unwrap().to_string();
+    let index = mvm_core::config::topologies_dir_at(&home).join("held-cores.json");
+    assert_eq!(held(), "2-3");
+    assert!(record::read_held(&home).is_some(), "an admission writes it");
+
+    let original = std::fs::read(&index).unwrap();
+    let edited = {
+        let mut entries = record::read_held(&home).unwrap();
+        entries.remove(TENANT);
+        serde_json::to_vec(&entries).unwrap()
+    };
+    let stale = {
+        let mut entries = record::read_held(&home).unwrap();
+        let globex = entries["globex"].clone();
+        entries.insert(TENANT.to_string(), globex);
+        serde_json::to_vec(&entries).unwrap()
+    };
+    for (what, bytes) in [
+        ("truncated", original[..original.len() / 2].to_vec()),
+        ("not json", b"garbage".to_vec()),
+        ("a held tenant removed by hand", edited),
+        ("an entry with another record's stamp", stale),
+    ] {
+        std::fs::write(&index, bytes).unwrap();
+        assert_eq!(held(), "2-3", "{what}");
+        // The reader rebuilt it from the records.
+        assert_eq!(std::fs::read(&index).unwrap(), original, "{what}");
+    }
+    std::fs::remove_file(&index).unwrap();
+    assert_eq!(held(), "2-3", "deleted");
+}
+
+/// A generation that releases cores, refused because its admission could not
+/// be audited, is withdrawn: the previous generation's cores stay held for
+/// every launch, and no index says otherwise.
+#[test]
+fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+
+    // An emitter whose directory has become a file: the audit write fails.
+    let dead = home.join("dead-audit");
+    let emitter = AuditEmitter::with_dir(host.signer.signing.clone(), &dead).unwrap();
+    std::fs::remove_dir_all(&dead).unwrap();
+    std::fs::write(&dead, b"").unwrap();
+    let keys = host.keys();
+    let releasing = topology(2);
+    let err = admit_topology(&TopologyAdmissionRequest {
+        tenant: &TenantId(TENANT.to_string()),
+        signed: &host.sign(&releasing),
+        backend: BackendKind::Firecracker,
+        measured_failover: None,
+        host_cpus: &host.host_cpus,
+        clock: &FixedClock(
+            t0().checked_add(std::time::Duration::from_secs(86_400))
+                .unwrap(),
+        ),
+        host_signer_keys_dir: Some(&keys),
+        emitter: &emitter,
+        witness: Some(&host.witness),
+    })
+    .expect_err("the audit write fails");
+    assert!(format!("{err:#}").contains("withdrawn"), "{err:#}");
+
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "2-3"
+    );
+    let theirs = plan_for("globex", "launch");
+    let wait = std::time::Duration::from_millis(100);
+    assert!(recheck_admission(&home, &theirs, None, wait).is_err());
 }

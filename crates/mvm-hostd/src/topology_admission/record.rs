@@ -149,32 +149,67 @@ pub(super) fn persist(
 
 const HELD_INDEX: &str = "held-cores.json";
 
-/// The exclusive cores each tenant's last admitted generation holds, derived
-/// from the verified records at each admission so a launch need not verify
-/// every tenant's record. `None` when there is no index; the records decide.
-///
-/// # Errors
-///
-/// The index exists but cannot be read.
-pub(super) fn read_held(home: &Path) -> Result<Option<BTreeMap<String, CpuSet>>> {
-    let path = mvm_core::config::topologies_dir_at(home).join(HELD_INDEX);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context("reading the held-cores index"),
-    };
-    let lists: BTreeMap<String, String> =
-        serde_json::from_slice(&bytes).context("parsing the held-cores index")?;
-    lists
-        .into_iter()
-        .map(|(tenant, list)| Ok((tenant, CpuSet::parse(&list)?)))
-        .collect::<Result<_>>()
-        .map(Some)
-        .context("parsing the held-cores index")
+/// What identifies the state of a tenant's records without reading them: its
+/// directory's inode and modification time, which every record written or
+/// removed there changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Stamp {
+    inode: u64,
+    modified_ns: u64,
 }
 
-/// Drop the index before a record changes, so a crash before
-/// [`write_held`] leaves the records to decide rather than a stale index.
+/// The stamp of `tenant`'s record directory.
+pub(super) fn stamp(home: &Path, tenant: &str) -> Result<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tenant_dir(home, tenant);
+    let meta =
+        std::fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
+    let modified_ns = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        });
+    Ok(Stamp {
+        inode: meta.ino(),
+        modified_ns,
+    })
+}
+
+/// One tenant's entry in the held-cores index: the record it was derived
+/// from, and the cores that record's topology holds exclusively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HeldEntry {
+    pub(super) stamp: Stamp,
+    cores: String,
+}
+
+impl HeldEntry {
+    pub(super) fn new(stamp: Stamp, cores: &CpuSet) -> Self {
+        Self {
+            stamp,
+            cores: cores.to_string(),
+        }
+    }
+
+    pub(super) fn cores(&self) -> Option<CpuSet> {
+        CpuSet::parse(&self.cores).ok()
+    }
+}
+
+/// A cache of the exclusive cores each tenant's last record holds, so a
+/// launch need not verify every tenant's record. Only a cache: the reader
+/// checks every entry's stamp against the record, and `None` (no index, or
+/// one that does not parse) means the records decide.
+pub(super) fn read_held(home: &Path) -> Option<BTreeMap<String, HeldEntry>> {
+    let bytes = std::fs::read(mvm_core::config::topologies_dir_at(home).join(HELD_INDEX)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Drop the index before a record changes, so a crash or a failed audit
+/// leaves the records to decide rather than an index that disagrees.
 pub(super) fn remove_held(home: &Path) -> Result<()> {
     let path = mvm_core::config::topologies_dir_at(home).join(HELD_INDEX);
     match std::fs::remove_file(&path) {
@@ -185,13 +220,8 @@ pub(super) fn remove_held(home: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn write_held(home: &Path, held: &BTreeMap<String, CpuSet>) -> Result<()> {
-    let lists: BTreeMap<&str, String> = held
-        .iter()
-        .filter(|(_, cores)| !cores.is_empty())
-        .map(|(tenant, cores)| (tenant.as_str(), cores.to_string()))
-        .collect();
-    let bytes = serde_json::to_vec(&lists).context("serializing the held-cores index")?;
+pub(super) fn write_held(home: &Path, held: &BTreeMap<String, HeldEntry>) -> Result<()> {
+    let bytes = serde_json::to_vec(held).context("serializing the held-cores index")?;
     atomic_io::atomic_write(
         &mvm_core::config::topologies_dir_at(home).join(HELD_INDEX),
         &bytes,

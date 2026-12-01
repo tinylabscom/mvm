@@ -9,6 +9,7 @@
 //! have or does not isolate, a core another tenant's admitted topology holds,
 //! and a core a machine that is already running may use.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -309,26 +310,9 @@ pub(crate) fn admitted_topologies(
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<Vec<(TenantId, Topology)>> {
-    let dir = mvm_core::config::topologies_dir_at(home);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
-    };
     let mut admitted = Vec::new();
     let mut trusted = None;
-    for entry in entries {
-        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if crate::audit::prune_pins::validate_tenant(&name).is_err() {
-            continue;
-        }
-        let tenant = TenantId(name);
+    for tenant in tenants_on_record(home)? {
         let trusted = match &mut trusted {
             Some(trusted) => trusted,
             slot @ None => slot.insert(super::trusted_topology_signers(host_signer_keys_dir)?),
@@ -339,6 +323,30 @@ pub(crate) fn admitted_topologies(
     }
     admitted.sort_by(|a, b| a.0.0.cmp(&b.0.0));
     Ok(admitted)
+}
+
+/// Every directory under the topology store named as a tenant. A directory
+/// whose name is not a tenant is skipped: nothing admits one.
+fn tenants_on_record(home: &Path) -> Result<Vec<TenantId>> {
+    let dir = mvm_core::config::topologies_dir_at(home);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut tenants = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && crate::audit::prune_pins::validate_tenant(name).is_ok()
+        {
+            tenants.push(TenantId(name.to_string()));
+        }
+    }
+    Ok(tenants)
 }
 
 /// Every core held exclusively on this host, by an admitted topology or a
@@ -373,23 +381,80 @@ pub(crate) fn held_on_host(
     Ok(admitted_cores(home, host_signer_keys_dir)?.union(&host.held_by_live_machines()))
 }
 
-/// The exclusive cores each tenant's last admitted generation holds: from the
-/// index every admission writes, or, with no index, from the verified records.
+/// The exclusive cores each tenant's last admitted generation holds. From the
+/// held-cores index when it has an entry for exactly the tenants on record and
+/// every entry's stamp matches its tenant's record directory; otherwise from
+/// the verified records, rebuilding the index from them. A stale index is
+/// never trusted.
 ///
 /// # Errors
 ///
-/// The index or a record cannot be read, or a record does not verify.
+/// The store or a record cannot be read, or a record does not verify.
 pub(crate) fn held_by_tenant(
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
-) -> Result<std::collections::BTreeMap<String, CpuSet>> {
-    if let Some(held) = super::record::read_held(home)? {
-        return Ok(held);
+) -> Result<BTreeMap<String, CpuSet>> {
+    let tenants = tenants_on_record(home)?;
+    if tenants.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    Ok(admitted_topologies(home, host_signer_keys_dir)?
-        .into_iter()
-        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
-        .collect())
+    if let Some(index) = super::record::read_held(home)
+        && index.len() == tenants.len()
+    {
+        let mut held = BTreeMap::new();
+        for tenant in &tenants {
+            let stamp = super::record::stamp(home, &tenant.0)?;
+            match index.get(&tenant.0).filter(|entry| entry.stamp == stamp) {
+                Some(entry) => match entry.cores() {
+                    Some(cores) => held.insert(tenant.0.clone(), cores),
+                    None => break,
+                },
+                None => break,
+            };
+        }
+        if held.len() == tenants.len() {
+            return Ok(held);
+        }
+    }
+    let (held, _) = rebuild_held(home, host_signer_keys_dir)?;
+    Ok(held)
+}
+
+/// Read every tenant's last record, verified, and write the held-cores index
+/// from them. Each entry's stamp is taken before its records are read, so a
+/// record written meanwhile leaves a stamp the next reader rejects. The flag
+/// says whether the index was written; when it was not, the records decide.
+///
+/// # Errors
+///
+/// As [`admitted_topologies`].
+pub(crate) fn rebuild_held(
+    home: &Path,
+    host_signer_keys_dir: Option<&Path>,
+) -> Result<(BTreeMap<String, CpuSet>, bool)> {
+    let tenants = tenants_on_record(home)?;
+    let stamps = tenants
+        .iter()
+        .map(|tenant| Ok((tenant.0.clone(), super::record::stamp(home, &tenant.0)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut held: BTreeMap<String, CpuSet> = stamps
+        .keys()
+        .map(|tenant| (tenant.clone(), CpuSet::default()))
+        .collect();
+    for (tenant, topology) in admitted_topologies(home, host_signer_keys_dir)? {
+        held.insert(tenant.0, exclusive_cores(&topology));
+    }
+    let index = held
+        .iter()
+        .filter_map(|(tenant, cores)| {
+            let stamp = stamps.get(tenant)?;
+            Some((tenant.clone(), super::record::HeldEntry::new(*stamp, cores)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let written = !index.is_empty()
+        && index.len() == held.len()
+        && super::record::write_held(home, &index).is_ok();
+    Ok((held, written))
 }
 
 /// Every core an admitted topology holds exclusively, across tenants.
