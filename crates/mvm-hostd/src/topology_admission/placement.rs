@@ -383,9 +383,10 @@ pub(crate) fn held_on_host(
 
 /// The exclusive cores each tenant's last admitted generation holds. From the
 /// held-cores index when it has an entry for exactly the tenants on record and
-/// every entry's stamp matches its tenant's record directory; otherwise from
-/// the verified records, rebuilding the index from them. A stale index is
-/// never trusted.
+/// every entry's stamp of its tenant's record still holds; otherwise from the
+/// verified records. This never writes the index: a stale one costs every
+/// reader a verification of every record until the next admission rebuilds
+/// it.
 ///
 /// # Errors
 ///
@@ -399,62 +400,55 @@ pub(crate) fn held_by_tenant(
         return Ok(BTreeMap::new());
     }
     if let Some(index) = super::record::read_held(home)
-        && index.len() == tenants.len()
+        && index.tenants.len() == tenants.len()
+        && let Some(held) = tenants
+            .iter()
+            .map(|tenant| {
+                let entry = index.tenants.get(&tenant.0)?;
+                super::record::stamp_holds(home, &tenant.0, &entry.stamp)
+                    .then(|| entry.cores())
+                    .flatten()
+                    .map(|cores| (tenant.0.clone(), cores))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()
     {
-        let mut held = BTreeMap::new();
-        for tenant in &tenants {
-            let stamp = super::record::stamp(home, &tenant.0)?;
-            match index.get(&tenant.0).filter(|entry| entry.stamp == stamp) {
-                Some(entry) => match entry.cores() {
-                    Some(cores) => held.insert(tenant.0.clone(), cores),
-                    None => break,
-                },
-                None => break,
-            };
-        }
-        if held.len() == tenants.len() {
-            return Ok(held);
-        }
+        return Ok(held);
     }
-    let (held, _) = rebuild_held(home, host_signer_keys_dir)?;
-    Ok(held)
+    Ok(admitted_topologies(home, host_signer_keys_dir)?
+        .into_iter()
+        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
+        .collect())
 }
 
-/// Read every tenant's last record, verified, and write the held-cores index
-/// from them. Each entry's stamp is taken before its records are read, so a
-/// record written meanwhile leaves a stamp the next reader rejects. The flag
-/// says whether the index was written; when it was not, the records decide.
+/// Rebuild the held-cores index from every tenant's verified last record.
+/// Only an admission calls this, holding the exclusive lock across the
+/// stamps, the reads and the write, so no record changes meanwhile. A
+/// directory under the store with no record (nothing was ever admitted
+/// there) leaves no index: the records decide.
 ///
 /// # Errors
 ///
-/// As [`admitted_topologies`].
+/// As [`admitted_topologies`], or the index cannot be written; either way the
+/// records decide until the next admission.
 pub(crate) fn rebuild_held(
+    _exclusive: &mvm_core::atomic_io::FileLock,
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
-) -> Result<(BTreeMap<String, CpuSet>, bool)> {
-    let tenants = tenants_on_record(home)?;
-    let stamps = tenants
-        .iter()
-        .map(|tenant| Ok((tenant.0.clone(), super::record::stamp(home, &tenant.0)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut held: BTreeMap<String, CpuSet> = stamps
-        .keys()
-        .map(|tenant| (tenant.clone(), CpuSet::default()))
-        .collect();
+) -> Result<()> {
+    let mut tenants = BTreeMap::new();
     for (tenant, topology) in admitted_topologies(home, host_signer_keys_dir)? {
-        held.insert(tenant.0, exclusive_cores(&topology));
+        let stamp =
+            super::record::stamp(home, &tenant.0)?.context("a verified record has no stamp")?;
+        tenants.insert(
+            tenant.0,
+            super::record::HeldEntry::new(stamp, &exclusive_cores(&topology)),
+        );
     }
-    let index = held
-        .iter()
-        .filter_map(|(tenant, cores)| {
-            let stamp = stamps.get(tenant)?;
-            Some((tenant.clone(), super::record::HeldEntry::new(*stamp, cores)))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let written = !index.is_empty()
-        && index.len() == held.len()
-        && super::record::write_held(home, &index).is_ok();
-    Ok((held, written))
+    anyhow::ensure!(
+        tenants.len() == tenants_on_record(home)?.len(),
+        "a directory in the topology store holds no admitted record"
+    );
+    super::record::write_held(home, &super::record::HeldIndex { tenants })
 }
 
 /// Every core an admitted topology holds exclusively, across tenants.

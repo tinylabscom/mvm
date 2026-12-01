@@ -1321,7 +1321,7 @@ fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
     // The cores come from the index the admission wrote; without it, the
     // verified records decide the same way.
     assert_eq!(
-        record::read_held(&home).unwrap()[TENANT]
+        record::read_held(&home).unwrap().tenants[TENANT]
             .cores()
             .unwrap()
             .to_string(),
@@ -1546,7 +1546,8 @@ impl crate::audit::witness::WitnessSink for FailingSink {
 }
 
 /// The held-cores index is a cache of the records: a launch never trusts one
-/// that is missing, truncated, stale or edited, and reads the records instead.
+/// that is missing, truncated, stale or edited, reads the records instead,
+/// and never writes the index itself.
 #[test]
 fn the_held_cores_index_is_only_a_cache_of_the_records() {
     let host = Host::with_cpus("0-7");
@@ -1554,20 +1555,20 @@ fn the_held_cores_index_is_only_a_cache_of_the_records() {
     admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
     admitted(host.admit_for("globex", &topology(1)).unwrap());
     let held = || placement::admitted_cores(&home, None).unwrap().to_string();
-    let index = mvm_core::config::topologies_dir_at(&home).join("held-cores.json");
+    let index = mvm_core::config::held_cores_index_at(&home);
     assert_eq!(held(), "2-3");
     assert!(record::read_held(&home).is_some(), "an admission writes it");
 
     let original = std::fs::read(&index).unwrap();
     let edited = {
         let mut entries = record::read_held(&home).unwrap();
-        entries.remove(TENANT);
+        entries.tenants.remove(TENANT);
         serde_json::to_vec(&entries).unwrap()
     };
     let stale = {
         let mut entries = record::read_held(&home).unwrap();
-        let globex = entries["globex"].clone();
-        entries.insert(TENANT.to_string(), globex);
+        let globex = entries.tenants["globex"].clone();
+        entries.tenants.insert(TENANT.to_string(), globex);
         serde_json::to_vec(&entries).unwrap()
     };
     for (what, bytes) in [
@@ -1576,13 +1577,63 @@ fn the_held_cores_index_is_only_a_cache_of_the_records() {
         ("a held tenant removed by hand", edited),
         ("an entry with another record's stamp", stale),
     ] {
-        std::fs::write(&index, bytes).unwrap();
+        std::fs::write(&index, &bytes).unwrap();
+        let before = std::fs::metadata(&index).unwrap().modified().unwrap();
         assert_eq!(held(), "2-3", "{what}");
-        // The reader rebuilt it from the records.
-        assert_eq!(std::fs::read(&index).unwrap(), original, "{what}");
+        // A reader never writes the index, stale or not.
+        assert_eq!(std::fs::read(&index).unwrap(), bytes, "{what}");
+        assert_eq!(
+            std::fs::metadata(&index).unwrap().modified().unwrap(),
+            before,
+            "{what}"
+        );
     }
     std::fs::remove_file(&index).unwrap();
     assert_eq!(held(), "2-3", "deleted");
+    assert!(!index.exists(), "a reader does not recreate it");
+}
+
+/// An entry is bound to the record itself: a record rewritten in place with
+/// its modification time set back, or a newer generation rolled back, breaks
+/// the binding, and the records decide.
+#[test]
+fn a_held_cores_entry_is_bound_to_its_record() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    admitted(host.admit_for(TENANT, &placed(2, &[4, 5])).unwrap());
+    let entry = || record::read_held(&home).unwrap().tenants[TENANT].clone();
+    assert!(record::stamp_holds(&home, TENANT, &entry().stamp));
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "4-5"
+    );
+
+    // The same bytes written in place, modification time restored.
+    let latest = record::record_path(&home, TENANT, 2);
+    let bytes = std::fs::read(&latest).unwrap();
+    let modified = std::fs::metadata(&latest).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&latest, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&latest)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&latest).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(!record::stamp_holds(&home, TENANT, &entry().stamp));
+
+    // The newer generation rolled back: the earlier one's cores are held.
+    std::fs::remove_file(&latest).unwrap();
+    assert!(!record::stamp_holds(&home, TENANT, &entry().stamp));
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "2-3"
+    );
 }
 
 /// A generation that releases cores, refused because its admission could not

@@ -131,14 +131,17 @@ cannot, verifies its own tenant's record again, reads the cores every tenant
 holds from a cache of the records, and refuses a plan its tenant's topology
 does not bind, or a launch that may use cores any topology now holds
 exclusively (unconfined, or confined to cores that overlap). The refusal stops
-the VM and records `plan.failed`. The cache (`topologies/held-cores.json`)
-stamps each tenant's entry with its record directory's inode and
-modification time, which every record written or removed changes, taken
-before the records are read. A reader uses it only when it has an entry for
-exactly the tenants on record and every stamp matches; otherwise it reads the
-verified records and rebuilds it. Admission removes it before writing a
-record and rebuilds it from the records only after `topology.admitted` is
-written, so a withdrawn generation never reaches it. Admission releases the lock before it
+the VM and records `plan.failed`. The cache
+(`topologies-held-cores.json`, beside the store) binds each tenant's entry
+to its records by the inode, size and change time of the tenant's record
+directory (a record added or removed changes them) and of its last record
+(a record rewritten or replaced in place changes them; a change time cannot
+be set back the way a modification time can). A reader uses it only when it
+has an entry for exactly the tenants on record and every binding holds;
+otherwise it verifies the records, and it never writes the cache. Only an
+admission writes it, holding the exclusive lock: it removes the cache before
+writing a record and rebuilds it from every verified record only after
+`topology.admitted` is written, so a withdrawn generation never reaches it. Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
 recheck sees the new record, or the admission, which reads the running
 machines under the same lock afterwards, sees the VM. This holds where the

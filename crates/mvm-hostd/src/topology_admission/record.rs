@@ -89,6 +89,12 @@ pub(super) fn lock(home: &Path) -> Result<atomic_io::FileLock> {
 
 /// The highest generation on record for `tenant`, if any.
 pub(super) fn last_admitted(home: &Path, tenant: &str) -> Result<Option<AdmittedTopologyRecord>> {
+    last_generation(home, tenant)?
+        .map(|g| read(home, tenant, g))
+        .transpose()
+}
+
+fn last_generation(home: &Path, tenant: &str) -> Result<Option<u64>> {
     let dir = tenant_dir(home, tenant);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -102,7 +108,7 @@ pub(super) fn last_admitted(home: &Path, tenant: &str) -> Result<Option<Admitted
             highest = highest.max(Some(generation));
         }
     }
-    highest.map(|g| read(home, tenant, g)).transpose()
+    Ok(highest)
 }
 
 fn read(home: &Path, tenant: &str, generation: u64) -> Result<AdmittedTopologyRecord> {
@@ -147,34 +153,62 @@ pub(super) fn persist(
     Ok(path)
 }
 
-const HELD_INDEX: &str = "held-cores.json";
-
-/// What identifies the state of a tenant's records without reading them: its
-/// directory's inode and modification time, which every record written or
-/// removed there changes.
+/// What binds a held-cores entry to the record it came from, without reading
+/// the record: the record directory's inode and change time (a record added
+/// or removed there changes them), and the last record's generation, inode,
+/// size and change time (a record rewritten or replaced in place changes
+/// them). Change times are kept by the kernel and cannot be set back the way
+/// a modification time can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Stamp {
-    inode: u64,
-    modified_ns: u64,
+    dir: FileStamp,
+    generation: u64,
+    record: FileStamp,
 }
 
-/// The stamp of `tenant`'s record directory.
-pub(super) fn stamp(home: &Path, tenant: &str) -> Result<Stamp> {
-    use std::os::unix::fs::MetadataExt as _;
-    let dir = tenant_dir(home, tenant);
-    let meta =
-        std::fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
-    let modified_ns = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        });
-    Ok(Stamp {
-        inode: meta.ino(),
-        modified_ns,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileStamp {
+    inode: u64,
+    len: u64,
+    changed_s: i64,
+    changed_ns: i64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self {
+            inode: meta.ino(),
+            len: meta.len(),
+            changed_s: meta.ctime(),
+            changed_ns: meta.ctime_nsec(),
+        })
+    }
+}
+
+/// The stamp of `tenant`'s last record, found by listing its directory. Only
+/// an admission takes this, under the exclusive lock.
+pub(super) fn stamp(home: &Path, tenant: &str) -> Result<Option<Stamp>> {
+    let Some(generation) = last_generation(home, tenant)? else {
+        return Ok(None);
+    };
+    Ok(Some(Stamp {
+        dir: FileStamp::of(&tenant_dir(home, tenant))?,
+        generation,
+        record: FileStamp::of(&record_path(home, tenant, generation))?,
+    }))
+}
+
+/// Whether `stamp` still describes `tenant`'s records, by two `lstat`s and no
+/// read. Any error reads as "no": the caller then verifies the records.
+pub(super) fn stamp_holds(home: &Path, tenant: &str, stamp: &Stamp) -> bool {
+    FileStamp::of(&tenant_dir(home, tenant)).is_ok_and(|dir| dir == stamp.dir)
+        && FileStamp::of(&record_path(home, tenant, stamp.generation))
+            .is_ok_and(|record| record == stamp.record)
 }
 
 /// One tenant's entry in the held-cores index: the record it was derived
@@ -199,20 +233,27 @@ impl HeldEntry {
     }
 }
 
+/// The held-cores cache: one entry per tenant on record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HeldIndex {
+    pub(super) tenants: BTreeMap<String, HeldEntry>,
+}
+
 /// A cache of the exclusive cores each tenant's last record holds, so a
 /// launch need not verify every tenant's record. Only a cache: the reader
-/// checks every entry's stamp against the record, and `None` (no index, or
-/// one that does not parse) means the records decide.
-pub(super) fn read_held(home: &Path) -> Option<BTreeMap<String, HeldEntry>> {
-    let bytes = std::fs::read(mvm_core::config::topologies_dir_at(home).join(HELD_INDEX)).ok()?;
+/// checks every stamp, and `None` (no index, or one that does not parse)
+/// means the records decide. Only an admission, holding the exclusive lock,
+/// writes it.
+pub(super) fn read_held(home: &Path) -> Option<HeldIndex> {
+    let bytes = std::fs::read(mvm_core::config::held_cores_index_at(home)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 /// Drop the index before a record changes, so a crash or a failed audit
 /// leaves the records to decide rather than an index that disagrees.
 pub(super) fn remove_held(home: &Path) -> Result<()> {
-    let path = mvm_core::config::topologies_dir_at(home).join(HELD_INDEX);
-    match std::fs::remove_file(&path) {
+    match std::fs::remove_file(mvm_core::config::held_cores_index_at(home)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).context("removing the held-cores index")
         }
@@ -220,13 +261,10 @@ pub(super) fn remove_held(home: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn write_held(home: &Path, held: &BTreeMap<String, HeldEntry>) -> Result<()> {
-    let bytes = serde_json::to_vec(held).context("serializing the held-cores index")?;
-    atomic_io::atomic_write(
-        &mvm_core::config::topologies_dir_at(home).join(HELD_INDEX),
-        &bytes,
-    )
-    .context("writing the held-cores index")
+pub(super) fn write_held(home: &Path, index: &HeldIndex) -> Result<()> {
+    let bytes = serde_json::to_vec(index).context("serializing the held-cores index")?;
+    atomic_io::atomic_write(&mvm_core::config::held_cores_index_at(home), &bytes)
+        .context("writing the held-cores index")
 }
 
 #[cfg(test)]

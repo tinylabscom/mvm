@@ -297,11 +297,13 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     // Only now, still under the lock, is the cache rebuilt
                     // from the records, the new one among them. Until it is,
                     // readers verify the records themselves.
-                    if !matches!(
-                        placement::rebuild_held(&home, request.host_signer_keys_dir),
-                        Ok((_, true))
-                    ) {
-                        tracing::warn!("the held-cores index was not rebuilt");
+                    if let Err(error) =
+                        placement::rebuild_held(&lock, &home, request.host_signer_keys_dir)
+                    {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "the held-cores index was not rebuilt; launches verify every record"
+                        );
                     }
                     // The generation is admitted; a cell it dropped is now
                     // refused to every caller, and its storage can go.
@@ -906,7 +908,13 @@ fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery 
 fn withdraw(record_path: &Path, audit: anyhow::Error) -> anyhow::Error {
     let audit = audit.context("writing topology.admitted; the new generation is withdrawn");
     match std::fs::remove_file(record_path) {
-        Ok(()) => audit,
+        Ok(()) => {
+            // A withdrawn first generation leaves no tenant on record.
+            if let Some(dir) = record_path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            audit
+        }
         Err(e) => audit.context(format!(
             "and the record at {} could not be removed: {e}",
             record_path.display()
