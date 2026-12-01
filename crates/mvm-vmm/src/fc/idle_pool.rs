@@ -604,10 +604,13 @@ fn stop_reaper(claimed: &Path, entry: &Path) {
     });
     if names_entry {
         // The reaper leads its own session; signal the group so its `sleep`
-        // goes with it.
+        // goes with it. A reaper caught before `setsid` made it a group
+        // leader has no group yet, so it is signalled alone.
         // SAFETY: `kill` takes plain integers and dereferences nothing.
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            if libc::kill(-(pid as libc::pid_t), libc::SIGKILL) != 0 {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
         }
     }
 }
@@ -1267,7 +1270,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn alive(child: &mut std::process::Child) -> bool {
-        child.try_wait().expect("try_wait").is_none()
+        match child.try_wait() {
+            Ok(status) => status.is_none(),
+            // The stop under test already collected its exit.
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => false,
+            Err(error) => panic!("try_wait: {error}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
