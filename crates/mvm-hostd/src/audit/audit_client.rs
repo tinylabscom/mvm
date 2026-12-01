@@ -24,6 +24,9 @@ use tokio::net::UnixStream;
 const FRAME_LEN_BYTES: usize = 4;
 const DEFAULT_MAX_FRAME_BYTES: usize = 65_536;
 
+/// The longest [`AuditClient::append_blocking`] waits for the signer.
+pub const BLOCKING_APPEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Errors the client can surface beyond a typed [`AppendEntryResponse::Err`].
 #[derive(Debug, Error)]
 pub enum AuditClientError {
@@ -136,6 +139,54 @@ impl AuditClient {
             }
         }
     }
+
+    /// [`append`](Self::append) for a synchronous caller, bounded by
+    /// [`BLOCKING_APPEND_DEADLINE`].
+    ///
+    /// # Errors
+    ///
+    /// The signer was unreachable, did not answer in time, or answered with
+    /// a malformed frame. A typed refusal is returned as the response.
+    pub fn append_blocking(&self, req: &AppendEntryRequest) -> anyhow::Result<AppendEntryResponse> {
+        block_on_bounded(|| async {
+            anyhow::Context::context(self.append(req).await, "appending through the audit signer")
+        })
+    }
+}
+
+/// Run the future `make` builds to completion for a synchronous caller, and
+/// fail it after [`BLOCKING_APPEND_DEADLINE`] so a stalled signer fails the
+/// caller rather than holding it.
+///
+/// Inside a runtime it runs on a scoped thread with its own, because
+/// blocking a runtime thread on a future is a tokio panic.
+///
+/// # Errors
+///
+/// The future failed or did not finish in time.
+pub fn block_on_bounded<T, F>(make: impl FnOnce() -> F + Send) -> anyhow::Result<T>
+where
+    T: Send,
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    use anyhow::Context;
+    let run = || -> anyhow::Result<T> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("building a runtime for an audit append")?
+            .block_on(async { tokio::time::timeout(BLOCKING_APPEND_DEADLINE, make()).await })
+            .context("the audit signer did not answer in time")?
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(run)
+            .join()
+            .map_err(|_| anyhow::anyhow!("audit append thread panicked"))?
+    })
 }
 
 fn helper_request_from_append(req: &AppendEntryRequest, vm_id: &str) -> SignerHelperRequest {

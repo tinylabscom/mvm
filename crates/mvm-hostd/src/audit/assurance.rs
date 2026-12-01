@@ -598,29 +598,9 @@ impl AssuranceAuditSink for SignerSink {
             fields,
         };
 
-        // The ledger is synchronous and the client is not. Mirrors the
-        // emitter's own bridge: block on a scoped thread when a runtime is
-        // already present, because blocking inside one is a tokio panic.
-        let append = || -> Result<()> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("building a runtime for the assurance audit append")?;
-            runtime
-                .block_on(self.client.append(&request))
-                .map(|_| ())
-                .context("appending the assurance entry through the audit-signer")
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(append)
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("assurance audit append thread panicked"))?
-            })?;
-        } else {
-            append()?;
-        }
+        self.client
+            .append_blocking(&request)
+            .context("appending the assurance entry through the audit-signer")?;
 
         Ok(EmittedEvidence {
             audit_digest,

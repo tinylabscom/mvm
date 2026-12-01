@@ -189,8 +189,8 @@ pub struct AdmitPlanForBootParams<'a> {
     /// workload may hand back, where they land on the host, and the bounds the
     /// collection enforces. Each must be backed by a writable disk in `shares`.
     pub outputs: Vec<mvm_core::plan::OutputGrant>,
-    /// Per-destination egress redaction authored by `--redact HOST[=audit]`.
-    /// Default (all-off) preserves the curated-only baseline.
+    /// Per-destination egress redaction; `mvmctl run --redact HOST=audit`
+    /// adds audit-only profiles. Default masks curated secrets and PII.
     pub redaction: mvm_core::policy::RedactionPolicy,
     /// The resolved runtime egress policy (`--allow-host`,
     /// template default, or deny-all default). Its content digest is bound

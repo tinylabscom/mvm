@@ -864,6 +864,12 @@ pub(in crate::commands) fn run_dispatch(
             )
         }
         MachineRunMode::Persistent => {
+            if !args.run.redact.is_empty() {
+                anyhow::bail!(
+                    "--redact applies to a foreground run; a persistent machine (-d, --ttl, \
+                     --port, --healthcheck, --up-json) does not take it"
+                );
+            }
             if !args.run.outputs.is_empty() {
                 anyhow::bail!(
                     "--output is collected when a foreground run exits; a persistent machine \

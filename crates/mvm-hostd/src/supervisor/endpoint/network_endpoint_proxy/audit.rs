@@ -24,12 +24,6 @@ pub(crate) fn redaction_categories(hits: &RedactionHits) -> Vec<String> {
         .chain(hits.pii.iter())
         .map(|s| s.to_string())
         .collect();
-    if hits.entropy > 0 {
-        categories.push("entropy".into());
-    }
-    if hits.names > 0 {
-        categories.push("name".into());
-    }
     if hits.detector_failures > 0 {
         categories.push("detector_failure".into());
     }
@@ -59,7 +53,17 @@ impl SubstitutionService {
     /// the audit record.
     pub(crate) async fn audit_http_stream_failure(&self, url: &str, reason: &str) {
         let destination = destination_host(url).ok();
-        self.audit_fail_closed(destination.as_deref(), reason).await;
+        // Canceled mid-flight: bytes may already have left, so an audit-only
+        // destination records `masked=false`.
+        let masked = destination.as_deref().is_none_or(|destination| {
+            crate::supervisor::inspection::redactor::resolve_redaction(
+                &self.redaction_policy,
+                destination,
+            )
+            .masks()
+        });
+        self.audit_stream_fail_closed(destination.as_deref(), reason, masked)
+            .await;
     }
 
     /// Record that the flow's credentials are being handed to the forward leg.
@@ -109,6 +113,21 @@ impl SubstitutionService {
     /// flow that substituted nothing records nothing: without a credential
     /// there is no hand-off for the outcome to complete.
     pub(super) async fn audit_forward_outcome(&self, flow: &PreparedFlow, outcome: ForwardOutcome) {
+        // An exit that holds a flow and ends other than `Completed` reports
+        // here once, so this is where it records what fired on bytes that may
+        // already have left; a completed flow recorded them in
+        // `audit_completed_flow`. A guest reset while the request waits on the
+        // upstream drops the whole future instead (`run_until_canceled`), so
+        // only the `guest_reset` entry naming the destination is recorded and
+        // the rule names are lost.
+        if outcome != ForwardOutcome::Completed {
+            self.audit_redactions(
+                &flow.redaction_hits,
+                flow.destination.as_deref(),
+                flow.redaction_action.masks(),
+            )
+            .await;
+        }
         if flow.substituted.is_empty() {
             return;
         }
@@ -168,14 +187,23 @@ impl SubstitutionService {
         .await;
         self.audit_rewrite_proofs("reinject", reinject_proofs, flow.destination.as_deref())
             .await;
-        self.audit_redactions(&flow.redaction_hits, flow.destination.as_deref())
-            .await;
+        self.audit_redactions(
+            &flow.redaction_hits,
+            flow.destination.as_deref(),
+            flow.redaction_action.masks(),
+        )
+        .await;
     }
 
     /// Emit one `secret.redacted { destination, categories }` entry when the
     /// egress redactor masked anything (claim 13 — category names + destination,
     /// never the bytes). Best-effort; no-op without a recorder or a destination.
-    async fn audit_redactions(&self, hits: &RedactionHits, destination: Option<&str>) {
+    pub(super) async fn audit_redactions(
+        &self,
+        hits: &RedactionHits,
+        destination: Option<&str>,
+        masked: bool,
+    ) {
         if hits.is_empty() {
             return;
         }
@@ -183,7 +211,7 @@ impl SubstitutionService {
             return;
         };
         let categories = redaction_categories(hits);
-        if let Err(e) = emit_secret_redacted(recorder, dest, &categories.join(",")).await {
+        if let Err(e) = emit_secret_redacted(recorder, dest, &categories.join(","), masked).await {
             tracing::warn!(error = %e, "secret.redacted audit emit failed");
         }
     }
@@ -304,10 +332,23 @@ impl SubstitutionService {
     /// is refused fail-closed (compressed or over-cap body we can't scan in
     /// cleartext). Metadata only — the reason + destination, never the body.
     pub(super) async fn audit_fail_closed(&self, destination: Option<&str>, reason: &str) {
+        // A refused request sent nothing, so nothing left unmasked.
+        self.audit_stream_fail_closed(destination, reason, true)
+            .await;
+    }
+
+    /// The fail-closed entry for a stream that may already have sent bytes:
+    /// `masked` is false when an audit-only destination received some.
+    pub(super) async fn audit_stream_fail_closed(
+        &self,
+        destination: Option<&str>,
+        reason: &str,
+        masked: bool,
+    ) {
         let (Some(recorder), Some(dest)) = (&self.recorder, destination) else {
             return;
         };
-        if let Err(e) = emit_secret_redacted(recorder, dest, reason).await {
+        if let Err(e) = emit_secret_redacted(recorder, dest, reason, masked).await {
             tracing::warn!(error = %e, "fail-closed audit emit failed");
         }
     }
@@ -318,9 +359,24 @@ mod redaction_category_tests {
     use super::redaction_categories;
     use crate::supervisor::inspection::redactor::RedactionHits;
 
+    #[test]
+    fn only_a_masking_action_records_masked() {
+        use mvm_core::policy::{PiiPolicy, RedactionAction};
+        assert!(RedactionAction::default().masks());
+        assert!(!RedactionAction::audit_only().masks());
+        let detect_only_pii = RedactionAction {
+            pii: PiiPolicy {
+                mode: Some("detect".into()),
+                categories: Vec::new(),
+            },
+            ..Default::default()
+        };
+        assert!(!detect_only_pii.masks());
+    }
+
     /// A counted channel that did not fire must not be named.
     ///
-    /// Each of `entropy`, `names` and `detector_failures` is a `> 0` guard.
+    /// `detector_failures` is a `> 0` guard.
     /// Against `>= 0` every entry would name every channel, and a
     /// `secret.redacted` line that always says the same thing carries no
     /// information about the request that produced it.
@@ -331,22 +387,6 @@ mod redaction_category_tests {
             ..Default::default()
         };
         assert_eq!(redaction_categories(&hits), vec!["aws_key".to_string()]);
-    }
-
-    #[test]
-    fn entropy_is_named_only_when_it_fired() {
-        let mut hits = RedactionHits::default();
-        assert!(!redaction_categories(&hits).contains(&"entropy".to_string()));
-        hits.entropy = 1;
-        assert!(redaction_categories(&hits).contains(&"entropy".to_string()));
-    }
-
-    #[test]
-    fn names_is_named_only_when_it_fired() {
-        let mut hits = RedactionHits::default();
-        assert!(!redaction_categories(&hits).contains(&"name".to_string()));
-        hits.names = 3;
-        assert!(redaction_categories(&hits).contains(&"name".to_string()));
     }
 
     #[test]
@@ -364,19 +404,11 @@ mod redaction_category_tests {
         let hits = RedactionHits {
             secrets: vec!["zeta", "alpha", "alpha"],
             pii: vec!["email"],
-            entropy: 2,
-            names: 1,
             detector_failures: 0,
         };
         assert_eq!(
             redaction_categories(&hits),
-            vec![
-                "alpha".to_string(),
-                "email".to_string(),
-                "entropy".to_string(),
-                "name".to_string(),
-                "zeta".to_string(),
-            ]
+            vec!["alpha".to_string(), "email".to_string(), "zeta".to_string()]
         );
     }
 }
@@ -1305,7 +1337,7 @@ mod server_tests {
         use crate::supervisor::audit::audit_recorder::Recorder;
         use ed25519_dalek::SigningKey;
         use mvm_core::plan::TenantId;
-        use mvm_core::policy::{EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile};
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 
         let store = FileSecretStore::with_dir(dir.path().join("secrets"));
         store
@@ -1330,13 +1362,7 @@ mod server_tests {
             default: RedactionAction::default(),
             profiles: vec![RedactionProfile {
                 host: "api.openai.com".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                action: RedactionAction::default(),
             }],
         };
 

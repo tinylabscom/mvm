@@ -186,8 +186,9 @@ pub struct ExecutionPlan {
 
     /// Per-destination egress redaction policy. Rides inline in the signed plan
     /// — like `secrets` — so the per-VM substitution endpoint gets it at spawn
-    /// without resolving the bundle. Default = the all-off curated baseline (no
-    /// per-destination entropy/name redaction).
+    /// without resolving the bundle. Default masks curated secrets and PII on
+    /// every destination; `mvmctl run --redact HOST=audit` adds audit-only
+    /// profiles.
     #[serde(default)]
     pub redaction: crate::policy::redaction::RedactionPolicy,
 
