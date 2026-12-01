@@ -131,6 +131,16 @@ fn assert_selector_refuses_before_host_launch_preparation(persistent: bool) {
         );
         assert!(!chain.contains("\"plan.launched\""));
         assert!(chain.contains("mailbox-profile"));
+        // The stage is audited with the fixed reason, never the error chain.
+        let failed = chain
+            .lines()
+            .find(|line| line.contains("\"plan.failed\""))
+            .unwrap();
+        assert!(
+            failed.contains(super::containment_recheck::LAUNCH_FAILED),
+            "{failed}"
+        );
+        assert!(!failed.contains("service-blind"), "{failed}");
         assert_eq!(key_names(), original_keys, "no legacy key material minted");
     }
 }
@@ -3652,7 +3662,57 @@ fn a_launch_contained_after_admission_is_stopped_and_audited() {
         assert!(chain.contains("plan.failed"), "{chain}");
         assert!(chain.contains("workload-contained"), "{chain}");
         assert!(!chain.contains("plan.launched"), "{chain}");
+        // The chain gets the fixed reason, never the error chain.
+        assert!(!chain.contains("no longer admits"), "{chain}");
     }
+}
+
+/// A restored fork the recheck refuses, whose stop fails: custody stays
+/// uncertain and the audited reason is the fixed one, through the fork's own
+/// failure type.
+#[cfg(unix)]
+#[test]
+fn a_contained_fork_whose_stop_fails_audits_only_the_fixed_reason() {
+    use mvm_core::host_interface::workload::WorkloadChange;
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().expect("test directory");
+    let backend = mvm_runtime::AnyBackend::Mock(mvm_runtime::mock::MockBackend::new());
+    let config = VmStartConfig {
+        name: "fork-contained".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("admitted before the containment");
+    crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+        .expect("workload store")
+        .commit(&WorkloadChange::Quarantine {
+            workload: admitted.plan().workload.0.clone(),
+        })
+        .expect("containment commit");
+    let error =
+        super::containment_recheck::recheck_live_fork(admitted.plan(), "fork-child", &|_| {
+            anyhow::bail!("stopping /secret/fork-child failed")
+        })
+        .expect_err("a contained fork must not survive");
+    assert!(
+        error
+            .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("/secret/fork-child"));
+    assert_eq!(
+        super::containment_recheck::audited_reason(&error),
+        super::containment_recheck::CONTAINMENT_REASON
+    );
 }
 
 #[cfg(unix)]
@@ -3663,7 +3723,12 @@ fn a_cli_transient_contained_after_admission_is_stopped() {
         ("cli-contained-replace", Containment::Replace),
     ] {
         let (result, mock, chain) = start_after_containment(name, change, true);
-        assert!(result.is_err());
+        let error = result.expect_err("a contained launch must not succeed");
+        // Its caller records the failure, with the fixed reason it carries.
+        assert_eq!(
+            super::containment_recheck::audited_reason(&error),
+            super::containment_recheck::CONTAINMENT_REASON
+        );
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
     }
