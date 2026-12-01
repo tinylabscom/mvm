@@ -47,6 +47,7 @@ impl VerifiedLegacyBundleRuntime {
             mvm_core::private_fs::set_mode(&path, 0o400)?;
             mvm_core::util::atomic_io::sync_file(&path)?;
             bound.initrd_path = Some(path.display().to_string());
+            bound.initrd_sha256 = Some(mvm_core::plan::bundle::sha256_hex(bytes));
         }
         mvm_core::util::atomic_io::sync_dir(generation.path())?;
         // As with external runtime generations, retain even if spawn fails:
