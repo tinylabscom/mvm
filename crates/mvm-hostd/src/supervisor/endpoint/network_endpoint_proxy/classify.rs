@@ -87,10 +87,9 @@ impl SubstitutionService {
             &self.redaction_policy,
             destination,
         );
-        if profile.is_some_and(|profile| {
-            profile.action.secrets == mvm_core::policy::SecretAction::Audit
-                && redaction_active(&profile.action)
-        }) {
+        if profile
+            .is_some_and(|profile| !profile.action.masks() && redaction_active(&profile.action))
+        {
             return Some(AUDIT_ONLY_OPAQUE_REFUSAL);
         }
         let explicit_redaction = profile
@@ -308,6 +307,28 @@ mod server_tests {
             Some(AUDIT_ONLY_OPAQUE_REFUSAL)
         );
         assert!(AUDIT_ONLY_OPAQUE_REFUSAL.contains("--allow-endpoint"));
+
+        // The same rule decides a destination whose secrets mask but whose
+        // PII is detect-only.
+        let detect_pii = RedactionPolicy {
+            profiles: vec![RedactionProfile {
+                host: "pii.example".into(),
+                action: RedactionAction {
+                    pii: mvm_core::policy::PiiPolicy {
+                        mode: Some("detect".into()),
+                        categories: Vec::new(),
+                    },
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let (pii_service, _pii_placeholder, _pii_forwarder, _pii_dir) =
+            service_with_policies("sk-live-zzz", &["secret.example"], Some(detect_pii), None);
+        assert_eq!(
+            pii_service.opaque_refusal_reason("pii.example"),
+            Some(AUDIT_ONLY_OPAQUE_REFUSAL)
+        );
         assert_eq!(
             service.opaque_refusal_reason("replace.example"),
             Some("destination requires reversible replacement over typed HTTP")

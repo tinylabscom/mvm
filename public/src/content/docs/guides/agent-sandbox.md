@@ -409,9 +409,9 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
   signature. `plan.egress_destinations` lists them in its
   `redaction_audit_only` label (`*` when a plan's default action does not
   mask), and an exported receipt carries them as the `mvm.redaction_audit_only`
-  extension. If a streamed request or response to that destination fails
-  after some bytes were relayed, the hits already seen are still recorded,
-  with `masked=false`.
+  extension. If a request to that destination fails after it was sent (an
+  upstream reset, or a response that fails or is refused), the hits it carried
+  are still recorded, with `masked=false`.
 - A destination that a bound secret may reach cannot be audit-only: the
   endpoint refuses to start, naming the secret. That includes a wildcard that
   covers a bound host, and a plan whose default action is audit-only.

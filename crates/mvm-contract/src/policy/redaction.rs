@@ -71,8 +71,11 @@ impl RedactionAction {
     }
 
     /// Whether what fires at this destination is masked: curated secrets are
-    /// not audit-only and PII is not detect-only. The audit record and the
-    /// receipt both answer with this one predicate.
+    /// not audit-only and PII is not detect-only. `!masks()` is the one rule
+    /// for "audit-only": it sets `masked=false` on the audit record, lists the
+    /// destination on the receipt, refuses a bound credential there, and
+    /// refuses an opaque tunnel to it. Secrets masked with detect-only PII is
+    /// audit-only under this rule, because PII to it leaves unmasked.
     #[must_use]
     pub fn masks(&self) -> bool {
         self.secrets != SecretAction::Audit && self.pii.mode.as_deref() != Some("detect")

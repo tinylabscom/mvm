@@ -450,6 +450,19 @@ impl SubstitutionService {
         let upstream = match self.forwarder.forward_body_stream(request, receiver).await {
             Ok(upstream) => upstream,
             Err(error) => {
+                // A producer that already sent the whole body finished `Ok`;
+                // record its hits once it ends rather than drop them. One that
+                // fails records its own.
+                let service = Arc::clone(self);
+                let destination = flow.destination.clone();
+                let masks = flow.redaction_action.masks();
+                tokio::spawn(async move {
+                    if let Ok(Ok(hits)) = producer.await {
+                        service
+                            .audit_redactions(&hits, destination.as_deref(), masks)
+                            .await;
+                    }
+                });
                 self.audit_forward_outcome(&flow, ForwardOutcome::UpstreamFailed)
                     .await;
                 return Err(WireResponse::Refused {
@@ -861,17 +874,6 @@ impl SubstitutionService {
                 ForwardOutcome::Completed
             }
             .await;
-            // What fired on bytes already relayed is recorded on a failed exit
-            // too; a completed flow recorded it in `audit_completed_flow`.
-            if !matches!(outcome, ForwardOutcome::Completed) {
-                service
-                    .audit_redactions(
-                        &flow.redaction_hits,
-                        response_destination.as_deref(),
-                        response_masks,
-                    )
-                    .await;
-            }
             // Scrubbed occurrences are recorded on every exit, a failed or
             // canceled body included: what matters is that the destination
             // sent the value back, not whether the guest read to the end.
@@ -994,9 +996,35 @@ mod server_tests {
         assert_eq!(request.headers[0].1, "Bearer sk-live-zzz");
     }
 
+    /// An upstream that resets after reading the request, before any response
+    /// head: the request has left, nothing comes back.
+    struct ResettingForwarder;
+
+    #[async_trait]
+    impl Forwarder for ResettingForwarder {
+        async fn forward(
+            &self,
+            _req: mvm_contract::substitution::PreparedRequest,
+        ) -> Result<ForwardResponse, ForwardError> {
+            Err(ForwardError::Failed("connection reset by upstream".into()))
+        }
+    }
+
     /// A service with no secret, an audit-only profile for `logs.example.com`
     /// and a capturing audit signer.
     fn audit_only_service() -> (
+        Arc<SubstitutionService>,
+        Arc<crate::audit::signer::CapturingAuditSigner>,
+        tempfile::TempDir,
+    ) {
+        audit_only_service_with(Arc::new(MockForwarder {
+            seen: Mutex::new(None),
+        }))
+    }
+
+    fn audit_only_service_with(
+        forwarder: Arc<dyn Forwarder>,
+    ) -> (
         Arc<SubstitutionService>,
         Arc<crate::audit::signer::CapturingAuditSigner>,
         tempfile::TempDir,
@@ -1010,9 +1038,7 @@ mod server_tests {
         let service = SubstitutionService::new(
             Arc::new(SubstitutionRegistry::new()),
             Arc::new(resolver),
-            Arc::new(MockForwarder {
-                seen: Mutex::new(None),
-            }),
+            forwarder,
             gate_admitting(&[("logs.example.com", 443)]),
         )
         .with_redaction_policy(RedactionPolicy {
@@ -1089,6 +1115,108 @@ mod server_tests {
             })
             .expect("the truncation is recorded");
         assert_eq!(truncated.get("masked").map(String::as_str), Some("false"));
+    }
+
+    /// Wait for a `secret.redacted` hit naming an AWS key; the streamed request
+    /// producer records on its own task.
+    async fn aws_hit(
+        signer: &crate::audit::signer::CapturingAuditSigner,
+    ) -> std::collections::BTreeMap<String, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(hit) = redacted_entries(signer)
+                .into_iter()
+                .find(|labels| labels.get("categories").is_some_and(|c| c.contains("aws")))
+            {
+                return hit;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no hit recorded: {:?}",
+                redacted_entries(signer)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A buffered request that left for an audit-only host and then met an
+    /// upstream reset still records what it carried, unmasked.
+    #[tokio::test]
+    async fn an_audit_only_buffered_request_lost_upstream_records_its_hit() {
+        let (service, signer, _dir) = audit_only_service_with(Arc::new(ResettingForwarder));
+        let response = service
+            .process(mvm_core::substitution_wire::WireRequest {
+                method: "POST".into(),
+                url: "https://logs.example.com/ingest".into(),
+                headers: Vec::new(),
+                body_b64: B64.encode(b"key AKIAIOSFODNN7EXAMPLE"),
+            })
+            .await;
+        assert!(
+            matches!(response, WireResponse::Refused { .. }),
+            "{response:?}"
+        );
+        assert_eq!(
+            aws_hit(&signer).await.get("masked").map(String::as_str),
+            Some("false")
+        );
+    }
+
+    /// The streamed variant: the body was read in full and sent, then the
+    /// upstream reset before a response head.
+    #[tokio::test]
+    async fn an_audit_only_streamed_request_lost_upstream_records_its_hit() {
+        let (service, signer, _dir) = audit_only_service_with(Arc::new(ResettingForwarder));
+        let body = b"key AKIAIOSFODNN7EXAMPLE".to_vec();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        sender.send(Zeroizing::new(body.clone())).await.unwrap();
+        drop(sender);
+        let refused = service
+            .process_body_stream(
+                mvm_core::substitution_wire::HttpFlowHead {
+                    method: "POST".into(),
+                    url: "https://logs.example.com/ingest".into(),
+                    headers: Vec::new(),
+                    body_len: body.len() as u64,
+                },
+                receiver,
+            )
+            .await;
+        assert!(refused.is_err(), "the reset is refused");
+        assert_eq!(
+            aws_hit(&signer).await.get("masked").map(String::as_str),
+            Some("false")
+        );
+    }
+
+    /// Every exit that is not `Completed` reports through
+    /// `audit_forward_outcome`, the unreadable-response and header-detector
+    /// refusals included, so that is where the hits of a flow that left are
+    /// recorded.
+    #[tokio::test]
+    async fn every_unfinished_outcome_records_the_flows_hits() {
+        for outcome in [
+            ForwardOutcome::UpstreamFailed,
+            ForwardOutcome::RequestFailed,
+            ForwardOutcome::ResponseFailed,
+            ForwardOutcome::ResponseRefused,
+            ForwardOutcome::Canceled,
+        ] {
+            let (service, signer, _dir) = audit_only_service();
+            let flow = service
+                .prepare_flow(mvm_core::substitution_wire::WireRequest {
+                    method: "POST".into(),
+                    url: "https://logs.example.com/ingest".into(),
+                    headers: Vec::new(),
+                    body_b64: B64.encode(b"key AKIAIOSFODNN7EXAMPLE"),
+                })
+                .await
+                .expect("prepared");
+            service.audit_forward_outcome(&flow, outcome).await;
+            let entries = redacted_entries(&signer);
+            assert_eq!(entries.len(), 1, "{outcome:?}: {entries:?}");
+            assert_eq!(entries[0].get("masked").map(String::as_str), Some("false"));
+        }
     }
 
     /// A request refused before anything is sent records `masked=true`, even

@@ -618,14 +618,8 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
 /// only when equal; a wildcard overlaps a host it matches, and two wildcards
 /// overlap when one's subtree holds the other's.
 pub fn host_patterns_overlap(a: &str, b: &str) -> bool {
-    let within = |inner: &str, outer: &str| {
-        inner.eq_ignore_ascii_case(outer)
-            || inner
-                .to_ascii_lowercase()
-                .ends_with(&format!(".{}", outer.to_ascii_lowercase()))
-    };
     match (a.strip_prefix("*."), b.strip_prefix("*.")) {
-        (Some(x), Some(y)) => within(x, y) || within(y, x),
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y) || host_matches(a, y) || host_matches(b, x),
         _ => host_matches(a, b) || host_matches(b, a),
     }
 }

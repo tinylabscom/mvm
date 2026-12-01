@@ -113,6 +113,17 @@ impl SubstitutionService {
     /// flow that substituted nothing records nothing: without a credential
     /// there is no hand-off for the outcome to complete.
     pub(super) async fn audit_forward_outcome(&self, flow: &PreparedFlow, outcome: ForwardOutcome) {
+        // Every exit reports here, so this is where a flow that did not finish
+        // records what fired on bytes that may already have left. A completed
+        // flow recorded them in `audit_completed_flow`.
+        if outcome != ForwardOutcome::Completed {
+            self.audit_redactions(
+                &flow.redaction_hits,
+                flow.destination.as_deref(),
+                flow.redaction_action.masks(),
+            )
+            .await;
+        }
         if flow.substituted.is_empty() {
             return;
         }
@@ -344,12 +355,6 @@ mod redaction_category_tests {
     use super::redaction_categories;
     use crate::supervisor::inspection::redactor::RedactionHits;
 
-    /// A counted channel that did not fire must not be named.
-    ///
-    /// `detector_failures` is a `> 0` guard.
-    /// Against `>= 0` every entry would name every channel, and a
-    /// `secret.redacted` line that always says the same thing carries no
-    /// information about the request that produced it.
     #[test]
     fn only_a_masking_action_records_masked() {
         use mvm_core::policy::{PiiPolicy, RedactionAction};
@@ -365,6 +370,12 @@ mod redaction_category_tests {
         assert!(!detect_only_pii.masks());
     }
 
+    /// A counted channel that did not fire must not be named.
+    ///
+    /// `detector_failures` is a `> 0` guard.
+    /// Against `>= 0` every entry would name every channel, and a
+    /// `secret.redacted` line that always says the same thing carries no
+    /// information about the request that produced it.
     #[test]
     fn a_zero_count_names_no_category() {
         let hits = RedactionHits {

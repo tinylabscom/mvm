@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::plan::execution_plan::{ExecutionPlan, SCHEMA_VERSION};
-use crate::plan::types::SecretBinding;
 
 /// Plan envelope. Wraps the canonical-JSON-encoded `ExecutionPlan`
 /// alongside the Ed25519 signature and a signer identifier.
@@ -86,35 +85,9 @@ pub fn sign_plan(plan: &ExecutionPlan, key: &SigningKey, signer_id: &str) -> Sig
     })
 }
 
-/// Extract the `secrets` bindings from a serialised `SignedExecutionPlan`
-/// envelope JSON, decoding the inner `ExecutionPlan` from the signed payload.
-///
-/// Used by a backend to hand the per-VM substitution endpoint only the secret
-/// bindings it needs — never the rest of the plan. The signature is **not**
-/// re-verified here: the host verified it at admission, and the endpoint's
-/// security boundary is the local binding store (a secret is only ever
-/// substituted toward a host-bound destination), not the plan signature. The
-/// host is in the TCB.
-pub fn secrets_from_signed_json(plan_json: &str) -> Result<Vec<SecretBinding>, serde_json::Error> {
-    let signed: SignedExecutionPlan = serde_json::from_str(plan_json)?;
-    let plan: ExecutionPlan = serde_json::from_slice(&signed.0.payload)?;
-    Ok(plan.secrets)
-}
-
-/// Extract the per-destination redaction policy from a signed plan's payload,
-/// without verifying the signature — the caller (backend endpoint spawn) has
-/// already admitted the plan; this just reads the field the endpoint needs.
-pub fn redaction_from_signed_json(
-    plan_json: &str,
-) -> Result<crate::policy::RedactionPolicy, serde_json::Error> {
-    let signed: SignedExecutionPlan = serde_json::from_str(plan_json)?;
-    let plan: ExecutionPlan = serde_json::from_slice(&signed.0.payload)?;
-    Ok(plan.redaction)
-}
-
 /// Extract the cumulative action budget from a signed plan's payload, without
-/// re-verifying the signature — same trust posture as
-/// [`redaction_from_signed_json`]. Returns `None` for plans that carry no
+/// re-verifying the signature: the host verified it at admission and is in
+/// the TCB. Returns `None` for plans that carry no
 /// budget, which is the default and the common case.
 pub fn action_budget_from_signed_json(
     plan_json: &str,
@@ -129,8 +102,8 @@ pub fn action_budget_from_signed_json(
 /// The Firecracker launch path reads the admitted plan from disk
 /// (`plan.json`) and needs the tenant to scope the substitution endpoint's
 /// binding store — but, unlike `VmStartConfig`, `FlakeRunConfig` carries no
-/// out-of-band tenant field. Same trust posture as `secrets_from_signed_json`:
-/// the signature was checked at admission; the host is in the TCB.
+/// out-of-band tenant field. The signature was checked at admission; the host
+/// is in the TCB.
 pub fn tenant_from_signed_json(plan_json: &str) -> Result<String, serde_json::Error> {
     let signed: SignedExecutionPlan = serde_json::from_str(plan_json)?;
     let plan: ExecutionPlan = serde_json::from_slice(&signed.0.payload)?;
@@ -335,7 +308,6 @@ mod tests {
             );
             let json = serde_json::to_string(&signed).expect("signed plan serializes");
             assert!(plan_from_admitted_json(&json).is_err(), "{field}");
-            assert!(secrets_from_signed_json(&json).is_err(), "{field}");
         }
         let mut legacy = serde_json::to_value(&plan).expect("plan serializes");
         legacy["admission_profile"]["tool_policy"] = serde_json::json!("read-only-tools");
@@ -348,7 +320,6 @@ mod tests {
         ));
         let json = serde_json::to_string(&signed).expect("signed plan serializes");
         assert!(plan_from_admitted_json(&json).is_err());
-        assert!(secrets_from_signed_json(&json).is_err());
     }
 
     #[test]
@@ -363,29 +334,6 @@ mod tests {
         let recovered = verify_plan(&signed, &[("test-signer", &vk)]).unwrap();
         assert_ne!(recovered.plan_id.0, "sha256:not-the-real-address");
         assert!(crate::plan::verify_plan_id(&recovered).is_ok());
-    }
-
-    #[test]
-    fn secrets_extracted_from_signed_envelope() {
-        let mut plan = sample_plan();
-        plan.secrets = vec![SecretBinding {
-            name: "OPENAI_API_KEY".into(),
-            source: SecretSource::Keystore {
-                address: "openai".into(),
-            },
-            destinations: Vec::new(),
-            approval_required: false,
-        }];
-        let (sk, _vk) = fresh_key();
-        let signed = sign_plan(&plan, &sk, "test-signer");
-        let json = serde_json::to_string(&signed).unwrap();
-        let secrets = secrets_from_signed_json(&json).unwrap();
-        assert_eq!(secrets.len(), 1);
-        assert_eq!(secrets[0].name, "OPENAI_API_KEY");
-        assert!(matches!(
-            &secrets[0].source,
-            SecretSource::Keystore { address } if address == "openai"
-        ));
     }
 
     #[test]
@@ -428,26 +376,6 @@ mod tests {
     fn admitted_json_rejects_garbage_with_bare_error() {
         assert!(plan_from_admitted_json("{\"not\":\"a plan\"}").is_err());
         assert!(plan_from_admitted_json("not json").is_err());
-    }
-
-    #[test]
-    fn redaction_extracted_from_signed_envelope() {
-        use crate::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
-        let mut plan = sample_plan();
-        plan.redaction = RedactionPolicy {
-            default: RedactionAction::default(),
-            profiles: vec![RedactionProfile {
-                host: "*.untrusted.example".to_string(),
-                action: RedactionAction::audit_only(),
-            }],
-        };
-        let (sk, _vk) = fresh_key();
-        let signed = sign_plan(&plan, &sk, "test-signer");
-        let json = serde_json::to_string(&signed).unwrap();
-        let recovered = redaction_from_signed_json(&json).unwrap();
-        assert_eq!(recovered, plan.redaction);
-        assert_eq!(recovered.profiles.len(), 1);
-        assert_eq!(recovered.profiles[0].host, "*.untrusted.example");
     }
 
     #[test]

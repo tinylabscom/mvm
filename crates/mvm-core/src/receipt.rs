@@ -103,7 +103,8 @@ pub mod extension_key {
     pub const TRANSCRIPT_ADOPTED: &str = "mvm.transcript_adopted";
     /// Destinations the plan set to audit-only redaction (`--redact
     /// HOST=audit`): secret-shaped data and PII sent there were recorded but
-    /// not masked. Absent when every destination masks.
+    /// not masked. `*` stands for the plan's default action. Absent when every
+    /// destination masks.
     pub const REDACTION_AUDIT_ONLY: &str = "mvm.redaction_audit_only";
     /// Measured resource consumption for the run this receipt closes.
     /// Present on every `plan.exited` receipt, including runs where nothing

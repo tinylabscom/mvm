@@ -29,8 +29,9 @@ fn read_plan_json_from_state(state_dir: &Path) -> Result<Option<String>> {
 /// Decode the admitted plan's egress secret bindings from `<state_dir>/plan.json`.
 ///
 /// `Some((secrets, redaction, tenant))` for any decodable admitted plan, with
-/// or without secrets, else `None` (legacy / non-admitted boot). A missing `plan.json` or an undecodable placeholder plan is the no-op
-/// path, not an error.
+/// or without secrets, else `None` (legacy / non-admitted boot). A missing
+/// `plan.json` or an undecodable placeholder plan is the no-op path, not an
+/// error.
 pub fn decode_plan_secrets_from_state(
     state_dir: &Path,
 ) -> Result<

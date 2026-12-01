@@ -653,8 +653,7 @@ fn refuse_credentials_to_audit_only_destinations(
     cfg: &EndpointConfig,
     service: &SubstitutionService,
 ) -> anyhow::Result<()> {
-    use mvm_core::policy::SecretAction;
-    if cfg.redaction.default.secrets == SecretAction::Audit
+    if !cfg.redaction.default.masks()
         && let Some(secret) = cfg.secrets.first()
     {
         anyhow::bail!(
@@ -667,7 +666,7 @@ fn refuse_credentials_to_audit_only_destinations(
         .redaction
         .profiles
         .iter()
-        .filter(|profile| profile.action.secrets == SecretAction::Audit);
+        .filter(|profile| !profile.action.masks());
     for profile in audit_only {
         if let Some(secret) = service.secret_reaching_pattern(&profile.host) {
             anyhow::bail!(
@@ -1663,6 +1662,30 @@ mod tests {
         cfg.redaction.default = mvm_core::policy::RedactionAction::audit_only();
         let Err(err) = assemble(&cfg) else {
             panic!("a bound credential was admitted under an audit-only default");
+        };
+        assert!(err.to_string().contains("audit-only"), "{err:#}");
+    }
+
+    /// One rule decides "audit-only": any action that does not mask what
+    /// fires. Secrets masked with detect-only PII still lets PII leave, so a
+    /// credential is kept away from it too.
+    #[test]
+    fn a_credential_bound_to_a_detect_only_pii_destination_is_refused() {
+        use mvm_core::policy::{PiiPolicy, RedactionAction, RedactionProfile};
+        let dir = tempdir().unwrap();
+        let mut cfg = openai_bound_cfg(dir.path());
+        cfg.redaction.profiles.push(RedactionProfile {
+            host: "api.openai.com".into(),
+            action: RedactionAction {
+                pii: PiiPolicy {
+                    mode: Some("detect".into()),
+                    categories: Vec::new(),
+                },
+                ..Default::default()
+            },
+        });
+        let Err(err) = assemble(&cfg) else {
+            panic!("a bound credential reached a destination that does not mask PII");
         };
         assert!(err.to_string().contains("audit-only"), "{err:#}");
     }
