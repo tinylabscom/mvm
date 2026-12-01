@@ -698,12 +698,17 @@ opt-level = 0
 [profile.dev.package.mvm-crypto]
 opt-level = 2
 
+# Proc-macros build these three without debuginfo. xtask links syn too, and
+# its copies must match or cargo compiles them a second time.
 [profile.dev.package.syn]
 opt-level = 3
+debug = 0
 [profile.dev.package.quote]
 opt-level = 3
+debug = 0
 [profile.dev.package.proc-macro2]
 opt-level = 3
+debug = 0
 [profile.dev.package.serde_derive]
 opt-level = 3
 [profile.dev.package.sha2]

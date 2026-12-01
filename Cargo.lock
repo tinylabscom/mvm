@@ -7657,6 +7657,8 @@ dependencies = [
  "mvm-core",
  "mvm-fs",
  "nextest-metadata",
+ "proc-macro2",
+ "quote",
  "regex",
  "serde",
  "serde_json",
