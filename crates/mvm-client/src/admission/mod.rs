@@ -1231,9 +1231,9 @@ fn admit_with_runtime_evidence(
         // Folding them in saves two serial F_FULLFSYNCs (~15ms on
         // Apple silicon, ~84ms on KVM arrays) with no ordering loss.
         emit_policy_resolved(admitted.plan(), &emitter, resolution);
-        if let Err(e) = emitter.emit_egress_destinations(admitted.plan(), &egress_destinations) {
-            tracing::warn!(error = %e, "audit emit_egress_destinations failed (non-fatal)");
-        }
+        record_egress_destinations(admitted.plan(), || {
+            emitter.emit_egress_destinations(admitted.plan(), &egress_destinations)
+        })?;
         Ok(())
     };
     let durability = match sync {
@@ -1270,6 +1270,27 @@ fn admit_with_runtime_evidence(
     }
 
     Ok((context, durability))
+}
+
+/// Write `plan.egress_destinations`. It names any destination whose redaction
+/// does not mask, so a plan that downgrades masking is refused when that record
+/// cannot be written; for a plan whose actions all mask it lists destinations
+/// only and stays best-effort.
+fn record_egress_destinations(
+    plan: &mvm_core::plan::ExecutionPlan,
+    emit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let downgrades = !plan.redaction.audit_only_hosts().is_empty();
+    match emit() {
+        Err(e) if downgrades => {
+            Err(e.context("recording the plan's audit-only redaction destinations"))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "audit emit_egress_destinations failed (non-fatal)");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Resolve a local deployment record only when it sits beside the exact
@@ -1353,6 +1374,31 @@ fn resolve_image_sha256(
 pub(crate) mod admit_plan_tests {
     use super::*;
     use std::io::Write;
+
+    /// A plan that downgrades masking must not launch when the record naming
+    /// the downgrade cannot be written; a plan whose actions all mask keeps
+    /// that record best-effort.
+    #[test]
+    fn an_unrecordable_audit_only_downgrade_refuses_the_launch() {
+        let unwritable = || Err(anyhow::anyhow!("audit chain unwritable"));
+        let plain = mvm_core::plan::test_support::PlanFixture::new().build();
+        assert!(record_egress_destinations(&plain, unwritable).is_ok());
+
+        let mut audit_only = plain.clone();
+        audit_only
+            .redaction
+            .profiles
+            .push(mvm_core::policy::RedactionProfile {
+                host: "logs.example.com".into(),
+                action: mvm_core::policy::RedactionAction::audit_only(),
+            });
+        let err = record_egress_destinations(&audit_only, unwritable).unwrap_err();
+        assert!(format!("{err:#}").contains("audit-only"), "{err:#}");
+
+        let mut audit_default = plain;
+        audit_default.redaction.default = mvm_core::policy::RedactionAction::audit_only();
+        assert!(record_egress_destinations(&audit_default, unwritable).is_err());
+    }
 
     pub(super) fn isolated_home() -> (mvm_core::util::test_env::TestEnv, tempfile::TempDir) {
         let mut env = mvm_core::util::test_env::TestEnv::new();

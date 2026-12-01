@@ -135,8 +135,42 @@ pub struct NativeCompletionEvidence {
     pub rootfs_roothash: String,
     pub runtime_archive_sha256: Option<String>,
     pub runtime_version: Option<String>,
+    /// Which kind of runtime the archive digest names, so a source digest is
+    /// never read as a release one.
+    pub runtime_provenance: Option<RuntimeProvenance>,
     pub runtime_overlay_roothash: Option<String>,
     pub network_policy: mvm_core::network_policy::NetworkPolicy,
+}
+
+/// Where a completed boot's guest runtime came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeProvenance {
+    /// A signed CLI release.
+    Release,
+    /// This checkout's source archive, which has no publisher.
+    SourceUnverified,
+}
+
+/// The runtime archive, version and provenance a completion records: the
+/// release proof's, else this checkout's source runtime (a local build).
+fn completion_runtime(
+    config: &mvm_core::vm_backend::VmStartConfig,
+) -> (Option<String>, Option<String>, Option<RuntimeProvenance>) {
+    match &config.runtime_release_proof {
+        Some(proof) => (
+            Some(proof.archive_sha256.clone()),
+            Some(proof.version.clone()),
+            Some(RuntimeProvenance::Release),
+        ),
+        None => {
+            let archive = config.source_runtime_archive_sha256.clone();
+            let provenance = archive
+                .as_ref()
+                .map(|_| RuntimeProvenance::SourceUnverified);
+            (archive, config.runtime_overlay_version.clone(), provenance)
+        }
+    }
 }
 
 impl NativeCompletion {
@@ -440,14 +474,8 @@ impl ColdHvfChannel {
             .sha256(mvm_core::registry_pack_boot::BootImageAsset::Rootfs)
             .to_owned();
         let rootfs_roothash = custody.preparation.images.root_hash().to_owned();
-        let runtime_archive_sha256 = config
-            .runtime_release_proof
-            .as_ref()
-            .map(|proof| proof.archive_sha256.clone());
-        let runtime_version = config
-            .runtime_release_proof
-            .as_ref()
-            .map(|proof| proof.version.clone());
+        let (runtime_archive_sha256, runtime_version, runtime_provenance) =
+            completion_runtime(config);
         let runtime_overlay_roothash = config.runtime_overlay_roothash.clone();
         let network_policy = config.network_policy.clone();
         let canonical_plan_digest = retained_canonical_plan_digest(config.plan_json.as_deref())?;
@@ -461,6 +489,7 @@ impl ColdHvfChannel {
             rootfs_roothash,
             runtime_archive_sha256,
             runtime_version,
+            runtime_provenance,
             runtime_overlay_roothash,
             network_policy,
         };
@@ -731,6 +760,33 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
+
+    /// A local build's completion names the source archive its plan recorded
+    /// as `local-build:runtime-archive`, marked as unverified source.
+    #[test]
+    fn a_local_build_completion_names_the_archive_its_plan_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let (config, _) = crate::runtime_evidence::checked_source_runtime_fixture(
+            "local-build-completion",
+            &home.path().join("rootfs.ext4"),
+        )
+        .unwrap();
+        let recorded =
+            crate::runtime_evidence::verify_local_build_source_runtime(&config, None).unwrap();
+
+        let (archive, version, provenance) = completion_runtime(&config);
+
+        assert_eq!(archive.as_deref(), Some(recorded.as_str()));
+        assert_eq!(version, config.runtime_overlay_version);
+        assert!(version.is_some());
+        assert_eq!(provenance, Some(RuntimeProvenance::SourceUnverified));
+        assert_eq!(
+            serde_json::to_value(provenance).unwrap(),
+            serde_json::json!("source-unverified")
+        );
+    }
 
     #[test]
     fn reporting_boot_failure_keeps_original_error_and_supporting_custody() {

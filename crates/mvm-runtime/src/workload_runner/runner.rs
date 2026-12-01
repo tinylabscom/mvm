@@ -76,6 +76,7 @@ mod warm_claim;
 
 pub use cold_hvf_channel::{
     ColdHvfChannel, NativeCompletion, NativeCompletionEvidence, OwnedRuntimeLaunch,
+    RuntimeProvenance,
 };
 
 struct PreparedWorkloadBoot {

@@ -409,11 +409,12 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
   signature. `plan.egress_destinations` lists them in its
   `redaction_audit_only` label (`*` when a plan's default action does not
   mask), and an exported receipt carries them as the `mvm.redaction_audit_only`
-  extension. If a request to that destination fails after it was sent (an
-  upstream reset, or a response that fails or is refused), the hits it carried
-  are still recorded, with `masked=false`. If the guest resets the request
-  while it waits on the upstream, only an entry naming the destination with
-  `masked=false` is recorded, not which rules fired.
+  extension. What fired on a request is recorded as the request leaves, so
+  the rules it matched are on the chain, with `masked=false`, even if the
+  upstream then fails, the response is refused, or the guest resets the
+  request while it waits for an answer. What fires on the response is
+  recorded when the exchange ends. An exchange can therefore write up to three
+  entries (request head, streamed request body, response), in no fixed order.
 - A destination that a bound secret may reach cannot be audit-only: the
   endpoint refuses to start, naming the secret. That includes a wildcard that
   covers a bound host, and a plan whose default action is audit-only.

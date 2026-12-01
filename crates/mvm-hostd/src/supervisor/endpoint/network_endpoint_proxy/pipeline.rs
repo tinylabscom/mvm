@@ -137,6 +137,7 @@ impl SubstitutionService {
         if let Err(refusal) = self.audit_handoff(&flow).await {
             return refusal;
         }
+        self.record_request_hits(&mut flow).await;
         match self.forwarder.forward(request).await {
             Ok(mut response) => {
                 if let Err(refusal) = self.scrub_buffered_response(&flow, &mut response).await {
@@ -186,6 +187,7 @@ impl SubstitutionService {
             request_bytes: request.body.len() as u64,
         });
         self.audit_handoff(&flow).await?;
+        self.record_request_hits(&mut flow).await;
         let upstream = match self.forwarder.forward_stream(request).await {
             Ok(upstream) => upstream,
             Err(error) => {
@@ -315,8 +317,8 @@ impl SubstitutionService {
         let action = flow.redaction_action.clone();
         let producer_destination = destination.clone();
         let producer = tokio::spawn(async move {
-            // What fired on bytes already handed on; recorded on every failure
-            // exit too, since an audit-only destination received them unmasked.
+            // What fired on bytes already handed on; recorded on every exit, so
+            // an audit-only destination's unmasked bytes are always named.
             let mut hits = RedactionHits::default();
             let mut forwarded = false;
             let masks = action.masks();
@@ -440,29 +442,18 @@ impl SubstitutionService {
                 Ok(())
             }
             .await;
-            if result.is_err() {
-                service
-                    .audit_redactions(&hits, producer_destination.as_deref(), masks)
-                    .await;
-            }
-            result.map(|()| hits)
+            // The producer records its own hits on every exit: it runs on its
+            // own task, so this outlives a request future dropped by a guest
+            // reset or a client disconnect.
+            service
+                .audit_redactions(&hits, producer_destination.as_deref(), masks)
+                .await;
+            result
         });
+        self.record_request_hits(&mut flow).await;
         let upstream = match self.forwarder.forward_body_stream(request, receiver).await {
             Ok(upstream) => upstream,
             Err(error) => {
-                // A producer that already sent the whole body finished `Ok`;
-                // record its hits once it ends rather than drop them. One that
-                // fails records its own.
-                let service = Arc::clone(self);
-                let destination = flow.destination.clone();
-                let masks = flow.redaction_action.masks();
-                tokio::spawn(async move {
-                    if let Ok(Ok(hits)) = producer.await {
-                        service
-                            .audit_redactions(&hits, destination.as_deref(), masks)
-                            .await;
-                    }
-                });
                 self.audit_forward_outcome(&flow, ForwardOutcome::UpstreamFailed)
                     .await;
                 return Err(WireResponse::Refused {
@@ -470,8 +461,8 @@ impl SubstitutionService {
                 });
             }
         };
-        let request_hits = match producer.await {
-            Ok(Ok(hits)) => hits,
+        match producer.await {
+            Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 self.audit_forward_outcome(&flow, ForwardOutcome::RequestFailed)
                     .await;
@@ -486,8 +477,7 @@ impl SubstitutionService {
                     message: "request transform task failed closed".into(),
                 });
             }
-        };
-        flow.redaction_hits.merge(request_hits);
+        }
         self.transform_response_stream(flow, upstream, ai_meta)
             .await
     }
@@ -1010,6 +1000,21 @@ mod server_tests {
         }
     }
 
+    /// An upstream that reads the whole request and then never answers, and
+    /// says when it has the request.
+    struct StalledForwarder(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Forwarder for StalledForwarder {
+        async fn forward(
+            &self,
+            _req: mvm_contract::substitution::PreparedRequest,
+        ) -> Result<ForwardResponse, ForwardError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
     /// A service with no secret, an audit-only profile for `logs.example.com`
     /// and a capturing audit signer.
     fn audit_only_service() -> (
@@ -1191,9 +1196,9 @@ mod server_tests {
 
     /// The exits that hold a flow and end other than `Completed`, the
     /// unreadable-response and header-detector refusals included, report
-    /// through `audit_forward_outcome`, so that is where the hits of a flow
-    /// that left are recorded, once per outcome. A guest reset that drops the
-    /// request future never reaches it.
+    /// through `audit_forward_outcome`, which records the hits the flow still
+    /// holds (the response's, once the request's were recorded as it left),
+    /// once per outcome.
     #[tokio::test]
     async fn every_unfinished_outcome_records_the_flows_hits() {
         for outcome in [
@@ -1218,6 +1223,106 @@ mod server_tests {
             assert_eq!(entries.len(), 1, "{outcome:?}: {entries:?}");
             assert_eq!(entries[0].get("masked").map(String::as_str), Some("false"));
         }
+    }
+
+    /// The guest resets a streamed request while it waits on the upstream, so
+    /// the request future is dropped. What fired on the body that already left
+    /// is still recorded, by rule name, unmasked.
+    #[tokio::test]
+    async fn an_audit_only_stream_reset_while_waiting_on_the_upstream_records_its_hit() {
+        let upstream_has_it = Arc::new(tokio::sync::Notify::new());
+        let (service, signer, _dir) =
+            audit_only_service_with(Arc::new(StalledForwarder(Arc::clone(&upstream_has_it))));
+        let body = b"key AKIAIOSFODNN7EXAMPLE".to_vec();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        sender.send(Zeroizing::new(body.clone())).await.unwrap();
+        drop(sender);
+        let task_service = Arc::clone(&service);
+        let request = tokio::spawn(async move {
+            task_service
+                .process_body_stream(
+                    mvm_core::substitution_wire::HttpFlowHead {
+                        method: "POST".into(),
+                        url: "https://logs.example.com/ingest".into(),
+                        headers: Vec::new(),
+                        body_len: body.len() as u64,
+                    },
+                    receiver,
+                )
+                .await
+        });
+        upstream_has_it.notified().await;
+        request.abort();
+        assert_eq!(
+            aws_hit(&signer).await.get("masked").map(String::as_str),
+            Some("false")
+        );
+    }
+
+    /// The buffered `process` and `process_stream` paths record the request's
+    /// hits before awaiting the upstream, so a request dropped while it waits
+    /// still names the rule, unmasked.
+    #[tokio::test]
+    async fn a_buffered_request_dropped_while_waiting_on_the_upstream_records_its_hit() {
+        for streamed_response in [false, true] {
+            let upstream_has_it = Arc::new(tokio::sync::Notify::new());
+            let (service, signer, _dir) =
+                audit_only_service_with(Arc::new(StalledForwarder(Arc::clone(&upstream_has_it))));
+            let wire = mvm_core::substitution_wire::WireRequest {
+                method: "POST".into(),
+                url: "https://logs.example.com/ingest".into(),
+                headers: Vec::new(),
+                body_b64: B64.encode(b"key AKIAIOSFODNN7EXAMPLE"),
+            };
+            let task_service = Arc::clone(&service);
+            let request = tokio::spawn(async move {
+                if streamed_response {
+                    let _ = task_service.process_stream(wire).await;
+                } else {
+                    let _ = task_service.process(wire).await;
+                }
+            });
+            upstream_has_it.notified().await;
+            request.abort();
+            let hit = redacted_entries(&signer)
+                .into_iter()
+                .find(|labels| labels.get("categories").is_some_and(|c| c.contains("aws")))
+                .unwrap_or_else(|| panic!("streamed_response={streamed_response}: no hit"));
+            assert_eq!(hit.get("masked").map(String::as_str), Some("false"));
+        }
+    }
+
+    /// A completed stream records each hit once: the header's key and the
+    /// body's email are each named in exactly one entry.
+    #[tokio::test]
+    async fn a_completed_audit_only_stream_records_each_hit_once() {
+        let (service, signer, _dir) = audit_only_service();
+        let body = b"contact alice@example.com".to_vec();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        sender.send(Zeroizing::new(body.clone())).await.unwrap();
+        drop(sender);
+        let mut response = service
+            .process_body_stream(
+                mvm_core::substitution_wire::HttpFlowHead {
+                    method: "POST".into(),
+                    url: "https://logs.example.com/ingest".into(),
+                    headers: vec![("x-debug".into(), "AKIAIOSFODNN7EXAMPLE".into())],
+                    body_len: body.len() as u64,
+                },
+                receiver,
+            )
+            .await
+            .expect("streamed request");
+        while response.body.recv().await.is_some() {}
+        let naming = |rule: &str| {
+            redacted_entries(&signer)
+                .into_iter()
+                .filter(|labels| labels.get("categories").is_some_and(|c| c.contains(rule)))
+                .count()
+        };
+        // Every entry is written before the response channel closes.
+        assert_eq!(naming("aws"), 1, "{:?}", redacted_entries(&signer));
+        assert_eq!(naming("email"), 1, "{:?}", redacted_entries(&signer));
     }
 
     /// A request refused before anything is sent records `masked=true`, even
