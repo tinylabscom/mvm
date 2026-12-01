@@ -107,6 +107,9 @@ pub struct StandbyParentSpawn<'a> {
     /// the workload's, and every child restored from this parent inherits both
     /// out of its saved memory.
     pub boot: &'a VmmSpec,
+    /// The digest the parent's verified runtime declares for `boot`'s
+    /// initramfs, set only by the runtime generation that checked it.
+    pub initramfs_sha256: Option<&'a str>,
 }
 
 /// A verified checkpoint materialized into a child state directory before a

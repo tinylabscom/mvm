@@ -636,6 +636,7 @@ fn fc_live_fork_n_children_from_running_parent() {
         .spawn_standby_parent(&StandbyParentSpawn {
             spec: &spec,
             boot: &boot,
+            initramfs_sha256: None,
         })
         .expect("spawn Firecracker fork parent");
     assert_eq!(handle.id, parent_id);
