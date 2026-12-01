@@ -43,6 +43,7 @@ mod cli_dispatch;
 mod durability;
 pub mod entrypoint_resolve;
 pub mod instructions;
+mod local_build;
 pub mod mailbox_grant;
 mod outcome;
 mod pinned_bundle;
@@ -84,6 +85,9 @@ pub enum AssetSpec {
     /// The resident owner's exact project-policy generation and closure.
     /// Host admission revalidates it before signing; it is not a host file.
     CommittedPolicy(mvm_core::plan::AssetIdentity),
+    /// Bind the selected sealed local build's boot members and its source
+    /// runtime archive, for the owned HVF route. Never from `--asset`.
+    LocalBuildBoot,
 }
 
 pub struct AdmitPlanForBootParams<'a> {
@@ -653,6 +657,7 @@ fn admit_with_runtime_evidence(
         p.configured_images_dir,
         p.rootfs_path,
     )?;
+    local_build::refuse_other_origins(&p.assets, p.bundle_pin.is_some())?;
 
     // Refuse before any hashing, bundle reads, or signing: a rejection here
     // must not have already spent the boot work it exists to avoid. Gated on
@@ -846,7 +851,18 @@ fn admit_with_runtime_evidence(
     let mut caller_assets = Vec::with_capacity(p.assets.len());
     for spec in &p.assets {
         match spec {
+            AssetSpec::LocalBuildBoot => {
+                caller_assets.extend(local_build::identities(
+                    p.rootfs_path,
+                    &sha,
+                    p.runtime_config,
+                )?);
+            }
             AssetSpec::File { kind, host_path } => {
+                anyhow::ensure!(
+                    *kind != mvm_core::plan::AssetKind::LocalBuildBootMember,
+                    "a local-build boot member cannot be declared as a file asset"
+                );
                 let resolved = std::fs::canonicalize(host_path)?;
                 let digest = mvm_fs::hash::hash_source(&resolved).with_context(|| {
                     format!(
@@ -1215,9 +1231,9 @@ fn admit_with_runtime_evidence(
         // Folding them in saves two serial F_FULLFSYNCs (~15ms on
         // Apple silicon, ~84ms on KVM arrays) with no ordering loss.
         emit_policy_resolved(admitted.plan(), &emitter, resolution);
-        if let Err(e) = emitter.emit_egress_destinations(admitted.plan(), &egress_destinations) {
-            tracing::warn!(error = %e, "audit emit_egress_destinations failed (non-fatal)");
-        }
+        record_egress_destinations(admitted.plan(), || {
+            emitter.emit_egress_destinations(admitted.plan(), &egress_destinations)
+        })?;
         Ok(())
     };
     let durability = match sync {
@@ -1254,6 +1270,27 @@ fn admit_with_runtime_evidence(
     }
 
     Ok((context, durability))
+}
+
+/// Write `plan.egress_destinations`. It names any destination whose redaction
+/// does not mask, so a plan that downgrades masking is refused when that record
+/// cannot be written; for a plan whose actions all mask it lists destinations
+/// only and stays best-effort.
+fn record_egress_destinations(
+    plan: &mvm_core::plan::ExecutionPlan,
+    emit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let downgrades = !plan.redaction.audit_only_hosts().is_empty();
+    match emit() {
+        Err(e) if downgrades => {
+            Err(e.context("recording the plan's audit-only redaction destinations"))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "audit emit_egress_destinations failed (non-fatal)");
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Resolve a local deployment record only when it sits beside the exact
@@ -1337,6 +1374,31 @@ fn resolve_image_sha256(
 pub(crate) mod admit_plan_tests {
     use super::*;
     use std::io::Write;
+
+    /// A plan that downgrades masking must not launch when the record naming
+    /// the downgrade cannot be written; a plan whose actions all mask keeps
+    /// that record best-effort.
+    #[test]
+    fn an_unrecordable_audit_only_downgrade_refuses_the_launch() {
+        let unwritable = || Err(anyhow::anyhow!("audit chain unwritable"));
+        let plain = mvm_core::plan::test_support::PlanFixture::new().build();
+        assert!(record_egress_destinations(&plain, unwritable).is_ok());
+
+        let mut audit_only = plain.clone();
+        audit_only
+            .redaction
+            .profiles
+            .push(mvm_core::policy::RedactionProfile {
+                host: "logs.example.com".into(),
+                action: mvm_core::policy::RedactionAction::audit_only(),
+            });
+        let err = record_egress_destinations(&audit_only, unwritable).unwrap_err();
+        assert!(format!("{err:#}").contains("audit-only"), "{err:#}");
+
+        let mut audit_default = plain;
+        audit_default.redaction.default = mvm_core::policy::RedactionAction::audit_only();
+        assert!(record_egress_destinations(&audit_default, unwritable).is_err());
+    }
 
     pub(super) fn isolated_home() -> (mvm_core::util::test_env::TestEnv, tempfile::TempDir) {
         let mut env = mvm_core::util::test_env::TestEnv::new();

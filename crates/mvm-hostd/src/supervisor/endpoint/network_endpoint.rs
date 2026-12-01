@@ -653,27 +653,21 @@ fn refuse_credentials_to_audit_only_destinations(
     cfg: &EndpointConfig,
     service: &SubstitutionService,
 ) -> anyhow::Result<()> {
-    if !cfg.redaction.default.masks()
-        && let Some(secret) = cfg.secrets.first()
-    {
-        anyhow::bail!(
-            "secret {} is bound, but this plan's default redaction is audit-only, so \
-             every destination would receive undeclared secret-shaped data unmasked",
-            secret.name,
-        );
-    }
-    let audit_only = cfg
-        .redaction
-        .profiles
-        .iter()
-        .filter(|profile| !profile.action.masks());
-    for profile in audit_only {
-        if let Some(secret) = service.secret_reaching_pattern(&profile.host) {
+    for host in cfg.redaction.audit_only_hosts() {
+        if host == "*"
+            && let Some(secret) = cfg.secrets.first()
+        {
+            anyhow::bail!(
+                "secret {} is bound, but this plan's default redaction is audit-only, so \
+                 every destination would receive undeclared secret-shaped data unmasked",
+                secret.name,
+            );
+        }
+        if let Some(secret) = service.secret_reaching_pattern(host) {
             anyhow::bail!(
                 "secret {secret} may be sent to {host}, which this workload set to audit-only \
                  redaction (--redact {host}=audit); a destination that receives a bound \
                  credential keeps masking — drop the --redact flag or the binding",
-                host = profile.host,
             );
         }
     }

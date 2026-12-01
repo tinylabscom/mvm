@@ -1132,6 +1132,24 @@ OCI run omits the trailing command and dispatches only the Entrypoint/Cmd sealed
 into the image; Nix-built production guests may also use
 `mvmctl machine run --entrypoint` (no shell).
 
+On HVF, `machine run --entrypoint` serves one fresh foreground call with
+one-shot stdin, either of an installed application or, on a source-built
+`mvmctl`, of any sealed template slot that is not an installed bundle (for
+example `--flake` on a sealed image); nothing proves where its bytes came from,
+which is why it is marked unverified. For a local build, admission records the SHA-256 and size of
+the rootfs, its dm-verity tree, `mvm-meta.json` and `rootfs.roothash`, plus the
+digest of the source guest-runtime archive, in the signed plan as
+`local_build_boot_member` identities, mirrored into the `plan.asset_identities`
+audit entry with `runtime_provenance=source-unverified`. The VMM boots private
+copies checked against those digests, so a member rebuilt after admission is
+refused, and the boot needs the same source runtime the plan recorded. A
+release `mvmctl` runs only installed applications on HVF, and an installed
+bundle that is not an application is refused. An unsealed build, a kept-alive session,
+`--attach`, `--stdin -`, `--session`, `--reset`, `--fn` and the `pack build`
+health boot are refused on HVF; run them on Firecracker. Every HVF entrypoint
+boot also needs an enrolled caller identity (`mvmctl env caller-identity
+enroll`).
+
 No setup is needed before a run. An unnamed run claims a standby VM already
 booted from the same image with the same vCPUs and memory when one is ready, and
 cold-boots otherwise. A cold boot is declared on stderr and recorded in the audit
