@@ -32,3 +32,37 @@ pub const ABI_NOT_NEGOTIATED: &str = "ABI_NOT_NEGOTIATED";
 pub const EMBEDDER: &str = "EMBEDDER";
 /// A fault inside the host library itself.
 pub const INTERNAL: &str = "INTERNAL";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole code set, pinned to its wire spelling. These strings cross
+    /// the host-library ABI and land in generated SDK error classes, so a
+    /// rename, a removal, or a re-pointed constant is a breaking change that
+    /// must fail here. Append new codes; never edit or reuse an entry.
+    const PINNED: [(&str, &str); 12] = [
+        ("NOT_FOUND", NOT_FOUND),
+        ("INVALID_SPEC", INVALID_SPEC),
+        ("BACKEND_ERROR", BACKEND_ERROR),
+        ("UNAUTHORIZED", UNAUTHORIZED),
+        ("CONFLICT", CONFLICT),
+        ("REJECTED", REJECTED),
+        ("UNAVAILABLE", UNAVAILABLE),
+        ("RECOVERY_REQUIRED", RECOVERY_REQUIRED),
+        ("INVALID_INPUT", INVALID_INPUT),
+        ("ABI_NOT_NEGOTIATED", ABI_NOT_NEGOTIATED),
+        ("EMBEDDER", EMBEDDER),
+        ("INTERNAL", INTERNAL),
+    ];
+
+    #[test]
+    fn every_code_is_stable_and_the_set_is_complete() {
+        for (spelling, constant) in PINNED {
+            assert_eq!(spelling, constant, "{spelling} was renamed or re-pointed");
+        }
+        let unique: std::collections::BTreeSet<&str> =
+            PINNED.iter().map(|(spelling, _)| *spelling).collect();
+        assert_eq!(unique.len(), PINNED.len(), "two codes share a spelling");
+    }
+}
