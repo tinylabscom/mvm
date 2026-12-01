@@ -313,10 +313,8 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
         let grant_envelope = issue_child_grant(&plan, &child_cfg, ctx.grant_issuer)
             .map_err(|e| StandbyError::ClaimFailed(format!("issue child verb grant: {e:#}")))?;
 
-        let secrets =
-            mvm_core::plan::secrets_from_signed_json(&claim.plan_json).unwrap_or_default();
-        let redaction =
-            mvm_core::plan::redaction_from_signed_json(&claim.plan_json).unwrap_or_default();
+        let secrets = plan.secrets.clone();
+        let redaction = plan.redaction.clone();
         let network_limits = plan
             .effective_network_limits()
             .map_err(|e| StandbyError::ClaimFailed(format!("network limits: {e:#}")))?;

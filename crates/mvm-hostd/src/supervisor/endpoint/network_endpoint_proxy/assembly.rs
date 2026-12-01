@@ -182,9 +182,8 @@ impl SubstitutionService {
         self
     }
 
-    /// Attach a per-destination redaction policy. Default leaves entropy + names
-    /// off everywhere (curated-only baseline); a policy opts specific
-    /// destinations into entropy/name redaction.
+    /// Attach a per-destination redaction policy. Default masks curated secrets
+    /// and PII everywhere; a profile can downgrade a destination to audit-only.
     pub fn with_redaction_policy(mut self, policy: mvm_core::policy::RedactionPolicy) -> Self {
         self.redaction_policy = policy;
         self
@@ -523,7 +522,7 @@ mod server_tests {
     fn from_plan_threads_redaction_policy_onto_the_service() {
         use crate::keyholder::{FileBindingStore, SecretBindingMeta};
         use mvm_core::plan::{SecretBinding, SecretSource};
-        use mvm_core::policy::{EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile};
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
 
         let dir = tempdir().unwrap();
         let bindings = FileBindingStore::with_dir(dir.path().join("bindings"));
@@ -562,20 +561,14 @@ mod server_tests {
             approval_required: false,
         }];
 
-        // A policy that opts api.openai.com into entropy redaction. After
-        // from_plan, resolving that host must yield the opted-in action — proving
-        // the policy reached the live service (not just defaulted).
+        // A policy with an audit-only profile. After from_plan, resolving that
+        // host must yield the profile's action — proving the policy reached the
+        // live service (not just defaulted).
         let policy = RedactionPolicy {
             default: RedactionAction::default(),
             profiles: vec![RedactionProfile {
-                host: "api.openai.com".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                host: "audit.example".into(),
+                action: RedactionAction::audit_only(),
             }],
         };
         let (service, _handed) = SubstitutionService::from_plan(FromPlanInputs {
@@ -596,12 +589,12 @@ mod server_tests {
         .unwrap();
         let resolved = crate::supervisor::inspection::redactor::resolve_redaction(
             service.redaction_policy(),
-            "api.openai.com",
+            "audit.example",
         );
-        assert!(
-            matches!(resolved.entropy, EntropyMode::Redact { .. }),
-            "redaction policy did not reach the service: {:?}",
-            resolved.entropy
+        assert_eq!(
+            resolved,
+            &RedactionAction::audit_only(),
+            "redaction policy did not reach the service"
         );
     }
 }

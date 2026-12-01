@@ -64,8 +64,8 @@ pub use sdk_sidecar::{
     sdk_host_services_in, sdk_sidecar_required, sdk_sidecar_required_for,
 };
 pub use signing::{
-    PlanVerifyError, SignedExecutionPlan, plan_from_admitted_json, redaction_from_signed_json,
-    secrets_from_signed_json, sign_plan, tenant_from_signed_json, verify_plan,
+    PlanVerifyError, SignedExecutionPlan, plan_from_admitted_json, sign_plan,
+    tenant_from_signed_json, verify_plan,
 };
 pub use synthesis::{
     DEFAULT_AUDIT_EVENT_PREFIX, DEFAULT_INTENT, DEFAULT_POLICY_REF, DEFAULT_TENANT, SynthesisInput,

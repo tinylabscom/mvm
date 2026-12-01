@@ -528,6 +528,7 @@ uncovered = [
     "mvmctl pull runtime/node",
     "mvmctl pull runtime/python",
     "mvmctl run --allow-host api.example.com:443 -- curl -sS https://api.example.com/",
+    "mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./ship-logs",
     "mvmctl run --dry-run --json -- python task.py",
     "mvmctl run --dry-run --json --profile restrictive -- python task.py",
     "mvmctl run --image curlimages/curl:latest --allow-host api.github.com:443 -- sh -c 'curl -sS https://example.com; curl -sS https://example.com; curl -sS http://169.254.169.254/latest/meta-data/; curl -sS http://10.0.0.5:8080/'",
