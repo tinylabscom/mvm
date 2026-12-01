@@ -189,7 +189,7 @@ ADR-001 names three explicit non-goals so we don't accidentally commit to defend
 
 - **A malicious host.** mvm trusts the host with the hypervisor and the build keys. If your laptop or your server is compromised, every layer falls.
 - **Multi-tenant guests.** One guest = one workload. Sharing a single guest VM between mutually-distrusting tenants is out of scope.
-- **Hardware-backed key attestation _against a malicious host_.** An opt-in TPM2 provider ships (the `attestation-tpm2` feature), and its measured-boot quotes are a real host-measured attestation input. What it does not do is move the trusted-host boundary: the host still owns the TPM, the connection to it, and the launch material, so a compromised host stays out of scope. Real separation needs confidential-computing hardware (SEV-SNP/TDX), which no shipped backend targets.
+- **Hardware-backed key attestation.** No hardware attestation provider ships; `mvmctl trust attest` reports bind the host identity key and a nonce, not a measured boot. Real separation from a malicious host needs confidential-computing hardware (SEV-SNP/TDX), which no shipped backend targets.
 
 If your threat model needs any of those, mvm is not the right tool today. ADR-001 documents these limits explicitly.
 

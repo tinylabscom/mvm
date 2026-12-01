@@ -110,6 +110,9 @@ pub const MVM_HOSTLIB_ABI_MAJOR: u16 = 1;
 /// 13 added opt-in prompt-step checkpointing.
 /// 14 added `manifest.remove` and `manifest.prune`.
 /// 15 added metadata-only `secret.get`.
+/// Within 15, the always-placeholder `attestation.status` `providers` and
+/// `attestation.verify` `boot_measurement`/`hw_measurement` reply fields were
+/// removed; an older binding reading them sees absent keys.
 pub const MVM_HOSTLIB_ABI_MINOR: u16 = 15;
 
 pub use approval::mvm_hostlib_set_approval_callback;

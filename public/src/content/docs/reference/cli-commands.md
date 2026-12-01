@@ -534,7 +534,7 @@ forward legs.
 | `mvmctl trust remove <KEY_ID>` | Remove a publisher by its 32-character hex `key_id` (see `trust list`). The file is unlinked, not zeroed: public keys are lookup tokens, not secrets |
 | `mvmctl trust attest export [--output <FILE>]` | Emit a fresh attestation report signed by this host; written to stdout unless `--output` is given |
 | `mvmctl trust attest verify <REPORT> [--trust <PUBKEY> \| --trust-self]` | Verify a previously emitted attestation report against a 32-byte raw Ed25519 public key. `--trust` and `--trust-self` are mutually exclusive; the host's own identity key is used when neither is given |
-| `mvmctl trust attest status` | Show the host identity public key and provider availability |
+| `mvmctl trust attest status` | Show the host identity public key |
 
 ## Audit
 

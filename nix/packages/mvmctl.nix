@@ -22,15 +22,12 @@
   mvmSrc,
   libkrun ? null,
   libkrunfw ? null,
-  tpm2-tss ? null,
   withNativeLibkrun ? false,
-  withTpm2 ? false,
   runTests ? true,
 }:
 
 assert withNativeLibkrun -> libkrun != null;
 assert withNativeLibkrun -> libkrunfw != null;
-assert withTpm2 -> tpm2-tss != null;
 
 let
   rustPlatform = (import ./rust-platform.nix { inherit pkgs mvmSrc; }).rustPlatform;
@@ -45,8 +42,7 @@ let
     ++ lib.optionals withNativeLibkrun [
       "mvm-cli/libkrun-sys"
       "mvm-hostd/libkrun-sys"
-    ]
-    ++ lib.optionals withTpm2 [ "mvmctl/attestation-tpm2" ];
+    ];
 in
 rustPlatform.buildRustPackage {
   pname = "mvmctl";
@@ -98,8 +94,7 @@ rustPlatform.buildRustPackage {
   # mvm-build's intentionally dep-only `libkrun-sys` dependency. Keep the
   # default source-built mvmctl package auditable; disable the wrapper only for
   # the opt-in native-libkrun variant so the native sidecar set still builds and
-  # runs its checks. TPM2 forwards through a root-owned feature and stays
-  # auditable.
+  # runs its checks.
   auditable = !withNativeLibkrun;
 
   nativeBuildInputs = [
@@ -118,9 +113,6 @@ rustPlatform.buildRustPackage {
     lib.optionals withNativeLibkrun [
       libkrun
       libkrunfw
-    ]
-    ++ lib.optionals withTpm2 [
-      tpm2-tss
     ];
 
   env = {
