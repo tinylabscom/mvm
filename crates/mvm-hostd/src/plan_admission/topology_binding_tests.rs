@@ -621,11 +621,9 @@ fn a_plan_that_cannot_be_confined_is_refused_while_cores_are_held_and_keeps_its_
     assert_eq!(refused_entries(&host, &plan.tenant.0), 1);
 
     // Once nothing holds a core, the same plan is admitted: its nonce was
-    // never spent by the refusal.
-    std::fs::remove_dir_all(
-        mvm_core::config::topologies_dir_at(host.home.path()).join(&holder.tenant.0),
-    )
-    .unwrap();
+    // never spent by the refusal. No admission is ever withdrawn, so the
+    // records go by hand, with the held-cores index derived from them.
+    std::fs::remove_dir_all(mvm_core::config::topologies_dir_at(host.home.path())).unwrap();
     host.admit(&plan).expect("the nonce was never spent");
 }
 

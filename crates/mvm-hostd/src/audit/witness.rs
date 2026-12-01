@@ -98,11 +98,10 @@ impl WitnessSink for FileWitnessSink {
         format!("file:{}", self.path.display())
     }
 
-    /// An absolute path outside /dev that is a regular file, not a link, or
-    /// does not exist yet.
+    /// A file path [`names_a_file`] accepts that is a regular file, not a
+    /// link, or does not exist yet.
     fn keeps_roots(&self) -> bool {
-        self.path.is_absolute()
-            && !self.path.starts_with("/dev")
+        names_a_file(&self.path)
             && match std::fs::symlink_metadata(&self.path) {
                 Ok(meta) => meta.file_type().is_file(),
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -123,9 +122,15 @@ impl WitnessSink for FileWitnessSink {
             serde_json::to_writer(&mut buf, root)?;
             buf.push(b'\n');
         }
+        // Create only missing parents, privately; an existing directory (a
+        // mount another account reads) keeps its mode.
         if let Some(parent) = self.path.parent() {
-            mvm_core::config::create_private_dir(parent)
-                .context("creating the configured witness file's directory privately")?;
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .context("creating the configured witness file's directory")?;
         }
         // Never follow a link, never block on a FIFO, and write only to a
         // regular file: a pipe nobody reads would hang the caller forever.
@@ -158,31 +163,19 @@ impl WitnessSink for FileWitnessSink {
 /// location the network decides.
 #[derive(Debug, Clone)]
 pub struct HttpWitnessSink {
-    /// Parsed once, by the parser the HTTP client uses; `None` when the
-    /// configured value is no URL at all.
-    url: Option<mvm_http::Url>,
+    /// Parsed once, by [`WitnessTarget::parse`], with the client's parser.
+    url: mvm_http::Url,
     timeout: std::time::Duration,
 }
 
 /// The longest one POST to a witness may take, connect to last byte.
 const HTTP_WITNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What a witness URL that does not parse is shown as. Never a slice of it.
-const INVALID_WITNESS_URL: &str = "<invalid witness URL>";
-
 impl HttpWitnessSink {
-    /// Witness by POSTing newline-delimited JSON to `url`.
-    pub fn new(url: impl AsRef<str>) -> Self {
-        Self {
-            url: mvm_http::Url::parse(url.as_ref()).ok(),
-            timeout: HTTP_WITNESS_TIMEOUT,
-        }
-    }
-
-    /// Witness by POSTing to an already parsed `url`.
+    /// Witness by POSTing newline-delimited JSON to an already parsed `url`.
     pub fn from_url(url: mvm_http::Url) -> Self {
         Self {
-            url: Some(url),
+            url,
             timeout: HTTP_WITNESS_TIMEOUT,
         }
     }
@@ -197,12 +190,9 @@ impl HttpWitnessSink {
     /// The scheme, host and port the client connects to, from the parse it
     /// sends with: no userinfo, path, query or fragment.
     fn display(&self) -> String {
-        match &self.url {
-            Some(url) => match (url.host_str(), url.port_or_known_default()) {
-                (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
-                _ => INVALID_WITNESS_URL.to_string(),
-            },
-            None => INVALID_WITNESS_URL.to_string(),
+        match (self.url.host_str(), self.url.port_or_known_default()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", self.url.scheme()),
+            _ => InvalidSink.to_string(),
         }
     }
 }
@@ -233,17 +223,12 @@ impl WitnessSink for HttpWitnessSink {
     }
 
     fn mark_key(&self) -> String {
-        self.url.as_ref().map_or_else(
-            || INVALID_WITNESS_URL.to_string(),
-            |url| format!("http:{url}"),
-        )
+        format!("http:{}", self.url)
     }
 
-    /// A parsed http(s) URL with a host.
+    /// [`WitnessTarget::parse`] admitted only an http(s) URL with a host.
     fn keeps_roots(&self) -> bool {
-        self.url
-            .as_ref()
-            .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        true
     }
 
     fn witness(&self, roots: &[SignedAuditRoot]) -> Result<()> {
@@ -255,11 +240,8 @@ impl WitnessSink for HttpWitnessSink {
             serde_json::to_writer(&mut body, root)?;
             body.push(b'\n');
         }
-        let Some(url) = &self.url else {
-            anyhow::bail!("witness URL is malformed");
-        };
         let response = mvm_http::blocking::Client::new()
-            .post(url.as_str())
+            .post(self.url.as_str())
             .timeout(self.timeout)
             .body(body)
             .send()
@@ -524,7 +506,7 @@ impl WitnessTarget {
             Some(_) => Err(InvalidSink),
             None => {
                 let path = PathBuf::from(value);
-                if path.is_absolute() && !path.starts_with("/dev") {
+                if names_a_file(&path) {
                     Ok(Some(Self::File(path)))
                 } else {
                     Err(InvalidSink)
@@ -539,6 +521,19 @@ impl WitnessTarget {
             Self::File(path) => Box::new(FileWitnessSink::new(path)),
         }
     }
+}
+
+/// An absolute path to a file outside /dev, read lexically: no `..` (which
+/// could climb into /dev) and no trailing separator (a directory).
+fn names_a_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.is_absolute()
+        && !path.as_os_str().as_bytes().ends_with(b"/")
+        && path.file_name().is_some()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && !path.starts_with("/dev")
 }
 
 /// The sink for a configured value that names none: it keeps nothing, so
@@ -563,7 +558,13 @@ impl WitnessSink for InvalidWitnessSink {
 /// empty means no witnessing, which is the default: a witness the operator did
 /// not choose would be a network call they did not ask for.
 pub fn configured_sink() -> Option<Box<dyn WitnessSink>> {
-    match WitnessTarget::parse(&std::env::var("MVM_AUDIT_WITNESS").ok()?) {
+    sink_for(&std::env::var("MVM_AUDIT_WITNESS").ok()?)
+}
+
+/// The sink a configured value names, if any: [`configured_sink`] without
+/// the environment.
+pub(crate) fn sink_for(value: &str) -> Option<Box<dyn WitnessSink>> {
+    match WitnessTarget::parse(value) {
         Ok(target) => target.map(WitnessTarget::sink),
         Err(InvalidSink) => Some(Box::new(InvalidWitnessSink)),
     }
@@ -957,14 +958,19 @@ pub(crate) mod tests {
             (long, &["SECRETLONG"]),
         ];
         for (raw, secrets) in cases {
-            let sink =
-                HttpWitnessSink::new(&raw).with_timeout(std::time::Duration::from_millis(200));
+            let host = match WitnessTarget::parse(&raw) {
+                Ok(Some(WitnessTarget::Http(url))) => url.host_str().map(str::to_string),
+                _ => None,
+            };
+            let sink: Box<dyn WitnessSink> = match WitnessTarget::parse(&raw) {
+                Ok(Some(WitnessTarget::Http(url))) => Box::new(
+                    HttpWitnessSink::from_url(url)
+                        .with_timeout(std::time::Duration::from_millis(200)),
+                ),
+                _ => Box::new(InvalidWitnessSink),
+            };
             let name = sink.name();
-            let error = if mvm_http::Url::parse(&raw)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .is_some_and(|h| h == "127.0.0.1")
-            {
+            let error = if host.as_deref() == Some("127.0.0.1") {
                 // Only send where it cannot leave the host.
                 format!("{:#}", sink.witness(&[root(1)]).unwrap_err())
             } else {
@@ -974,12 +980,9 @@ pub(crate) mod tests {
                 assert!(!name.contains(secret), "{raw:?}: {name}");
                 assert!(!error.contains(secret), "{raw:?}: {error}");
             }
-            match mvm_http::Url::parse(&raw)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-            {
+            match host {
                 Some(host) => assert!(name.contains(&host), "{raw:?}: {name} vs {host}"),
-                None => assert_eq!(name, INVALID_WITNESS_URL, "{raw:?}"),
+                None => assert_eq!(name, InvalidSink.to_string(), "{raw:?}"),
             }
         }
     }
@@ -1023,6 +1026,8 @@ pub(crate) mod tests {
             ("file:///SECRETH".into(), Want::Invalid),
             ("javascript:SECRETI".into(), Want::Invalid),
             ("relative/SECRETJ".into(), Want::Invalid),
+            ("/private/tmp/../../dev/SECRETK".into(), Want::Invalid),
+            (format!("{}/SECRETL/", dir.path().display()), Want::Invalid),
             ("/dev/null".into(), Want::Invalid),
             (abs, Want::File),
         ];
@@ -1047,5 +1052,26 @@ pub(crate) mod tests {
         assert!(WitnessTarget::parse("  ").unwrap().is_none());
         // Only the valid file case may have written anything.
         assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 1);
+    }
+
+    /// Writing roots creates a missing parent privately and leaves an
+    /// existing one (a mount another account reads) as it was.
+    #[test]
+    fn a_file_witness_never_changes_an_existing_directory_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FileWitnessSink::new(shared.join("roots.jsonl"))
+            .witness(&[root(1)])
+            .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&shared), 0o755);
+        let fresh = shared.join("new");
+        FileWitnessSink::new(fresh.join("roots.jsonl"))
+            .witness(&[root(1)])
+            .unwrap();
+        assert_eq!(mode(&fresh), 0o700);
     }
 }

@@ -108,7 +108,8 @@ names another tenant, or it has no plan file and no owner record and is one
 of: a builder VM (a builder-reserved name and the marker only the builder
 launch path writes; plan admission refuses a workload under such a name), an
 idle warm standby (the pool's own record names it, at this process, and it is
-not claimed), or the process of another listed machine that has a plan (a
+not claimed; a Firecracker preloaded child runs under a random name, and its
+reservation file names the standby whose idle record names the child back), or the process of another listed machine that has a plan (a
 warm parent after its claim, judged by its child's plan); so does a
 machine list that cannot be read at all, and a machine whose owner record
 names another unit than its plan. There is no override and no withdrawal:
@@ -124,8 +125,12 @@ A launch that races a first admission is closed by the post-start recheck.
 Plan admission reads the admitted topology without the admission lock, so a
 launch can be admitted unbound just before a topology. After the VM starts,
 the launch's existing recheck (cold start, warm claim and fork restore) takes
-the admission lock, waiting at most five seconds and refusing if it cannot,
-reads the admitted topologies again, and refuses a plan its tenant's topology
+the admission lock shared (rechecks do not exclude each other, only an
+admission excludes them), waiting at most five seconds and refusing if it
+cannot, verifies its own tenant's record again, reads the cores every tenant
+holds from an index each admission writes under the exclusive lock (removed
+before a record is written and rewritten after, so a crash leaves the verified
+records to decide), and refuses a plan its tenant's topology
 does not bind, or a launch that may use cores any topology now holds
 exclusively (unconfined, or confined to cores that overlap). The refusal stops
 the VM and records `plan.failed`. Admission releases the lock before it
@@ -137,7 +142,8 @@ VM's live marker is on disk before the start returns: Firecracker writes
 restore, which starts its VMM through the same daemon path), libkrun and HVF
 wait for their supervisor's marker, an HVF warm claim links the child's
 marker to the live parent's before resuming it, apple-container starts
-through the HVF supervisor, and QEMU writes `qemu.pid` before it daemonizes.
+through the HVF supervisor, and the QEMU driver waits for QEMU's `-pidfile`
+(`qemu.pid`) before the start returns.
 It is not closed for Wasm: a Wasm module leaves no live marker and has
 already run to completion when the recheck fires, so a Wasm launch admitted
 just before a tenant's first topology runs unbound. Wasm holds no cores and

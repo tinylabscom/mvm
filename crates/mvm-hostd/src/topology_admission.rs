@@ -419,6 +419,12 @@ fn decide(
             format_args!("{e:#}"),
         )
     })?;
+    let mut held = placement::held_by_tenant(&home, request.host_signer_keys_dir)
+        .and_then(|held| record::remove_held(&home).map(|()| held))
+        .map_err(|e| {
+            crate::state_cells::release(&reserved);
+            unreadable(e)
+        })?;
     let record_path = record::persist(&home, tenant, &new).map_err(|e| {
         crate::state_cells::release(&reserved);
         refused(
@@ -427,6 +433,12 @@ fn decide(
             format_args!("{e:#}"),
         )
     })?;
+    held.insert(tenant.to_string(), placement::exclusive_cores(&topology));
+    if let Err(error) = record::write_held(&home, &held) {
+        // The records still decide; launches verify them all until the next
+        // admission writes the index.
+        tracing::warn!(error = %format!("{error:#}"), "the held-cores index was not written");
+    }
     Ok(Decision::New {
         admitted: AdmittedTopology {
             topology,
@@ -584,12 +596,10 @@ pub(crate) fn recheck_admission(
         return Ok(());
     }
     let _lock = record::lock_within(home, wait)?;
-    let topologies = placement::admitted_topologies(home, None)?;
-    let own = topologies
-        .iter()
-        .find(|(tenant, _)| *tenant == plan.tenant)
-        .map(|(_, topology)| topology);
-    let unit = check_topology_binding(plan, own)?;
+    // Only the launch's own record is verified; the others' cores come from
+    // the index the admissions under the exclusive lock derived from theirs.
+    let own = last_admitted_topology(home, &plan.tenant, None)?;
+    let unit = check_topology_binding(plan, own.as_ref())?;
     use mvm_contract::plan::topology::CorePlacement;
     use mvm_contract::protocol::cpu_set::CpuSet;
     // The launch's own exclusive cores are its to use.
@@ -597,12 +607,7 @@ pub(crate) fn recheck_admission(
         Some(CorePlacement::Exclusive(cores)) => CpuSet::from_cores(cores),
         Some(CorePlacement::Floating) | None => CpuSet::default(),
     };
-    let held = topologies
-        .iter()
-        .fold(CpuSet::default(), |held, (_, topology)| {
-            held.union(&placement::exclusive_cores(topology))
-        })
-        .difference(&own_cores);
+    let held = placement::admitted_cores(home, None)?.difference(&own_cores);
     let collides = match allowed {
         None => !held.is_empty(),
         Some(cores) => !cores.intersection(&held).is_empty(),
@@ -669,7 +674,7 @@ fn check_running_units(
                         && plan_absent(&plan_path)
                         && (is_builder(home, &machine.name)
                             || pid_of(&machine.name).is_some_and(|pid| {
-                                planned.contains(&pid) || is_idle_standby(&machine.name, pid)
+                                planned.contains(&pid) || is_idle_standby(home, &machine.name, pid)
                             })) =>
                 {
                     None
@@ -699,21 +704,31 @@ fn is_builder(home: &Path, name: &str) -> bool {
             .is_file()
 }
 
-/// An idle warm standby: the pool's own record for `name` names this process
-/// and has not been claimed. A claimed standby becomes a workload with a plan.
-fn is_idle_standby(name: &str, pid: i32) -> bool {
-    let Ok(dir) = mvm_core::config::pool_standby_dir(name) else {
+/// An idle warm standby, by the pool's own record, at this process and not
+/// claimed (a claimed standby becomes a workload with a plan). A standby
+/// parent runs under its standby id. A Firecracker preloaded child runs under
+/// a random name; its reservation file names the standby whose record names
+/// it back.
+fn is_idle_standby(home: &Path, name: &str, pid: i32) -> bool {
+    let reservation = mvm_core::config::vm_state_dir_at(home, name)
+        .join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE);
+    let reserved_by = std::fs::read_to_string(reservation).ok();
+    let id = reserved_by.as_deref().unwrap_or(name);
+    // The reservation is read from disk: it must name one path component.
+    if crate::audit::prune_pins::validate_tenant(id).is_err() {
         return false;
-    };
-    std::fs::read(dir.join("standby.json"))
+    }
+    std::fs::read(mvm_core::config::pool_standby_dir_at(home, id).join("standby.json"))
         .ok()
         .and_then(|bytes| {
             serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
         })
         .is_some_and(|record| {
-            record.id == name
+            record.id == id
                 && i64::from(record.pid) == i64::from(pid)
                 && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
+                && (reserved_by.is_none()
+                    || record.preloaded_child_vm_name.as_deref() == Some(name))
         })
 }
 

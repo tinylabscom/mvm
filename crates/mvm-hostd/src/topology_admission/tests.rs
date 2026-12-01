@@ -1245,10 +1245,15 @@ fn a_stalled_witness_times_out_and_its_url_secrets_stay_out_of_the_outcome() {
     let host = Host::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let sink = crate::audit::witness::HttpWitnessSink::new(format!(
-        "http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN"
-    ))
-    .with_timeout(std::time::Duration::from_millis(300));
+    let Ok(Some(crate::audit::witness::WitnessTarget::Http(url))) =
+        crate::audit::witness::WitnessTarget::parse(&format!(
+            "http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN"
+        ))
+    else {
+        panic!("an HTTP witness");
+    };
+    let sink = crate::audit::witness::HttpWitnessSink::from_url(url)
+        .with_timeout(std::time::Duration::from_millis(300));
     assert!(!sink.name().contains("hunter2") && !sink.name().contains("SECRETTOKEN"));
     let started = std::time::Instant::now();
     let delivery = admit_to(&host, &sink).witness;
@@ -1313,6 +1318,21 @@ fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
     let free = mvm_contract::protocol::cpu_set::CpuSet::parse("4-7").unwrap();
     recheck_admission(&home, &theirs, Some(&free), wait).expect("confined to free cores");
 
+    // The cores come from the index the admission wrote; without it, the
+    // verified records decide the same way.
+    assert_eq!(
+        record::read_held(&home).unwrap().unwrap()[TENANT].to_string(),
+        "2-3"
+    );
+    record::remove_held(&home).unwrap();
+    assert!(recheck_admission(&home, &theirs, None, wait).is_err());
+    recheck_admission(&home, &theirs, Some(&free), wait).expect("confined to free cores");
+
+    // Rechecks share the lock; only an admission excludes them.
+    let _another_recheck = record::lock_within(&home, wait).unwrap();
+    recheck_admission(&home, &theirs, Some(&free), wait).expect("not excluded by a recheck");
+    drop(_another_recheck);
+
     let _held_by_an_admission = record::lock(&home).unwrap();
     let started = std::time::Instant::now();
     let err = recheck_admission(&home, &theirs, Some(&free), wait).unwrap_err();
@@ -1324,8 +1344,13 @@ fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
 }
 
 /// Record `name` in the warm pool, as its launcher does, at this process.
-fn pool_record(name: &str, state: mvm_contract::protocol::vm_backend::StandbyState) {
-    let dir = mvm_core::config::pool_standby_dir(name).unwrap();
+fn pool_record(
+    host: &Host,
+    name: &str,
+    preloaded_child: Option<&str>,
+    state: mvm_contract::protocol::vm_backend::StandbyState,
+) {
+    let dir = mvm_core::config::pool_standby_dir_at(host.home.path(), name);
     std::fs::create_dir_all(&dir).unwrap();
     let record = serde_json::json!({
         "id": name,
@@ -1337,6 +1362,7 @@ fn pool_record(name: &str, state: mvm_contract::protocol::vm_backend::StandbySta
         "binding_nonce": "n",
         "spawned_unix_secs": 0,
         "state": state,
+        "preloaded_child_vm_name": preloaded_child,
     });
     std::fs::write(dir.join("standby.json"), record.to_string()).unwrap();
 }
@@ -1355,14 +1381,14 @@ fn an_idle_warm_standby_does_not_block_admission_but_its_name_alone_proves_nothi
             strays(&host, &topology(1)),
             [format!("{standby} (its plan cannot be read)")]
         );
-        pool_record(standby, StandbyState::Idle);
+        pool_record(&host, standby, None, StandbyState::Idle);
         admitted(host.admit(&host.sign(&topology(1))).unwrap());
     }
     {
         // Claimed, with no plan yet beside it: not exempt.
         let host = Host::new();
         running(&host, standby);
-        pool_record(standby, StandbyState::Claimed);
+        pool_record(&host, standby, None, StandbyState::Claimed);
         assert_eq!(
             strays(&host, &topology(1)),
             [format!("{standby} (its plan cannot be read)")]
@@ -1372,8 +1398,47 @@ fn an_idle_warm_standby_does_not_block_admission_but_its_name_alone_proves_nothi
         // A standby-named machine with a plan is judged on its plan.
         let host = Host::new();
         running_plan(&host, standby, &plan_for(TENANT, "stray"));
-        pool_record(standby, StandbyState::Idle);
+        pool_record(&host, standby, None, StandbyState::Idle);
         assert_eq!(strays(&host, &topology(1)), [standby]);
+    }
+}
+
+/// A Firecracker preloaded standby child, laid out as a refill leaves it: a
+/// random name, its VMM's pid file, the reservation naming its standby, no
+/// plan and no owner. The standby's idle record naming the child back exempts
+/// it; the reservation alone, a record naming another child, or a claimed
+/// record does not.
+#[test]
+fn an_idle_preloaded_standby_child_does_not_block_admission() {
+    use mvm_contract::protocol::vm_backend::StandbyState;
+    let (standby, child) = ("standby-00000000000000bb", "calm-otter-01");
+    let refused = [format!("{child} (its plan cannot be read)")];
+    let preloaded = |host: &Host| {
+        let dir = mvm_core::config::vm_state_dir_at(host.home.path(), child);
+        mvm_core::config::create_private_dir(&dir).unwrap();
+        std::fs::write(dir.join("fc.pid"), std::process::id().to_string()).unwrap();
+        std::fs::write(
+            dir.join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE),
+            standby,
+        )
+        .unwrap();
+    };
+    for (record, admits) in [
+        (None, false),
+        (Some((Some("other-child-02"), StandbyState::Idle)), false),
+        (Some((Some(child), StandbyState::Claimed)), false),
+        (Some((Some(child), StandbyState::Idle)), true),
+    ] {
+        let host = Host::new();
+        preloaded(&host);
+        if let Some((names, state)) = record {
+            pool_record(&host, standby, names, state);
+        }
+        if admits {
+            admitted(host.admit(&host.sign(&topology(1))).unwrap());
+        } else {
+            assert_eq!(strays(&host, &topology(1)), refused, "{record:?}");
+        }
     }
 }
 
@@ -1449,9 +1514,17 @@ fn a_signed_verb_grant_and_a_signed_topology_never_verify_as_each_other() {
 /// A refused witness value is never echoed: it may carry credentials.
 #[test]
 fn a_refused_witness_value_is_never_echoed() {
-    assert!(crate::audit::witness::WitnessTarget::parse("relative/SECRETVALUE").is_err());
-    let refusal = check_witness(Some(&crate::audit::witness::InvalidWitnessSink)).unwrap_err();
-    assert!(!refusal.to_string().contains("SECRETVALUE"), "{refusal}");
+    for value in [
+        "relative/SECRETVALUE",
+        "https://user:SECRETVALUE@[bad",
+        "/tmp/../dev/SECRETVALUE",
+    ] {
+        let sink = crate::audit::witness::sink_for(value).expect("a configured sink");
+        let refusal = check_witness(Some(&*sink)).unwrap_err();
+        assert_eq!(refusal.stage, RefusalStage::Witness);
+        let shown = format!("{refusal} {refusal:?} {}", sink.name());
+        assert!(!shown.contains("SECRETVALUE"), "{shown}");
+    }
 }
 
 /// A sink that accepts the configuration and refuses every root.

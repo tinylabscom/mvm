@@ -785,6 +785,11 @@ pub fn pool_standby_dir(id: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(mvm_pool_dir()?.join(id))
 }
 
+/// [`pool_standby_dir`] under an explicit `mvm_home`.
+pub fn pool_standby_dir_at(mvm_home: impl AsRef<std::path::Path>, id: &str) -> std::path::PathBuf {
+    mvm_home.as_ref().join("pool").join(id)
+}
+
 /// Filename of libkrun's per-port vsock listener socket: `vsock-<port>.sock`.
 /// The single source of truth for the name. Callers that already hold the
 /// per-VM dir (e.g. a `VsockTransport` constructed from an explicit dir)

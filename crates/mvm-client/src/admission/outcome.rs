@@ -150,7 +150,7 @@ pub(crate) fn seal_recorded_failure(emitter: &AuditEmitter, plan: &ExecutionPlan
 }
 
 fn emit_failure(emitter: &AuditEmitter, plan: &ExecutionPlan, class: &str, err: &anyhow::Error) {
-    let msg = format!("{err:#}");
+    let msg = mvm_hostd::plan_admission::audited_reason(err);
     if let Err(e) = emitter.emit_failed(plan, class, &msg) {
         tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
     }

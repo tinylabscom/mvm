@@ -3303,9 +3303,13 @@ listed. A first admission therefore refuses every running machine of the
 tenant. A running machine of any tenant whose plan cannot be read counts
 too, except a builder VM (a builder-reserved name, no plan, and the marker
 only the builder launch path writes; no workload is admitted under such a
-name), an idle warm standby the pool's own record names, and a claimed warm
-parent, which is judged by its child's plan. A launch admitted just before a topology is stopped by its post-start
-recheck if the topology does not bind it, or holds cores it may use.
+name), an idle warm standby the pool's own record names (a Firecracker
+preloaded child too: its reservation file names the standby, whose idle
+record names the child back), and a claimed warm parent, which is judged by
+its child's plan. A launch admitted just before a topology is stopped by its
+post-start recheck if the topology does not bind it, or holds cores it may
+use; a Wasm launch is the exception, because it leaves no live marker and has
+already run when the recheck fires.
 
 While any tenant on the host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU, HVF, apple-container, Wasm)

@@ -32,7 +32,14 @@ fn a_quarantined_workload_is_refused() {
             workload: p.workload.0.clone(),
         },
     );
-    assert!(still_admitted(&p, None).is_err());
+    let err = still_admitted(&p, None).unwrap_err();
+    // Audited as the fixed reason, however much context is added above it.
+    let err = err.context("backend start after signed-plan admission");
+    assert_eq!(
+        super::containment_recheck::audited_reason(&err),
+        super::containment_recheck::CONTAINMENT_REASON
+    );
+    assert!(format!("{err:#}").contains("no longer admits"), "{err:#}");
 }
 
 #[test]

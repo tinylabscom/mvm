@@ -10,6 +10,24 @@
 use anyhow::{Context, Result};
 use mvm_core::plan::ExecutionPlan;
 
+/// The fixed reason audited for a launch [`still_admitted`] refused.
+pub const CONTAINMENT_REASON: &str = "the workload ledger or the tenant's topology stopped \
+                                      admitting the launch while it was in flight";
+
+/// A refusal whose audited reason is fixed: the error chain beneath it (record
+/// paths, lock and binding text) reaches the operator, never the audit chain.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("{0}")]
+pub struct AuditedReason(pub &'static str);
+
+/// What a failure audit records for `err`: its fixed reason when it carries
+/// one, else its whole chain.
+#[must_use]
+pub fn audited_reason(err: &anyhow::Error) -> String {
+    err.downcast_ref::<AuditedReason>()
+        .map_or_else(|| format!("{err:#}"), |reason| reason.0.to_string())
+}
+
 /// Fail closed unless the workload is still admitted at the plan's epoch and
 /// the plan is still bound as the tenant's admitted topology requires. Any
 /// failure, including an unreadable ledger or topology record, refuses.
@@ -20,14 +38,17 @@ pub(crate) fn still_admitted(
     let home = super::host_gates::mvm_home_path();
     super::host_gates::load_gate_and_admit(plan, &home)
         .map(|_| ())
-        .context("the workload ledger no longer admits this launch")?;
-    crate::topology_admission::recheck_admission(
-        &home,
-        plan,
-        allowed_cpus,
-        crate::topology_admission::RECHECK_LOCK_WAIT,
-    )
-    .context("the topologies admitted on this host no longer admit this launch")
+        .context("the workload ledger no longer admits this launch")
+        .and_then(|()| {
+            crate::topology_admission::recheck_admission(
+                &home,
+                plan,
+                allowed_cpus,
+                crate::topology_admission::RECHECK_LOCK_WAIT,
+            )
+            .context("the topologies admitted on this host no longer admit this launch")
+        })
+        .context(AuditedReason(CONTAINMENT_REASON))
 }
 
 /// A restored fork is live; stop it if contained, retaining custody on uncertain stop.
@@ -65,8 +86,7 @@ pub(super) fn undo<'a>(
         admitted,
         emitter,
         stage: "workload-contained",
-        reason: "the workload ledger or the tenant's topology stopped admitting the launch \
-                 while it was in flight",
+        reason: CONTAINMENT_REASON,
         err,
     }
 }

@@ -59,14 +59,17 @@ Refused, audited as topology.admission_refused, and nothing persisted:
     last admitted generation and still declared here, listed by name: a
     first admission refuses every running machine of the tenant, and a
     machine of any tenant whose plan cannot be read counts (builder VMs
-    and idle warm standbys excepted);
+    and idle warm standbys excepted, a Firecracker preloaded standby child
+    included, by the pool's own record);
   - when the backend cannot enforce a requirement, a core is missing or
     held, or the host budget cannot hold every unit at once.
 
 While any tenant on this host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU, HVF, apple-container,
 Wasm) is refused, for every tenant; Firecracker launches of floating units
-run on the cores left over.";
+run on the cores left over. A launch admitted just before a topology is
+stopped after it starts if the topology does not bind it, except a Wasm
+launch, which has already run by then.";
 
 pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Result<()> {
     match args.action {

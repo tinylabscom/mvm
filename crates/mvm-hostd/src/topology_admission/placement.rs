@@ -370,11 +370,37 @@ pub(crate) fn held_on_host(
     host: &HostCpus,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<CpuSet> {
+    Ok(admitted_cores(home, host_signer_keys_dir)?.union(&host.held_by_live_machines()))
+}
+
+/// The exclusive cores each tenant's last admitted generation holds: from the
+/// index every admission writes, or, with no index, from the verified records.
+///
+/// # Errors
+///
+/// The index or a record cannot be read, or a record does not verify.
+pub(crate) fn held_by_tenant(
+    home: &Path,
+    host_signer_keys_dir: Option<&Path>,
+) -> Result<std::collections::BTreeMap<String, CpuSet>> {
+    if let Some(held) = super::record::read_held(home)? {
+        return Ok(held);
+    }
     Ok(admitted_topologies(home, host_signer_keys_dir)?
-        .iter()
-        .fold(host.held_by_live_machines(), |held, (_, topology)| {
-            held.union(&exclusive_cores(topology))
-        }))
+        .into_iter()
+        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
+        .collect())
+}
+
+/// Every core an admitted topology holds exclusively, across tenants.
+///
+/// # Errors
+///
+/// As [`held_by_tenant`].
+pub(crate) fn admitted_cores(home: &Path, host_signer_keys_dir: Option<&Path>) -> Result<CpuSet> {
+    Ok(held_by_tenant(home, host_signer_keys_dir)?
+        .values()
+        .fold(CpuSet::default(), |held, cores| held.union(cores)))
 }
 
 #[cfg(test)]

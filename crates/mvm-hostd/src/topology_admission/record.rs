@@ -5,11 +5,13 @@
 //! generation is a new file; earlier ones stay. Each record carries the
 //! signed topology exactly as admitted, so it can be verified again later.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use mvm_contract::assurance::Sha256Digest;
 use mvm_contract::plan::topology::SignedTopology;
+use mvm_contract::protocol::cpu_set::CpuSet;
 use mvm_contract::timestamp::UtcTimestamp;
 use mvm_core::atomic_io;
 use serde::{Deserialize, Serialize};
@@ -49,9 +51,10 @@ pub(super) fn record_path(home: &Path, tenant: &str, generation: u64) -> PathBuf
     tenant_dir(home, tenant).join(file_name(generation))
 }
 
-/// [`lock`], waiting at most `wait` for an admission in progress to finish.
-/// The holder is another process with no event to wait on, so this retries on
-/// a short backoff; admission holds the lock only while it decides, never
+/// [`lock`], shared, waiting at most `wait` for an admission in progress to
+/// finish. Readers hold it together; only an admission excludes them. The
+/// holder is another process with no event to wait on, so this retries on a
+/// short backoff; admission holds the lock only while it decides, never
 /// across a network call.
 ///
 /// # Errors
@@ -62,7 +65,7 @@ pub(crate) fn lock_within(home: &Path, wait: std::time::Duration) -> Result<atom
     let deadline = std::time::Instant::now() + wait;
     let mut backoff = std::time::Duration::from_millis(2);
     loop {
-        if let Some(lock) = atomic_io::FileLock::try_acquire(&dir.join("admission"))? {
+        if let Some(lock) = atomic_io::FileLock::try_acquire_shared(&dir.join("admission"))? {
             return Ok(lock);
         }
         let now = std::time::Instant::now();
@@ -142,6 +145,58 @@ pub(super) fn persist(
         .with_context(|| format!("sealing {}", path.display()))?;
     atomic_io::sync_dir(&dir)?;
     Ok(path)
+}
+
+const HELD_INDEX: &str = "held-cores.json";
+
+/// The exclusive cores each tenant's last admitted generation holds, derived
+/// from the verified records at each admission so a launch need not verify
+/// every tenant's record. `None` when there is no index; the records decide.
+///
+/// # Errors
+///
+/// The index exists but cannot be read.
+pub(super) fn read_held(home: &Path) -> Result<Option<BTreeMap<String, CpuSet>>> {
+    let path = mvm_core::config::topologies_dir_at(home).join(HELD_INDEX);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("reading the held-cores index"),
+    };
+    let lists: BTreeMap<String, String> =
+        serde_json::from_slice(&bytes).context("parsing the held-cores index")?;
+    lists
+        .into_iter()
+        .map(|(tenant, list)| Ok((tenant, CpuSet::parse(&list)?)))
+        .collect::<Result<_>>()
+        .map(Some)
+        .context("parsing the held-cores index")
+}
+
+/// Drop the index before a record changes, so a crash before
+/// [`write_held`] leaves the records to decide rather than a stale index.
+pub(super) fn remove_held(home: &Path) -> Result<()> {
+    let path = mvm_core::config::topologies_dir_at(home).join(HELD_INDEX);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).context("removing the held-cores index")
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn write_held(home: &Path, held: &BTreeMap<String, CpuSet>) -> Result<()> {
+    let lists: BTreeMap<&str, String> = held
+        .iter()
+        .filter(|(_, cores)| !cores.is_empty())
+        .map(|(tenant, cores)| (tenant.as_str(), cores.to_string()))
+        .collect();
+    let bytes = serde_json::to_vec(&lists).context("serializing the held-cores index")?;
+    atomic_io::atomic_write(
+        &mvm_core::config::topologies_dir_at(home).join(HELD_INDEX),
+        &bytes,
+    )
+    .context("writing the held-cores index")
 }
 
 #[cfg(test)]
