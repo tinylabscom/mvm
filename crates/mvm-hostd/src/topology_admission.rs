@@ -54,6 +54,9 @@ pub use record::pending_records;
 pub const TOPOLOGY_ADMITTED_EVENT: &str = "topology.admitted";
 /// Chain event for a refused topology generation.
 pub const TOPOLOGY_ADMISSION_REFUSED_EVENT: &str = "topology.admission_refused";
+/// Chain event for a pending generation a higher one supersedes: it was
+/// written, perhaps audited as admitted, and never came into force.
+pub const TOPOLOGY_ADMISSION_ABANDONED_EVENT: &str = "topology.admission_abandoned";
 
 /// Name the transient budget hold is taken under. It is released before
 /// admission returns: each unit reserves its own capacity when its plan is
@@ -297,12 +300,31 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             let tenant = request.tenant.0.as_str();
             let generation = admitted.topology.generation;
             // In force only once audited, by the rename, last.
-            let committed = audit_admitted(request, &admitted).and_then(|()| {
-                record::activate(&home, tenant, generation).context(
-                    "topology.admitted is written, but the generation is not in force; \
-                     admit it again to complete it",
-                )
-            });
+            let committed = match audit_admitted(request, &admitted) {
+                Err(audit) => {
+                    // Not audited: the pending record and the cells go.
+                    crate::state_cells::release(&reserved);
+                    record::discard_pending(&home, tenant, generation);
+                    // A first generation leaves no empty tenant directory.
+                    let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
+                    Err(audit.context("the new generation is not in force"))
+                }
+                // Audited: the pending record and its cells stay, and the
+                // generation is reserved for this digest until it completes
+                // or a higher one abandons it in the chain.
+                Ok(()) => {
+                    record::activate(&home, tenant, generation).map_err(|error| match error {
+                        record::ActivateError::NotRenamed(error) => error.context(
+                            "topology.admitted is written, but the generation is not in force; \
+                         admit the same document again to complete it",
+                        ),
+                        record::ActivateError::NotDurable(error) => error.context(
+                            "the generation is in force but may not survive a power loss; \
+                         nothing the previous generation declared was removed",
+                        ),
+                    })
+                }
+            };
             let result = match committed {
                 Ok(_) => {
                     // Only now, still under the lock, is the cache rebuilt
@@ -324,13 +346,7 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     }
                     Ok(admitted)
                 }
-                Err(error) => {
-                    crate::state_cells::release(&reserved);
-                    record::discard_pending(&home, tenant, generation);
-                    // A first generation leaves no empty tenant directory.
-                    let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
-                    Err(error.context("the new generation is not in force"))
-                }
+                Err(error) => Err(error),
             };
             // Released before the witness is contacted: a slow witness must not
             // hold back launches, whose post-start recheck takes this lock.
@@ -395,6 +411,7 @@ fn decide(
     let lock = record::lock(&home).map_err(unreadable)?;
     let last = record::last_admitted(&home, tenant).map_err(unreadable)?;
     let same = check_generation(&topology, &digest, last.as_ref())?;
+    settle_pending(request, &home, &topology, &digest)?;
     let previous = last_admitted_topology(&home, request.tenant, request.host_signer_keys_dir)
         .map_err(unreadable)?;
     // The authoritative snapshot of running machines is this one, under the
@@ -746,6 +763,71 @@ fn still_admitted(
 }
 
 /// Returns whether this is the generation already on record.
+/// Settle a pending record an earlier admission left: a lower generation is
+/// refused, the same generation only with the same digest (which completes
+/// it), and a higher generation abandons it, recorded in the chain first,
+/// since it may already be audited as admitted.
+fn settle_pending(
+    request: &TopologyAdmissionRequest<'_>,
+    home: &Path,
+    topology: &Topology,
+    digest: &Sha256Digest,
+) -> Result<(), TopologyRefused> {
+    let tenant = request.tenant.0.as_str();
+    let pending = record::pending_record(home, tenant).map_err(|e| {
+        refused(
+            RefusalStage::Record,
+            RECORDS_UNREADABLE,
+            format_args!("{e:#}"),
+        )
+    })?;
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    match topology.generation.cmp(&pending.generation) {
+        std::cmp::Ordering::Less => Err(refused(
+            RefusalStage::Generation,
+            "the generation is lower than a pending generation",
+            format_args!(
+                "generation {} is lower than pending generation {}",
+                topology.generation, pending.generation
+            ),
+        )),
+        std::cmp::Ordering::Equal if pending.digest != *digest => Err(refused(
+            RefusalStage::Generation,
+            "the generation is pending with another digest",
+            format_args!(
+                "generation {} is pending with digest {}; this topology's digest is {digest}",
+                pending.generation, pending.digest
+            ),
+        )),
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Greater => {
+            request
+                .emitter
+                .emit_topology_decision(
+                    request.tenant,
+                    TOPOLOGY_ADMISSION_ABANDONED_EVENT,
+                    [
+                        ("generation".to_string(), pending.generation.to_string()),
+                        ("topology_digest".to_string(), pending.digest.to_string()),
+                        ("superseded_by".to_string(), topology.generation.to_string()),
+                        authorizer(),
+                    ],
+                )
+                .map_err(|e| {
+                    refused(
+                        RefusalStage::Record,
+                        "the pending generation cannot be abandoned",
+                        format_args!("{e:#}"),
+                    )
+                })?;
+            record::discard_pending(home, tenant, pending.generation);
+            Ok(())
+        }
+    }
+}
+
 fn check_generation(
     topology: &Topology,
     digest: &Sha256Digest,

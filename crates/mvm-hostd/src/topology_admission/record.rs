@@ -133,8 +133,9 @@ const PENDING: &str = ".pending";
 
 /// Write `record` under its pending name and sync it and its directory. It is
 /// not in force until [`activate`] renames it, after its admission is
-/// audited; a pending record an earlier admission left behind is removed
-/// first.
+/// audited. The caller has already settled any pending record left behind
+/// (the same generation and digest, or abandoned in the audit chain); what is
+/// left is removed first.
 ///
 /// # Errors
 ///
@@ -179,21 +180,85 @@ pub(super) fn persist_pending(
 ///
 /// The rename failed; the generation stays pending, and an admission of it
 /// again completes it.
-pub(super) fn activate(home: &Path, tenant: &str, generation: u64) -> Result<PathBuf> {
+pub(super) fn activate(
+    home: &Path,
+    tenant: &str,
+    generation: u64,
+) -> std::result::Result<PathBuf, ActivateError> {
     #[cfg(test)]
-    anyhow::ensure!(
-        FAIL_PERSIST.get() != Some(PersistFailure::Activate),
-        "injected: the record cannot be put in force"
-    );
+    if FAIL_PERSIST.get() == Some(PersistFailure::Activate) {
+        return Err(ActivateError::NotRenamed(anyhow::anyhow!(
+            "injected: the record cannot be put in force"
+        )));
+    }
     let active = record_path(home, tenant, generation);
     std::fs::rename(pending_path(home, tenant, generation), &active)
-        .with_context(|| format!("putting {} in force", active.display()))?;
-    // Renamed is in force; a sync that fails after it changes nothing the
-    // caller could undo, so it is reported, not returned.
-    if let Err(error) = atomic_io::sync_dir(&tenant_dir(home, tenant)) {
-        tracing::warn!(error = %format!("{error:#}"), "syncing the topology store after a rename");
+        .with_context(|| format!("putting {} in force", active.display()))
+        .map_err(ActivateError::NotRenamed)?;
+    // In force on disk, durable only once the directory is synced.
+    let mut last = None;
+    for _ in 0..3 {
+        #[cfg(test)]
+        let synced = if FAIL_PERSIST.get() == Some(PersistFailure::SyncAfterRename) {
+            Err(anyhow::anyhow!("injected: the directory cannot be synced"))
+        } else {
+            atomic_io::sync_dir(&tenant_dir(home, tenant))
+        };
+        #[cfg(not(test))]
+        let synced = atomic_io::sync_dir(&tenant_dir(home, tenant));
+        match synced {
+            Ok(()) => return Ok(active),
+            Err(error) => last = Some(error),
+        }
     }
-    Ok(active)
+    Err(ActivateError::NotDurable(last.unwrap_or_else(|| {
+        anyhow::anyhow!("the directory sync was not attempted")
+    })))
+}
+
+/// Why [`activate`] did not commit.
+#[derive(Debug)]
+pub(super) enum ActivateError {
+    /// The record is still pending: the previous generation is in force.
+    NotRenamed(anyhow::Error),
+    /// The record is in force but may not survive a power loss.
+    NotDurable(anyhow::Error),
+}
+
+/// The pending record of `tenant`, if one is left: written, perhaps audited,
+/// not in force.
+///
+/// # Errors
+///
+/// The tenant's directory or the pending record cannot be read.
+pub(super) fn pending_record(home: &Path, tenant: &str) -> Result<Option<AdmittedTopologyRecord>> {
+    let mut highest: Option<(u64, PathBuf)> = None;
+    for path in pending_in(&tenant_dir(home, tenant))? {
+        let generation = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(PENDING))
+            .and_then(parse_file_name);
+        if let Some(generation) = generation
+            && highest.as_ref().is_none_or(|(g, _)| generation > *g)
+        {
+            highest = Some((generation, path));
+        }
+    }
+    let Some((generation, path)) = highest else {
+        return Ok(None);
+    };
+    let bytes = crate::audit::witness::read_regular(&path, MAX_RECORD_BYTES)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let record: AdmittedTopologyRecord =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    ensure!(
+        record.generation == generation,
+        "{} records generation {}",
+        path.display(),
+        record.generation
+    );
+    Ok(Some(record))
 }
 
 /// Remove a generation's pending record, best effort: a pending record is
@@ -377,6 +442,8 @@ pub(super) enum PersistFailure {
     Sync,
     /// After the admission is audited, when the record is put in force.
     Activate,
+    /// After the rename, when the directory is synced.
+    SyncAfterRename,
 }
 
 #[cfg(test)]

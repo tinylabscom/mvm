@@ -182,13 +182,22 @@ decide; both paths keep the cores held.
 No generation is in force without its audit entry, across a crash too. An
 admission reserves the new generation's state cells, writes it under a
 pending name that readers never match, syncs it and its directory, writes
-`topology.admitted`, and only then renames the record to its active name. A
-failure or crash at any step before the rename leaves the previous generation
-in force: a failed step removes the pending record and releases the cells it
-reserved, and a pending record a crash left behind is ignored by readers,
-listed by `mvmctl doctor`, and removed by the next admission. An admission
-whose rename failed after its entry was written is completed by admitting
-the same generation again, which writes a second `topology.admitted` for it.
+`topology.admitted`, renames the record to its active name, and syncs the
+directory again; only then does it remove what the previous generation
+declared and the new one dropped.
+
+- A failure before `topology.admitted` is written removes the pending record
+  and releases the cells it reserved; the previous generation stays in force.
+- Once `topology.admitted` may be written, the pending record and its cells
+  stay, and the generation is reserved for that digest: admitting the same
+  document again completes it (and writes a second `topology.admitted`),
+  another document for that generation or a lower one is refused, and a
+  higher generation first records `topology.admission_abandoned` for it, then
+  removes it. A pending record a crash left behind is treated the same way,
+  whether or not its entry was written, and `mvmctl doctor` lists it.
+- A rename whose directory sync still fails after three attempts is reported
+  as not durable: the record is in force on disk, but the cells stay
+  reserved and nothing the previous generation declared is removed.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that

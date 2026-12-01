@@ -1755,39 +1755,35 @@ fn a_failed_first_record_leaves_no_tenant_directory() {
     assert!(!host.tenant_dir().exists());
 }
 
+/// The generation in force for `TENANT`, read as launches read it.
+fn in_force(host: &Host) -> Option<u64> {
+    last_admitted_topology(
+        host.home.path(),
+        &TenantId(TENANT.to_string()),
+        Some(&host.keys()),
+    )
+    .unwrap()
+    .map(|topology| topology.generation)
+}
+
+fn chain_count(host: &Host, event: &str) -> usize {
+    std::fs::read_to_string(
+        host.home
+            .path()
+            .join("audit")
+            .join(format!("{TENANT}.jsonl")),
+    )
+    .unwrap()
+    .matches(&format!("\"{event}\""))
+    .count()
+}
+
 /// A new generation is written pending and put in force by a rename only
-/// after `topology.admitted` is written. A failure at any step before the
-/// rename leaves the previous generation in force and nothing pending; a
-/// pending record a crash left behind is never read, and the next admission
-/// removes it. An admission whose rename failed is completed by admitting the
-/// same generation again.
+/// after `topology.admitted` is written. A failure before the audit write
+/// leaves the previous generation in force and nothing pending.
 #[test]
 fn a_generation_is_in_force_only_after_its_audit_and_rename() {
-    let in_force = |host: &Host| {
-        last_admitted_topology(
-            host.home.path(),
-            &TenantId(TENANT.to_string()),
-            Some(&host.keys()),
-        )
-        .unwrap()
-        .map(|topology| topology.generation)
-    };
-    let admitted_entries = |host: &Host| {
-        std::fs::read_to_string(
-            host.home
-                .path()
-                .join("audit")
-                .join(format!("{TENANT}.jsonl")),
-        )
-        .unwrap()
-        .matches(TOPOLOGY_ADMITTED_EVENT)
-        .count()
-    };
-    for (failure, audited) in [
-        (record::PersistFailure::Write, false),
-        (record::PersistFailure::Sync, false),
-        (record::PersistFailure::Activate, true),
-    ] {
+    for failure in [record::PersistFailure::Write, record::PersistFailure::Sync] {
         let host = Host::new();
         admitted(host.admit(&host.sign(&topology(1))).unwrap());
         record::FAIL_PERSIST.set(Some(failure));
@@ -1802,31 +1798,92 @@ fn a_generation_is_in_force_only_after_its_audit_and_rename() {
             "{failure:?}"
         );
         assert_eq!(
-            admitted_entries(&host),
-            1 + usize::from(audited),
+            chain_count(&host, TOPOLOGY_ADMITTED_EVENT),
+            1,
             "{failure:?}"
         );
-        // Admitting the same generation again completes it.
         admitted(host.admit(&host.sign(&topology(2))).unwrap());
         assert_eq!(in_force(&host), Some(2), "{failure:?}");
     }
+}
 
-    // A crash after the pending record was written: it is never read, and
-    // the next admission removes it.
+/// Audited, then the rename fails: the pending record stays and reserves its
+/// generation. The same document completes it; another document for that
+/// generation, or a lower one, is refused; a higher one abandons it in the
+/// chain first.
+#[test]
+fn an_audited_pending_generation_is_reserved_for_its_digest() {
+    let failed_rename = |host: &Host, generation: u64| {
+        record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+        let err = host
+            .admit(&host.sign(&topology(generation)))
+            .expect_err("the rename fails");
+        record::FAIL_PERSIST.set(None);
+        assert!(format!("{err:#}").contains("not in force"), "{err:#}");
+    };
+    // (a) The same document completes it.
+    {
+        let host = Host::new();
+        admitted(host.admit(&host.sign(&topology(1))).unwrap());
+        failed_rename(&host, 2);
+        assert_eq!(in_force(&host), Some(1));
+        assert_eq!(
+            chain_count(&host, TOPOLOGY_ADMITTED_EVENT),
+            2,
+            "generation 2 is audited"
+        );
+        assert_eq!(pending_records(host.home.path()).unwrap().len(), 1);
+        admitted(host.admit(&host.sign(&topology(2))).unwrap());
+        assert_eq!(in_force(&host), Some(2));
+        assert!(pending_records(host.home.path()).unwrap().is_empty());
+    }
+
+    // (b) Another document for the pending generation, (c) a lower one.
     let host = Host::new();
     admitted(host.admit(&host.sign(&topology(1))).unwrap());
-    let pending = host
-        .tenant_dir()
-        .join("generation-00000000000000000002.json.pending");
-    std::fs::copy(record::record_path(host.home.path(), TENANT, 1), &pending).unwrap();
+    failed_rename(&host, 3);
+    let mut other = topology(3);
+    other.units.pop();
+    let err = host.admit(&host.sign(&other)).expect_err("another digest");
+    assert_eq!(refusal(&err).stage, RefusalStage::Generation);
+    let err = host
+        .admit(&host.sign(&topology(2)))
+        .expect_err("below the pending one");
+    assert_eq!(refusal(&err).stage, RefusalStage::Generation);
     assert_eq!(in_force(&host), Some(1));
-    assert_eq!(
-        pending_records(host.home.path()).unwrap(),
-        std::slice::from_ref(&pending)
-    );
-    admitted(host.admit(&host.sign(&topology(3))).unwrap());
-    assert_eq!(in_force(&host), Some(3));
-    assert!(!pending.exists(), "the next admission removed it");
+
+    // (d) A higher one is admitted, the pending one abandoned in the chain.
+    admitted(host.admit(&host.sign(&topology(4))).unwrap());
+    assert_eq!(in_force(&host), Some(4));
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
+    assert!(pending_records(host.home.path()).unwrap().is_empty());
+}
+
+/// Renamed but the directory cannot be synced: the admission is reported not
+/// durable, and nothing the previous generation declared is removed.
+#[test]
+fn a_rename_that_is_not_durable_removes_nothing() {
+    let host = Host::new();
+    let mut first = topology(1);
+    first.cells.push(mvm_contract::plan::topology::StateCell {
+        name: "setpoint".to_string(),
+        writer: WorkloadId("controller".to_string()),
+        readers: Vec::new(),
+        size_bytes: std::num::NonZeroU64::new(16).unwrap(),
+        update: Default::default(),
+        per_write_audit: false,
+    });
+    admitted(host.admit(&host.sign(&first)).unwrap());
+    let cells = mvm_core::config::state_cells_dir_at(host.home.path()).join(TENANT);
+    let count = || std::fs::read_dir(&cells).map_or(0, Iterator::count);
+    assert_eq!(count(), 1);
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
+    let err = host
+        .admit(&host.sign(&topology(2)))
+        .expect_err("not durable");
+    record::FAIL_PERSIST.set(None);
+    assert!(format!("{err:#}").contains("power loss"), "{err:#}");
+    assert_eq!(count(), 1, "the dropped cell is kept");
 }
 
 /// A record that no longer verifies when the cache is rebuilt leaves no
