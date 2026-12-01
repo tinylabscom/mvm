@@ -77,12 +77,6 @@ const EXEMPTIONS: &[(&str, &[Rule], &str)] = &[
     (
         "xtask/src/check_vendored_advisories.rs",
         &[Rule::HomeRead],
-        "locates cargo's own home (advisory database, index cache, global config) \
-         when CARGO_HOME is unset, as cargo-audit does; it derives no mvm path",
-    ),
-    (
-        "xtask/src/check_vendored_advisories.rs",
-        &[Rule::HomeRead],
         "locates cargo's own home, and so the advisory database, when CARGO_HOME is \
          unset, as cargo-audit does; it derives no mvm path",
     ),
