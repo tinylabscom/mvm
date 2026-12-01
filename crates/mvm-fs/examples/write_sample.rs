@@ -1,6 +1,6 @@
 //! Write a fixed sample ext4 image with the pure-Rust writer, for the CI lane
 //! that loop-mounts it on the real Linux kernel (the strongest correctness
-//! oracle — beyond the in-process `am-fs-ext4` read oracle).
+//! oracle — beyond the in-process `rust-fs-ext4` read oracle).
 //!
 //! Usage: `cargo run -p mvm-fs --example write_sample -- <out.ext4>`
 //!

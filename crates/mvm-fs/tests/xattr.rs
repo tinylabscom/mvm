@@ -1,6 +1,6 @@
 //! Native inline extended-attribute support: a file's `security.capability`
 //! (and other image-semantic xattrs) is written into the inode's in-inode xattr
-//! area and reads back identically through the independent `am-fs-ext4` reader.
+//! area and reads back identically through the independent `rust-fs-ext4` reader.
 
 use std::sync::Arc;
 

@@ -71,7 +71,6 @@ Every entry, with what it keeps and why it exists:
 
 | Entry | Obligations retained | Reason / exit |
 | --- | --- | --- |
-| `am-fs-ext4` | `LICENSE` (MIT), `MVM-PROVENANCE.md` | Test-only ext4 reader for `mvm-fs`; one change (unused modules removed). Exit: an upstream release carrying the portability fix. |
 | `arrayref` | `LICENSE`, `ORIGIN.toml` (revision and file digests) | Registry releases yanked; pins reviewed 0.3.9 for BLAKE3. Exit: registry package restored. |
 | `gix-0.87.1`, `gix-object-0.64.1` | `LICENSE-MIT`, `LICENSE-APACHE`, `gitoxide-cache-patches.md` (archive digests, upstream revisions) | Drops two performance-only caches without losing attributes, excludes, SHA-1 or signing. |
 | `notify-8.2.0`, `io-extras-0.19.0` | Original license files (CC0 / `COPYRIGHT` and MIT/Apache), `windows-sys-range-patches.md` (digests, revisions) | Admit the already-locked `windows-sys` without replacing either crate. Exit: upstream range bump. |
