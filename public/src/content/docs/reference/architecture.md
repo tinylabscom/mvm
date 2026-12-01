@@ -145,8 +145,14 @@ has been deleted stops its process at that point regardless.
 standby: each idle process and its reaper are stopped through the identity checks a claim
 uses, and each standby VM goes through the same teardown as a machine. Two things are left
 to their owners: a standby another launch has claimed, and an idle process a refill is
-still starting. An idle entry whose live process its identity record does not confirm, or
-whose process did not stop, keeps its files and is reported; its reaper still releases it. The registry reconcile pass that runs before lifecycle commands, and
+still starting. An idle entry that may still hold a live Firecracker its identity record
+does not confirm (the record is missing or names no start time, or confirms the pid while
+another process serves the socket), or whose process did not stop, keeps its files and is
+reported with the pid to check and the directory to remove once nothing runs from it. An
+entry whose record names a different start time than the live process at that pid is
+retired without a signal: the pid has been reused. A preloaded child is released through
+the same teardown expiry and eviction use, and keeps its state dir while something it
+cannot confirm still answers on its API socket. The registry reconcile pass that runs before lifecycle commands, and
 `mvmctl cache prune`, take only what a crashed process left: an entry whose process never
 came up and a claim whose launcher died mid-adoption. The tenant host agent and its
 signer are shared, not per-launch, and exit on their own 300 s after their last

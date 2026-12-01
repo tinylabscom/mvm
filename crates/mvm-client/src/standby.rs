@@ -228,9 +228,11 @@ pub fn watch_idle(idle_timeout: Duration) {
 /// Release everything this host keeps for launches that have not happened
 /// yet: every unclaimed standby and every idle Firecracker process.
 ///
-/// Each standby VM, parent and preloaded child, goes through the teardown a
-/// machine gets ([`crate::LocalBackend::stop_machine_in_lifecycle`]); one with
-/// nothing running is left with no state, the way that teardown ends. What a
+/// Each standby VM goes through the teardown a machine gets
+/// ([`crate::LocalBackend::stop_machine_in_lifecycle`]); one with nothing
+/// running is left with no state, the way that teardown ends. A preloaded
+/// child goes through the teardown expiry and eviction give it
+/// ([`SupervisorStandbyPool::release_preloaded_child`]). What a
 /// launch owns is left alone: a claimed standby, one whose preloaded child a
 /// claim holds, and an idle process a refill is still starting. Records go
 /// before their VMs, so a failed teardown leaves a standby VM with no record
@@ -243,18 +245,34 @@ pub fn watch_idle(idle_timeout: Duration) {
 /// confirms or did not stop; everything else is still released.
 pub fn drain(client: &crate::LocalBackend) -> Result<()> {
     let mut failed = Vec::new();
-    for taken in SupervisorStandbyPool::open()?.take_unclaimed()? {
-        let parent = crate::lifecycle::MachineLifecycleLock::acquire(&taken.handle.id);
-        let gates = std::iter::once(parent).chain(taken.child_gate.map(Ok));
-        for gate in gates {
-            if let Err(error) = gate.and_then(|gate| release_standby_vm(client, &gate)) {
-                failed.push(format!("{}: {error:#}", taken.handle.id));
-            }
+    let pool = SupervisorStandbyPool::open()?;
+    for taken in pool.take_unclaimed()? {
+        let id = &taken.handle.id;
+        if let Err(error) = crate::lifecycle::MachineLifecycleLock::acquire(id)
+            .and_then(|gate| release_standby_vm(client, &gate))
+        {
+            failed.push(format!(
+                "standby {id}: {error:#}; run `mvmctl machine stop --all` again"
+            ));
+        }
+        if let Some(child) = &taken.child_gate
+            && !pool.release_preloaded_child(child)
+        {
+            let state_dir = mvm_core::config::vm_state_dir(child.name());
+            failed.push(format!(
+                "preloaded child {} kept: its Firecracker could not be confirmed stopped. \
+                 Check what serves {}; once nothing does, remove {}",
+                child.name(),
+                state_dir.join("fc.socket").display(),
+                state_dir.display()
+            ));
         }
     }
     for entry in mvm_vmm::fc::idle_pool::drain() {
         failed.push(format!(
-            "idle Firecracker entry {} kept: its live process is not confirmed or did not stop",
+            "idle Firecracker entry {0} kept: a live process may still be its Firecracker. \
+             Check the pid in {0}/fc.pid (`ps -p <pid> -o args`); if it is not a firecracker \
+             serving {0}/fc.socket, remove {0}; otherwise stop that process first",
             entry.display()
         ));
     }
@@ -634,6 +652,43 @@ mod tests {
         assert!(
             !child_state.exists(),
             "the preloaded child's state was left"
+        );
+    }
+
+    /// A preloaded child whose `fc.pid` is lost while something still answers
+    /// on its API socket keeps its state dir, the only trace of that VMM, and
+    /// the drain reports it rather than claiming it released the child.
+    #[test]
+    fn drain_keeps_a_preloaded_child_whose_socket_still_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path());
+        let mut parent = idle_handle("standby-pre", 0);
+        parent.preloaded_child_vm_name = Some("pre-child".into());
+        SupervisorStandbyPool::open()
+            .unwrap()
+            .record(&parent)
+            .unwrap();
+        let child_state = mvm_core::config::vm_state_dir("pre-child");
+        std::fs::create_dir_all(&child_state).unwrap();
+        std::fs::write(child_state.join("mem.snap"), b"plaintext").unwrap();
+        let _still_served =
+            std::os::unix::net::UnixListener::bind(child_state.join("fc.socket")).unwrap();
+
+        let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+
+        let error = format!("{:#}", drained.expect_err("the kept child is reported"));
+        assert!(error.contains("preloaded child pre-child kept"), "{error}");
+        assert!(
+            child_state.join("mem.snap").is_file(),
+            "the live child's state was removed"
+        );
+        assert!(
+            SupervisorStandbyPool::open()
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
         );
     }
 

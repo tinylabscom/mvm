@@ -96,7 +96,11 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
             .block_on(client.stop_machine(&m.id))
             .map_err(|error| anyhow::anyhow!(error));
         if let Err(error) = stopped {
-            last_err = Some(error);
+            // Keep the drain's report: it names what to do about a kept standby.
+            last_err = Some(match last_err.take() {
+                Some(earlier) => anyhow::anyhow!("{earlier:#}; {error:#}"),
+                None => error,
+            });
         }
     }
     let outcome = if last_err.is_none() {

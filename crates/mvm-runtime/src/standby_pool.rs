@@ -512,19 +512,37 @@ impl SupervisorStandbyPool {
             }
             return Ok(true);
         };
-        // The sweep's teardown: it signals only a process it confirms is the
-        // Firecracker serving this child's socket, and waits for it to exit.
-        let stopped = (self.stop_child)(&mvm_core::config::vm_state_dir(gate.name()))
-            .inspect_err(|error| {
-                tracing::warn!(child = gate.name(), error = %format!("{error:#}"), "stopping a released preloaded child failed");
-            })
-            .is_ok()
-            && !api_socket_answers(gate.name());
-        if stopped {
-            remove_preloaded_child_state(gate.name());
-        }
+        self.release_preloaded_child(gate);
         self.remove(&h.id)?;
         Ok(true)
+    }
+
+    /// Stop the preloaded child `gate` holds and remove its state dir,
+    /// plaintext memory image included: the one teardown for a released
+    /// child, whatever releases it. Returns whether the child is gone.
+    ///
+    /// The stop signals only a process it confirms is the Firecracker serving
+    /// the child's socket. The dir is kept (`false`) when that stop fails, or
+    /// when something still serves the socket that the child's `fc.pid` does
+    /// not name: the stop would treat it as already gone and unlink the
+    /// socket, leaving a live VMM with no trace on disk.
+    pub fn release_preloaded_child(&self, gate: &MachineLifecycleLock) -> bool {
+        let child = gate.name();
+        let state_dir = mvm_core::config::vm_state_dir(child);
+        if api_socket_answers(child) && !serves_own_socket(&state_dir) {
+            tracing::warn!(
+                child,
+                "a preloaded child's API socket answers but its fc.pid does not name that Firecracker; its state is kept"
+            );
+            return false;
+        }
+        let stopped = (self.stop_child)(&state_dir)
+            .inspect_err(|error| {
+                tracing::warn!(child, error = %format!("{error:#}"), "stopping a released preloaded child failed");
+            })
+            .is_ok()
+            && !api_socket_answers(child);
+        stopped && remove_preloaded_child_state(child)
     }
 }
 
@@ -536,17 +554,36 @@ fn api_socket_answers(child: &str) -> bool {
         .is_ok()
 }
 
+/// Whether the child's `fc.pid` names the Firecracker serving its API socket.
+fn serves_own_socket(state_dir: &Path) -> bool {
+    std::fs::read_to_string(state_dir.join("fc.pid"))
+        .ok()
+        .and_then(|pid| pid.trim().parse().ok())
+        .is_some_and(|pid| {
+            mvm_vmm::fc::is_firecracker_for_socket(pid, &state_dir.join("fc.socket"))
+                .unwrap_or(false)
+        })
+}
+
 /// Remove a released preloaded child's state dir, plaintext memory image
-/// included. The caller holds the child's lifecycle gate.
-fn remove_preloaded_child_state(child: &str) {
+/// included, and say whether it is gone. The caller holds the child's
+/// lifecycle gate.
+fn remove_preloaded_child_state(child: &str) -> bool {
     let state_dir = mvm_core::config::vm_state_dir(child);
     match crate::vm::reconcile::reap_unowned_state_dir_locked(&state_dir) {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(
-            child,
-            "preloaded child still running after release; the orphan sweep removes its state"
-        ),
-        Err(error) => tracing::warn!(%error, child, "removing a released preloaded child failed"),
+        Ok(removed) => {
+            if !removed {
+                tracing::warn!(
+                    child,
+                    "preloaded child still running after release; the orphan sweep removes its state"
+                );
+            }
+            removed
+        }
+        Err(error) => {
+            tracing::warn!(%error, child, "removing a released preloaded child failed");
+            false
+        }
     }
 }
 
