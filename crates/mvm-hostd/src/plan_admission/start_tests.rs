@@ -3578,10 +3578,27 @@ fn start_after_containment(
     mvm_runtime::mock::MockBackend,
     String,
 ) {
+    start_after_containment_on(
+        name,
+        change,
+        cli_transient,
+        mvm_runtime::mock::MockBackend::new(),
+    )
+}
+
+fn start_after_containment_on(
+    name: &str,
+    change: Containment,
+    cli_transient: bool,
+    mock: mvm_runtime::mock::MockBackend,
+) -> (
+    anyhow::Result<String>,
+    mvm_runtime::mock::MockBackend,
+    String,
+) {
     use mvm_core::host_interface::workload::WorkloadChange;
     let (_env, home) = host_with_ceiling(Default::default());
     let dir = tempfile::tempdir().expect("test directory");
-    let mock = mvm_runtime::mock::MockBackend::new();
     let backend = mvm_runtime::AnyBackend::Mock(mock.clone());
     let config = VmStartConfig {
         name: name.into(),
@@ -3703,6 +3720,39 @@ fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
             // The chain gets the fixed reason, never the error chain.
             assert!(!chain.contains("no longer admit"), "{chain}");
         }
+    }
+}
+
+/// A contained launch whose stop also fails: custody is uncertain, the
+/// operator gets the whole chain, and every audit gets only the fixed reason.
+#[cfg(unix)]
+#[test]
+fn a_contained_launch_whose_stop_fails_audits_only_the_fixed_reason() {
+    for cli_transient in [false, true] {
+        let name = format!("contained-stop-fails-{cli_transient}");
+        let (result, _mock, chain) = start_after_containment_on(
+            &name,
+            Containment::TopologyAdmitted,
+            cli_transient,
+            mvm_runtime::mock::MockBackend::new().with_failing_stop(),
+        );
+        let error = result.expect_err("a contained launch must not succeed");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("forced stop failure"), "{shown}");
+        assert!(shown.contains("no longer admit"), "{shown}");
+        let audited = super::containment_recheck::audited_reason(&error);
+        assert_eq!(audited, super::containment_recheck::CONTAINMENT_REASON);
+        if cli_transient {
+            assert!(
+                matches!(
+                    error.downcast_ref::<CliStartFailure>(),
+                    Some(CliStartFailure::UncertainStop(_))
+                ),
+                "{shown}"
+            );
+        }
+        assert!(!chain.contains("forced stop failure"), "{chain}");
+        assert!(!chain.contains("no longer admit"), "{chain}");
     }
 }
 

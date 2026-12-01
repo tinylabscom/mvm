@@ -1323,7 +1323,10 @@ fn start_admitted_with_finalization(
                         &vm_name,
                         crate::audit::unsealed::UnsealedReason::StopFailed,
                     )
-                    .error(format!("backend-start: {err:#}")),
+                    .error(format!(
+                        "backend-start: {}",
+                        super::containment_recheck::audited_reason(&err)
+                    )),
                 );
                 return Err(CliStartFailure::UncertainStop(err).into());
             }

@@ -108,7 +108,7 @@ pub fn record_uncertain_restore_stop(ctx: &AdmissionContext, name: &str, err: &a
     crate::launch::record_unsealed_end(
         Some((&ctx.emitter, ctx.admitted.plan())),
         crate::launch::UnsealedEnd::new(name, crate::launch::UnsealedReason::StopFailed)
-            .error(format!("{err:#}")),
+            .error(mvm_hostd::plan_admission::audited_reason(err)),
     );
 }
 

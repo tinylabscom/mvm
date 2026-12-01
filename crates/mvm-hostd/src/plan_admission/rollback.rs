@@ -62,12 +62,37 @@ pub struct UndoLaunchFailure {
     #[source]
     primary: anyhow::Error,
     stop: anyhow::Error,
+    /// The fixed reason the launch was undone, audited in place of the chain.
+    reason: Option<&'static str>,
 }
 
 impl UndoLaunchFailure {
     /// Classify an already-attempted compensating stop as uncertain custody.
     pub(crate) fn unconfirmed(primary: anyhow::Error, stop: anyhow::Error) -> Self {
-        Self { primary, stop }
+        Self {
+            primary,
+            stop,
+            reason: None,
+        }
+    }
+
+    /// [`Self::unconfirmed`] for a launch undone for a fixed `reason`.
+    pub(crate) fn undone(
+        primary: anyhow::Error,
+        stop: anyhow::Error,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            primary,
+            stop,
+            reason: Some(reason),
+        }
+    }
+
+    /// The fixed reason the launch was undone, when it has one.
+    #[must_use]
+    pub fn reason(&self) -> Option<&'static str> {
+        self.reason
     }
 }
 
@@ -100,10 +125,7 @@ pub(super) fn undo_launch_with(
     }
     match stopped {
         Ok(()) => undo.err,
-        Err(stop) => anyhow::Error::new(UndoLaunchFailure {
-            primary: undo.err,
-            stop,
-        }),
+        Err(stop) => anyhow::Error::new(UndoLaunchFailure::undone(undo.err, stop, undo.reason)),
     }
 }
 

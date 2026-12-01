@@ -24,13 +24,19 @@ pub struct AuditedReason(pub &'static str);
 /// one, else its whole chain.
 #[must_use]
 pub fn audited_reason(err: &anyhow::Error) -> String {
-    if let Some(super::start::CliStartFailure::Contained { reason, .. }) =
-        err.downcast_ref::<super::start::CliStartFailure>()
-    {
-        return (*reason).to_string();
-    }
-    err.downcast_ref::<AuditedReason>()
-        .map_or_else(|| format!("{err:#}"), |reason| reason.0.to_string())
+    use super::start::CliStartFailure;
+    let fixed = match err.downcast_ref::<CliStartFailure>() {
+        Some(CliStartFailure::Contained { reason, .. }) => Some(*reason),
+        Some(CliStartFailure::UncertainStop(inner)) => fixed_reason(inner),
+        _ => fixed_reason(err),
+    };
+    fixed.map_or_else(|| format!("{err:#}"), str::to_string)
+}
+
+fn fixed_reason(err: &anyhow::Error) -> Option<&'static str> {
+    err.downcast_ref::<super::rollback::UndoLaunchFailure>()
+        .and_then(super::rollback::UndoLaunchFailure::reason)
+        .or_else(|| err.downcast_ref::<AuditedReason>().map(|reason| reason.0))
 }
 
 /// Fail closed unless the workload is still admitted at the plan's epoch and
@@ -106,9 +112,13 @@ pub(super) fn stop_claimed(
     let (id, _lifecycle) = owned.into_parts();
     match backend.stop(&id) {
         Ok(_) => error,
-        Err(stop) => super::start::CliStartFailure::UncertainStop(error.context(format!(
-            "stopping the contained warm child failed: {stop:#}"
-        )))
+        Err(stop) => super::start::CliStartFailure::UncertainStop(anyhow::Error::new(
+            super::rollback::UndoLaunchFailure::undone(
+                error,
+                stop.context("stopping the contained warm child failed"),
+                CONTAINMENT_REASON,
+            ),
+        ))
         .into(),
     }
 }
