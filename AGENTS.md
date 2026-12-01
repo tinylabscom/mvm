@@ -95,15 +95,16 @@ direction here is not evidence that an unshipped target works.
 - **Task context has one route.** Start from the GitHub issue, read only the
   ADRs/contracts it links, then use Trail for implementation discovery. Never
   recursively read `specs/` or treat a legacy plan as current work.
+- Placeholders, docs that must move with behavior, and scratch files are
+  covered under "No placeholders" and "Documentation and scratch files" below.
 
 ## Execution boundaries
 
-**Builder VM requirement.** All Nix builds and evals run inside the builder
-VM that `mvmctl` launches — never host Nix and never a Lima VM; do not use
-`limactl` for this repo. The builder VM is headless: there is no shell into
-it, so never plan to run a command or test inside it. `mvmctl` itself runs on the host and boots
-workloads on the host's backend (HVF on macOS 26+, Firecracker with
-`/dev/kvm`).
+**Builder VM requirement.** All Nix builds/evals, Firecracker operations,
+`mvmctl` runtime commands (anything that boots, talks to, or manages microVMs),
+and Linux-specific syscalls MUST run inside the project builder VM — never a
+Lima VM; do not use `limactl` for this repo. The builder VM is the Linux
+execution boundary.
 
 Builder VM images are treated as published artifacts produced by the `mvm-images`
 repository and are downloaded and verified by default. Building the builder VM
@@ -129,14 +130,25 @@ The guest runtime ships as a signed asset with each `mvmctl` release (a source
 build makes the archive from this tree), and `mvmctl` assembles the overlay,
 initramfs and sidecars from it. Do not add guest-runtime work to `mvm-images`.
 
-**Cargo runs on the host.** `cargo test` / `check` / `build` run on the host.
-Tests needing Linux (vsock, jailer/seccomp, dm-verity, network namespaces,
-`/dev/kvm`, `/proc/net`) are gated `#[cfg(target_os = "linux")]`; on macOS
-`just check gated` compiles them, and they run in CI's Linux lanes or on the
-GCP host below.
+Owner-approved exceptions (unchanged):
 
-**Disposable GCP KVM test host.** Linux/KVM E2E tests that cannot run on
-GitHub-hosted runners have one repository-owned remote lifecycle.
+- **Native macOS HVF live lifecycle tests and teardown benchmarks** — explicit
+  HVF test/benchmark commands, because the Linux builder VM cannot provide
+  Hypervisor.framework. All other runtime commands still require the builder VM.
+- **`mvmctl machine run --hypervisor wasm` (or any explicit `wasm` backend
+  target)** — runs a `wasm32-wasip1` module under host `wasmtime`; no KVM, no
+  Firecracker/jailer/seccomp/netns tooling. May run on the macOS host.
+
+**Cargo defaults to the macOS host.** `cargo test` / `check` / `build` run on
+the host so worktrees do not deadlock on shared builder state. Tests needing
+Linux (vsock, jailer/seccomp, dm-verity, network namespaces, `/dev/kvm`,
+`/proc/net`) are gated `#[cfg(target_os = "linux")]` and only those sub-targets
+run inside the builder VM. `mvmctl` via `cargo run` (`build`, `machine run`,
+`machine stop`, `machine logs`, `machine ls`) runs inside the builder VM
+(explicit `wasm` target excepted).
+
+**Disposable GCP KVM test host.** Linux/KVM E2E tests that cannot run on the
+builder VM or GitHub-hosted runners have one repository-owned remote lifecycle.
 Run the requested test from its worktree:
 
 ```bash
@@ -244,10 +256,11 @@ the variables are unset. `scripts/dev-env.sh` also caps cargo at two jobs
 (`CARGO_BUILD_JOBS`, unless already set); agents share hosts, so source it
 before building.
 
-**Still shared between worktrees:** `.git/objects`, packed refs and hooks (the
-git rule above is what keeps these safe). Builder VM state, its Nix store
-cache and microVM state live under `MVM_HOME`, so each worktree that sources
-`scripts/dev-env.sh` boots its own builder VM and fills its own cache.
+**Still shared between worktrees** — vary microVM names if two worktrees
+run microVMs concurrently: `.git/objects` + packed refs + hooks (the git rule
+above is what keeps these safe), the builder VM's `/var/lib/mvm/`; the Nix store (shared by design; Nix locking handles
+it). The builder VM itself is shared across worktrees — **never fork a
+per-worktree VM** (boot cost, duplicated tens-of-GB store, warm-cache loss).
 
 One-time per clone: `just setup hooks` points `core.hooksPath` at
 `.githooks/`. The pre-commit hook runs `cargo fmt --all` (auto-restaging),
