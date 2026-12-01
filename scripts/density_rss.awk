@@ -1,6 +1,6 @@
 BEGIN {
   print "component\tcount\trss_kib\trss_mib"
-  n = split("mvm-hvf-supervisor firecracker mvm-network-endpoint mvm-mailbox mvm-host-agent mvm-signer-helper mvm-host-signer mvm-audit-signer mvm-broker mvmctl", names, " ")
+  n = split("mvm-hvf-supervisor firecracker mvm-network-endpoint mvm-mailbox mvm-host-agent mvm-signer-helper mvm-audit-signer mvm-broker mvmctl", names, " ")
 }
 {
   rss = $2

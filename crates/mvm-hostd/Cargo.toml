@@ -1,7 +1,7 @@
 [package]
 name = "mvm-hostd"
 publish = false
-description = "Host-side daemon roles for mvm: the trusted supervisor library + the broker / host-signer / audit-signer subprocess binaries + the jailer-lite confinement helper. One crate, separate [[bin]]s so each role stays its own process (ADR-022 §3 process moat). Consolidated from mvm-supervisor + mvm-broker + mvm-host-signer + mvm-audit-signer + mvm-jailer-lite (plan 121 D1)."
+description = "Host-side daemon roles for mvm: the trusted supervisor library + the broker / signer-helper / audit-signer subprocess binaries + the jailer-lite confinement helper. One crate, separate [[bin]]s so each role stays its own process (ADR-022 §3 process moat). Consolidated from mvm-supervisor + mvm-broker + mvm-host-signer + mvm-audit-signer + mvm-jailer-lite (plan 121 D1)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ authors.workspace = true
 
 # Architectural invariant #1 (.github/workflows/architecture.yml): mvm-hostd
 # IS the host-daemon substrate — the supervisor's gateway/audit/L7 proxy
-# listeners plus the broker / host-signer / audit-signer subprocess UDS
+# listeners plus the broker / signer-helper / audit-signer subprocess UDS
 # servers are all legitimate substrate servers (was the per-crate metadata
 # on mvm-broker/mvm-host-signer/mvm-audit-signer + the per-file globs on
 # mvm-supervisor; consolidated here). The per-VM supervisor host processes
@@ -51,10 +51,6 @@ path = "src/bin/mvm-host-agent.rs"
 [[bin]]
 name = "mvm-policy-coordinator"
 path = "src/bin/mvm-policy-coordinator.rs"
-
-[[bin]]
-name = "mvm-host-signer"
-path = "src/bin/mvm-host-signer.rs"
 
 [[bin]]
 name = "mvm-audit-signer"

@@ -1,8 +1,8 @@
-//! Supervisor-side UDS proxy clients for the three broker subprocesses.
+//! Supervisor-side UDS proxy clients for the broker subprocesses.
 //!
-//! The supervisor no longer holds handler logic, the host signer key, or
-//! the audit chain-signing key. All three responsibilities live in their
-//! own subprocesses; the supervisor's job is to route requests over per-VM
+//! The supervisor no longer holds handler logic or the audit
+//! chain-signing key. Both responsibilities live in their own
+//! subprocesses; the supervisor's job is to route requests over per-VM
 //! UDS to the right subprocess. This module is the client-side library
 //! that does the routing.
 //!
@@ -11,7 +11,6 @@
 //! | Subprocess | Proxy module | Wire protocol |
 //! | --- | --- | --- |
 //! | `mvm-broker` | [`broker_proxy`] | `mvm_core::protocol::broker::ServiceCall` |
-//! | `mvm-host-signer` | [`host_signer_proxy`] | `mvm_core::protocol::host_signer::SignRequest` |
 //! | `mvm-audit-signer` | [`audit_signer_proxy`] | `mvm_core::protocol::audit_signer::AppendEntryRequest` |
 //!
 //! Each proxy opens a fresh UDS connection per call. This is the
@@ -23,7 +22,7 @@
 //! What this baseline does NOT do (deferred):
 //! - Verify the subprocess's per-spawn ephemeral response signature
 //!   (the response envelopes already carry the seam: each proxy returns
-//!   the raw `ServiceResponse` / `SignResponse` / `AppendEntryResponse`,
+//!   the raw `ServiceResponse` / `AppendEntryResponse`,
 //!   which the lifecycle pipeline wraps with signature verification)
 //! - Connection pooling, retry policy, circuit breaker
 //! - Subprocess spawn / supervise / parent-death wiring (the lifecycle
@@ -46,7 +45,6 @@ pub mod broker_proxy;
 // paths are still pending.
 pub mod config_signer;
 pub mod frame;
-pub mod host_signer_proxy;
 // Subprocess spawn lifecycle: SubprocessSpawner + ProcessSpawner +
 // RestartSupervisor + UDS-connect readiness probe. The spawn site is
 // later wrapped with cosign verify + TOCTOU-resistant exec, a signed
