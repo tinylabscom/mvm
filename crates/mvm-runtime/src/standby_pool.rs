@@ -696,9 +696,13 @@ mod tests {
         let mut free = handle("free", "k", StandbyState::Idle);
         free.preloaded_child_vm_name = Some("free-child".into());
         pool.record(&held).unwrap();
+        // The claim reserves first, through the production reservation.
+        let (reserved, _claim) = pool
+            .reserve_preloaded_compatible(&compat("k"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved.id, "held");
         pool.record(&free).unwrap();
-        let _claim =
-            crate::vm::instance_snapshot::MachineLifecycleLock::acquire("held-child").unwrap();
 
         let taken = pool.take_unclaimed().unwrap();
 
@@ -711,6 +715,12 @@ mod tests {
         );
         let left: Vec<_> = pool.list().unwrap().into_iter().map(|h| h.id).collect();
         assert_eq!(left, ["held"]);
+        // The drain took `free` first: a later reservation cannot reach it.
+        assert!(
+            pool.reserve_preloaded_compatible(&compat("k"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Draining takes every unclaimed record and leaves a claimed one to the

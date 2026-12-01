@@ -565,10 +565,12 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 /// Stop a claimed process that could not be handed over, and forget it.
+/// Returns `false`, keeping the entry, when its Firecracker was signalled but
+/// not confirmed stopped: its files are the only trace of a live process.
 ///
 /// Only a process its entry's identity record confirms is signalled; a pid
 /// marker on its own is never enough.
-fn destroy(claimed: &Path, entry: &Path, state_dir: &Path) {
+fn destroy(claimed: &Path, entry: &Path, state_dir: &Path) -> bool {
     let pid_file = [claimed.join(PID_FILE), state_dir.join(PID_FILE)]
         .into_iter()
         .find(|path| path.exists());
@@ -579,10 +581,12 @@ fn destroy(claimed: &Path, entry: &Path, state_dir: &Path) {
         && let Err(error) =
             crate::driver::fc::terminate_firecracker_pid("idle Firecracker", pid, &pid_file)
     {
-        tracing::warn!(error = %format!("{error:#}"), "could not stop a claimed idle Firecracker");
+        tracing::warn!(error = %format!("{error:#}"), entry = %claimed.display(), "could not stop a claimed idle Firecracker; its entry is kept");
+        return false;
     }
     let _ = std::fs::remove_dir_all(claimed);
     forget_claim_origin(state_dir);
+    true
 }
 
 /// Stop the reaper watching an entry that has just been claimed. Signalled
@@ -676,22 +680,44 @@ const INTERRUPTED_CLAIM_AFTER: Duration = Duration::from_secs(120);
 /// Stop every idle process the pool holds, with its reaper, and finish any
 /// claim whose launcher died. What `machine stop --all` and `machine rm --all`
 /// call: afterwards the pool holds only what a live launcher owns — a claim
-/// being adopted, and an entry a refill is still starting.
-pub fn drain() {
-    drain_in(&mvm_core::config::fc_idle_pool_dir());
+/// being adopted, and an entry a refill is still starting — and the entries
+/// returned: each names a live process its identity record does not confirm,
+/// or one that was signalled and did not stop. Neither is signalled again or
+/// loses its files; the entry's reaper still releases it on time.
+pub fn drain() -> Vec<PathBuf> {
+    drain_in(&mvm_core::config::fc_idle_pool_dir(), |_| {})
 }
 
-fn drain_in(root: &Path) {
+/// `selected` runs after an entry is chosen and before it is taken: where a
+/// concurrent claim can still rename it first.
+fn drain_in(root: &Path, mut selected: impl FnMut(&Path)) -> Vec<PathBuf> {
+    let mut left = Vec::new();
     for dir in idle_entries(root) {
+        let confirmed = confirmed_firecracker(&dir, &dir.join(API_SOCKET)).is_some();
         // An entry whose process is not confirmed yet belongs to a refill
         // still starting it, until it is old enough to be abandoned.
-        if confirmed_firecracker(&dir, &dir.join(API_SOCKET)).is_some()
-            || older_than(&dir, ABANDONED_AFTER)
-        {
-            retire(&dir);
+        if !confirmed && !older_than(&dir, ABANDONED_AFTER) {
+            continue;
         }
+        if !confirmed && runs_unconfirmed(&dir) {
+            tracing::warn!(entry = %dir.display(), "an idle entry's pid marker names a live process its identity record does not confirm; left in place");
+            left.push(dir);
+            continue;
+        }
+        selected(&dir);
+        left.extend(retire(&dir));
     }
     recover_incomplete_claims_in(root);
+    left
+}
+
+/// Whether the entry's pid marker names a live process. Asked only of an entry
+/// whose identity record does not confirm that process, which is then neither
+/// signalled nor stripped of the files that are the only trace of it.
+fn runs_unconfirmed(dir: &Path) -> bool {
+    read_pid(&dir.join(PID_FILE))
+        .and_then(|pid| i32::try_from(pid).ok())
+        .is_some_and(crate::host::process_liveness::pid_is_alive)
 }
 
 /// Remove only what a crashed process left: entries whose process never came
@@ -710,7 +736,7 @@ fn recover_in(root: &Path) {
 /// place in the pool until their reaper's timer runs out.
 fn discard_abandoned(root: &Path) {
     for dir in idle_entries(root) {
-        if !is_ready(&dir) && older_than(&dir, ABANDONED_AFTER) {
+        if !is_ready(&dir) && older_than(&dir, ABANDONED_AFTER) && !runs_unconfirmed(&dir) {
             retire(&dir);
         }
     }
@@ -719,16 +745,16 @@ fn discard_abandoned(root: &Path) {
 /// Take an entry out of the pool the way a claim does, by renaming it, so a
 /// concurrent claim or reaper cannot act on it too; then stop its reaper and
 /// its process. An interruption leaves a claim-shaped entry that
-/// [`recover_incomplete_claims_in`] finishes.
-fn retire(dir: &Path) {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
+/// [`recover_incomplete_claims_in`] finishes. Returns the renamed entry when
+/// its process did not stop and the entry was kept.
+fn retire(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_str()?;
     let taken = dir.with_file_name(format!("{CLAIMED_PREFIX}{name}-{}", claim_token()));
-    if std::fs::rename(dir, &taken).is_ok() {
-        stop_reaper(&taken, dir);
-        destroy(&taken, dir, &taken);
+    if std::fs::rename(dir, &taken).is_err() {
+        return None;
     }
+    stop_reaper(&taken, dir);
+    (!destroy(&taken, dir, &taken)).then_some(taken)
 }
 
 fn older_than(dir: &Path, age: Duration) -> bool {
@@ -1441,7 +1467,7 @@ mod tests {
         age(&abandoned, ABANDONED_AFTER * 2);
         age(&crashed, INTERRUPTED_CLAIM_AFTER * 2);
 
-        drain_in(root.path());
+        drain_in(root.path(), |_| {});
 
         let mut left: Vec<_> = std::fs::read_dir(root.path())
             .unwrap()
@@ -1472,6 +1498,79 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, ["idle-young"]);
+    }
+
+    /// An entry whose pid marker names a live process that its identity record
+    /// does not confirm is neither signalled nor removed: the drain reports it.
+    /// An abandoned entry with no process next to it still goes.
+    #[test]
+    fn drain_keeps_and_reports_an_entry_whose_identity_does_not_confirm() {
+        let root = tempfile::tempdir().unwrap();
+        let unconfirmed = entry(root.path(), "idle-unconfirmed", Some(512));
+        let abandoned = entry(root.path(), "idle-abandoned", Some(512));
+        let mut live = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a live process");
+        std::fs::write(unconfirmed.join(PID_FILE), live.id().to_string()).unwrap();
+        // A bare pid is no identity record.
+        std::fs::write(unconfirmed.join(FC_IDENTITY_FILE), live.id().to_string()).unwrap();
+        age(&unconfirmed, ABANDONED_AFTER * 2);
+        age(&abandoned, ABANDONED_AFTER * 2);
+
+        let left = drain_in(root.path(), |_| {});
+
+        let still_running = live.try_wait().unwrap().is_none();
+        let _ = live.kill();
+        let _ = live.wait();
+        assert_eq!(left, std::slice::from_ref(&unconfirmed));
+        assert!(still_running, "an unconfirmed pid was signalled");
+        assert!(
+            unconfirmed.join(PID_FILE).is_file(),
+            "its files were removed"
+        );
+        assert!(!abandoned.exists());
+    }
+
+    /// A claim and a drain both take an entry by renaming it, so exactly one
+    /// wins. A claim that renames an entry between the drain choosing it and
+    /// taking it keeps it, journal and all; an entry the drain took first is
+    /// gone from the path a later claim renames.
+    #[test]
+    fn a_claim_and_a_drain_never_both_take_one_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let raced = entry(root.path(), "idle-raced", Some(512));
+        let drained = entry(root.path(), "idle-drained", Some(512));
+        age(&raced, ABANDONED_AFTER * 2);
+        age(&drained, ABANDONED_AFTER * 2);
+        let claimed = root.path().join("claimed-idle-raced-aabbccdd");
+
+        let left = drain_in(root.path(), |dir| {
+            if dir == raced {
+                std::fs::rename(dir, &claimed).unwrap();
+                write_claim_journal(&claimed, state.path()).unwrap();
+            }
+        });
+
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(
+            read_claim_journal(&claimed),
+            Some(state.path().to_path_buf())
+        );
+        assert!(
+            std::fs::rename(&drained, root.path().join("claimed-idle-drained-11223344")).is_err(),
+            "a claim after the drain finds nothing to rename"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["claimed-idle-raced-aabbccdd"]);
     }
 
     /// Kills every process still running when dropped, so a failed assert
@@ -1507,6 +1606,9 @@ mod tests {
                 "--api-sock",
             ])
             .arg(entry.join(API_SOCKET))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn a stand-in Firecracker")
     }
@@ -1528,7 +1630,7 @@ mod tests {
         std::fs::write(dir.join(REAPER_PID_FILE), record(&procs.0[1]).render()).unwrap();
         assert!(confirmed_firecracker(&dir, &dir.join(API_SOCKET)).is_some());
 
-        drain_in(root.path());
+        drain_in(root.path(), |_| {});
 
         assert!(
             wait_gone(&mut procs.0[0]),
@@ -1566,7 +1668,7 @@ mod tests {
         age(&spared_dir, ABANDONED_AFTER * 2);
         age(&stopped_dir, ABANDONED_AFTER * 2);
 
-        drain_in(root.path());
+        drain_in(root.path(), |_| {});
 
         assert!(
             wait_gone(&mut procs.0[1]),

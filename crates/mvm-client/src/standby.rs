@@ -238,8 +238,9 @@ pub fn watch_idle(idle_timeout: Duration) {
 ///
 /// # Errors
 ///
-/// If the pool cannot be read, or a standby VM could not be released; the
-/// others are still released.
+/// If the pool cannot be read, a standby VM could not be released, or an idle
+/// entry was kept because its live process is not the one its identity record
+/// confirms or did not stop; everything else is still released.
 pub fn drain(client: &crate::LocalBackend) -> Result<()> {
     let mut failed = Vec::new();
     for taken in SupervisorStandbyPool::open()?.take_unclaimed()? {
@@ -251,7 +252,12 @@ pub fn drain(client: &crate::LocalBackend) -> Result<()> {
             }
         }
     }
-    mvm_vmm::fc::idle_pool::drain();
+    for entry in mvm_vmm::fc::idle_pool::drain() {
+        failed.push(format!(
+            "idle Firecracker entry {} kept: its live process is not confirmed or did not stop",
+            entry.display()
+        ));
+    }
     anyhow::ensure!(
         failed.is_empty(),
         "could not release standby VM(s): {}",
@@ -569,6 +575,65 @@ mod tests {
                 .unwrap()
                 .count(),
             0
+        );
+    }
+
+    /// A drain releases a standby with a preloaded child, the child's state
+    /// dir included, and keeps an idle entry whose pid marker names a live
+    /// process its identity record does not confirm: that process is not
+    /// signalled, its entry keeps its files, and the drain reports it.
+    #[test]
+    fn drain_releases_a_preloaded_child_and_reports_an_unconfirmed_idle_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path());
+        let mut parent = idle_handle("standby-pre", 0);
+        parent.preloaded_child_vm_name = Some("standby-pre-child".into());
+        SupervisorStandbyPool::open()
+            .unwrap()
+            .record(&parent)
+            .unwrap();
+        let child_state = mvm_core::config::vm_state_dir("standby-pre-child");
+        std::fs::create_dir_all(&child_state).unwrap();
+        std::fs::write(child_state.join("mem.snap"), b"plaintext").unwrap();
+        let mut live = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a live process");
+        let entry = mvm_core::config::fc_idle_pool_dir().join("idle-unconfirmed");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join("fc.pid"), live.id().to_string()).unwrap();
+        std::fs::write(entry.join("fc.identity"), live.id().to_string()).unwrap();
+        std::fs::File::open(&entry)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+
+        let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+
+        let still_running = live.try_wait().unwrap().is_none();
+        let _ = live.kill();
+        let _ = live.wait();
+        let error = format!("{:#}", drained.expect_err("the kept entry is reported"));
+        assert!(error.contains("idle-unconfirmed"), "{error}");
+        assert!(still_running, "an unconfirmed pid was signalled");
+        assert!(
+            entry.join("fc.pid").is_file(),
+            "the kept entry lost its files"
+        );
+        assert!(
+            SupervisorStandbyPool::open()
+                .unwrap()
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !child_state.exists(),
+            "the preloaded child's state was left"
         );
     }
 
