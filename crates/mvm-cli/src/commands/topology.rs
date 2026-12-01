@@ -70,6 +70,13 @@ Refused, audited as topology.admission_refused, and nothing persisted:
     it before admitting a generation that adds an exclusive core (an idle
     standby, which executes nothing, does not count; a builder VM does).
 
+An admission interrupted after it wrote its record leaves it pending: not
+in force, never blocking a launch, and listed by `mvmctl doctor`. Admit the
+same document again while it is valid to complete it, or a higher
+generation to abandon it; a pending record that cannot be parsed refuses
+every admission for its tenant until it is deleted. Admission waits at most
+30 seconds for the topology lock (a standby being prepared holds it).
+
 While any tenant on this host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU, HVF, apple-container,
 Wasm) is refused, for every tenant; Firecracker launches of floating units

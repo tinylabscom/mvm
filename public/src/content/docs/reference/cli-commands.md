@@ -3319,6 +3319,21 @@ the generation that adds an exclusive core. While any core is held
 exclusively, no warm standby is prepared and no Firecracker launch claims
 one; launches boot cold on their granted cores.
 
+Exclusive cores are refused at `requirements` ("this host cannot confine a
+workload to exclusive cores") where a throwaway scope asked for one core is
+not confined to it; `mvmctl doctor` (core placement) reports the probe. A
+placed unnamed launch that had reserved a preloaded child releases it, as
+any cold boot under a reserved child's name does, and no new standby is
+prepared while cores are held.
+
+An admission interrupted after it wrote its record leaves it pending
+(`topologies/<tenant>/generation-<N>.json.pending`): not in force, never
+blocking a launch, and listed by `mvmctl doctor`. Admit the same document
+again while it is valid to complete it, or sign a higher generation to
+abandon it; a pending record that cannot be parsed refuses every admission
+for its tenant until it is deleted. Admission waits at most 30 seconds for
+the topology lock.
+
 `mvmctl machine run` launches always run as tenant `local`. A topology
 admitted for another tenant (`--tenant`, `MVM_TENANT`) binds the launches
 whose signed plan names that tenant, such as a fleet controller's; its

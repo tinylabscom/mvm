@@ -434,7 +434,7 @@ fn each_unmet_requirement_is_refused_named_and_persists_nothing() {
 
     let mut exclusive = topology(1);
     exclusive.units[0].placement = CorePlacement::Exclusive(vec![CoreId(0)]);
-    cases.push((exclusive, BackendKind::Firecracker, None));
+    cases.push((exclusive, BackendKind::Qemu, None));
 
     let mut isolation = topology(1);
     isolation.units[0].min_isolation = Some(IsolationTier::Vm);
@@ -723,15 +723,16 @@ fn exclusive_placement_another_tenant_holds_is_refused() {
 
 #[test]
 fn exclusive_placement_without_a_scope_cpu_set_is_refused_by_requirement() {
+    // A host whose scopes are not confined to the cores they ask for (the
+    // probe said so): an exclusive core is refused with a fixed reason, and a
+    // topology of floating units only is still admitted.
     let host = Host::new();
     let err = host.admit_for(TENANT, &placed(1, &[0])).unwrap_err();
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::Requirements);
-    assert!(
-        refused.detail.contains("exclusive core placement"),
-        "{}",
-        refused.detail
-    );
+    assert_eq!(refused.reason, CANNOT_CONFINE);
+    assert_eq!(host.last_entry()["labels"]["reason"], CANNOT_CONFINE);
+    admitted(host.admit_for(TENANT, &topology(1)).unwrap());
 }
 
 const WITNESS_REQUIRED: &str = "topology admission refused at witness: the critical-systems \
@@ -1653,11 +1654,13 @@ fn a_held_cores_entry_is_bound_to_its_record() {
     );
 }
 
-/// A generation that releases cores, refused because its admission could not
-/// be audited, is withdrawn: the previous generation's cores stay held for
-/// every launch, and no index says otherwise.
+/// A generation that releases cores, whose audit write fails, never comes into
+/// force: the previous generation's cores stay held for every launch, and no
+/// index says otherwise. The entry may have been written, so the pending
+/// record stays, reserved for that document: another document for the same
+/// generation is refused, and the same document completes it.
 #[test]
-fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
+fn a_generation_whose_audit_write_fails_stays_pending_and_reserved() {
     let host = Host::with_cpus("0-7");
     let home = host.home.path().to_path_buf();
     admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
@@ -1684,11 +1687,17 @@ fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
         witness: Some(&host.witness),
     })
     .expect_err("the audit write fails");
-    assert!(format!("{err:#}").contains("not in force"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("may have been written"),
+        "{err:#}"
+    );
     assert_eq!(
         host.records(),
-        ["generation-00000000000000000001.json"],
-        "nothing pending is left"
+        [
+            "generation-00000000000000000001.json",
+            "generation-00000000000000000002.json.pending"
+        ],
+        "the pending record stays"
     );
 
     assert_eq!(
@@ -1698,6 +1707,18 @@ fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
     let theirs = plan_for("globex", "launch");
     let wait = std::time::Duration::from_millis(100);
     assert!(recheck_admission(&home, &theirs, None, wait).is_err());
+
+    let mut other = topology(2);
+    other.units.pop();
+    let err = host
+        .admit(&host.sign(&other))
+        .expect_err("another document");
+    assert_eq!(refusal(&err).stage, RefusalStage::Generation);
+    admitted(host.admit(&host.sign(&releasing)).unwrap());
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        ""
+    );
 }
 
 /// The directory half of a cache entry: a generation written beside the
@@ -1819,7 +1840,7 @@ fn an_audited_pending_generation_is_reserved_for_its_digest() {
             .admit(&host.sign(&topology(generation)))
             .expect_err("the rename fails");
         record::FAIL_PERSIST.set(None);
-        assert!(format!("{err:#}").contains("not in force"), "{err:#}");
+        assert!(format!("{err:#}").contains("in force"), "{err:#}");
     };
     // (a) The same document completes it.
     {
@@ -2009,5 +2030,123 @@ fn preparing_a_standby_holds_off_admissions() {
         mvm_core::atomic_io::FileLock::try_acquire(&lock)
             .unwrap()
             .is_some()
+    );
+}
+
+/// Completing a pending generation reuses the pending record as it is, so a
+/// completion whose own audit write fails still leaves it reserved: another
+/// document for that generation is refused.
+#[test]
+fn a_failed_completion_keeps_the_pending_record() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    let signed = host.sign(&topology(2));
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&signed).expect_err("the rename fails");
+    record::FAIL_PERSIST.set(None);
+    let pending = host
+        .tenant_dir()
+        .join("generation-00000000000000000002.json.pending");
+    let before = std::fs::read(&pending).unwrap();
+
+    // The completion's audit write fails.
+    let dead = host.home.path().join("dead-audit");
+    let emitter = AuditEmitter::with_dir(host.signer.signing.clone(), &dead).unwrap();
+    std::fs::remove_dir_all(&dead).unwrap();
+    std::fs::write(&dead, b"").unwrap();
+    let keys = host.keys();
+    admit_topology(&TopologyAdmissionRequest {
+        tenant: &TenantId(TENANT.to_string()),
+        signed: &signed,
+        backend: BackendKind::Firecracker,
+        measured_failover: None,
+        host_cpus: &host.host_cpus,
+        clock: &FixedClock(
+            t0().checked_add(std::time::Duration::from_secs(86_400))
+                .unwrap(),
+        ),
+        host_signer_keys_dir: Some(&keys),
+        emitter: &emitter,
+        witness: Some(&host.witness),
+    })
+    .expect_err("the completion's audit write fails");
+    assert_eq!(
+        std::fs::read(&pending).unwrap(),
+        before,
+        "reused, not rewritten"
+    );
+
+    let mut other = topology(2);
+    other.units.pop();
+    let err = host
+        .admit(&host.sign(&other))
+        .expect_err("another document");
+    assert_eq!(refusal(&err).stage, RefusalStage::Generation);
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 0);
+
+    // A completion writes no record of its own, so a record write that would
+    // fail cannot cost it the audited pending record.
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Write));
+    let completed = host.admit(&signed);
+    record::FAIL_PERSIST.set(None);
+    admitted(completed.unwrap());
+    assert_eq!(in_force(&host), Some(2));
+}
+
+/// A higher generation abandons a pending one only once it passes every
+/// check: one refused at requirements leaves the pending record as it was.
+#[test]
+fn a_refused_higher_generation_abandons_nothing() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&host.sign(&topology(2)))
+        .expect_err("the rename fails");
+    record::FAIL_PERSIST.set(None);
+    // Exclusive cores on a host whose scope carries no CPU set.
+    let err = host
+        .admit(&host.sign(&placed(3, &[2, 3])))
+        .expect_err("refused at requirements");
+    assert_eq!(refusal(&err).stage, RefusalStage::Requirements);
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 0);
+    assert_eq!(pending_records(host.home.path()).unwrap().len(), 1);
+}
+
+/// Admitting the document in force again completes what an earlier admission
+/// left undone: the held-cores cache is rebuilt.
+#[test]
+fn admitting_the_same_document_again_completes_it() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
+    host.admit_for(TENANT, &placed(1, &[2, 3]))
+        .expect_err("not durable");
+    record::FAIL_PERSIST.set(None);
+    assert!(record::read_held(&home).is_none(), "nothing rebuilt yet");
+    assert!(matches!(
+        host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap(),
+        TopologyAdmission::AlreadyAdmitted(_)
+    ));
+    assert!(record::read_held(&home).is_some(), "completed");
+}
+
+/// A standby still being prepared (its pool directory exists, its record not
+/// yet) is refused like any machine without a plan, with a message saying it
+/// passes.
+#[test]
+fn a_standby_being_prepared_is_refused_with_a_retry_message() {
+    let host = Host::new();
+    let standby = "standby-00000000000000dd";
+    running(&host, standby);
+    std::fs::create_dir_all(mvm_core::config::pool_standby_dir_at(
+        host.home.path(),
+        standby,
+    ))
+    .unwrap();
+    assert_eq!(
+        strays(&host, &topology(1)),
+        [format!(
+            "{standby} (a standby is being prepared; retry in a few seconds)"
+        )]
     );
 }

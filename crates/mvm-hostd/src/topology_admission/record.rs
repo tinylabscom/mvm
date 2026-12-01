@@ -61,30 +61,56 @@ pub(super) fn record_path(home: &Path, tenant: &str, generation: u64) -> PathBuf
 ///
 /// The lock is still held after `wait`, or cannot be taken.
 pub(crate) fn lock_within(home: &Path, wait: std::time::Duration) -> Result<atomic_io::FileLock> {
-    let dir = mvm_core::config::topologies_dir_at(home);
-    let deadline = std::time::Instant::now() + wait;
-    let mut backoff = std::time::Duration::from_millis(2);
-    loop {
-        if let Some(lock) = atomic_io::FileLock::try_acquire_shared(&dir.join("admission"))? {
-            return Ok(lock);
-        }
-        let now = std::time::Instant::now();
-        anyhow::ensure!(
-            now < deadline,
+    wait_for(home, wait, atomic_io::FileLock::try_acquire_shared).map_err(|held| {
+        held.context(format!(
             "a topology admission held the topology record for longer than {wait:?}"
-        );
-        std::thread::sleep(backoff.min(deadline - now));
-        backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
-    }
+        ))
+    })
 }
 
-/// Serialize admissions across tenants. Admission is rare, and one lock keeps
-/// a refusal from creating anything under the tenant's own directory.
+/// How long an admission waits for the lock: behind launch rechecks, and
+/// behind a standby preparation, which holds it shared for one standby's
+/// boot, capture and preload.
+const ADMISSION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serialize admissions across tenants, waiting at most thirty seconds. One
+/// lock keeps a refusal from creating anything under the tenant's own
+/// directory.
+///
+/// # Errors
+///
+/// The lock is still held after the wait, or cannot be taken.
 pub(super) fn lock(home: &Path) -> Result<atomic_io::FileLock> {
     let dir = mvm_core::config::topologies_dir_at(home);
     mvm_core::config::create_private_dir(&dir)
         .with_context(|| format!("creating {} privately", dir.display()))?;
-    atomic_io::FileLock::acquire(&dir.join("admission"))
+    wait_for(home, ADMISSION_LOCK_WAIT, atomic_io::FileLock::try_acquire).map_err(|held| {
+        held.context(format!(
+            "a standby being prepared, a launch's recheck or another admission held the \
+             topology record for longer than {ADMISSION_LOCK_WAIT:?}; admit again"
+        ))
+    })
+}
+
+/// Take the admission lock with `take`, retrying on a short backoff until
+/// `wait` runs out: the holder is another process with no event to wait on.
+fn wait_for(
+    home: &Path,
+    wait: std::time::Duration,
+    take: fn(&Path) -> Result<Option<atomic_io::FileLock>>,
+) -> Result<atomic_io::FileLock> {
+    let path = mvm_core::config::topologies_dir_at(home).join("admission");
+    let deadline = std::time::Instant::now() + wait;
+    let mut backoff = std::time::Duration::from_millis(2);
+    loop {
+        if let Some(lock) = take(&path)? {
+            return Ok(lock);
+        }
+        let now = std::time::Instant::now();
+        anyhow::ensure!(now < deadline, "the lock is held");
+        std::thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+    }
 }
 
 /// The highest generation on record for `tenant`, if any.
@@ -112,9 +138,13 @@ fn last_generation(home: &Path, tenant: &str) -> Result<Option<u64>> {
 }
 
 fn read(home: &Path, tenant: &str, generation: u64) -> Result<AdmittedTopologyRecord> {
-    let path = record_path(home, tenant, generation);
+    read_at(&record_path(home, tenant, generation), generation)
+}
+
+/// The record at `path`, which must hold `generation`.
+fn read_at(path: &Path, generation: u64) -> Result<AdmittedTopologyRecord> {
     // Never a link, never a FIFO, never more than a record can be.
-    let bytes = crate::audit::witness::read_regular(&path, MAX_RECORD_BYTES)
+    let bytes = crate::audit::witness::read_regular(path, MAX_RECORD_BYTES)
         .with_context(|| format!("reading {}", path.display()))?;
     let record: AdmittedTopologyRecord =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
@@ -195,25 +225,18 @@ pub(super) fn activate(
     std::fs::rename(pending_path(home, tenant, generation), &active)
         .with_context(|| format!("putting {} in force", active.display()))
         .map_err(ActivateError::NotRenamed)?;
-    // In force on disk, durable only once the directory is synced.
-    let mut last = None;
-    for _ in 0..3 {
-        #[cfg(test)]
-        let synced = if FAIL_PERSIST.get() == Some(PersistFailure::SyncAfterRename) {
-            Err(anyhow::anyhow!("injected: the directory cannot be synced"))
-        } else {
-            atomic_io::sync_dir(&tenant_dir(home, tenant))
-        };
-        #[cfg(not(test))]
-        let synced = atomic_io::sync_dir(&tenant_dir(home, tenant));
-        match synced {
-            Ok(()) => return Ok(active),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(ActivateError::NotDurable(last.unwrap_or_else(|| {
-        anyhow::anyhow!("the directory sync was not attempted")
-    })))
+    // In force on disk, durable only once the directory is synced. One
+    // attempt: a failed fsync can clear the error, so a later success would
+    // prove nothing.
+    #[cfg(test)]
+    let synced = if FAIL_PERSIST.get() == Some(PersistFailure::SyncAfterRename) {
+        Err(anyhow::anyhow!("injected: the directory cannot be synced"))
+    } else {
+        atomic_io::sync_dir(&tenant_dir(home, tenant))
+    };
+    #[cfg(not(test))]
+    let synced = atomic_io::sync_dir(&tenant_dir(home, tenant));
+    synced.map(|()| active).map_err(ActivateError::NotDurable)
 }
 
 /// Why [`activate`] did not commit.
@@ -245,24 +268,13 @@ pub(super) fn pending_record(home: &Path, tenant: &str) -> Result<Option<Admitte
             highest = Some((generation, path));
         }
     }
-    let Some((generation, path)) = highest else {
-        return Ok(None);
-    };
-    let bytes = crate::audit::witness::read_regular(&path, MAX_RECORD_BYTES)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let record: AdmittedTopologyRecord =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    ensure!(
-        record.generation == generation,
-        "{} records generation {}",
-        path.display(),
-        record.generation
-    );
-    Ok(Some(record))
+    highest
+        .map(|(generation, path)| read_at(&path, generation))
+        .transpose()
 }
 
 /// Remove a generation's pending record, best effort: a pending record is
-/// never read, and the next admission removes any left behind.
+/// never read. Only for a pending record whose admission was never audited.
 pub(super) fn discard_pending(home: &Path, tenant: &str, generation: u64) {
     let _ = std::fs::remove_file(pending_path(home, tenant, generation));
 }

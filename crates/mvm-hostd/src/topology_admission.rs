@@ -52,6 +52,10 @@ pub use record::pending_records;
 
 /// Chain event for an admitted topology generation.
 pub const TOPOLOGY_ADMITTED_EVENT: &str = "topology.admitted";
+/// The fixed reason a topology holding exclusive cores is refused on a host
+/// that cannot confine a workload to them.
+const CANNOT_CONFINE: &str = "this host cannot confine a workload to exclusive cores";
+
 /// Chain event for a refused topology generation.
 pub const TOPOLOGY_ADMISSION_REFUSED_EVENT: &str = "topology.admission_refused";
 /// Chain event for a pending generation a higher one supersedes: it was
@@ -290,33 +294,38 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
     refuse_unnamed_tenant(request.tenant)?;
     let mut known = None;
     match decide(request, &mut known) {
-        Ok(Decision::Same(admitted)) => Ok(TopologyAdmission::AlreadyAdmitted(admitted)),
+        Ok(Decision::Same {
+            admitted,
+            home,
+            lock,
+        }) => {
+            // Finish what an earlier admission of this document may have left
+            // undone (a rename it could not confirm, or one not yet durable).
+            complete(request, &home, &lock, &admitted.topology)?;
+            Ok(TopologyAdmission::AlreadyAdmitted(admitted))
+        }
         Ok(Decision::New {
             admitted,
             home,
-            reserved,
             lock,
         }) => {
             let tenant = request.tenant.0.as_str();
             let generation = admitted.topology.generation;
             // In force only once audited, by the rename, last.
+            // From the audit attempt on, the entry may be written (a write can
+            // land before its sync fails), so the pending record and its cells
+            // stay, reserved for this document until it completes or a higher
+            // generation abandons it in the chain.
             let committed = match audit_admitted(request, &admitted) {
-                Err(audit) => {
-                    // Not audited: the pending record and the cells go.
-                    crate::state_cells::release(&reserved);
-                    record::discard_pending(&home, tenant, generation);
-                    // A first generation leaves no empty tenant directory.
-                    let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
-                    Err(audit.context("the new generation is not in force"))
-                }
-                // Audited: the pending record and its cells stay, and the
-                // generation is reserved for this digest until it completes
-                // or a higher one abandons it in the chain.
+                Err(audit) => Err(audit.context(
+                    "topology.admitted may have been written; the generation is pending, \
+                     reserved for this document: admit it again to complete it",
+                )),
                 Ok(()) => {
                     record::activate(&home, tenant, generation).map_err(|error| match error {
                         record::ActivateError::NotRenamed(error) => error.context(
-                            "topology.admitted is written, but the generation is not in force; \
-                         admit the same document again to complete it",
+                            "topology.admitted is written, but the generation may not be in \
+                             force; admit the same document again to complete it",
                         ),
                         record::ActivateError::NotDurable(error) => error.context(
                             "the generation is in force but may not survive a power loss; \
@@ -325,29 +334,10 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     })
                 }
             };
-            let result = match committed {
-                Ok(_) => {
-                    // Only now, still under the lock, is the cache rebuilt
-                    // from the records, the new one among them. Until it is,
-                    // readers verify the records themselves.
-                    if let Err(error) =
-                        placement::rebuild_held(&lock, &home, request.host_signer_keys_dir)
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "the held-cores index was not rebuilt; launches verify every record"
-                        );
-                    }
-                    // The generation is admitted; a cell it dropped is now
-                    // refused to every caller, and its storage can go.
-                    if let Err(e) = crate::state_cells::remove_undeclared(&home, &admitted.topology)
-                    {
-                        tracing::warn!("removing cells the new generation dropped: {e:#}");
-                    }
-                    Ok(admitted)
-                }
-                Err(error) => Err(error),
-            };
+            let result = committed.map(|_| {
+                finish(request, &home, &lock, &admitted.topology);
+                admitted
+            });
             // Released before the witness is contacted: a slow witness must not
             // hold back launches, whose post-start recheck takes this lock.
             drop(lock);
@@ -365,11 +355,13 @@ enum Decision {
     New {
         admitted: AdmittedTopology,
         home: PathBuf,
-        /// Cells this admission created, removed again if it fails.
-        reserved: Vec<PathBuf>,
         lock: mvm_core::atomic_io::FileLock,
     },
-    Same(AdmittedTopology),
+    Same {
+        admitted: AdmittedTopology,
+        home: PathBuf,
+        lock: mvm_core::atomic_io::FileLock,
+    },
 }
 
 /// The digest and generation of a topology whose signature verified.
@@ -411,7 +403,7 @@ fn decide(
     let lock = record::lock(&home).map_err(unreadable)?;
     let last = record::last_admitted(&home, tenant).map_err(unreadable)?;
     let same = check_generation(&topology, &digest, last.as_ref())?;
-    settle_pending(request, &home, &topology, &digest)?;
+    let settlement = pending_settlement(request, &home, &topology, &digest)?;
     let previous = last_admitted_topology(&home, request.tenant, request.host_signer_keys_dir)
         .map_err(unreadable)?;
     // The authoritative snapshot of running machines is this one, under the
@@ -423,6 +415,19 @@ fn decide(
         ..request.host_cpus.clone()
     };
 
+    // The one backend that confines a launch to cores, on a host whose scopes
+    // are not confined to the cores they ask for.
+    if request.backend == mvm_core::vm_backend::BackendKind::Firecracker
+        && !request.host_cpus.scope_cpuset
+        && !placement::exclusive_cores(&topology).is_empty()
+    {
+        return Err(refused(
+            RefusalStage::Requirements,
+            CANNOT_CONFINE,
+            "no spawn scope here is confined to the cores it asks for; see `mvmctl doctor` \
+             (core placement)",
+        ));
+    }
     check_requirements(
         &topology,
         ResourceControls::on_host(request.backend, request.host_cpus.scope_cpuset),
@@ -439,13 +444,21 @@ fn decide(
     check_budget(&topology)?;
 
     if let Some(last) = same.then_some(last).flatten() {
-        return Ok(Decision::Same(AdmittedTopology {
-            topology,
-            digest,
-            signer_id: last.signer_id,
-            record_path: record::record_path(&home, tenant, last.generation),
-            witness: WitnessDelivery::NotSent,
-        }));
+        return Ok(Decision::Same {
+            admitted: AdmittedTopology {
+                topology,
+                digest,
+                signer_id: last.signer_id,
+                record_path: record::record_path(&home, tenant, last.generation),
+                witness: WitnessDelivery::NotSent,
+            },
+            home,
+            lock,
+        });
+    }
+    // Every check passed: only now may a lower pending generation go.
+    if let Settlement::Abandon(pending) = &settlement {
+        abandon_pending(request, &home, pending, topology.generation)?;
     }
     let new = AdmittedTopologyRecord {
         generation: topology.generation,
@@ -466,17 +479,20 @@ fn decide(
         unreadable(e)
     })?;
     // Written under its pending name: not in force until it is audited and
-    // renamed, so a failure or crash before then leaves the previous one.
-    record::persist_pending(&home, tenant, &new).map_err(|e| {
-        crate::state_cells::release(&reserved);
-        // A first generation that failed leaves no empty tenant directory.
-        let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
-        refused(
-            RefusalStage::Record,
-            "the record cannot be written",
-            format_args!("{e:#}"),
-        )
-    })?;
+    // renamed, so a failure or crash before then leaves the previous one. A
+    // completion reuses the pending record as it is: it may be audited.
+    if !matches!(settlement, Settlement::Complete) {
+        record::persist_pending(&home, tenant, &new).map_err(|e| {
+            crate::state_cells::release(&reserved);
+            // A first generation that failed leaves no empty tenant directory.
+            let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
+            refused(
+                RefusalStage::Record,
+                "the record cannot be written",
+                format_args!("{e:#}"),
+            )
+        })?;
+    }
     let record_path = record::record_path(&home, tenant, new.generation);
 
     Ok(Decision::New {
@@ -488,7 +504,6 @@ fn decide(
             witness: WitnessDelivery::NotSent,
         },
         home,
-        reserved,
         lock,
     })
 }
@@ -694,6 +709,12 @@ pub fn hold_off_admissions(home: &Path) -> Result<(AdmissionsHeldOff, bool)> {
     Ok((AdmissionsHeldOff { _lock: Some(lock) }, held))
 }
 
+/// A standby whose pool directory exists and whose record is not written yet.
+fn standby_being_prepared(home: &Path, name: &str) -> bool {
+    let dir = mvm_core::config::pool_standby_dir_at(home, name);
+    dir.is_dir() && !dir.join(mvm_runtime::standby_pool::HANDLE_FILE).exists()
+}
+
 fn check_running_units(
     tenant: &TenantId,
     home: &Path,
@@ -725,6 +746,12 @@ fn check_running_units(
                 // A machine that runs no workload: a builder VM, an idle warm
                 // standby, or the process of a machine judged by its own plan.
                 Err(_) if machine.runs_no_workload.is_some() => None,
+                // A standby whose pool record is not written yet: still
+                // refused, and the operator is told it passes.
+                Err(_) if standby_being_prepared(home, &machine.name) => Some(format!(
+                    "{} (a standby is being prepared; retry in a few seconds)",
+                    machine.name
+                )),
                 Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
             }
         })
@@ -761,20 +788,68 @@ fn still_admitted(
         && booted.require_isolated_cores == declared.require_isolated_cores
         && booted.min_isolation == declared.min_isolation
 }
+/// The steps after a generation is durably in force, under the lock: the
+/// cache is rebuilt from the records, the new one among them (until it is,
+/// readers verify the records themselves), and a cell the generation dropped
+/// is now refused to every caller, so its storage can go. Idempotent.
+fn finish(
+    request: &TopologyAdmissionRequest<'_>,
+    home: &Path,
+    lock: &mvm_core::atomic_io::FileLock,
+    topology: &Topology,
+) {
+    if let Err(error) = placement::rebuild_held(lock, home, request.host_signer_keys_dir) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the held-cores index was not rebuilt; launches verify every record"
+        );
+    }
+    if let Err(e) = crate::state_cells::remove_undeclared(home, topology) {
+        tracing::warn!("removing cells the new generation dropped: {e:#}");
+    }
+}
 
-/// Returns whether this is the generation already on record.
-/// Settle a pending record an earlier admission left: a lower generation is
-/// refused, the same generation only with the same digest (which completes
-/// it), and a higher generation abandons it, recorded in the chain first,
-/// since it may already be audited as admitted.
-fn settle_pending(
+/// Complete the generation in force when its document is admitted again:
+/// make the rename durable, then [`finish`].
+///
+/// # Errors
+///
+/// The tenant's directory still cannot be synced: nothing is removed.
+fn complete(
+    request: &TopologyAdmissionRequest<'_>,
+    home: &Path,
+    lock: &mvm_core::atomic_io::FileLock,
+    topology: &Topology,
+) -> Result<()> {
+    mvm_core::atomic_io::sync_dir(&record::tenant_dir(home, &request.tenant.0)).context(
+        "the generation is in force but may not survive a power loss; nothing the previous \
+         generation declared was removed",
+    )?;
+    finish(request, home, lock, topology);
+    Ok(())
+}
+
+/// What a pending record an earlier admission left means for this one.
+enum Settlement {
+    /// None is left.
+    Nothing,
+    /// The same signed document: this admission completes it, reusing it.
+    Complete,
+    /// A lower generation, abandoned once this one passes every check.
+    Abandon(AdmittedTopologyRecord),
+}
+
+/// Judge a pending record an earlier admission left: a lower generation is
+/// refused, the same generation only as the same signed document (which
+/// completes it), and a higher generation abandons it, but only after it
+/// passes every check. Changes nothing.
+fn pending_settlement(
     request: &TopologyAdmissionRequest<'_>,
     home: &Path,
     topology: &Topology,
     digest: &Sha256Digest,
-) -> Result<(), TopologyRefused> {
-    let tenant = request.tenant.0.as_str();
-    let pending = record::pending_record(home, tenant).map_err(|e| {
+) -> Result<Settlement, TopologyRefused> {
+    let pending = record::pending_record(home, &request.tenant.0).map_err(|e| {
         refused(
             RefusalStage::Record,
             RECORDS_UNREADABLE,
@@ -782,8 +857,10 @@ fn settle_pending(
         )
     })?;
     let Some(pending) = pending else {
-        return Ok(());
+        return Ok(Settlement::Nothing);
     };
+    let same_document =
+        || serde_json::to_vec(&pending.signed).ok() == serde_json::to_vec(request.signed).ok();
     match topology.generation.cmp(&pending.generation) {
         std::cmp::Ordering::Less => Err(refused(
             RefusalStage::Generation,
@@ -793,39 +870,47 @@ fn settle_pending(
                 topology.generation, pending.generation
             ),
         )),
-        std::cmp::Ordering::Equal if pending.digest != *digest => Err(refused(
+        std::cmp::Ordering::Equal if pending.digest != *digest || !same_document() => Err(refused(
             RefusalStage::Generation,
-            "the generation is pending with another digest",
+            "the generation is pending with another document",
             format_args!(
-                "generation {} is pending with digest {}; this topology's digest is {digest}",
+                "generation {} is pending with digest {}; this document's digest is {digest}",
                 pending.generation, pending.digest
             ),
         )),
-        std::cmp::Ordering::Equal => Ok(()),
-        std::cmp::Ordering::Greater => {
-            request
-                .emitter
-                .emit_topology_decision(
-                    request.tenant,
-                    TOPOLOGY_ADMISSION_ABANDONED_EVENT,
-                    [
-                        ("generation".to_string(), pending.generation.to_string()),
-                        ("topology_digest".to_string(), pending.digest.to_string()),
-                        ("superseded_by".to_string(), topology.generation.to_string()),
-                        authorizer(),
-                    ],
-                )
-                .map_err(|e| {
-                    refused(
-                        RefusalStage::Record,
-                        "the pending generation cannot be abandoned",
-                        format_args!("{e:#}"),
-                    )
-                })?;
-            record::discard_pending(home, tenant, pending.generation);
-            Ok(())
-        }
+        std::cmp::Ordering::Equal => Ok(Settlement::Complete),
+        std::cmp::Ordering::Greater => Ok(Settlement::Abandon(pending)),
     }
+}
+
+/// Record in the chain that `pending` never came into force, then remove it.
+fn abandon_pending(
+    request: &TopologyAdmissionRequest<'_>,
+    home: &Path,
+    pending: &AdmittedTopologyRecord,
+    superseded_by: u64,
+) -> Result<(), TopologyRefused> {
+    request
+        .emitter
+        .emit_topology_decision(
+            request.tenant,
+            TOPOLOGY_ADMISSION_ABANDONED_EVENT,
+            [
+                ("generation".to_string(), pending.generation.to_string()),
+                ("topology_digest".to_string(), pending.digest.to_string()),
+                ("superseded_by".to_string(), superseded_by.to_string()),
+                authorizer(),
+            ],
+        )
+        .map_err(|e| {
+            refused(
+                RefusalStage::Record,
+                "the pending generation cannot be abandoned",
+                format_args!("{e:#}"),
+            )
+        })?;
+    record::discard_pending(home, &request.tenant.0, pending.generation);
+    Ok(())
 }
 
 fn check_generation(

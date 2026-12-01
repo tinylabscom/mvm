@@ -141,16 +141,23 @@ fn probe(
     payload: &[u8],
     backend: BackendKind,
 ) -> Result<HostCpus> {
-    HostCpus::probe(std::path::Path::new(&mvm_core::config::mvm_home())).map_err(|e| {
-        refuse_before_admission(
-            emitter,
-            tenant,
-            payload,
-            backend,
-            RefusalStage::RunningUnits,
-            MACHINES_UNREADABLE,
-            format_args!("{e:#}"),
-        )
+    let host =
+        HostCpus::probe(std::path::Path::new(&mvm_core::config::mvm_home())).map_err(|e| {
+            refuse_before_admission(
+                emitter,
+                tenant,
+                payload,
+                backend,
+                RefusalStage::RunningUnits,
+                MACHINES_UNREADABLE,
+                format_args!("{e:#}"),
+            )
+        })?;
+    // Not only that the controller reaches the user manager: that a scope is
+    // actually confined to the cores it asks for.
+    Ok(HostCpus {
+        scope_cpuset: host.scope_cpuset && mvm_core::spawn_scope::confinement_gap().is_none(),
+        ..host
     })
 }
 

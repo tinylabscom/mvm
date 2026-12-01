@@ -201,8 +201,13 @@ fn refill_planless(
                 let child_gate = preload_within_budget(backend, pool, &checkpoints, &mut handle);
                 // Again now that the standby is live: on a host that had no
                 // topology store at the first check, nothing held admissions
-                // off, and a first admission may have held a core since.
-                let held = mvm_hostd::topology_admission::any_core_held(&home);
+                // off, and a first admission may have held a core since. This
+                // check's hold lasts until the standby is published.
+                let (_held_off_until_published, held) =
+                    match mvm_hostd::topology_admission::hold_off_admissions(&home) {
+                        Ok((guard, held)) => (Some(guard), Ok(held)),
+                        Err(error) => (None, Err(error)),
+                    };
                 if !matches!(held, Ok(false)) {
                     let handle = discard_unpublished_preload(pool, handle, child_gate.as_ref())?;
                     discard_parent(backend, &checkpoints, &handle, &mut warm_guard).with_context(
@@ -803,7 +808,11 @@ mod tests {
         assert_eq!(result.spawned, 0);
         assert_eq!(result.failures, [CORES_HELD]);
         assert_eq!(pool.idle_count_compatible(&compat).unwrap(), 0);
-        assert_eq!(mock.count(), 0, "nothing was spawned");
+        assert_eq!(
+            mock.standby_spawns(),
+            0,
+            "the check before the spawn refused it"
+        );
 
         let records = mvm_core::config::topologies_dir_at(home.path());
         for tenant in std::fs::read_dir(&records).unwrap().flatten() {
@@ -819,6 +828,42 @@ mod tests {
             "unreadable held cores refuse"
         );
         assert_eq!(mock.count(), 0);
+    }
+
+    /// On a host with no topology store, nothing holds admissions off during
+    /// the spawn: a first admission that holds a core meanwhile is caught by
+    /// the check once the standby is live, which discards it unpublished.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_core_held_during_the_spawn_discards_the_standby() {
+        let _lock = mvm_runtime::vm::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        assert!(!mvm_core::config::topologies_dir_at(home.path()).exists());
+        let config = planless_config(home.path());
+        let mock = mvm_runtime::mock::MockBackend::new()
+            .with_standby()
+            .with_standby_spawn_hook(|| {
+                mvm_hostd::seal_gate::test_support::admit_holding(&[2]).unwrap();
+            });
+        let prepared =
+            PreparedWarmParent::from_resolved(AnyBackend::Mock(mock.clone()), config, None)
+                .unwrap();
+        let compat = prepared.compat().clone();
+        let pool = SupervisorStandbyPool::at(home.path().join("pool"));
+
+        let result = prepared.refill_to(&pool, 1).unwrap();
+        assert_eq!(mock.standby_spawns(), 1, "spawned before the core was held");
+        assert_eq!(result.spawned, 0);
+        assert_eq!(result.failures, [CORES_HELD]);
+        assert_eq!(
+            pool.idle_count_compatible(&compat).unwrap(),
+            0,
+            "never published"
+        );
     }
 
     /// Refill preloads a child into the record it publishes, and releases

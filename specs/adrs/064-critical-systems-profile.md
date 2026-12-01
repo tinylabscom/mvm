@@ -127,7 +127,13 @@ preloaded child is restored paused, and the pool records it only after that.
 It stays paused: a launch placed on host cores (every Firecracker launch
 while any core is held exclusively) never claims a warm standby and boots
 cold on its granted cores, and no standby is prepared while any core is held
-exclusively. A child that was idle when cores were admitted therefore sits
+exclusively. A placed unnamed launch that had already reserved a preloaded
+child releases it, child and standby, as any launch that boots cold under a
+reserved child's name does; with no refill while cores are held, the pool
+empties. Exclusive cores are admitted only where a throwaway scope asked for
+one core is confined to it: a host whose user manager does not apply
+`AllowedCPUs=` refuses them ("this host cannot confine a workload to
+exclusive cores"), and `mvmctl doctor` reports the probe. A child that was idle when cores were admitted therefore sits
 paused on every core until the pool retires it; it costs memory, not
 isolation. A floating unit that was running before any core was held is
 unconfined, so it blocks a generation that adds an exclusive core until it
@@ -194,10 +200,16 @@ declared and the new one dropped.
   another document for that generation or a lower one is refused, and a
   higher generation first records `topology.admission_abandoned` for it, then
   removes it. A pending record a crash left behind is treated the same way,
-  whether or not its entry was written, and `mvmctl doctor` lists it.
-- A rename whose directory sync still fails after three attempts is reported
-  as not durable: the record is in force on disk, but the cells stay
-  reserved and nothing the previous generation declared is removed.
+  whether or not its entry was written, and `mvmctl doctor` lists it. It
+  never blocks launches. The way out: admit the same document again while
+  it is valid, or sign a higher generation. A pending record that cannot be
+  parsed refuses every admission for its tenant until it is deleted by hand
+  (`topologies/<tenant>/generation-<N>.json.pending`; `doctor` names it).
+- A rename whose directory sync fails is reported as not durable (one
+  attempt: a failed fsync can clear its error, so a later success would
+  prove nothing): the record is in force on disk, the cells stay reserved,
+  and nothing the previous generation declared is removed. Admitting the
+  same document again syncs the directory and completes the admission.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that

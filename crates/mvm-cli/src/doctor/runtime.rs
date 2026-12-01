@@ -44,12 +44,12 @@ pub(super) fn runtime_backend_check(plat: platform::Platform) -> Check {
 /// exclusive core placement needs. Informational: a host without it refuses a
 /// placed topology at admission, and runs everything else as before.
 pub(super) fn core_placement_check() -> Check {
-    describe_core_placement(mvm_core::spawn_scope::cpuset_gap())
+    describe_core_placement(mvm_core::spawn_scope::confinement_gap())
 }
 
 fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>) -> Check {
     let info = match gap {
-        None => "cpuset controller delegated to the systemd user manager — exclusive core \
+        None => "a probe scope was confined to the core it asked for — exclusive core \
                  placement can be served on firecracker"
             .to_string(),
         Some(gap) => format!(
@@ -76,8 +76,10 @@ pub(super) fn pending_topology_records_check() -> Check {
         Ok(pending) => (
             true,
             format!(
-                "{} interrupted admission(s) left a pending record, not in force; the next \
-                 admission removes it: {}",
+                "{} interrupted admission(s) left a pending record, not in force and not \
+                 blocking launches. Admit the same document again while it is valid to \
+                 complete it, or a higher generation to abandon it; a record that cannot be \
+                 parsed refuses every admission for its tenant until it is deleted: {}",
                 pending.len(),
                 pending
                     .iter()
@@ -104,8 +106,16 @@ pub(super) fn pending_topology_records_check() -> Check {
 /// own launches; anything else on the host is scheduled onto held cores unless
 /// the kernel isolates them.
 pub(super) fn isolated_cores_check() -> Check {
-    let held = mvm_client::diagnostics::exclusive_cores_held_on_host();
-    describe_isolated_cores(mvm_core::spawn_scope::isolated_cpus(), held.as_ref().ok())
+    match mvm_client::diagnostics::exclusive_cores_held_on_host() {
+        Ok(held) => describe_isolated_cores(mvm_core::spawn_scope::isolated_cpus(), Some(&held)),
+        // Unknown is not "none held".
+        Err(error) => Check {
+            name: "isolated cores",
+            category: "platform",
+            ok: false,
+            info: format!("cannot read the topology records: {error:#}"),
+        },
+    }
 }
 
 fn describe_isolated_cores(
@@ -157,10 +167,14 @@ mod tests {
 
     #[test]
     fn core_placement_reports_delegation_or_the_gap() {
-        assert!(describe_core_placement(None).info.contains("delegated"));
+        assert!(describe_core_placement(None).info.contains("confined"));
         let gap = describe_core_placement(Some(mvm_core::spawn_scope::CpusetGap::NotDelegated));
         assert!(gap.info.contains("refused"), "{}", gap.info);
         assert!(gap.info.contains("Delegate="), "{}", gap.info);
+        // Delegated, yet the probe scope ran on every core.
+        let gap = describe_core_placement(Some(mvm_core::spawn_scope::CpusetGap::NotApplied));
+        assert!(gap.info.contains("refused"), "{}", gap.info);
+        assert!(gap.info.contains("subtree_control"), "{}", gap.info);
     }
 
     #[test]
