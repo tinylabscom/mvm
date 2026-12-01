@@ -16,6 +16,7 @@ pub(super) fn slot_kernel_source(
     built_vmlinux: &std::path::Path,
     cache_root: &std::path::Path,
     arch: GuestArch,
+    sealed: bool,
 ) -> Result<std::path::PathBuf> {
     if built_vmlinux.is_file() {
         return Ok(built_vmlinux.to_path_buf());
@@ -56,11 +57,19 @@ pub(super) fn slot_kernel_source(
     if let Some(workload_kernel) = verified_workload_kernel() {
         return Ok(workload_kernel);
     }
+    let workload_path =
+        mvm_build::kernel_fetch::cached_kernel_path(cache_root, &arch_str, "workload");
+    // The builder kernel cannot open the dm-verity root a sealed build boots from.
+    anyhow::ensure!(
+        !sealed,
+        "a sealed build boots only on the workload kernel, which carries dm-verity, and no \
+         verified workload kernel is cached at {} (create one with `mvmctl kernel build --which \
+         workload`)",
+        workload_path.display()
+    );
     if builder_kernel.is_file() {
         return Ok(builder_kernel);
     }
-    let workload_path =
-        mvm_build::kernel_fetch::cached_kernel_path(cache_root, &arch_str, "workload");
     anyhow::bail!(
         "flake build produced no vmlinux at {} and no verified workload kernel is cached at {} \
          (create one with `mvmctl kernel build --which workload`)",
@@ -137,6 +146,15 @@ pub(super) fn install_revision_artifacts(
     relink_current(current_symlink, revision_hash)
 }
 
+/// Whether a build directory carries either half of a dm-verity pair. A link
+/// at either name counts, so the probe refuses it rather than reading it as
+/// unsealed.
+pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> bool {
+    ["rootfs.verity", "rootfs.roothash"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(build_dir.join(name)).is_ok())
+}
+
 /// Gives the installed rootfs the dm-verity pair its build carries, or none.
 ///
 /// The pair is never copied by name. It is recomputed in a private directory,
@@ -165,11 +183,7 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
         }
         Ok(())
     };
-    // A link at either name counts as present, so the probe below refuses it.
-    if !names
-        .iter()
-        .any(|name| std::fs::symlink_metadata(built_dir.join(name)).is_ok())
-    {
+    if !build_is_sealed(built_dir) {
         return clear();
     }
     let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
@@ -639,7 +653,7 @@ mod tests {
         std::fs::write(&built, b"built-kernel").unwrap();
         let cache = tmp.path().join("cache");
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, built);
     }
@@ -658,7 +672,8 @@ mod tests {
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
         let selected =
-            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::Aarch64).unwrap();
+            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::Aarch64, false)
+                .unwrap();
 
         assert_eq!(selected, workload);
     }
@@ -690,7 +705,7 @@ mod tests {
         std::fs::write(&workload, b"workload-kernel").unwrap();
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(
             selected, workload,
@@ -713,9 +728,31 @@ mod tests {
         std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
         std::fs::write(&builder, b"builder-kernel").unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, builder);
+    }
+
+    /// The builder kernel has no dm-verity, so a sealed build never falls back
+    /// to it: the install refuses and names the workload kernel.
+    #[test]
+    fn a_sealed_build_refuses_the_builder_kernel_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = tmp.path().join("build").join("vmlinux");
+        let cache = tmp.path().join("cache");
+        let builder = cache.join("builder-vm").join("x86_64").join("vmlinux");
+        std::fs::create_dir_all(builder.parent().unwrap()).unwrap();
+        std::fs::write(&builder, b"builder-kernel").unwrap();
+
+        let error = slot_kernel_source(&built, &cache, GuestArch::X86_64, true)
+            .expect_err("a sealed build needs dm-verity")
+            .to_string();
+
+        assert!(error.contains("sealed"), "{error}");
+        assert!(
+            error.contains("mvmctl kernel build --which workload"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -728,7 +765,7 @@ mod tests {
         std::fs::write(&workload, b"workload-kernel").unwrap();
         mvm_build::kernel_fetch::record_kernel_digest(&workload).unwrap();
 
-        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64).unwrap();
+        let selected = slot_kernel_source(&built, &cache, GuestArch::X86_64, false).unwrap();
 
         assert_eq!(selected, workload);
     }
@@ -747,7 +784,8 @@ mod tests {
         std::fs::write(&fallback, b"fallback-kernel").unwrap();
 
         let selected =
-            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64).unwrap();
+            slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64, false)
+                .unwrap();
 
         assert_eq!(selected, fallback);
     }
@@ -756,7 +794,7 @@ mod tests {
     fn slot_kernel_source_errors_without_built_or_fallback_kernel() {
         let tmp = tempfile::tempdir().unwrap();
         let built = tmp.path().join("build").join("vmlinux");
-        let err = slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64)
+        let err = slot_kernel_source(&built, &tmp.path().join("cache"), GuestArch::X86_64, false)
             .unwrap_err()
             .to_string();
 

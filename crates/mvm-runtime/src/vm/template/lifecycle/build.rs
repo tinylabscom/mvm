@@ -14,7 +14,8 @@ use crate::ui;
 use mvm_vmm::host::shell::shell_quote;
 
 use super::artifacts::{
-    RevisionArtifactSources, install_revision_artifacts, slot_kernel_source, slot_sidecar_source,
+    RevisionArtifactSources, build_is_sealed, install_revision_artifacts, slot_kernel_source,
+    slot_sidecar_source,
 };
 use super::build_mode_label;
 use super::slots::template_persist_slot;
@@ -107,6 +108,7 @@ fn build_manifest_slot(
         std::path::Path::new(&result.vmlinux_path),
         std::path::Path::new(&mvm_core::config::mvm_cache_dir()),
         GuestArch::host(),
+        build_is_sealed(std::path::Path::new(&result.build_dir)),
     )?;
     let sidecar_src = slot_sidecar_source(std::path::Path::new(&result.build_dir))?;
 
