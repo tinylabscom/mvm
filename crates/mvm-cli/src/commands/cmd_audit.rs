@@ -275,6 +275,7 @@ impl Commands {
             Commands::Dev(a) => a.action.verb_name(),
             Commands::Deploy(_) => "deploy",
             Commands::Deployments(_) => "deployments",
+            Commands::Topology(_) => "topology",
             Commands::ShellInit(_) => "shell-init",
             // `ops <sub>` delegates to the per-op verb (metrics/config/MCP).
             Commands::Ops(a) => a.action.verb_name(),

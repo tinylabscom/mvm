@@ -99,16 +99,18 @@ pub(super) fn admit_core_placement(
     backend: Option<BackendKind>,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<Option<AdmittedPlacement>> {
-    let host = HostCpus::probe(home);
-    admitted_placement(home, unit, backend, &host, host_signer_keys_dir).map_err(|refusal| {
-        super::topology_binding::audit_refusal(
-            home,
-            plan,
-            host_signer_keys_dir,
-            super::topology_binding::AuditedRefusal::CORE_PLACEMENT,
-            refusal,
-        )
-    })
+    HostCpus::probe(home)
+        .context("which machines run on this host, and what they hold, cannot be read")
+        .and_then(|host| admitted_placement(home, unit, backend, &host, host_signer_keys_dir))
+        .map_err(|refusal| {
+            super::topology_binding::audit_refusal(
+                home,
+                plan,
+                host_signer_keys_dir,
+                super::topology_binding::AuditedRefusal::CORE_PLACEMENT,
+                refusal,
+            )
+        })
 }
 
 /// The cores left for a floating launch while `held` are held.

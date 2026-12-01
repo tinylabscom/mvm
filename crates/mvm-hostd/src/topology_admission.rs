@@ -1,15 +1,17 @@
 //! Host admission of a signed topology generation.
 //!
 //! A topology names a whole deployment, so it is admitted once, before any of
-//! its units boots from its own plan. Admission runs, in order: the signature
-//! against the signers a plan may carry (the host's own key and the operator's
-//! pinned plan signers), the tenant, the validity window against the caller's
-//! clock, the generation against the last one admitted for the tenant, the
-//! backend's enforcement of every stated requirement, the host's cores against
-//! every exclusive placement, and the host budget over
-//! the sum of the units. Every state cell the topology declares is then
+//! its units boots from its own plan. Admission runs, in order: a configured
+//! audit witness, the signature against the signers a plan may carry (the
+//! host's own key and the operator's pinned plan signers), the tenant, the
+//! validity window against the caller's clock, the tenant's running machines
+//! against the units the topology names, the generation against the last one
+//! admitted for the tenant, the backend's enforcement of every stated
+//! requirement, the host's cores against every exclusive placement, and the
+//! host budget over the sum of the units. Every state cell the topology declares is then
 //! reserved at full size in the host's cell store. Only then is the generation sealed into a record and
-//! `topology.admitted` written to the tenant's chain.
+//! `topology.admitted` written to the tenant's chain, and a root covering it
+//! published and sent to the witness, fail-open.
 //!
 //! Every refusal writes `topology.admission_refused` with the stage and the
 //! reason, and persists nothing. Before the signature verifies, the body is an
@@ -28,8 +30,8 @@ use ed25519_dalek::VerifyingKey;
 use mvm_contract::assurance::Sha256Digest;
 use mvm_contract::grants::budget::MachineCharge;
 use mvm_contract::plan::topology::{
-    MeasuredFailoverMs, SignedTopology, Topology, check_requirements, sign_topology,
-    verify_topology,
+    MeasuredFailoverMs, SignedTopology, Topology, TopologySignatureError, check_requirements,
+    check_topology_binding, verify_topology,
 };
 use mvm_contract::protocol::resource_controls::ResourceControls;
 use mvm_contract::protocol::vm_backend::BackendKind;
@@ -38,6 +40,7 @@ use mvm_core::time::Clock;
 
 use crate::audit::emitter::AuditEmitter;
 use crate::audit::host_keypair::host_signer_id;
+use crate::audit::witness::WitnessSink;
 
 pub(crate) mod placement;
 mod record;
@@ -59,9 +62,12 @@ const BUDGET_PROBE_NAME: &str = "topology-admission";
 /// Where admission stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalStage {
+    Document,
+    Witness,
     Tenant,
     Signature,
     Window,
+    RunningUnits,
     Generation,
     Requirements,
     Budget,
@@ -73,9 +79,12 @@ impl RefusalStage {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Document => "document",
+            Self::Witness => "witness",
             Self::Tenant => "tenant",
             Self::Signature => "signature",
             Self::Window => "validity_window",
+            Self::RunningUnits => "running_units",
             Self::Generation => "generation",
             Self::Requirements => "requirements",
             Self::Budget => "budget",
@@ -93,17 +102,40 @@ impl std::fmt::Display for RefusalStage {
 
 /// A topology the host refused. The returned error's root cause, so a caller
 /// can `downcast_ref` it even when the refusal's own audit write failed.
+///
+/// Only `stage` and `reason` are written to the chain. `reason` is one of a
+/// fixed set of strings, so nothing a document, a signer or an error carries
+/// reaches the chain; `detail` is for the operator alone.
 #[derive(Debug, thiserror::Error)]
-#[error("topology admission refused at {stage}: {reason}")]
 pub struct TopologyRefused {
     pub stage: RefusalStage,
-    pub reason: String,
+    pub reason: &'static str,
+    pub detail: String,
 }
 
-fn refused(stage: RefusalStage, reason: impl std::fmt::Display) -> TopologyRefused {
+impl std::fmt::Display for TopologyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "topology admission refused at {}: {}",
+            self.stage, self.reason
+        )?;
+        if !self.detail.is_empty() {
+            write!(f, " ({})", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
+fn refused(
+    stage: RefusalStage,
+    reason: &'static str,
+    detail: impl std::fmt::Display,
+) -> TopologyRefused {
     TopologyRefused {
         stage,
-        reason: reason.to_string(),
+        reason,
+        detail: detail.to_string(),
     }
 }
 
@@ -126,6 +158,9 @@ pub struct TopologyAdmissionRequest<'a> {
     /// Where the host signer lives; `None` for the default keys directory.
     pub host_signer_keys_dir: Option<&'a Path>,
     pub emitter: &'a AuditEmitter,
+    /// Where the roots of the tenant's chain are witnessed off this host.
+    /// Admission is refused without one.
+    pub witness: Option<&'a dyn WitnessSink>,
 }
 
 /// An admitted generation and where its sealed record lives.
@@ -159,12 +194,14 @@ pub fn trusted_topology_signers(
 }
 
 /// Sign `topology` with the host signer, as a local deployment does.
+#[cfg(any(test, feature = "test-support"))]
 pub fn sign_topology_as_host(
     topology: &Topology,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<SignedTopology> {
     let host = load_host_signer(host_signer_keys_dir)?;
-    sign_topology(topology, &host.signing, &host_signer_id()).context("signing the topology")
+    mvm_contract::plan::topology::sign_topology(topology, &host.signing, &host_signer_id())
+        .context("signing the topology")
 }
 
 /// The highest generation admitted for `tenant` under `home`, verified again
@@ -219,15 +256,7 @@ fn load_host_signer(dir: Option<&Path>) -> Result<crate::audit::host_keypair::Ho
 /// admitted entry cannot be written, the new record is withdrawn and the
 /// admission fails: no generation is admitted without its entry.
 pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<TopologyAdmission> {
-    // A tenant that is not one path component names no chain this host could
-    // write to, so this one refusal cannot be audited.
-    if crate::audit::prune_pins::validate_tenant(&request.tenant.0).is_err() {
-        return Err(refused(
-            RefusalStage::Tenant,
-            "the tenant is not a single path component, so no audit chain can be named",
-        )
-        .into());
-    }
+    refuse_unnamed_tenant(request.tenant)?;
     let mut known = None;
     match decide(request, &mut known) {
         Ok(Decision::Same(admitted)) => Ok(TopologyAdmission::AlreadyAdmitted(admitted)),
@@ -246,6 +275,12 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     {
                         tracing::warn!("removing cells the new generation dropped: {e:#}");
                     }
+                    crate::audit::durability::publish_boundary_root(
+                        request.emitter,
+                        &request.tenant.0,
+                        "topology_admission",
+                        request.witness,
+                    );
                     Ok(TopologyAdmission::Admitted(admitted))
                 }
                 Err(audit) => {
@@ -282,6 +317,9 @@ fn decide(
     known: &mut Option<Known>,
 ) -> Result<Decision, TopologyRefused> {
     let tenant = request.tenant.0.as_str();
+    if request.witness.is_none() {
+        return Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, ""));
+    }
     let (topology, signer_id) = verify(request)?;
     let digest = topology.digest();
     *known = Some(Known {
@@ -291,33 +329,54 @@ fn decide(
     if topology.tenant != *request.tenant {
         return Err(refused(
             RefusalStage::Tenant,
-            format_args!(
-                "the topology names tenant {} but admission is for {tenant}",
-                topology.tenant.0
-            ),
+            OTHER_TENANT,
+            format_args!("it names {}, admission is for {tenant}", topology.tenant.0),
         ));
     }
     check_window(&topology, request.clock.now())?;
 
-    let home = mvm_core::config::mvm_home_strict().map_err(|e| {
+    let home = mvm_core::config::mvm_home_strict()
+        .map_err(|e| refused(RefusalStage::Record, "the mvm home cannot be resolved", e))?;
+    let unreadable = |e: anyhow::Error| {
         refused(
             RefusalStage::Record,
-            format_args!("resolving the mvm home: {e}"),
+            RECORDS_UNREADABLE,
+            format_args!("{e:#}"),
+        )
+    };
+    let lock = record::lock(&home).map_err(unreadable)?;
+    let last = record::last_admitted(&home, tenant).map_err(unreadable)?;
+    let same = check_generation(&topology, &digest, last.as_ref())?;
+    let previous = last_admitted_topology(&home, request.tenant, request.host_signer_keys_dir)
+        .map_err(unreadable)?;
+    // The authoritative snapshot of running machines is this one, under the
+    // record lock: the caller's probe is older than the signature.
+    let live = placement::live_machines(&home).map_err(|e| {
+        refused(
+            RefusalStage::RunningUnits,
+            MACHINES_UNREADABLE,
+            format_args!("{e:#}"),
         )
     })?;
-    let lock =
-        record::lock(&home).map_err(|e| refused(RefusalStage::Record, format_args!("{e:#}")))?;
-    let last = record::last_admitted(&home, tenant)
-        .map_err(|e| refused(RefusalStage::Record, format_args!("{e:#}")))?;
-    let same = check_generation(&topology, &digest, last.as_ref())?;
+    check_running_units(request.tenant, &home, &live, previous.as_ref(), &topology)?;
+    let host_cpus = HostCpus {
+        live,
+        ..request.host_cpus.clone()
+    };
 
     check_requirements(
         &topology,
         ResourceControls::on_host(request.backend, request.host_cpus.scope_cpuset),
         request.measured_failover,
     )
-    .map_err(|unmet| refused(RefusalStage::Requirements, unmet))?;
-    check_placement(request, &home, &topology)?;
+    .map_err(|unmet| {
+        refused(
+            RefusalStage::Requirements,
+            "the backend does not enforce a stated requirement",
+            unmet,
+        )
+    })?;
+    check_placement(request, &home, &topology, &host_cpus)?;
     check_budget(&topology)?;
 
     if let Some(last) = same.then_some(last).flatten() {
@@ -335,11 +394,20 @@ fn decide(
         admitted_at: request.clock.now(),
         signed: request.signed.clone(),
     };
-    let reserved = crate::state_cells::reserve(&home, &topology)
-        .map_err(|e| refused(RefusalStage::StateCells, format_args!("{e:#}")))?;
+    let reserved = crate::state_cells::reserve(&home, &topology).map_err(|e| {
+        refused(
+            RefusalStage::StateCells,
+            "the state cells cannot be reserved",
+            format_args!("{e:#}"),
+        )
+    })?;
     let record_path = record::persist(&home, tenant, &new).map_err(|e| {
         crate::state_cells::release(&reserved);
-        refused(RefusalStage::Record, format_args!("{e:#}"))
+        refused(
+            RefusalStage::Record,
+            "the record cannot be written",
+            format_args!("{e:#}"),
+        )
     })?;
     Ok(Decision::New {
         admitted: AdmittedTopology {
@@ -358,30 +426,144 @@ fn verify(request: &TopologyAdmissionRequest<'_>) -> Result<(Topology, String), 
     let trusted = trusted_topology_signers(request.host_signer_keys_dir).map_err(|e| {
         refused(
             RefusalStage::Signature,
-            format_args!("loading the trusted signers: {e:#}"),
+            "the trusted signers cannot be loaded",
+            format_args!("{e:#}"),
         )
     })?;
     let trusted_refs: Vec<(&str, &VerifyingKey)> =
         trusted.iter().map(|(id, key)| (id.as_str(), key)).collect();
     let topology = verify_topology(request.signed, &trusted_refs)
-        .map_err(|e| refused(RefusalStage::Signature, e))?;
+        .map_err(|e| refused(RefusalStage::Signature, signature_reason(&e), e))?;
     Ok((topology, request.signed.signed.signer_id.clone()))
+}
+
+/// The audited reason for a signature refusal: the kind only, never the
+/// signer ID or anything out of the payload.
+fn signature_reason(error: &TopologySignatureError) -> &'static str {
+    use mvm_contract::protocol::signing::SignedPayloadError;
+    match error {
+        TopologySignatureError::UnsupportedAlgorithm(_) => {
+            "the signature algorithm is not implemented in this build"
+        }
+        TopologySignatureError::AlgorithmMismatch { .. } => {
+            "the envelope algorithm differs from the signed suite"
+        }
+        TopologySignatureError::Envelope(SignedPayloadError::UnknownSigner { .. }) => {
+            "unknown signer"
+        }
+        TopologySignatureError::Envelope(SignedPayloadError::SignatureInvalid(_)) => {
+            "signature invalid"
+        }
+        TopologySignatureError::Envelope(SignedPayloadError::UnsupportedSchema { .. }) => {
+            "the schema is newer than this build"
+        }
+        TopologySignatureError::Envelope(SignedPayloadError::Parse(_)) => {
+            "payload is not a topology"
+        }
+        TopologySignatureError::Invalid(_) => "the topology is structurally invalid",
+    }
 }
 
 fn check_window(topology: &Topology, now: UtcTimestamp) -> Result<(), TopologyRefused> {
     if now < topology.valid_from {
         return Err(refused(
             RefusalStage::Window,
-            format_args!("not valid until {}; now is {now}", topology.valid_from),
+            "not yet valid",
+            format_args!("valid from {}; now is {now}", topology.valid_from),
         ));
     }
     if now >= topology.valid_until {
         return Err(refused(
             RefusalStage::Window,
+            "expired",
             format_args!("expired at {}; now is {now}", topology.valid_until),
         ));
     }
     Ok(())
+}
+
+const WITNESS_REQUIRED: &str = "the critical-systems profile requires an off-host audit \
+     witness; set MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite";
+/// A document naming another tenant than admission is for.
+pub const OTHER_TENANT: &str = "the topology names another tenant";
+/// The running machines, or what one of them holds, cannot be read.
+pub const MACHINES_UNREADABLE: &str = "which machines run cannot be read";
+const RECORDS_UNREADABLE: &str = "the admitted topology records cannot be read";
+
+/// Refuse while a machine of the tenant runs that the topology would not
+/// admit: once a generation is admitted, every later plan of the tenant must
+/// be bound to it.
+///
+/// Machines are probed under the record lock. One may keep running only when
+/// the plan persisted beside it is bound to the generation admitted before
+/// this one and boots, at its size and with the same placement and isolation,
+/// a unit this topology still declares, so a first admission refuses every
+/// running machine of the tenant. A machine whose plan cannot be read is the
+/// tenant's unless its pid-bound placement owner record names another tenant,
+/// and one whose owner record names another unit than its plan is a stray.
+fn check_running_units(
+    tenant: &TenantId,
+    home: &Path,
+    live: &[LiveMachine],
+    previous: Option<&Topology>,
+    topology: &Topology,
+) -> Result<(), TopologyRefused> {
+    let stray: Vec<String> = live
+        .iter()
+        .filter_map(|machine| {
+            let plan_path = mvm_core::config::vm_state_dir_at(home, &machine.name)
+                .join(crate::audit::plan_persist::PLAN_FILENAME);
+            let owner = machine.owner.as_ref();
+            match crate::audit::plan_persist::read_plan_at(&plan_path) {
+                Ok(plan)
+                    if owner.is_some_and(|owner| {
+                        owner.tenant != plan.tenant || owner.workload != plan.workload
+                    }) =>
+                {
+                    Some(format!(
+                        "{} (its placement record names another unit)",
+                        machine.name
+                    ))
+                }
+                Ok(plan) if plan.tenant != *tenant => None,
+                Ok(plan) if still_admitted(&plan, previous, topology) => None,
+                Ok(_) => Some(machine.name.clone()),
+                Err(_) if owner.is_some_and(|owner| owner.tenant != *tenant) => None,
+                Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
+            }
+        })
+        .collect();
+    if stray.is_empty() {
+        return Ok(());
+    }
+    Err(refused(
+        RefusalStage::RunningUnits,
+        "machines of the tenant are running that this topology would not admit",
+        format_args!("stop them first: {}", stray.join(", ")),
+    ))
+}
+
+/// Whether `plan` is bound to `previous` and would be admitted, unchanged but
+/// for its digest, as the same unit of `topology`, booted with the same
+/// placement and isolation it was booted with.
+fn still_admitted(
+    plan: &mvm_core::plan::ExecutionPlan,
+    previous: Option<&Topology>,
+    topology: &Topology,
+) -> bool {
+    let Ok(Some(booted)) = check_topology_binding(plan, previous) else {
+        return false;
+    };
+    let mut rebound = plan.clone();
+    if let Some(binding) = rebound.topology.as_mut() {
+        binding.topology = topology.digest();
+    }
+    let Ok(Some(declared)) = check_topology_binding(&rebound, Some(topology)) else {
+        return false;
+    };
+    booted.placement == declared.placement
+        && booted.require_isolated_cores == declared.require_isolated_cores
+        && booted.min_isolation == declared.min_isolation
 }
 
 /// Returns whether this is the generation already on record.
@@ -397,6 +579,7 @@ fn check_generation(
         std::cmp::Ordering::Greater => Ok(false),
         std::cmp::Ordering::Less => Err(refused(
             RefusalStage::Generation,
+            "the generation is lower than the last admitted",
             format_args!(
                 "generation {} is lower than the last admitted generation {}",
                 topology.generation, last.generation
@@ -405,6 +588,7 @@ fn check_generation(
         std::cmp::Ordering::Equal if last.digest == *digest => Ok(true),
         std::cmp::Ordering::Equal => Err(refused(
             RefusalStage::Generation,
+            "the generation was admitted with another digest",
             format_args!(
                 "generation {} was admitted with digest {}; this topology's digest is {digest}",
                 last.generation, last.digest
@@ -420,14 +604,26 @@ fn check_placement(
     request: &TopologyAdmissionRequest<'_>,
     home: &Path,
     topology: &Topology,
+    host_cpus: &HostCpus,
 ) -> Result<(), TopologyRefused> {
     if placement::exclusive_cores(topology).is_empty() {
         return Ok(());
     }
-    let admitted = placement::admitted_topologies(home, request.host_signer_keys_dir)
-        .map_err(|e| refused(RefusalStage::Record, format_args!("{e:#}")))?;
-    placement::check_host_placement(request.tenant, topology, request.host_cpus, &admitted)
-        .map_err(|e| refused(RefusalStage::Requirements, e))
+    let admitted =
+        placement::admitted_topologies(home, request.host_signer_keys_dir).map_err(|e| {
+            refused(
+                RefusalStage::Record,
+                RECORDS_UNREADABLE,
+                format_args!("{e:#}"),
+            )
+        })?;
+    placement::check_host_placement(request.tenant, topology, host_cpus, &admitted).map_err(|e| {
+        refused(
+            RefusalStage::Requirements,
+            "an exclusive core is missing, held, or not isolated",
+            e,
+        )
+    })
 }
 
 /// What the whole topology would charge the host if every unit ran at once.
@@ -449,14 +645,21 @@ fn topology_charge(topology: &Topology) -> Option<MachineCharge> {
 
 fn check_budget(topology: &Topology) -> Result<(), TopologyRefused> {
     let charge = topology_charge(topology)
-        .ok_or_else(|| refused(RefusalStage::Budget, "the units' resources overflow"))?;
+        .ok_or_else(|| refused(RefusalStage::Budget, "the units' resources overflow", ""))?;
     let probe =
         crate::admission_budget::HostBudgetPermit::reserve_ordinary(BUDGET_PROBE_NAME, charge)
-            .map_err(|e| refused(RefusalStage::Budget, format_args!("{e:#}")))?;
+            .map_err(|e| {
+                refused(
+                    RefusalStage::Budget,
+                    "the host budget cannot hold every unit at once",
+                    format_args!("{e:#}"),
+                )
+            })?;
     probe.release_pre_dispatch().map_err(|e| {
         refused(
             RefusalStage::Budget,
-            format_args!("releasing the probe: {e:#}"),
+            "the budget probe could not be released",
+            format_args!("{e:#}"),
         )
     })
 }
@@ -501,26 +704,86 @@ fn audit_refusal(
     known: Option<&Known>,
     refusal: TopologyRefused,
 ) -> anyhow::Error {
+    record_refusal(
+        request.emitter,
+        request.tenant,
+        &request.signed.signed.payload,
+        request.backend,
+        known,
+        refusal,
+    )
+}
+
+/// Refuse a topology document before admission sees it, audited as admission
+/// audits a refusal: with the hash of the bytes presented and nothing read out
+/// of them. For a caller that reads, checks or signs the document first.
+pub fn refuse_before_admission(
+    emitter: &AuditEmitter,
+    tenant: &TenantId,
+    payload: &[u8],
+    backend: BackendKind,
+    stage: RefusalStage,
+    reason: &'static str,
+    detail: impl std::fmt::Display,
+) -> anyhow::Error {
+    record_refusal(
+        emitter,
+        tenant,
+        payload,
+        backend,
+        None,
+        refused(stage, reason, detail),
+    )
+}
+
+/// A tenant that is not one path component names no chain this host could
+/// write to, so this one refusal cannot be audited.
+///
+/// # Errors
+///
+/// The unaudited [`TopologyRefused`] at stage tenant.
+pub fn refuse_unnamed_tenant(tenant: &TenantId) -> Result<()> {
+    // A NUL or a name past the filesystem's limit names no file either.
+    if crate::audit::prune_pins::validate_tenant(&tenant.0).is_err()
+        || tenant.0.contains('\0')
+        || tenant.0.len() > 200
+    {
+        return Err(refused(
+            RefusalStage::Tenant,
+            "the tenant is not a single path component, so no audit chain can be named",
+            "",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn record_refusal(
+    emitter: &AuditEmitter,
+    tenant: &TenantId,
+    payload: &[u8],
+    backend: BackendKind,
+    known: Option<&Known>,
+    refusal: TopologyRefused,
+) -> anyhow::Error {
+    if let Err(unnamed) = refuse_unnamed_tenant(tenant) {
+        return unnamed;
+    }
     let mut labels = vec![
         ("stage".to_string(), refusal.stage.as_str().to_string()),
-        ("reason".to_string(), refusal.reason.clone()),
+        ("reason".to_string(), refusal.reason.to_string()),
         (
             "payload_sha256".to_string(),
-            Sha256Digest::from_bytes(&sha256(&request.signed.signed.payload)).to_string(),
+            Sha256Digest::from_bytes(&sha256(payload)).to_string(),
         ),
-        ("backend".to_string(), request.backend.as_str().to_string()),
+        ("backend".to_string(), backend.as_str().to_string()),
         authorizer(),
     ];
     if let Some(known) = known {
         labels.push(("topology_digest".to_string(), known.digest.to_string()));
         labels.push(("generation".to_string(), known.generation.to_string()));
     }
-    let audit = request.emitter.emit_topology_decision(
-        request.tenant,
-        TOPOLOGY_ADMISSION_REFUSED_EVENT,
-        labels,
-    );
-    match audit {
+    match emitter.emit_topology_decision(tenant, TOPOLOGY_ADMISSION_REFUSED_EVENT, labels) {
         Ok(()) => refusal.into(),
         Err(e) => anyhow::Error::new(refusal).context(format!(
             "the refusal could not be written to the audit chain: {e:#}"
@@ -534,4 +797,4 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

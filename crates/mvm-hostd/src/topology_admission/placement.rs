@@ -17,6 +17,7 @@ use mvm_contract::protocol::cpu_set::CpuSet;
 use mvm_core::plan::{TenantId, WorkloadId};
 
 mod live;
+pub(super) use live::live_machines;
 pub(crate) use live::record_owner;
 pub use live::{LiveMachine, PlacementOwner};
 
@@ -36,14 +37,17 @@ pub struct HostCpus {
 
 impl HostCpus {
     /// This host, as it is now, with the machines running under `home`.
-    #[must_use]
-    pub fn probe(home: &Path) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Which machines run, or what one of them holds, cannot be read.
+    pub fn probe(home: &Path) -> Result<Self> {
+        Ok(Self {
             scope_cpuset: mvm_core::spawn_scope::cpuset_gap().is_none(),
             online: mvm_core::spawn_scope::online_cpus(),
             isolated: mvm_core::spawn_scope::isolated_cpus(),
-            live: live::live_machines(home),
-        }
+            live: live::live_machines(home)?,
+        })
     }
 
     /// The cores a running machine may use: its recorded set, or every online
@@ -345,7 +349,7 @@ pub fn exclusive_cores_held_on_host() -> Result<CpuSet> {
         scope_cpuset: false,
         online: None,
         isolated: None,
-        live: live::live_machines(&home),
+        live: live::live_machines(&home)?,
     };
     held_on_host(&home, &live, None)
 }

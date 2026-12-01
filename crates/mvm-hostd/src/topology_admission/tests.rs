@@ -5,15 +5,16 @@ use ed25519_dalek::SigningKey;
 use mvm_contract::plan::topology::{
     CoreId, CorePlacement, CryptoSuite, IsolationTier, KeyEstablishmentSuite, SealedTransitions,
     StandbyClass, StandbyPair, StateCell, TOPOLOGY_SCHEMA_VERSION, Unit, UnitResources, UnitRole,
-    UnmetRequirement,
+    UnmetRequirement, sign_topology,
 };
 use mvm_contract::timestamp::UtcTimestamp;
-use mvm_core::plan::WorkloadId;
+use mvm_core::plan::{ExecutionPlan, WorkloadId};
 use mvm_core::util::test_env::TestEnv;
 
 use super::*;
 use crate::audit::audit_file::verify_audit_chain;
 use crate::audit::host_keypair::HostSigner;
+use crate::audit::witness::FileWitnessSink;
 
 const TENANT: &str = "acme";
 
@@ -37,6 +38,7 @@ struct Host {
     signer: HostSigner,
     emitter: AuditEmitter,
     host_cpus: HostCpus,
+    witness: FileWitnessSink,
 }
 
 /// A host whose spawn scope cannot carry a CPU set, whatever the machine
@@ -57,12 +59,14 @@ impl Host {
             .expect("host signer");
         let emitter = AuditEmitter::with_dir(signer.signing.clone(), &home.path().join("audit"))
             .expect("emitter");
+        let witness = FileWitnessSink::new(home.path().join("witness.jsonl"));
         Self {
             _env: env,
             home,
             signer,
             emitter,
             host_cpus: no_scope_cpuset(),
+            witness,
         }
     }
 
@@ -95,6 +99,7 @@ impl Host {
             ),
             host_signer_keys_dir: Some(&keys),
             emitter: &self.emitter,
+            witness: Some(&self.witness),
         })
     }
 
@@ -133,6 +138,7 @@ impl Host {
             clock: &FixedClock(now),
             host_signer_keys_dir: Some(&keys),
             emitter: &self.emitter,
+            witness: Some(&self.witness),
         })
     }
 
@@ -159,6 +165,10 @@ impl Host {
             .collect();
         names.sort();
         names
+    }
+
+    fn witness_path(&self) -> PathBuf {
+        self.home.path().join("witness.jsonl")
     }
 
     fn chain_path(&self) -> PathBuf {
@@ -205,7 +215,7 @@ fn unit(name: &str, role: UnitRole) -> Unit {
     }
 }
 
-pub(super) fn topology(generation: u64) -> Topology {
+pub(crate) fn topology(generation: u64) -> Topology {
     Topology {
         schema_version: TOPOLOGY_SCHEMA_VERSION,
         tenant: TenantId(TENANT.to_string()),
@@ -484,11 +494,14 @@ fn each_unmet_requirement_is_refused_named_and_persists_nothing() {
 
         let refused = refusal(&err);
         assert_eq!(refused.stage, RefusalStage::Requirements);
-        assert_eq!(refused.reason, unmet.to_string());
+        assert_eq!(refused.detail, unmet.to_string());
         assert!(host.records().is_empty(), "{unmet} persisted a record");
         let entry = host.last_entry();
         assert_eq!(entry["labels"]["stage"], "requirements");
-        assert_eq!(entry["labels"]["reason"], unmet.to_string());
+        assert_eq!(
+            entry["labels"]["reason"],
+            "the backend does not enforce a stated requirement"
+        );
         assert_eq!(
             entry["labels"]["topology_digest"],
             topology.digest().as_str()
@@ -526,7 +539,7 @@ fn a_liveness_period_is_admitted_where_a_supervisor_holds_the_deadline() {
             .admit_with(&host.sign(&topology), backend, None, now)
             .expect_err("no process holds a deadline on this backend");
         assert_eq!(
-            refusal(&err).reason,
+            refusal(&err).detail,
             UnmetRequirement::LivenessPeriod {
                 unit: unit.clone(),
                 period_ms: NonZeroU32::new(5_000).unwrap(),
@@ -548,7 +561,7 @@ fn a_liveness_period_is_admitted_where_a_supervisor_holds_the_deadline() {
                 .admit_with(&host.sign(&topology), backend, None, now)
                 .expect_err("outside the range the host holds");
             assert_eq!(
-                refusal(&err).reason,
+                refusal(&err).detail,
                 UnmetRequirement::LivenessPeriodOutOfRange {
                     unit: unit.clone(),
                     period_ms: NonZeroU32::new(period_ms).unwrap(),
@@ -626,6 +639,7 @@ fn a_tenant_that_is_not_one_path_component_is_refused_before_anything_is_written
         ),
         host_signer_keys_dir: Some(&keys),
         emitter: &host.emitter,
+        witness: Some(&host.witness),
     })
     .expect_err("a path is not a tenant");
 
@@ -684,9 +698,9 @@ fn exclusive_placement_on_a_core_the_host_lacks_is_refused_and_persists_nothing(
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::Requirements);
     assert!(
-        refused.reason.contains("no such core"),
+        refused.detail.contains("no such core"),
         "{}",
-        refused.reason
+        refused.detail
     );
     assert!(host.records().is_empty());
 }
@@ -699,9 +713,9 @@ fn exclusive_placement_another_tenant_holds_is_refused() {
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::Requirements);
     assert!(
-        refused.reason.contains("tenant other"),
+        refused.detail.contains("tenant other"),
         "{}",
-        refused.reason
+        refused.detail
     );
     // A disjoint set beside it is fine.
     admitted(host.admit_for(TENANT, &placed(1, &[5])).unwrap());
@@ -714,8 +728,328 @@ fn exclusive_placement_without_a_scope_cpu_set_is_refused_by_requirement() {
     let refused = refusal(&err);
     assert_eq!(refused.stage, RefusalStage::Requirements);
     assert!(
-        refused.reason.contains("exclusive core placement"),
+        refused.detail.contains("exclusive core placement"),
         "{}",
-        refused.reason
+        refused.detail
     );
+}
+
+const WITNESS_REQUIRED: &str = "topology admission refused at witness: the critical-systems \
+     profile requires an off-host audit witness; set MVM_AUDIT_WITNESS to an http(s) URL or a \
+     path the host cannot rewrite";
+
+#[test]
+fn without_a_witness_admission_is_refused_first_and_persists_nothing() {
+    let host = Host::new();
+    let keys = host.keys();
+    // Signed by a stranger: the witness stage runs before the signature.
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+    let signed = sign_topology(&topology(1), &stranger, "fleet:stranger").unwrap();
+
+    let err = admit_topology(&TopologyAdmissionRequest {
+        tenant: &TenantId(TENANT.to_string()),
+        signed: &signed,
+        backend: BackendKind::Firecracker,
+        measured_failover: None,
+        host_cpus: &no_scope_cpuset(),
+        clock: &FixedClock(t0()),
+        host_signer_keys_dir: Some(&keys),
+        emitter: &host.emitter,
+        witness: None,
+    })
+    .expect_err("no witness is configured");
+
+    assert_eq!(refusal(&err).stage, RefusalStage::Witness);
+    assert_eq!(err.to_string(), WITNESS_REQUIRED);
+    assert!(host.records().is_empty());
+    let entry = host.last_entry();
+    assert_eq!(entry["event"], TOPOLOGY_ADMISSION_REFUSED_EVENT);
+    assert_eq!(entry["labels"]["stage"], "witness");
+    assert!(entry["labels"].get("topology_digest").is_none());
+}
+
+#[test]
+fn an_admission_sends_a_root_covering_its_entry_to_the_witness() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+
+    let witnessed = std::fs::read_to_string(host.witness_path()).expect("the witness was written");
+    let root: mvm_contract::merkle::SignedAuditRoot =
+        serde_json::from_str(witnessed.lines().last().unwrap()).unwrap();
+    assert_eq!(root.tree_size, host.entries().len() as u64);
+
+    admitted(host.admit(&host.sign(&topology(2))).unwrap());
+    let witnessed = std::fs::read_to_string(host.witness_path()).unwrap();
+    assert_eq!(
+        witnessed.lines().count(),
+        2,
+        "the next generation is witnessed too"
+    );
+}
+
+/// A machine under the host's home whose live marker names this test process.
+fn running(host: &Host, name: &str) -> PathBuf {
+    let dir = mvm_core::config::vm_state_dir_at(host.home.path(), name);
+    mvm_core::config::create_private_dir(&dir).unwrap();
+    std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+    dir
+}
+
+/// A running machine whose persisted plan runs `workload` for `tenant`.
+fn running_plan(host: &Host, name: &str, plan: &ExecutionPlan) {
+    let path = running(host, name).join(crate::audit::plan_persist::PLAN_FILENAME);
+    std::fs::write(&path, serde_json::to_vec(plan).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn plan_for(tenant: &str, workload: &str) -> ExecutionPlan {
+    mvm_core::plan::test_support::PlanFixture::new()
+        .tenant(tenant)
+        .workload(workload)
+        .build()
+}
+
+/// A plan that boots `topology`'s unit `workload` exactly, bound to it.
+fn bound_plan(topology: &Topology, workload: &str) -> ExecutionPlan {
+    let unit = topology
+        .units
+        .iter()
+        .find(|unit| unit.workload.0 == workload)
+        .unwrap();
+    let mut plan = plan_for(&topology.tenant.0, workload);
+    plan.image.sha256 = unit
+        .recipe
+        .as_str()
+        .trim_start_matches("sha256:")
+        .to_string();
+    plan.resources.cpus = unit.resources.cpus;
+    plan.resources.mem_mib = unit.resources.mem_mib;
+    plan.resources.disk_mib = unit.resources.disk_mib;
+    plan.topology = Some(mvm_contract::plan::topology::TopologyBinding {
+        topology: topology.digest(),
+        unit: unit.workload.clone(),
+    });
+    plan
+}
+
+/// The machine names a running-units refusal lists.
+fn strays(host: &Host, topology: &Topology) -> Vec<String> {
+    let err = host.admit(&host.sign(topology)).unwrap_err();
+    let refused = refusal(&err);
+    assert_eq!(
+        refused.stage,
+        RefusalStage::RunningUnits,
+        "{}",
+        refused.detail
+    );
+    assert_eq!(host.last_entry()["labels"]["stage"], "running_units");
+    refused
+        .detail
+        .trim_start_matches("stop them first: ")
+        .split(", ")
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_first_admission_refuses_every_running_machine_of_the_tenant() {
+    let host = Host::new();
+    // Even one that shares a unit's name: nothing could have bound it yet.
+    running_plan(&host, "worker-vm", &plan_for(TENANT, "worker"));
+    running_plan(&host, "stray-vm", &plan_for(TENANT, "stray"));
+    running(&host, "mystery-vm");
+    running_plan(&host, "globex-vm", &plan_for("globex", "stray"));
+
+    let mut listed = strays(&host, &topology(1));
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "mystery-vm (its plan cannot be read)",
+            "stray-vm",
+            "worker-vm"
+        ]
+    );
+    assert!(host.records().is_empty());
+}
+
+#[test]
+fn a_running_unit_bound_to_the_admitted_generation_lets_the_next_one_admit() {
+    let host = Host::new();
+    let first = topology(1);
+    admitted(host.admit(&host.sign(&first)).unwrap());
+    // Floating units stay launchable: a bound, running one does not block
+    // the next generation that still names it.
+    running_plan(&host, "worker-vm", &bound_plan(&first, "worker"));
+    running_plan(&host, "globex-vm", &plan_for("globex", "stray"));
+
+    admitted(host.admit(&host.sign(&topology(2))).unwrap());
+}
+
+#[test]
+fn a_running_unit_not_bound_exactly_to_the_admitted_generation_is_a_stray() {
+    let first = topology(1);
+    let other_image = {
+        let mut plan = bound_plan(&first, "worker");
+        plan.image.sha256 = "ab".repeat(32);
+        plan
+    };
+    let other_generation = bound_plan(&topology(9), "worker");
+    let dropped = {
+        let mut next = topology(2);
+        next.units.retain(|unit| unit.workload.0 != "worker");
+        next
+    };
+    for (plan, next) in [
+        (plan_for(TENANT, "worker"), topology(2)),
+        (other_image, topology(2)),
+        (other_generation, topology(2)),
+        (bound_plan(&first, "worker"), dropped),
+    ] {
+        let host = Host::new();
+        admitted(host.admit(&host.sign(&first)).unwrap());
+        running_plan(&host, "worker-vm", &plan);
+        assert_eq!(strays(&host, &next), ["worker-vm"]);
+        assert_eq!(host.records().len(), 1);
+    }
+}
+
+#[test]
+fn a_running_unit_whose_placement_or_isolation_changes_is_a_stray() {
+    let first = topology(1);
+    let mut placed = topology(2);
+    placed.units[1].placement = CorePlacement::Exclusive(vec![CoreId(1)]);
+    let mut isolated = topology(2);
+    isolated.units[1].min_isolation = Some(IsolationTier::Task);
+    for next in [placed, isolated] {
+        let host = Host::with_cpus("0-7");
+        admitted(host.admit(&host.sign(&first)).unwrap());
+        running_plan(&host, "worker-vm", &bound_plan(&first, "worker"));
+        assert_eq!(strays(&host, &next), ["worker-vm"]);
+    }
+}
+
+#[test]
+fn a_placement_record_naming_another_unit_than_the_plan_makes_a_stray() {
+    let host = Host::new();
+    let first = topology(1);
+    admitted(host.admit(&host.sign(&first)).unwrap());
+    running_plan(&host, "worker-vm", &bound_plan(&first, "worker"));
+    let dir = mvm_core::config::vm_state_dir_at(host.home.path(), "worker-vm");
+    let owner = PlacementOwner {
+        tenant: TenantId(TENANT.to_string()),
+        workload: WorkloadId("controller".to_string()),
+        exclusive: false,
+    };
+    placement::record_owner(&dir, &owner).unwrap();
+
+    assert_eq!(
+        strays(&host, &topology(2)),
+        ["worker-vm (its placement record names another unit)"]
+    );
+}
+
+#[test]
+fn an_unreadable_machines_dir_refuses_admission() {
+    let host = Host::new();
+    let vms = mvm_core::config::vms_dir_at(host.home.path());
+    mvm_core::config::create_private_dir(&vms).unwrap();
+    std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = host.admit(&host.sign(&topology(1))).unwrap_err();
+    std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let refused = refusal(&err);
+    assert_eq!(refused.stage, RefusalStage::RunningUnits);
+    assert_eq!(refused.reason, MACHINES_UNREADABLE, "{refused}");
+    assert!(host.records().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_machine_dir_not_named_in_utf8_refuses_admission() {
+    use std::os::unix::ffi::OsStrExt;
+    let host = Host::new();
+    let vms = mvm_core::config::vms_dir_at(host.home.path());
+    let dir = vms.join(std::ffi::OsStr::from_bytes(b"vm-\xff"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+
+    let err = host.admit(&host.sign(&topology(1))).unwrap_err();
+    assert_eq!(refusal(&err).stage, RefusalStage::RunningUnits);
+}
+
+#[test]
+fn a_refusal_for_a_tenant_that_names_no_chain_writes_nothing() {
+    let host = Host::new();
+    let long = "t".repeat(300);
+    for tenant in ["../x", "a/b", "", "a\0b", long.as_str(), ".", ".."] {
+        let err = refuse_before_admission(
+            &host.emitter,
+            &TenantId(tenant.to_string()),
+            b"{}",
+            BackendKind::Firecracker,
+            RefusalStage::Document,
+            "unreadable",
+            "",
+        );
+        assert_eq!(refusal(&err).stage, RefusalStage::Tenant, "{tenant:?}");
+    }
+    let written: Vec<_> = std::fs::read_dir(host.home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".jsonl"))
+        .collect();
+    assert!(written.is_empty(), "{written:?}");
+    assert!(host.entries().is_empty());
+}
+
+/// Neither a signer ID nor anything out of the payload reaches the chain: the
+/// audited reason is one of a fixed set.
+#[test]
+fn a_signature_refusal_audits_none_of_the_signer_or_payload() {
+    let host = Host::new();
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+    let unknown = sign_topology(&topology(1), &stranger, "fleet:SECRETSIGNER").unwrap();
+    let mut unparseable = host.sign(&topology(1));
+    let payload = br#"{"schema_version":1,"tenant":"SECRETPAYLOAD"}"#.to_vec();
+    unparseable.signed.signature = ed25519_dalek::Signer::sign(&host.signer.signing, &payload)
+        .to_bytes()
+        .to_vec();
+    unparseable.signed.payload = payload;
+    for (signed, reason) in [
+        (unknown, "unknown signer"),
+        (unparseable, "payload is not a topology"),
+    ] {
+        let err = host.admit(&signed).unwrap_err();
+        assert_eq!(refusal(&err).reason, reason, "{err:#}");
+        let entry = host.last_entry();
+        assert_eq!(entry["labels"]["reason"], reason);
+        let entry = entry.to_string();
+        assert!(!entry.contains("SECRET"), "{entry}");
+    }
+}
+
+/// The caller's probe is older than the signature; a machine that started
+/// since, holding the cores this topology wants, is seen under the lock.
+#[test]
+fn placement_sees_a_machine_started_after_the_callers_probe() {
+    let host = Host::with_cpus("0-7");
+    assert!(
+        host.host_cpus.live.is_empty(),
+        "the stale probe saw nothing"
+    );
+    let dir = running(&host, "late-vm");
+    std::fs::write(dir.join("spawn-scope-cpus"), "2-3").unwrap();
+    let owner = PlacementOwner {
+        tenant: TenantId("other".to_string()),
+        workload: WorkloadId("late".to_string()),
+        exclusive: true,
+    };
+    placement::record_owner(&dir, &owner).unwrap();
+
+    let err = host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap_err();
+    let refused = refusal(&err);
+    assert_eq!(refused.stage, RefusalStage::Requirements);
+    assert!(refused.detail.contains("late-vm"), "{}", refused.detail);
 }

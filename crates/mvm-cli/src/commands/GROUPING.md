@@ -31,6 +31,12 @@ deferred to Task 7 — see plan.)
 local-first deploy store (`<mvm_home>/deployments/<ir-hash>/deploy.json`).
 Sits beside `deploy` (the write path) the way `deps` sits beside build.
 
+**`topology`** (additive, 2026-11-30; owner-approved exception to principle 2)
+— `topology admit`, one member, in one file (`topology.rs`). A topology has
+its own lifecycle (signed generations per tenant) and admitting one changes
+what every later launch of the tenant may do, so it is not folded into
+`policy` or `run`, where that change would be a side effect.
+
 **`backend/`** (additive) — `backend list` · `add` · `remove` · `detect`:
 the per-backend host-component sets from the release archive's component
 table. Install-lifecycle verbs beside `env`; `detect` is install.sh's

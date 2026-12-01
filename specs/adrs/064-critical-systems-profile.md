@@ -1,12 +1,15 @@
 # ADR-064 — Critical-systems profile: sealed topology, core placement, standby pairs and host-held state cells
 
 Backing: preview
-Validation: none — sections 1 to 3 and 9 are implemented and tested; the
-rest is a proposed design that no code implements.
+Validation: none — sections 1 to 3 and 9 are implemented and tested in the
+host; one production command, `mvmctl topology admit`, admits a topology the
+host signs, and no managed-mode signer exists; the rest is a proposed design
+that no code implements.
 
 **Status:** Accepted in part — 2026-11-19. Sections 1, 2, 3 and 9 are
-Accepted. Sections 4 to 8 and 10 to 14 remain Proposed, each until its
-evidence item at the end is met.
+Accepted. On a single host they are reached only through
+`mvmctl topology admit`. Sections 4 to 8 and 10 to 14 remain Proposed, each
+until its evidence item at the end is met.
 **Date:** 2026-11-17
 **Owner:** `mvm` maintainers
 **Extends, if accepted:** ADR-062 (workload actors: epochs, residency,
@@ -88,8 +91,36 @@ per VM cannot express them. A **topology** names the whole system:
 Each unit still boots from its own signed plan, as claim 8 requires. The plan
 carries the topology digest and the unit's name in it; admission refuses a plan
 whose topology is absent, differs, or does not name that unit. Locally the host
-signs the topology; in managed mode `mvmd` does, and carries it to each node
-inside the signed placement lease it already uses for plans.
+signs the topology: `mvmctl topology admit` has the tenant's resident signer
+helper sign the document with the host key, and the command process never
+signs it. In managed mode `mvmd` is to sign it, with a key pinned as a plan
+signer, and carry it to each node inside the signed placement lease it already
+uses for plans; that path does not exist yet.
+
+Admission is refused, naming the machines, while a machine of the tenant runs
+that the new generation would not admit: under the admission lock, each
+running machine's persisted plan must be bound to the generation admitted
+before and boot, with the same image, size, placement and isolation, a unit
+the new generation still declares. A first admission therefore refuses every
+running machine of the tenant. A machine whose plan cannot be read, or whose
+machine list cannot be read at all, counts against admission unless its
+placement owner record names another tenant, and one whose owner record names
+another unit than its plan is refused. There is no override and no
+withdrawal: once admitted, a tenant stays under the profile, and a change is a
+new generation.
+
+Limit: plan admission reads the admitted topology without that lock. A launch
+admitted unbound just before a first admission, whose machine records its
+live marker only after the admission probed, keeps running unbound and
+unsealed. It cannot be launched again under the topology, and both actions
+are the host operator's own. The persisted plan beside a machine is not bound
+to its boot's pid, as the placement owner record is; a plan left by an earlier
+boot of the same machine name is read as the running one's.
+
+While any tenant on a host holds cores exclusively, every launch there on a
+backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
+since only Firecracker's spawn scope keeps a launch off the held cores.
+Firecracker launches of floating units run on the cores left over. Scoping this to the tenant that holds the cores is open.
 
 The topology is a new signed format, so it names its algorithms from its first
 version (section 12).
@@ -549,9 +580,10 @@ establishment, then hybrid signatures on long-lived artifacts. This ADR adds:
 
 ### 14. An off-host witness sink is required at admission
 
-Proposed (owner decision, 2026-11-30); nothing enforces it yet. Without a
-witness, every published audit root is signed by the host that wrote the log
-and stored beside it, so a rewrite by that host is undetectable.
+Proposed (owner decision, 2026-11-30); `admit_topology` enforces it, so every
+caller of it does. Without a witness, every published audit root is signed by
+the host that wrote the log and stored beside it, so a rewrite by that host is
+undetectable.
 
 - **Required.** Topology admission (`admit_topology`) refuses when
   `configured_sink` returns no sink, that is when the audit witness variable is
@@ -560,6 +592,8 @@ and stored beside it, so a rewrite by that host is undetectable.
   other stage, and reads: "topology admission refused at witness: the
   critical-systems profile requires an off-host audit witness; set
   MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite".
+  After an admission, a root covering `topology.admitted` is published and
+  sent to the sink once, fail-open.
 - **Still fail-open.** Delivery of roots does not change. An unreachable
   sink costs delay, not evidence: unsent roots stay above the per-sink mark
   and go out on the next flush. A running unit never depends on the sink.
@@ -644,9 +678,11 @@ is Accepted once its items are met; the first two and the resource report are,
 and the rest are open.
 
 - Met (#5722): a plan whose topology digest is absent, differs, or omits the
-  unit is refused.
+  unit is refused. Its witnesses admit their topologies in test code;
+  `mvmctl topology admit` is the production path that now reaches the check.
 - Met (#5723): each refused post-admission mutation in section 3 is refused
-  and audited.
+  and audited, against topologies admitted by test code. Volume, grant, sleep
+  and wake have no production caller to refuse.
 - A unit admitted with exclusive cores runs only on them, and a second unit is
   refused those cores; a backend with no mechanism refuses the requirement.
 - A write to a cell from a fenced epoch, from a reader, from a standby epoch,
@@ -664,6 +700,7 @@ and the rest are open.
   host. Launch latency (#5746), standby memory and CPU, and the fit check are
   not yet in the report.
 - An idle unit under the profile produces no periodic host wakeups.
-- Topology admission with no witness sink configured is refused and the
-  refusal audited, through the production admission path. `admit_topology`
-  has no production caller today, so the check attaches when it is wired.
+- Met: topology admission with no witness sink configured is refused and the
+  refusal audited, through `mvmctl topology admit`
+  (`without_a_witness_admission_is_refused_and_audited`, which runs the
+  binary).

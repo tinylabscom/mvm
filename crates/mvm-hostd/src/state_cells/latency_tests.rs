@@ -316,6 +316,9 @@ fn state_cell_write_and_read_latency() {
         clock: &mvm_core::time::SystemClock,
         host_signer_keys_dir: Some(&keys),
         emitter: &audit,
+        witness: Some(&crate::audit::witness::FileWitnessSink::new(
+            audit.audit_dir().join("witness.jsonl"),
+        )),
     })
     .expect("admits");
 

@@ -300,6 +300,10 @@ const PACK_SUB: &[(&str, AuditPosture)] = &[
 /// `deployments` is a read-only inventory of the local deploy store.
 const DEPLOYMENTS_SUB: &[(&str, AuditPosture)] = &[("ls", AuditPosture::ReadOnly)];
 
+/// `topology admit` writes `topology.admitted`, or `topology.admission_refused`.
+const TOPOLOGY_SUB: &[(&str, AuditPosture)] =
+    &[("admit", AuditPosture::Emits("topology.admitted"))];
+
 // Beginner machine UX. `machine run` translates into the same
 // transient-runner path as top-level `run`, so it shares `run`'s
 // `InteractiveOrControl` posture (it streams guest output; the admitted
@@ -708,6 +712,7 @@ const AUDIT_POSTURE: &[(&str, AuditPosture)] = &[
     // top-level cmd.* audit envelope even when no remote is configured.
     ("deploy", AuditPosture::Emits("cmd.deploy")),
     ("deployments", AuditPosture::DelegatesToSub(DEPLOYMENTS_SUB)),
+    ("topology", AuditPosture::DelegatesToSub(TOPOLOGY_SUB)),
     // Runtime-pack readiness report — reads the local pack cache only, no
     // mutation and no audit-chain emission.
     ("prepare", AuditPosture::ReadOnly),
@@ -984,6 +989,8 @@ fn audit_posture_emits_entries_reference_known_audit_kinds() {
         // Managed payload retirement is a signed original-capture event,
         // rather than a LocalAuditKind operator-log variant.
         "transcript.retired",
+        // Topology admission writes its decision to the tenant's chain.
+        "topology.admitted",
         "TrustAdd",
         "TrustRemove",
         "TrustInstructionsInit",

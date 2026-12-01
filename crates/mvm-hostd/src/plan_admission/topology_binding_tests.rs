@@ -1,6 +1,7 @@
 //! A plan held to the topology admitted for its tenant, through the whole
 //! admission path.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use mvm_contract::assurance::Sha256Digest;
@@ -76,6 +77,9 @@ impl Host {
             clock: &SystemClock,
             host_signer_keys_dir: Some(&keys),
             emitter: &emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
         .expect("the topology is admitted");
     }
@@ -831,4 +835,48 @@ fn a_unit_without_a_liveness_period_still_launches_on_firecracker() {
         mvm_core::vm_backend::BackendKind::Firecracker,
     )
     .expect("no period, nothing to own");
+}
+
+/// A launch is refused, audited at core placement, while which machines run
+/// on this host, or what one of them holds, cannot be read.
+#[test]
+fn placement_refuses_while_the_running_machines_cannot_be_read() {
+    let corrupt_owner = |home: &Path| {
+        let dir = mvm_core::config::vm_state_dir_at(home, "garbled");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+        std::fs::write(
+            dir.join(mvm_core::spawn_scope::PLACEMENT_OWNER_FILE),
+            "not json",
+        )
+        .unwrap();
+    };
+    let unreadable = |home: &Path| {
+        let vms = mvm_core::config::vms_dir_at(home);
+        std::fs::create_dir_all(&vms).unwrap();
+        std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    let cases: [&dyn Fn(&Path); 2] = [&corrupt_owner, &unreadable];
+    for break_listing in cases {
+        let host = Host::new();
+        let plan = plan();
+        break_listing(host.home.path());
+        let err = host.admit(&plan).expect_err("refused");
+        let vms = mvm_core::config::vms_dir_at(host.home.path());
+        std::fs::set_permissions(&vms, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            err.downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
+                .is_some(),
+            "{err:#}"
+        );
+        let entry = host.last_entry(&plan.tenant.0);
+        assert_eq!(entry["labels"]["stage"], CORE_PLACEMENT_STAGE);
+        assert!(
+            entry["labels"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be read"),
+            "{entry}"
+        );
+    }
 }

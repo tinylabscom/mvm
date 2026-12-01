@@ -134,6 +134,9 @@ impl Host {
             ),
             host_signer_keys_dir: Some(&keys),
             emitter: &self.emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                self.emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
     }
 
@@ -520,9 +523,9 @@ fn a_later_generation_inherits_a_cell_and_a_resized_one_is_refused() {
     let refused = err.downcast_ref::<TopologyRefused>().unwrap();
     assert_eq!(refused.stage, RefusalStage::StateCells);
     assert!(
-        refused.reason.contains("another size"),
+        refused.detail.contains("another size"),
         "{}",
-        refused.reason
+        refused.detail
     );
     assert_eq!(
         host.cells().read(&as_unit(&t, &controller, 1)).unwrap(),
@@ -605,7 +608,7 @@ fn a_topology_over_the_cell_count_or_byte_ceiling_is_refused_by_name() {
     let err = host.admit(&large).unwrap_err();
     let refused = err.downcast_ref::<TopologyRefused>().unwrap();
     assert_eq!(refused.stage, RefusalStage::StateCells);
-    assert!(refused.reason.contains("per tenant"), "{}", refused.reason);
+    assert!(refused.detail.contains("per tenant"), "{}", refused.detail);
     assert!(
         !mvm_core::config::state_cells_dir_at(host.home.path()).exists(),
         "nothing was reserved"

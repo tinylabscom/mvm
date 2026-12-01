@@ -6,7 +6,8 @@
 //!
 //! The wire envelope is intentionally **different** from the broker's
 //! `ServiceCall`. It is not a `ServiceHandler`-shaped multiplexer: it
-//! carries a small fixed verb set (`sign_plan`, `sign_telemetry_handshake`).
+//! carries a small fixed verb set (`sign_plan`, `sign_topology`,
+//! `sign_telemetry_handshake`).
 //! Keeping the wire shape distinct from `ServiceCall` makes the parser
 //! surface smaller and the audit-log boundary clearer.
 
@@ -56,6 +57,15 @@ pub enum SignRequest {
         /// supervisor can correlate async signs.
         request_id: String,
     },
+    /// Sign a deployment topology. The signer refuses bytes that are not the
+    /// canonical encoding of a structurally valid topology under a suite it
+    /// can sign, so this verb cannot be used to sign a plan or arbitrary data.
+    SignTopology {
+        /// The topology's canonical JSON, the bytes its signature covers.
+        bytes: Vec<u8>,
+        /// Caller-set correlation id, echoed by the signer.
+        request_id: String,
+    },
     /// Sign only a validated telemetry handshake, without releasing the host key
     /// to the collector. Registration and endpoint ownership remain host duties.
     SignTelemetryHandshake {
@@ -70,6 +80,7 @@ impl SignRequest {
     pub fn request_id(&self) -> &str {
         match self {
             SignRequest::SignPlan { request_id, .. }
+            | SignRequest::SignTopology { request_id, .. }
             | SignRequest::SignTelemetryHandshake { request_id, .. } => request_id,
         }
     }

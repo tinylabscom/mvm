@@ -95,7 +95,7 @@ verification under `trust`. Domains that already own their own subcommands
 | `ops <sub>`                | `metrics`, `config`, `mcp`                                                                                                                                              |
 | `env <sub>`                | `bootstrap`, `cleanup`, `uninstall`, `update`, `sign`                                                                                                                   |
 | `trust <sub>`              | `add`/`list`/`remove` (publishers), `instructions`, `attest`, `receipt`, `audit`                                                                                        |
-| Other top-level            | `image`, `catalog`, `manifest`, `network`, `cache`, `pool`, `secret`, `bundle`, `deps`, `artifact`, `capture`, `deploy`, `deployments`, `policy`, `backend` |
+| Other top-level            | `image`, `catalog`, `manifest`, `network`, `cache`, `pool`, `secret`, `bundle`, `deps`, `artifact`, `capture`, `deploy`, `deployments`, `topology`, `policy`, `backend` |
 
 **Beginner vs. advanced surfaces.** [`mvmctl machine`](#machine-beginner-ux)
 (further down) is the beginner-facing front door — one small command group for
@@ -2676,6 +2676,7 @@ running microVM.
 | `mvmctl deploy <ir.json> --boot-artifact <path>` | Build, seal, and record a workload into a local deployment directory (`image.tar.gz`, `rootfs.ext4`, `deploy.json`); optionally ship it to mvmd with `--mvmd-url` |
 | `mvmctl deploy --from-ir <path> --boot-artifact <path>` | Read the Workload IR from a file instead of a positional path or stdin; a boot artifact is still required |
 | `mvmctl deployments ls`                | Inventory of recorded local deployments (`--workload <ir-hash>` to filter, `--json` for machine output); unreadable records surface as named skips                        |
+| `mvmctl topology admit <FILE> [--tenant <TENANT>] [--backend <NAME>] [--json]` | Admit a deployment topology (JSON, the format `bench fit --topology` reads) for the resolved tenant, signed by the tenant's signer helper. Requires `MVM_AUDIT_WITNESS`. Refused, audited and persisting nothing: no witness, another tenant, outside the validity window, a lower generation, a running machine of the tenant that is not a bound unit of the last generation, an unenforced requirement. See [Sealed topologies](#sealed-topologies) |
 | `mvmctl prepare`                       | Report whether a verified runtime pack is ready for instant launch                                                                                                        |
 | `mvmctl plugin list`                   | List the coding agents mvm can emit an integration for                                                                                                                    |
 | `mvmctl plugin install <agent>`        | Write that agent's integration files into the project (`--dir`, `--dry-run`, `--force`). Emits config only — mvm runs no agent-facing server                              |
@@ -3237,3 +3238,38 @@ prerelease and consult legacy `source-builds` only on archive HTTP 404. See
 | `MVM_SKIP_HASH_VERIFY`                    | Set to `1` to bypass SHA-256 verification on prebuilt-image downloads. Documented escape hatch only; never set in CI or production.                                                                                                                                                                                                                                                         | Unset                            |
 | `MVM_RUNTIME_OVERLAY_ACQUIRE_MODE`        | `build` or `download`. A source build assembles its guest runtime pieces from its tree either way; `build` keys its OCI guest runtime by the source rather than the version and opts bootstrap into source-built host helpers and, with an image checkout, the local builder image. A release binary assembles from its release's guest runtime; `build` there fails for want of a checkout. The image set supplies no guest runtime under either value. | `download`                       |
 | `MVM_COLD_BUILD`                          | `refuse` makes `machine run` fail instead of building when a cache is cold (as `--no-build` does); `auto` builds without the first-run notice (as `--build` does). Either flag wins over the variable. Other verbs ignore it.                                                                                                                                                               | Build, with one notice           |
+
+## Sealed topologies
+
+`mvmctl topology admit FILE` puts a tenant under the critical-systems
+profile. The host signs FILE through the tenant's resident signer helper and
+admits it; from then on every plan for that tenant must name a unit of the
+topology, and its units are sealed after boot (memory, idle timeout,
+volumes, grants and expiry are fixed; sleep, wake, pause, resume and
+checkpoint only where the unit permits them). Admitting the same generation
+again changes nothing; a higher generation replaces it. There is no
+withdrawal: a tenant cannot leave the profile.
+
+Admission requires an audit witness: `MVM_AUDIT_WITNESS` set to an
+`http(s)` URL or a path the host cannot rewrite. Without one it is refused
+with `topology admission refused at witness: ...`. A file on the host's own
+disk passes the check and witnesses nothing against this host. After an
+admission a root covering `topology.admitted` is published and sent to the
+witness; a failed send is retried on the next flush and does not undo the
+admission.
+
+Every refusal is written to the tenant's chain as
+`topology.admission_refused` with its `stage`, and nothing is persisted:
+`document` (FILE cannot be read or parsed), `witness`, `signature`, `tenant` (FILE names another tenant than the one
+resolved from `--tenant`, `MVM_TENANT` or the config), `validity_window`,
+`running_units` (a machine of the tenant is running that is not a unit
+bound to the last admitted generation and still declared, with the same
+image, size, placement and isolation, by this one; the machines are listed; a first admission
+therefore refuses every running machine of the tenant, and a machine whose
+plan cannot be read counts), `generation`, `requirements` (including a missing or held core),
+`budget` and `state_cells`.
+
+While any tenant on the host holds cores exclusively, every launch on a
+backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
+because only Firecracker launches can be kept off the held cores. Firecracker launches of floating units run on
+the cores left over.

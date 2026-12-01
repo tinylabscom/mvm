@@ -1,8 +1,8 @@
 //! Local dispatch for [`SignRequest`] against a loaded [`Keystore`].
 //!
 //! The resident signer helper's `SignHost` handler calls
-//! [`dispatch_local`]; it signs only canonical execution-plan bytes and
-//! telemetry handshake transcripts.
+//! [`dispatch_local`]; it signs only canonical execution-plan bytes,
+//! canonical topology bytes and telemetry handshake transcripts.
 
 use std::borrow::Cow;
 
@@ -24,6 +24,16 @@ pub(crate) fn dispatch_local(req: &SignRequest, keystore: &Keystore) -> SignResp
                     request_id,
                     HostSignerErrorCode::InvalidRequest,
                     "invalid execution plan payload",
+                );
+            }
+            Cow::Borrowed(bytes)
+        }
+        SignRequest::SignTopology { bytes, .. } => {
+            if !plan_payload::is_supported_canonical_topology(bytes) {
+                return err_response(
+                    request_id,
+                    HostSignerErrorCode::InvalidRequest,
+                    "invalid topology payload",
                 );
             }
             Cow::Borrowed(bytes)
@@ -399,6 +409,70 @@ mod tests {
                 assert_eq!(code, HostSignerErrorCode::KeyUnavailable);
             }
             _ => panic!("expected Err"),
+        }
+    }
+
+    fn sign_topology_bytes(bytes: Vec<u8>, keystore: &Keystore) -> SignResponse {
+        dispatch_local(
+            &SignRequest::SignTopology {
+                bytes,
+                request_id: "topology-fixture".into(),
+            },
+            keystore,
+        )
+    }
+
+    #[test]
+    fn a_canonical_topology_is_signed_and_verifies_as_a_signed_topology() {
+        use mvm_contract::plan::topology::{SignatureSuite, SignedTopology, verify_topology};
+        let topology = crate::topology_admission::tests::topology(1);
+        let payload = serde_json::to_vec(&topology).unwrap();
+        let keystore = Keystore::generate();
+        let SignResponse::Ok {
+            sig_alg, signature, ..
+        } = sign_topology_bytes(payload.clone(), &keystore)
+        else {
+            panic!("a canonical topology is signed");
+        };
+        assert_eq!(sig_alg, mvm_core::security::SIG_ALG_ED25519);
+        let signed = SignedTopology {
+            sig_alg: SignatureSuite::Ed25519,
+            signed: mvm_contract::protocol::signing::SignedPayload {
+                payload,
+                signature,
+                signer_id: "host".into(),
+            },
+        };
+        assert_eq!(
+            verify_topology(&signed, &[("host", &keystore.verifying_key())]).unwrap(),
+            topology
+        );
+    }
+
+    #[test]
+    fn anything_but_a_canonical_valid_ed25519_topology_is_refused() {
+        use mvm_contract::plan::topology::SignatureSuite;
+        let topology = crate::topology_admission::tests::topology(1);
+        let mut unsorted = topology.clone();
+        unsorted.units.reverse();
+        let mut hybrid = topology.clone();
+        hybrid.suite.signature = SignatureSuite::Ed25519MlDsa65;
+        let cases = [
+            Vec::new(),
+            serde_json::to_vec_pretty(&topology).unwrap(),
+            serde_json::to_vec(&unsorted).unwrap(),
+            serde_json::to_vec(&hybrid).unwrap(),
+            core_plan_payload(),
+        ];
+        let keystore = Keystore::generate();
+        for bytes in cases {
+            match sign_topology_bytes(bytes, &keystore) {
+                SignResponse::Err { code, message, .. } => {
+                    assert_eq!(code, HostSignerErrorCode::InvalidRequest);
+                    assert_eq!(message, "invalid topology payload");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
         }
     }
 }

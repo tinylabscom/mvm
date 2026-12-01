@@ -241,6 +241,9 @@ mod tests {
                 clock: &mvm_core::time::SystemClock,
                 host_signer_keys_dir: Some(&keys),
                 emitter: &emitter,
+                witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                    emitter.audit_dir().join("witness.jsonl"),
+                )),
             },
         )
         .expect("the topology is admitted on HVF");

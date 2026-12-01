@@ -134,6 +134,9 @@ impl Host {
             clock: &*clock,
             host_signer_keys_dir: Some(&keys),
             emitter: &emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
         .expect("admits");
         Self {

@@ -96,7 +96,12 @@ pub fn record_admission(
             if let Err(e) = emitter.emit_decision_record(plan, record) {
                 tracing::warn!(error = %e, "audit emit_decision_record failed (non-fatal)");
             }
-            publish_boundary_root(emitter, &plan.tenant.0, "admission");
+            publish_boundary_root(
+                emitter,
+                &plan.tenant.0,
+                "admission",
+                crate::audit::witness::configured_sink().as_deref(),
+            );
             Ok(())
         }
         Err(e) if release_runtime => Err(e).context(
@@ -129,7 +134,12 @@ pub fn record_admission(
 /// sealed-production run cannot proceed without. A missing root weakens a
 /// later consistency check; a missing entry would mean the run was never
 /// recorded at all, and only the second is worth refusing a boot over.
-fn publish_boundary_root(emitter: &AuditEmitter, tenant: &str, boundary: &str) {
+pub(crate) fn publish_boundary_root(
+    emitter: &AuditEmitter,
+    tenant: &str,
+    boundary: &str,
+    witness: Option<&dyn crate::audit::witness::WitnessSink>,
+) {
     if let Err(e) = emitter.publish_root(tenant) {
         tracing::warn!(
             error = %format!("{e:#}"),
@@ -143,7 +153,9 @@ fn publish_boundary_root(emitter: &AuditEmitter, tenant: &str, boundary: &str) {
     // A root that never leaves this host is not a witness to anything this
     // host might later do to the log. Fail-open and queued: see
     // `crate::audit::witness`.
-    crate::audit::witness::flush_configured(emitter.audit_dir(), tenant);
+    if let Some(sink) = witness {
+        crate::audit::witness::flush_fail_open(emitter.audit_dir(), tenant, sink);
+    }
 }
 
 fn admission_decision_record(plan: &ExecutionPlan, signer_id: &str) -> DecisionRecord {

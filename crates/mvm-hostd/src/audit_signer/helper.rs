@@ -260,6 +260,18 @@ impl SignerHelper {
         let Some(path) = self.software_chain_key_path.as_deref() else {
             return Err("signer helper has no host signing key path".into());
         };
+        if let SignRequest::SignTopology { bytes, request_id } = req
+            && !crate::host_signer::dispatch::plan_payload::topology_names_tenant(
+                bytes,
+                &self.tenant_id,
+            )
+        {
+            return Ok(SignResponse::Err {
+                request_id: request_id.clone(),
+                code: HostSignerErrorCode::InvalidRequest,
+                message: "the topology names another tenant than this helper serves".into(),
+            });
+        }
         let keystore = Keystore::load_from_file(path).map_err(|e| e.to_string())?;
         Ok(crate::host_signer::dispatch::dispatch_local(req, &keystore))
     }
@@ -694,6 +706,42 @@ mod tests {
                 vk.verify(&plan_bytes, &sig).expect("signature must verify");
             }
             other => panic!("expected host sign response, got {other:?}"),
+        }
+    }
+
+    fn sign_topology_through(helper_tenant: &str, dir: &std::path::Path) -> SignResponse {
+        let mut topology = crate::topology_admission::tests::topology(1);
+        topology.tenant = mvm_core::plan::TenantId("acme".into());
+        let mut helper = SignerHelper::new(helper_tenant, Some(key_path(dir)));
+        let response = helper.dispatch(SignerHelperRequest::SignHost(SignerHelperSignHost {
+            request_id: "topology".into(),
+            request: SignRequest::SignTopology {
+                bytes: serde_json::to_vec(&topology).unwrap(),
+                request_id: "topology".into(),
+            },
+        }));
+        match response {
+            SignerHelperResponse::HostSigned { response, .. } => response,
+            other => panic!("expected a host sign response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_helper_signs_a_topology_only_for_the_tenant_it_serves() {
+        let dir = tempdir().unwrap();
+        assert!(matches!(
+            sign_topology_through("acme", dir.path()),
+            SignResponse::Ok { .. }
+        ));
+        match sign_topology_through("globex", dir.path()) {
+            SignResponse::Err { code, message, .. } => {
+                assert_eq!(code, HostSignerErrorCode::InvalidRequest);
+                assert_eq!(
+                    message,
+                    "the topology names another tenant than this helper serves"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 

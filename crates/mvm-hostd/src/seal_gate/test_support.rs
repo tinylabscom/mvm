@@ -78,6 +78,9 @@ pub fn admit(topology: &Topology) -> Result<()> {
         clock: &mvm_core::time::SystemClock,
         host_signer_keys_dir: None,
         emitter: &emitter,
+        witness: Some(&crate::audit::witness::FileWitnessSink::new(
+            emitter.audit_dir().join("witness.jsonl"),
+        )),
     })?;
     Ok(())
 }
