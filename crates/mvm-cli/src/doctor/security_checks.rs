@@ -584,6 +584,31 @@ pub(super) fn security_network_policy_default_check() -> Check {
     }
 }
 
+/// What a new launch does to secret-shaped data and PII it sends out, read
+/// from the default redaction action itself.
+pub(super) fn security_egress_redaction_default_check() -> Check {
+    use mvm_core::policy::{RedactionAction, SecretAction};
+    let action = RedactionAction::default();
+    let secrets = match action.secrets {
+        SecretAction::Block | SecretAction::Redact => "masked",
+        SecretAction::Audit => "audited, not masked",
+    };
+    let pii = match action.pii.mode.as_deref() {
+        None if action.pii.categories.is_empty() => "masked (always-on rules)",
+        Some("disabled") => "off",
+        _ => "per policy",
+    };
+    Check {
+        name: "egress redaction default",
+        category: "security",
+        ok: true,
+        info: format!(
+            "secrets {secrets}, PII {pii} on every destination; `--redact HOST=audit` \
+             downgrades one destination to audit-only"
+        ),
+    }
+}
+
 /// What security profile a run gets when the user names none, and what that
 /// grants.
 ///
@@ -1348,6 +1373,20 @@ mod tests {
             c.info.contains("claim 10 holds"),
             "info should name claim 10 so operators searching the doctor \
              output for the claim find it; got: {}",
+            c.info
+        );
+    }
+
+    /// The row is derived from `RedactionAction::default()`; if the default
+    /// stops masking, this fails rather than the row quietly changing.
+    #[test]
+    fn egress_redaction_row_states_the_masking_default() {
+        let c = security_egress_redaction_default_check();
+        assert_eq!(c.category, "security");
+        assert!(
+            c.info
+                .starts_with("secrets masked, PII masked (always-on rules) on every destination"),
+            "{}",
             c.info
         );
     }

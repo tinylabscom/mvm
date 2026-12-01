@@ -100,19 +100,100 @@ pub const REFUSAL_AUDIT_INTERVAL: std::time::Duration = std::time::Duration::fro
 pub const MAX_TRACKED_REFUSAL_KINDS: usize = 8;
 
 /// One kind of refusal: the event, the variant, and for a cell the operation
-/// and the cell. `None` is the kind every untracked refusal folds into.
-type Kind = Option<(LifecycleEvent, &'static str, Option<String>, Option<String>)>;
+/// and the cell.
+type Kind = (LifecycleEvent, &'static str, Option<String>, Option<String>);
 
 struct Recorded {
-    at: UtcTimestamp,
+    /// When the window was last claimed; `None` reopens it.
+    at: Option<UtcTimestamp>,
     suppressed: u64,
+}
+
+/// Decides which of a stream of keyed records to write: the first of each
+/// key at once, then at most one per [`REFUSAL_AUDIT_INTERVAL`], carrying how
+/// many were left out in between. Past [`MAX_TRACKED_REFUSAL_KINDS`] keys,
+/// every new key folds into one shared key, so a caller choosing keys cannot
+/// grow the map.
+///
+/// [`admit`](Self::admit) claims the window under the lock, so of any number
+/// of concurrent callers exactly one per key per window is told to write.
+pub struct RecordThrottle<K> {
+    clock: Arc<dyn Clock>,
+    kinds: Mutex<HashMap<Option<K>, Recorded>>,
+}
+
+/// Permission to write one record, from [`RecordThrottle::admit`].
+pub struct Admitted<K> {
+    key: Option<K>,
+    previous: Option<UtcTimestamp>,
+    /// How many records of this key were left out since the last written one.
+    pub suppressed: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> RecordThrottle<K> {
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            kinds: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `Some` when a record of `key` should be written now; `None` when it is
+    /// counted and left out.
+    pub fn admit(&self, key: K) -> Option<Admitted<K>> {
+        let now = self.clock.now();
+        let mut kinds = self
+            .kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Some(key);
+        let key = if kinds.contains_key(&key) || kinds.len() < MAX_TRACKED_REFUSAL_KINDS {
+            key
+        } else {
+            None
+        };
+        let seen = kinds.entry(key.clone()).or_insert(Recorded {
+            at: None,
+            suppressed: 0,
+        });
+        // A clock found behind the last entry records rather than waits.
+        if seen
+            .at
+            .and_then(|at| now.duration_since(at))
+            .is_some_and(|since| since < REFUSAL_AUDIT_INTERVAL)
+        {
+            seen.suppressed += 1;
+            return None;
+        }
+        let admitted = Admitted {
+            key,
+            previous: seen.at,
+            suppressed: seen.suppressed,
+        };
+        seen.at = Some(now);
+        seen.suppressed = 0;
+        Some(admitted)
+    }
+
+    /// Reopen the window for a record that could not be written, so the next
+    /// one of its kind is tried again and carries the count this one held.
+    pub fn failed(&self, admitted: Admitted<K>) {
+        let mut kinds = self
+            .kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(seen) = kinds.get_mut(&admitted.key) {
+            seen.at = admitted.previous;
+            seen.suppressed += admitted.suppressed;
+        }
+    }
 }
 
 /// Records refusals for one registered VM through `inner`, at a bounded rate.
 pub struct ThrottledRefusals {
     inner: Arc<dyn RefusalAudit>,
-    clock: Arc<dyn Clock>,
-    kinds: Mutex<HashMap<Kind, Recorded>>,
+    throttle: RecordThrottle<Kind>,
 }
 
 impl ThrottledRefusals {
@@ -120,8 +201,7 @@ impl ThrottledRefusals {
     pub fn new(inner: Arc<dyn RefusalAudit>, clock: Arc<dyn Clock>) -> Self {
         Self {
             inner,
-            clock,
-            kinds: Mutex::new(HashMap::new()),
+            throttle: RecordThrottle::new(clock),
         }
     }
 }
@@ -134,53 +214,22 @@ impl RefusalAudit for ThrottledRefusals {
         kind: &'static str,
         mut labels: LifecycleLabels,
     ) -> Result<()> {
-        let now = self.clock.now();
-        let mut kinds = self
-            .kinds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = Some((
+        let Some(admitted) = self.throttle.admit((
             event,
             kind,
             labels.get(&LifecycleLabel::Operation).cloned(),
             labels.get(&LifecycleLabel::Cell).cloned(),
-        ));
-        let key = if kinds.contains_key(&key) || kinds.len() < MAX_TRACKED_REFUSAL_KINDS {
-            key
-        } else {
-            None
+        )) else {
+            return Ok(());
         };
-        let suppressed = match kinds.get_mut(&key) {
-            // A clock found behind the last entry records rather than waits.
-            Some(seen)
-                if now
-                    .duration_since(seen.at)
-                    .is_some_and(|since| since < REFUSAL_AUDIT_INTERVAL) =>
-            {
-                seen.suppressed += 1;
-                return Ok(());
-            }
-            Some(seen) => seen.suppressed,
-            None => 0,
-        };
-        if suppressed > 0 {
-            labels.insert(LifecycleLabel::Suppressed, suppressed.to_string());
+        if admitted.suppressed > 0 {
+            labels.insert(LifecycleLabel::Suppressed, admitted.suppressed.to_string());
         }
-        drop(kinds);
-        // Only a written entry restarts the interval; a failed one is tried
-        // again by the next refusal of its kind.
-        self.inner.record_refusal(tenant, event, kind, labels)?;
-        self.kinds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                key,
-                Recorded {
-                    at: now,
-                    suppressed: 0,
-                },
-            );
-        Ok(())
+        let written = self.inner.record_refusal(tenant, event, kind, labels);
+        if written.is_err() {
+            self.throttle.failed(admitted);
+        }
+        written
     }
 }
 

@@ -13,10 +13,7 @@ use super::redaction::redaction_active;
 /// deliberately chooses the typed HTTP class. Non-default detector modes are
 /// an admitted requirement and therefore make opaque relay dishonest.
 fn explicit_default_redaction(action: &mvm_core::policy::RedactionAction) -> bool {
-    !matches!(action.entropy, mvm_core::policy::EntropyMode::Off)
-        || !matches!(action.names, mvm_core::policy::NameMode::Off)
-        || action.pii.mode.is_some()
-        || !matches!(action.secrets, mvm_core::policy::SecretAction::Block)
+    action.pii.mode.is_some() || !matches!(action.secrets, mvm_core::policy::SecretAction::Block)
 }
 
 /// How an opaque TCP flow could be terminated and re-forwarded rather than
@@ -30,6 +27,12 @@ pub(crate) enum TerminationMode {
     /// the request directly, with no TLS leg.
     Cleartext,
 }
+
+/// Why an opaque flow to an audit-only destination is refused, told to the
+/// guest so the cause and the fix are in the error the client prints.
+const AUDIT_ONLY_OPAQUE_REFUSAL: &str = "destination is audit-only (--redact HOST=audit) and \
+     an opaque tunnel cannot be audited; let the host read its requests with \
+     --allow-endpoint for that host, or drop --redact";
 
 /// Why an opaque flow to a destination with endpoint rules is refused.
 pub(crate) const REASON_ENDPOINT_RULES_UNENFORCEABLE: &str = "endpoint_rules_unenforceable";
@@ -80,11 +83,16 @@ impl SubstitutionService {
             return Some("destination requires reversible replacement over typed HTTP");
         }
 
-        let explicit_redaction = self
-            .redaction_policy
-            .profiles
-            .iter()
-            .find(|profile| mvm_contract::ir::host_matches(&profile.host, destination))
+        let profile = crate::supervisor::inspection::redactor::matching_profile(
+            &self.redaction_policy,
+            destination,
+        );
+        if profile
+            .is_some_and(|profile| !profile.action.masks() && redaction_active(&profile.action))
+        {
+            return Some(AUDIT_ONLY_OPAQUE_REFUSAL);
+        }
+        let explicit_redaction = profile
             .map(|profile| redaction_active(&profile.action))
             .unwrap_or_else(|| explicit_default_redaction(&self.redaction_policy.default));
         explicit_redaction.then_some("destination requires redaction over typed HTTP")
@@ -130,6 +138,12 @@ impl SubstitutionService {
         })
     }
 
+    /// The name of a secret this endpoint may send to some destination the
+    /// host `pattern` covers, over every ref it recorded.
+    pub(crate) fn secret_reaching_pattern(&self, pattern: &str) -> Option<&str> {
+        self.registry.as_map().secret_reaching_pattern(pattern)
+    }
+
     /// The per-VM egress intermediate a terminated flow mints its per-SNI leaf
     /// under. `None` on an endpoint that was never given one, which is what
     /// makes [`Self::terminable`] refuse rather than terminate.
@@ -150,6 +164,33 @@ mod server_tests {
     use secrecy::SecretBox;
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
+
+    /// Every ref recorded under a secret's name counts: a destination one of
+    /// them may reach is reachable, whichever ref a name lookup finds first.
+    #[test]
+    fn every_ref_of_a_secret_counts_toward_reaching_a_pattern() {
+        let (_dir, resolver) = super::super::test_support::resolver_with("openai", "sk-live");
+        let mut reg = SubstitutionRegistry::new();
+        reg.mint(bearer_ref("openai", &["api.openai.com"]));
+        reg.mint(bearer_ref("openai", &["files.openai.com"]));
+        let service = SubstitutionService::new(
+            Arc::new(reg),
+            Arc::new(resolver),
+            Arc::new(MockForwarder {
+                seen: Mutex::new(None),
+            }),
+            gate_admitting(&[]),
+        );
+        for pattern in ["api.openai.com", "Files.OpenAI.com.", "*.openai.com"] {
+            assert_eq!(
+                service.secret_reaching_pattern(pattern),
+                Some("openai"),
+                "{pattern}"
+            );
+        }
+        assert_eq!(service.secret_reaching_pattern("openai.com"), None);
+        assert_eq!(service.secret_reaching_pattern("*.example.com"), None);
+    }
 
     #[test]
     fn a_secret_bound_destination_requires_the_typed_transform_class() {
@@ -233,20 +274,14 @@ mod server_tests {
     #[test]
     fn explicit_redaction_and_replacement_require_the_typed_transform_class() {
         use mvm_core::policy::{
-            EntropyMode, RedactionAction, RedactionPolicy, RedactionProfile,
-            ReversibleReplacementAction, ReversibleReplacementPolicy, ReversibleReplacementProfile,
+            RedactionAction, RedactionPolicy, RedactionProfile, ReversibleReplacementAction,
+            ReversibleReplacementPolicy, ReversibleReplacementProfile,
         };
 
         let redaction = RedactionPolicy {
             profiles: vec![RedactionProfile {
                 host: "redact.example".into(),
-                action: RedactionAction {
-                    entropy: EntropyMode::Redact {
-                        min_bits_per_char: 4.0,
-                        min_run_len: 20,
-                    },
-                    ..Default::default()
-                },
+                action: RedactionAction::audit_only(),
             }],
             ..Default::default()
         };
@@ -269,7 +304,30 @@ mod server_tests {
 
         assert_eq!(
             service.opaque_refusal_reason("redact.example"),
-            Some("destination requires redaction over typed HTTP")
+            Some(AUDIT_ONLY_OPAQUE_REFUSAL)
+        );
+        assert!(AUDIT_ONLY_OPAQUE_REFUSAL.contains("--allow-endpoint"));
+
+        // The same rule decides a destination whose secrets mask but whose
+        // PII is detect-only.
+        let detect_pii = RedactionPolicy {
+            profiles: vec![RedactionProfile {
+                host: "pii.example".into(),
+                action: RedactionAction {
+                    pii: mvm_core::policy::PiiPolicy {
+                        mode: Some("detect".into()),
+                        categories: Vec::new(),
+                    },
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let (pii_service, _pii_placeholder, _pii_forwarder, _pii_dir) =
+            service_with_policies("sk-live-zzz", &["secret.example"], Some(detect_pii), None);
+        assert_eq!(
+            pii_service.opaque_refusal_reason("pii.example"),
+            Some(AUDIT_ONLY_OPAQUE_REFUSAL)
         );
         assert_eq!(
             service.opaque_refusal_reason("replace.example"),

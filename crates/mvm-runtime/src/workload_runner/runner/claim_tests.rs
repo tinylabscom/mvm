@@ -55,6 +55,7 @@ impl CheckpointChainAnchor for ClaimTestAnchor {
 #[derive(Default)]
 struct KeyingSpawner {
     seen_vm: Mutex<Option<String>>,
+    seen_redaction: Mutex<Option<mvm_core::policy::RedactionPolicy>>,
     spawned: Mutex<Option<std::sync::mpsc::Sender<String>>>,
 }
 
@@ -70,6 +71,7 @@ impl NetworkEndpointSpawner for KeyingSpawner {
 
     fn spawn(&self, req: &NetworkEndpointSpawnRequest<'_>) -> Result<SpawnedEndpoint> {
         *self.seen_vm.lock().unwrap() = Some(req.vm_name.to_string());
+        *self.seen_redaction.lock().unwrap() = Some(req.redaction.clone());
         if let Some(spawned) = self.spawned.lock().unwrap().as_ref() {
             let _ = spawned.send(req.vm_name.to_string());
         }
@@ -2000,6 +2002,65 @@ fn a_child_that_did_not_mount_its_volumes_is_refused() {
     );
     let err = result.expect_err("an unmounted volume must refuse the claim");
     assert!(err.to_string().contains("mounted none of the 1"), "{err}");
+}
+
+/// A warm claim hands the child's endpoint the redaction policy its plan was
+/// signed with: here an audit-only profile on a plan that binds no secret, the
+/// case a fallback to the default policy would silently undo.
+#[test]
+fn a_warm_claim_hands_the_endpoint_the_plans_redaction_policy() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let mut env = TestEnv::new();
+    env.set("MVM_HOME", home.path());
+
+    let store_root = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let (checkpoints, snapshots, parent_id, parent_meta) =
+        seed_audited_parent(store_root.path(), src.path(), true);
+    let parent_digest = materialized_parent_rootfs_digest(&checkpoints, &parent_meta);
+    let pool = SupervisorStandbyPool::at(store_root.path().join("pool"));
+    let handle = idle_parent_handle("warm-parent", &store_root.path().join("control.sock"));
+    pool.record(&handle).unwrap();
+    let registry_path = store_root.path().join("vm-names.json");
+    let anchor = ClaimTestAnchor::audited(&parent_meta);
+
+    let mut plan = mvm_core::plan::plan_from_admitted_json(&signed_child_plan_json(&parent_digest))
+        .expect("signed child fixture");
+    assert!(plan.secrets.is_empty());
+    plan.redaction
+        .profiles
+        .push(mvm_core::policy::RedactionProfile {
+            host: "logs.example.com".into(),
+            action: mvm_core::policy::RedactionAction::audit_only(),
+        });
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let claim = admitted_child_claim(
+        &src.path().join("rootfs.ext4"),
+        serde_json::to_string(&mvm_core::plan::sign_plan(&plan, &key, "host:test")).unwrap(),
+    );
+    let runner = WorkloadRunner::new(
+        MockDriver::default(),
+        KeyingSpawner::default(),
+        RecordingBrokerRegistrar::new(),
+    );
+    let ctx = ClaimContext {
+        pool: &pool,
+        checkpoints: &checkpoints,
+        snapshots: &snapshots,
+        anchor: &anchor,
+        parent_checkpoint: &parent_id,
+        registry_path: &registry_path,
+        grant_issuer: None,
+        preloaded_child_lifecycle: None,
+    };
+    runner.claim_standby(&ctx, &handle, &claim).expect("claim");
+    assert_eq!(
+        runner.spawner.seen_redaction.lock().unwrap().as_ref(),
+        Some(&plan.redaction)
+    );
 }
 
 #[test]

@@ -36,6 +36,7 @@ impl Default for RunArgs {
             network_preset: None,
             allow_host: Vec::new(),
             allow_endpoint: Vec::new(),
+            redact: Vec::new(),
             approval: Vec::new(),
             approval_mode: None,
             ai_token_budget: None,

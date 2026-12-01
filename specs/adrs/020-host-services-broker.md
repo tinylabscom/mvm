@@ -183,6 +183,50 @@ wires the built-in handlers; the daemon and the per-VM broker add
 | `host.assurance.v1` | `probe` | bound | Runs a declared campaign probe by label, with no command, path, host or port from the guest; answers `NoSession` until a session is opened host-side from an admitted plan | Probe records through the assurance ledger |
 | `host.beacon.v1` | `report` | per-VM `mvm-broker` only, whenever its audit signer is configured; not gated by the plan | The guest agent's one-per-boot liveness report, 1 call/s | One `lifecycle.beacon_reported` entry |
 
+Typed capability calls add their own entries, whichever service they
+reach (`host.audit.v1`, `host.assurance.v1`, the controller-backed
+proxies). Both the daemon and the per-VM broker build their `Registry` with
+a `ChainCapabilityAudit` sink; `Registry::new` takes that sink and no
+other, so a production registry cannot record nothing
+(`crates/mvm-hostd/src/broker/capability_audit.rs`). Every entry is a
+digest-only `host` entry on the workload chain, written through the same
+signer and fsynced before the broker goes on:
+
+- one `capability.registration` entry per registration, listing every
+  admission and registration; until it is written the registration fails
+  and every typed call is refused;
+- `capability.invoked` before the handler runs and `capability.completed`
+  before the output is returned, both carrying the call's invocation id as
+  correlation id;
+- `capability.refused`, `capability.failed`, `capability.timed_out` and
+  `capability.canceled` at most once per kind (capability, event, code) per
+  10 s, however many calls arrive at once, with a `suppressed` count of the
+  ones left out.
+
+Every typed call spends one token of a per-registration budget of 20
+calls/s. Only the lookup of the named capability and the check that the
+registration entry is on the chain come first, and neither writes
+anything; a call over budget is refused `RateLimitExceeded` before it is
+recorded or dispatched. The number matches `host.audit.v1`'s own limit, but
+a token is not one write: an admitted call writes `invoked` and
+`completed`, so a typed `host.audit.v1` emit costs up to three fsynced
+entries per token (those two plus its `workload_audit` entry), against one
+for an untyped emit.
+
+A call whose `capability.invoked` cannot be written never reaches its
+handler and is refused `Unavailable`, which is safe to retry. A call whose
+handler ran but whose `capability.completed` cannot be written is refused
+`InternalError` with "not safe to retry", and its output is withheld: the
+effect may have happened. Delivery is therefore at least once from the
+guest's side. An `invoked` entry with no terminal entry for the same
+invocation id is how an operator finds a call whose outcome is unknown; it
+can also mean the handler never ran, for example when the broker stopped in
+between. A `completed` entry proves the handler finished and its output was
+recorded, not that the guest received it.
+
+A call without a typed invocation, including every `host.time.v1` and
+`host.kv.v1` call, takes the untyped path and adds no entry.
+
 Controller-backed services (`host.actor.v1` and other `ServiceProxyBinding`
 entries) are forwarded to a host controller rather than handled in-process;
 each must appear in the signed service bindings and its capabilities in the
@@ -260,6 +304,15 @@ own version constant were removed (#6029).
   `wrong_key_fails_verification`,
   `the_workload_and_epoch_are_covered_by_the_host_signature`.
 - Audit path end to end: `host_audit_v1_round_trip_signs_a_verifiable_workload_chain`.
+- Typed capability events on the chain, digest-only, through the daemon and
+  the `mvm-broker` binary:
+  `typed_capability_calls_reach_the_chain_without_argument_values`,
+  `mvm_broker_records_typed_capability_events_on_the_chain`; fail-closed
+  when they cannot be recorded:
+  `an_unrecorded_invocation_never_runs_and_is_safe_to_retry`,
+  `an_unrecorded_outcome_is_withheld_and_marked_not_retry_safe`,
+  `an_unrecorded_registration_refuses_every_typed_call`; bounded:
+  `a_looping_guest_cannot_turn_the_chain_into_an_fsync_loop`.
 - Tenant isolation and restart: `per_tenant_daemon_paths_are_isolated`,
   `worker_restart_restores_journaled_registration_and_chain`.
 - Trust gradient: `check-trust-gradient` over the ledger below.
@@ -286,16 +339,17 @@ Positive:
 
 Negative:
 
-- Per-call audit is uneven. `host.audit.v1`, `host.beacon.v1` and
-  `host.assurance.v1` write chain entries and `host.cell.v1` records its
-  refusals, but a `host.time.v1` or `host.kv.v1` call leaves only a tracing
-  line; the binding that admitted it is on the chain through the signed
-  plan, the individual call is not.
-- Typed capability events (admission, refusal, invocation) go to the
-  registry's capability audit sink, and both the daemon and the per-VM
-  broker build their `Registry` with the default no-op sink. Only tests
-  install a recording sink (`a_policy_refusal_is_audited_without_the_argument_value`),
-  so in a running host those events are not on any chain.
+- Per-call audit covers typed capability calls only. A `host.time.v1` or
+  `host.kv.v1` call, an untyped call refused `NotBound`, and a typed call
+  for an unregistered capability (`NotRegistered`) go through the untyped
+  dispatch and leave only a tracing line; the binding that admitted a
+  served call is on the chain through the signed plan, the individual call
+  is not. Whether to type those services, audit the untyped path, or narrow
+  ADR-001 claim 12 is an open owner decision (#6068).
+- Registration writes its entry synchronously while the daemon holds its
+  lock, on the launch path, and a daemon restart writes it again for every
+  restored VM; one VM whose entry cannot be written stops the restore of
+  every VM (#6070).
 - `host.beacon.v1` is registered only by the per-VM `mvm-broker`; on the
   default resident-daemon path the guest agent's report returns `NotBound`
   and is dropped.

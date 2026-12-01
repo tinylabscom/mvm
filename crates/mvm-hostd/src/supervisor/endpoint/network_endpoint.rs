@@ -214,8 +214,8 @@ pub struct EndpointConfig {
     /// The guest→host transport to listen on.
     pub transport: EndpointTransport,
     /// Per-destination egress redaction policy, carried from the signed
-    /// `ExecutionPlan.redaction`. Default (all-off) preserves the curated-only
-    /// baseline; a profile opts a destination into entropy/name redaction.
+    /// `ExecutionPlan.redaction`. Default masks curated secrets and PII; a
+    /// profile can downgrade a destination to audit-only.
     #[serde(default)]
     pub redaction: mvm_core::policy::RedactionPolicy,
     /// Embed the per-VM telemetry collector in this endpoint process: the
@@ -599,6 +599,7 @@ pub fn assemble_projected(
     )?;
 
     refuse_credentials_over_cleartext(cfg, &service, &projection.gate())?;
+    refuse_credentials_to_audit_only_destinations(cfg, &service)?;
 
     // `from_plan` just minted this Arc with no other holders. Attach the
     // endpoint-wide audit sink before exposing the service to connector, typed
@@ -639,6 +640,40 @@ fn refuse_credentials_over_cleartext(
                  plain HTTP; a credential is never sent in cleartext — drop the http:// \
                  opt-in or the binding",
                 secret.name,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an endpoint whose bound credential could reach a destination the plan
+/// downgraded to audit-only redaction. There, undeclared secret-shaped data
+/// leaves unmasked, so a credential is kept away from it entirely.
+fn refuse_credentials_to_audit_only_destinations(
+    cfg: &EndpointConfig,
+    service: &SubstitutionService,
+) -> anyhow::Result<()> {
+    if !cfg.redaction.default.masks()
+        && let Some(secret) = cfg.secrets.first()
+    {
+        anyhow::bail!(
+            "secret {} is bound, but this plan's default redaction is audit-only, so \
+             every destination would receive undeclared secret-shaped data unmasked",
+            secret.name,
+        );
+    }
+    let audit_only = cfg
+        .redaction
+        .profiles
+        .iter()
+        .filter(|profile| !profile.action.masks());
+    for profile in audit_only {
+        if let Some(secret) = service.secret_reaching_pattern(&profile.host) {
+            anyhow::bail!(
+                "secret {secret} may be sent to {host}, which this workload set to audit-only \
+                 redaction (--redact {host}=audit); a destination that receives a bound \
+                 credential keeps masking — drop the --redact flag or the binding",
+                host = profile.host,
             );
         }
     }
@@ -1519,12 +1554,10 @@ mod tests {
         assert_eq!(cfg.redaction, mvm_core::policy::RedactionPolicy::default());
     }
 
-    #[test]
-    fn config_redaction_block_roundtrips_and_reaches_the_service() {
-        use mvm_core::policy::{EntropyMode, RedactionAction, RedactionProfile};
-
-        let dir = tempdir().unwrap();
-        FileBindingStore::with_dir(dir.path().join("bindings"))
+    /// An endpoint config binding the `openai` keystore secret, allowed to
+    /// reach `api.openai.com`.
+    fn openai_bound_cfg(dir: &std::path::Path) -> EndpointConfig {
+        FileBindingStore::with_dir(dir.join("bindings"))
             .put(
                 "local",
                 "openai",
@@ -1539,15 +1572,14 @@ mod tests {
                 },
             )
             .unwrap();
-        FileSecretStore::with_dir(dir.path().join("secrets"))
+        FileSecretStore::with_dir(dir.join("secrets"))
             .put(
                 "local",
                 "openai",
                 &SecretBox::new(Box::new("sk-live".to_string())),
             )
             .unwrap();
-
-        let mut cfg = vsock_cfg(
+        vsock_cfg(
             vec![SecretBinding {
                 name: "OPENAI_API_KEY".into(),
                 source: SecretSource::Keystore {
@@ -1556,39 +1588,137 @@ mod tests {
                 destinations: Vec::new(),
                 approval_required: false,
             }],
-            dir.path(),
+            dir,
+        )
+    }
+
+    /// An audit-only destination lets undeclared secret-shaped data leave
+    /// unmasked, so the endpoint refuses to start when a bound credential
+    /// could reach it — named exactly or covered by a wildcard.
+    #[test]
+    fn a_credential_bound_to_an_audit_only_destination_is_refused() {
+        use mvm_core::policy::{RedactionAction, RedactionProfile};
+        for host in ["api.openai.com", "*.openai.com"] {
+            let dir = tempdir().unwrap();
+            let mut cfg = openai_bound_cfg(dir.path());
+            cfg.redaction.profiles.push(RedactionProfile {
+                host: host.into(),
+                action: RedactionAction::audit_only(),
+            });
+            let Err(err) = assemble(&cfg) else {
+                panic!("{host}: a bound credential reached an audit-only destination");
+            };
+            assert!(err.to_string().contains("audit-only"), "{host}: {err:#}");
+        }
+    }
+
+    /// The cold-launch path: the runner decodes the endpoint's inputs from the
+    /// admitted plan in the VM's state dir and hands them to this assembly. A
+    /// plan with no secret and an audit-only profile must reach the endpoint
+    /// with that profile, so the opaque tunnel is refused and a key is left
+    /// unmasked, exactly as on a warm claim.
+    #[test]
+    fn a_cold_launch_without_secrets_applies_the_plans_audit_only_profile() {
+        use mvm_core::policy::{RedactionAction, RedactionProfile};
+        let dir = tempdir().unwrap();
+        let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
+        plan.redaction.profiles.push(RedactionProfile {
+            host: "logs.example.com".into(),
+            action: RedactionAction::audit_only(),
+        });
+        std::fs::write(
+            dir.path().join("plan.json"),
+            serde_json::to_string(&plan).unwrap(),
+        )
+        .unwrap();
+        let (secrets, redaction, _tenant) =
+            mvm_vmm::host::egress_shared::decode_plan_secrets_from_state(dir.path())
+                .unwrap()
+                .expect("the plan's endpoint inputs");
+
+        let mut cfg = vsock_cfg(secrets, dir.path());
+        cfg.redaction = redaction;
+        let (service, _handed) = assemble(&cfg).unwrap();
+        assert!(
+            service
+                .opaque_refusal_reason("logs.example.com")
+                .is_some_and(|reason| reason.contains("audit-only")),
+            "an opaque tunnel to an audit-only host must be refused"
         );
+        let action = crate::supervisor::inspection::redactor::resolve_redaction(
+            service.redaction_policy(),
+            "logs.example.com",
+        );
+        let body = b"k=AKIAIOSFODNN7EXAMPLE";
+        assert_eq!(service_redact(&service, body, action), body);
+    }
+
+    /// An audit-only default makes every destination audit-only, credential
+    /// hosts included, so a bound secret refuses the endpoint too.
+    #[test]
+    fn a_credential_under_an_audit_only_default_is_refused() {
+        let dir = tempdir().unwrap();
+        let mut cfg = openai_bound_cfg(dir.path());
+        cfg.redaction.default = mvm_core::policy::RedactionAction::audit_only();
+        let Err(err) = assemble(&cfg) else {
+            panic!("a bound credential was admitted under an audit-only default");
+        };
+        assert!(err.to_string().contains("audit-only"), "{err:#}");
+    }
+
+    /// One rule decides "audit-only": any action that does not mask what
+    /// fires. Secrets masked with detect-only PII still lets PII leave, so a
+    /// credential is kept away from it too.
+    #[test]
+    fn a_credential_bound_to_a_detect_only_pii_destination_is_refused() {
+        use mvm_core::policy::{PiiPolicy, RedactionAction, RedactionProfile};
+        let dir = tempdir().unwrap();
+        let mut cfg = openai_bound_cfg(dir.path());
         cfg.redaction.profiles.push(RedactionProfile {
             host: "api.openai.com".into(),
             action: RedactionAction {
-                entropy: EntropyMode::Redact {
-                    min_bits_per_char: 4.0,
-                    min_run_len: 20,
+                pii: PiiPolicy {
+                    mode: Some("detect".into()),
+                    categories: Vec::new(),
                 },
                 ..Default::default()
             },
+        });
+        let Err(err) = assemble(&cfg) else {
+            panic!("a bound credential reached a destination that does not mask PII");
+        };
+        assert!(err.to_string().contains("audit-only"), "{err:#}");
+    }
+
+    #[test]
+    fn config_redaction_block_roundtrips_and_reaches_the_service() {
+        use mvm_core::policy::{RedactionAction, RedactionProfile};
+
+        let dir = tempdir().unwrap();
+        let mut cfg = openai_bound_cfg(dir.path());
+        cfg.redaction.profiles.push(RedactionProfile {
+            host: "audit.example".into(),
+            action: RedactionAction::audit_only(),
         });
 
         // The block survives serde (the wire form the backend writes on stdin).
         let bytes = serde_json::to_vec(&cfg).unwrap();
         assert_eq!(parse(&bytes).unwrap(), cfg);
 
-        // And the assembled service carries it: the entropy opt-in for the bound
-        // host actually fires on an entropic token (the default would not).
+        // And the assembled service carries it: a curated secret sent to the
+        // audit-only destination is left in place, while the default masks it.
         let (service, _handed) = assemble(&cfg).unwrap();
-        let token = "Xa9Kf2pQ7vL0mZ3rT8wB1nC4yH6dJ5sG2eU0iO9";
+        let token = "AKIAIOSFODNN7EXAMPLE";
         let body = format!("k={token} e").into_bytes();
-        let action = crate::supervisor::inspection::redactor::resolve_redaction(
-            // SAFETY: assemble built the service from cfg.redaction; we re-resolve
-            // the same policy here to assert the opt-in took effect end-to-end.
-            &cfg.redaction,
-            "api.openai.com",
-        );
-        let out = service_redact(&service, &body, action);
-        assert!(
-            !String::from_utf8_lossy(&out).contains(token),
-            "entropy opt-in from EndpointConfig.redaction did not fire"
-        );
+        let redacted_for = |destination| {
+            let action = crate::supervisor::inspection::redactor::resolve_redaction(
+                service.redaction_policy(),
+                destination,
+            );
+            String::from_utf8_lossy(&service_redact(&service, &body, action)).into_owned()
+        };
+        assert!(redacted_for("audit.example").contains(token));
+        assert!(!redacted_for("other.example").contains(token));
     }
 
     /// Drive the service's redactor for a destination action — small helper so the

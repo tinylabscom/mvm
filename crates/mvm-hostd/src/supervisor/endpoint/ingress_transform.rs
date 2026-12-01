@@ -642,12 +642,7 @@ fn read_body<R: Read>(
 }
 
 fn add_hits(summary: &mut IngressTransformSummary, hits: &RedactionHits) {
-    let count = hits
-        .secrets
-        .len()
-        .saturating_add(hits.pii.len())
-        .saturating_add(hits.entropy)
-        .saturating_add(hits.names);
+    let count = hits.secrets.len().saturating_add(hits.pii.len());
     add_count(&mut summary.redaction_events, count);
 }
 
