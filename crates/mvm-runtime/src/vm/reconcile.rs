@@ -386,19 +386,21 @@ pub fn served_by_an_unnamed_vmm(state_dir: &Path) -> bool {
 }
 
 /// What to do about a state dir [`served_by_an_unnamed_vmm`] keeps: find and
-/// stop the process first, then remove the dir.
+/// stop the process, then run the same command again, which completes the
+/// teardown. Removing the dir by hand is the last resort.
 pub fn unnamed_vmm_advice(state_dir: &Path) -> String {
     let socket = state_dir.join("fc.socket");
     format!(
-        "{} kept: something still answers on {} that its fc.pid does not name. Find the \
-         process with `ps -o pid,args -C firecracker`: its --api-sock is {}, or an idle-pool \
-         socket under {} if it came from the idle pool. Stop that process first; removing the \
-         dir while it runs orphans it. Once it has exited, remove {}",
-        state_dir.display(),
-        socket.display(),
-        socket.display(),
-        mvm_core::config::fc_idle_pool_dir().display(),
-        state_dir.display()
+        "{dir} kept: something still answers on {socket} that its fc.pid does not name. \
+         Find the process listening there with `ss -xlp | grep {socket}` or `lsof {socket}`; a \
+         Firecracker also shows it as --api-sock in `ps -o pid,args -C firecracker` (an \
+         idle-pool socket under {pool} if the VM came from the idle pool). Stop that process. \
+         Once it has exited, run the same mvmctl command again: it completes the teardown. \
+         Remove {dir} by hand only as a last resort, and never while the process runs: that \
+         skips deregistering the name, releasing volume leases and sealing the session",
+        dir = state_dir.display(),
+        socket = socket.display(),
+        pool = mvm_core::config::fc_idle_pool_dir().display(),
     )
 }
 
@@ -1875,7 +1877,7 @@ mod tests {
         assert!(
             refused
                 .as_ref()
-                .is_err_and(|advice| advice.contains("Stop that process first")),
+                .is_err_and(|advice| advice.contains("run the same mvmctl command again")),
             "{refused:?}"
         );
         assert!(reaped.is_err(), "{reaped:?}");

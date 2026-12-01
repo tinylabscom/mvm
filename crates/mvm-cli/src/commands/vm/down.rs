@@ -89,14 +89,12 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
     // `AnyBackend::list_all()` scan was. Infallible, so the audit always emits.
     // Standbys and idle Firecracker processes first: a live standby is then
     // stopped by the same teardown below rather than left to outlive `--all`.
-    let mut last_err = mvm_client::standby::drain(client).err();
-    // A VM the drain kept is the only trace of a live VMM; it was reported, and
-    // stopping it here would remove that trace.
-    let kept: Vec<String> = last_err
-        .as_ref()
-        .and_then(|error| error.downcast_ref::<mvm_client::standby::DrainIncomplete>())
-        .map(|incomplete| incomplete.kept_vms.clone())
-        .unwrap_or_default();
+    // A VM the drain kept is the only trace of a live VMM; it is reported
+    // below, and stopping it here would remove that trace.
+    let (kept, mut last_err) = match mvm_client::standby::drain(client) {
+        Ok(report) => (report.kept_vms.clone(), report.into_result().err()),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     for m in client
         .list_stop_targets()
         .into_iter()
@@ -181,7 +179,10 @@ mod tests {
             "{:#}",
             stopped.expect_err("the kept child fails the command")
         );
-        assert!(error.contains("preloaded child pre-child kept"), "{error}");
+        assert!(
+            error.contains("preloaded child pre-child not released"),
+            "{error}"
+        );
         assert!(
             !error.contains("machine \"pre-child\""),
             "the loop tried the kept child again: {error}"

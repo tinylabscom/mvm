@@ -243,63 +243,67 @@ pub fn watch_idle(idle_timeout: Duration) {
 /// If the pool cannot be read, a standby VM could not be released, or an idle
 /// entry was kept because its live process is not the one its identity record
 /// confirms or did not stop; everything else is still released.
-pub fn drain(client: &crate::LocalBackend) -> Result<()> {
-    let mut incomplete = DrainIncomplete::default();
+pub fn drain(client: &crate::LocalBackend) -> Result<DrainReport> {
+    let mut report = DrainReport::default();
     let pool = SupervisorStandbyPool::open()?;
     for taken in pool.take_unclaimed()? {
         let id = &taken.handle.id;
         if let Err(error) = crate::lifecycle::MachineLifecycleLock::acquire(id)
             .and_then(|gate| release_standby_vm(client, &gate))
         {
-            incomplete.failed.push(format!(
+            report.failed.push(format!(
                 "standby {id}: {error:#}; run `mvmctl machine stop --all` again"
             ));
         }
         if let Some(child) = &taken.child_gate
             && !pool.release_preloaded_child(child)
         {
-            let state_dir = mvm_core::config::vm_state_dir(child.name());
-            incomplete.failed.push(format!(
-                "preloaded child {0} kept: something still answers on {1} that its fc.pid \
-                 does not name, or its Firecracker did not stop. Find the process with \
-                 `ps -o pid,args -C firecracker`: its --api-sock is {1}, or an idle-pool \
-                 socket under {2} if it came from the idle pool. Stop that process first; \
-                 removing the dir while it runs orphans it. Once it has exited, remove {3}",
+            report.failed.push(format!(
+                "preloaded child {} not released (something its fc.pid does not name still \
+                 answers on its socket, or its Firecracker did not stop): {}",
                 child.name(),
-                state_dir.join("fc.socket").display(),
-                mvm_core::config::fc_idle_pool_dir().display(),
-                state_dir.display()
+                mvm_runtime::vm::reconcile::unnamed_vmm_advice(&mvm_core::config::vm_state_dir(
+                    child.name()
+                ))
             ));
-            incomplete.kept_vms.push(child.name().to_string());
+            report.kept_vms.push(child.name().to_string());
         }
     }
     for kept in mvm_vmm::fc::idle_pool::drain() {
-        incomplete.failed.push(format!(
+        report.failed.push(format!(
             "idle Firecracker entry {0} kept: a live process may still be its Firecracker, \
-             and its fc.pid may name another process. Find it with \
-             `ps -o pid,args -C firecracker`: its --api-sock is {1}. Stop that process \
-             first; removing {0} while it runs orphans it, and its reaper will not stop it. \
-             Once no firecracker serves {1}, remove {0}",
+             and its fc.pid may name another process. Find what listens on {1} with \
+             `ss -xlp | grep {1}` or `lsof {1}`; a Firecracker also shows it as --api-sock in \
+             `ps -o pid,args -C firecracker`. Stop that process. Once it has exited, run the \
+             same mvmctl command again: it retires the entry. Remove {0} by hand only as a \
+             last resort, and never while the process runs: its reaper will not stop it then",
             kept.dir.display(),
             kept.api_socket.display()
         ));
     }
-    if incomplete.failed.is_empty() {
-        Ok(())
-    } else {
-        Err(incomplete.into())
-    }
+    Ok(report)
 }
 
 /// What a [`drain`] could not release, each with what to do about it. The
 /// VMs it kept are named so a caller that stops every VM next leaves them.
 #[derive(Debug, Default)]
-pub struct DrainIncomplete {
+pub struct DrainReport {
     pub kept_vms: Vec<String>,
     failed: Vec<String>,
 }
 
-impl std::fmt::Display for DrainIncomplete {
+impl DrainReport {
+    /// `Ok` when everything was released, else this report as the error.
+    pub fn into_result(self) -> Result<()> {
+        if self.failed.is_empty() {
+            Ok(())
+        } else {
+            Err(self.into())
+        }
+    }
+}
+
+impl std::fmt::Display for DrainReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
@@ -309,7 +313,7 @@ impl std::fmt::Display for DrainIncomplete {
     }
 }
 
-impl std::error::Error for DrainIncomplete {}
+impl std::error::Error for DrainReport {}
 
 /// The VM names unclaimed standbys hold, parents and preloaded children: what
 /// [`drain`] would release. Empty when the pool cannot be read.
@@ -600,7 +604,8 @@ mod tests {
             mvm_core::config::vm_state_dir("standby-idle")
         );
 
-        let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+        let drained =
+            drain(&crate::LocalBackend::with_hypervisor("mock")).and_then(DrainReport::into_result);
 
         let left: Vec<_> = pool.list().unwrap().into_iter().map(|h| h.id).collect();
         let leaked: Vec<_> = ["standby-idle", "standby-parked"]
@@ -657,7 +662,8 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
 
-        let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+        let drained =
+            drain(&crate::LocalBackend::with_hypervisor("mock")).and_then(DrainReport::into_result);
 
         let still_running = live.try_wait().unwrap().is_none();
         let _ = live.kill();
@@ -707,13 +713,17 @@ mod tests {
         let _still_served =
             std::os::unix::net::UnixListener::bind(child_state.join("fc.socket")).unwrap();
 
-        let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+        let drained =
+            drain(&crate::LocalBackend::with_hypervisor("mock")).and_then(DrainReport::into_result);
         // The next lifecycle command's reconcile, whose orphan sweep finds a
         // child no record names any more.
         mvm_runtime::vm::reconcile::converge(&mvm_runtime::vm::reconcile::ConvergeOpts::default());
 
         let error = format!("{:#}", drained.expect_err("the kept child is reported"));
-        assert!(error.contains("preloaded child pre-child kept"), "{error}");
+        assert!(
+            error.contains("preloaded child pre-child not released"),
+            "{error}"
+        );
         assert!(
             child_state.join("fc.socket").exists(),
             "its socket was unlinked"
@@ -762,7 +772,9 @@ mod tests {
             .record(&idle_handle(&launched.machine.name, 0))
             .unwrap();
 
-        drain(&client).expect("drain");
+        drain(&client)
+            .and_then(DrainReport::into_result)
+            .expect("drain");
 
         let running = client
             .list_machines(mvm_core::client::dto::MachineFilter::all())

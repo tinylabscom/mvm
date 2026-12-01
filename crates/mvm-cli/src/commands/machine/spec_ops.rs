@@ -165,7 +165,9 @@ pub(super) fn inspect_machine(args: MachineInspectArgs) -> Result<()> {
 /// Drain the unclaimed standbys and idle Firecracker processes for `rm --all`.
 /// They hold no definition, so a failure is reported and the removal goes on.
 fn drain_standbys() {
-    if let Err(error) = mvm_client::standby::drain(&mvm_client::LocalBackend::new()) {
+    if let Err(error) = mvm_client::standby::drain(&mvm_client::LocalBackend::new())
+        .and_then(mvm_client::standby::DrainReport::into_result)
+    {
         crate::ui::warn(&format!("could not drain the standby pool: {error:#}"));
     }
 }

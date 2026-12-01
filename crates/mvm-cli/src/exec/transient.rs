@@ -102,11 +102,16 @@ impl RuntimeRunCustody {
         {
             use std::os::unix::fs::MetadataExt as _;
             let held = self.directory.metadata()?;
-            let current = std::fs::symlink_metadata(mvm_core::config::vm_state_dir(&self.name))
-                .context(
-                    "original runtime directory is no longer present: another command \
-                     (such as `mvmctl machine stop --all`) stopped and removed this machine",
-                )?;
+            let current =
+                match std::fs::symlink_metadata(mvm_core::config::vm_state_dir(&self.name)) {
+                    Ok(current) => current,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(MachineRemovedElsewhere.into());
+                    }
+                    Err(error) => {
+                        return Err(error).context("reading the original runtime directory");
+                    }
+                };
             anyhow::ensure!(
                 current.is_dir() && (held.dev(), held.ino()) == (current.dev(), current.ino()),
                 "runtime directory was replaced; refusing stale foreground cleanup"
@@ -573,13 +578,33 @@ pub(super) fn combine_run_and_flush<T>(run: Result<T>, flush: Result<()>) -> Res
     }
 }
 
+/// The run's runtime directory is gone: another command stopped and removed
+/// the machine while this run still owned it.
+#[derive(Debug)]
+pub(crate) struct MachineRemovedElsewhere;
+
+impl std::fmt::Display for MachineRemovedElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "its runtime directory is gone: another command (such as `mvmctl machine stop \
+             --all`) stopped and removed this machine",
+        )
+    }
+}
+
+impl std::error::Error for MachineRemovedElsewhere {}
+
 /// Failure evidence only: the backend did not establish that this run stopped.
 #[derive(Debug)]
 pub(crate) struct TransientStopFailure(pub(super) anyhow::Error);
 
 impl std::fmt::Display for TransientStopFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "transient stop failed; state retained: {:#}", self.0)
+        if self.0.downcast_ref::<MachineRemovedElsewhere>().is_some() {
+            write!(f, "transient run ended underneath it: {:#}", self.0)
+        } else {
+            write!(f, "transient stop failed; state retained: {:#}", self.0)
+        }
     }
 }
 
@@ -1303,6 +1328,19 @@ mod tests {
         drop(armed);
         assert!(!mvm_runtime::interrupt_cleanup::pending().contains(&"transient VM sig-vm".into()));
         assert!(effective.exists());
+    }
+
+    /// A run whose machine another command removed says so, not that its
+    /// state was retained.
+    #[test]
+    fn a_run_whose_machine_another_command_removed_says_so() {
+        let removed =
+            TransientStopFailure(anyhow::Error::new(MachineRemovedElsewhere).context("stopping"))
+                .to_string();
+        assert!(!removed.contains("state retained"), "{removed}");
+        assert!(removed.contains("another command"), "{removed}");
+        let failed = TransientStopFailure(anyhow::anyhow!("vmm would not die")).to_string();
+        assert!(failed.starts_with("transient stop failed; state retained: "));
     }
 
     #[test]

@@ -376,13 +376,15 @@ pub fn api_socket_answers(api_socket: &Path) -> bool {
     let Ok(address) = socket2::SockAddr::unix(api_socket) else {
         return false;
     };
-    let Ok(socket) = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-    else {
-        return true;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .and_then(|socket| socket.set_nonblocking(true).map(|()| socket));
+    let socket = match socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::warn!(%error, socket = %api_socket.display(), "cannot probe a VM's API socket; its state is kept");
+            return true;
+        }
     };
-    if socket.set_nonblocking(true).is_err() {
-        return true;
-    }
     match socket.connect(&address) {
         Ok(()) => true,
         Err(error) => {

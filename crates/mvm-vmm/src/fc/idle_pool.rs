@@ -1814,35 +1814,12 @@ mod tests {
         )
     }
 
-    /// A shell copied under the name `firecracker`, looping, with `args` and
-    /// then `socket` as its arguments after `-c`.
+    /// A looping stand-in Firecracker with `args`, then `socket`, after `-c`.
     #[cfg(target_os = "linux")]
     fn named_firecracker(bin_dir: &Path, args: &[&str], socket: &Path) -> std::process::Child {
-        let _env = mvm_core::util::test_env::TestEnv::new();
-        let binary = bin_dir.join("firecracker");
-        if !binary.exists() {
-            std::fs::copy("/bin/sh", &binary).expect("copy a shell");
-        }
-        // A fork elsewhere in this test process can still hold the copy's
-        // write descriptor for a moment, so exec answers ETXTBSY until it ends.
-        for _ in 0..100 {
-            match std::process::Command::new(&binary)
-                .args(["-c", "while :; do sleep 1; done"])
-                .args(args)
-                .arg(socket)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(child) => return child,
-                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("spawn a stand-in Firecracker: {error}"),
-            }
-        }
-        panic!("spawn a stand-in Firecracker: the copied shell stayed busy")
+        let mut argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        argv.push(socket.as_os_str());
+        super::super::stand_in::spawn(bin_dir, "while :; do sleep 1; done", &argv)
     }
 
     /// Draining retires a healthy idle process: its confirmed Firecracker

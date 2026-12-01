@@ -20,6 +20,8 @@ pub mod observe;
 pub mod runtime_artifacts;
 pub mod snapshot;
 pub mod snapshot_decode;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod stand_in;
 
 pub use capabilities::{FcCapabilities, running_version};
 pub use control::{balloon_set_target, balloon_state, pause_vm, resume_vm, stop_vm};

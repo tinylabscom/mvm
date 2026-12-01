@@ -156,7 +156,9 @@ retired without a signal: the pid has been reused. A preloaded child is released
 the same teardown expiry and eviction use. No teardown, stop or sweep removes a VM's state
 dir while something its `fc.pid` does not name still answers on its API socket: the dir
 is kept and reported, `stop --all` leaves that VM alone and exits non-zero, and every
-report says to stop the process before removing the dir. The registry reconcile pass that runs before lifecycle commands, and
+report says how to find the listening process (`ss -xlp`, `lsof`, or `ps -C firecracker`),
+to stop it, and then to run the same command again, which completes the teardown; removing
+the dir by hand skips deregistering the name, releasing volume leases and sealing the session. The registry reconcile pass that runs before lifecycle commands, and
 `mvmctl cache prune`, take only what a crashed process left: an entry whose process never
 came up and a claim whose launcher died mid-adoption. The tenant host agent and its
 signer are shared, not per-launch, and exit on their own 300 s after their last
