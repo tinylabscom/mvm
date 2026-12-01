@@ -1560,9 +1560,9 @@ mod tests {
     /// the merge queue a hosted arm64 runner costs far more waiting than the
     /// suite costs running, so it is never split into shards or a separate
     /// build. Pin the parts whose loss would shrink aarch64 coverage while
-    /// every lane stays green: the target selection (everything but the
-    /// `mvm-fs` oracle that cannot build there), the privileged witnesses,
-    /// and a run that is the whole suite rather than a partition of it.
+    /// every lane stays green: the whole workspace with no crate excluded,
+    /// the privileged witnesses, and a run that is the whole suite rather
+    /// than a partition of it.
     fn assert_aarch64_suite_compiles_once_and_runs_everything(workflow: &str) {
         assert!(
             job_body(workflow, "test-workspace-aarch64-build").is_none(),
@@ -1572,7 +1572,7 @@ mod tests {
         for expected in [
             "name: Test workspace (aarch64)",
             "runs-on: ubuntu-24.04-arm",
-            "run: cargo nextest run --workspace --exclude mvm-fs --all-targets\n",
+            "run: cargo nextest run --workspace --all-targets\n",
             "MVM_GUEST_PRIVILEGED_TESTS=1",
             "grep -q \"test result: ok. 4 passed\" \"$RUNNER_TEMP/helper.log\"",
             "grep -q \"1 passed\" \"$RUNNER_TEMP/witness.log\"",
@@ -1585,6 +1585,7 @@ mod tests {
         }
         for absent in [
             "--all-targets --no-run",
+            "--exclude",
             "--partition",
             "strategy:",
             "workspace-shard.yml",
@@ -1603,7 +1604,7 @@ mod tests {
         let job = job_block(&workflow, "test-workspace-aarch64");
         assert!(job.contains("runs-on: ubuntu-24.04-arm\n"));
         let preparation = job
-            .find("run: cargo nextest run --workspace --exclude mvm-fs --all-targets\n")
+            .find("run: cargo nextest run --workspace --all-targets\n")
             .expect("the workspace suite prepares the native test artifacts");
         let stress = job
             .find("run: cargo nextest run --stress-count 200 -E 'test(run_job_matches_streaming_for_short_output)'\n")

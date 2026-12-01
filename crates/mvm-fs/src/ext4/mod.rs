@@ -31,7 +31,7 @@
 //! a few inline extents each.
 //!
 //! Correctness is validated by reading the output back through an independent
-//! ext4 reader (`am-fs-ext4`, a dev-only test oracle) and, in CI, by mounting
+//! ext4 reader (`rust-fs-ext4`, a dev-only test oracle) and, in CI, by mounting
 //! it on Linux (both a single-group and a multi-group image).
 
 mod host_file;
