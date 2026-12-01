@@ -87,9 +87,10 @@ impl SubstitutionService {
             &self.redaction_policy,
             destination,
         );
-        if profile
-            .is_some_and(|profile| !profile.action.masks() && redaction_active(&profile.action))
-        {
+        // A matching profile, else the default, decides; an audit-only one
+        // gets the reason that names its remedy.
+        let action = profile.map_or(&self.redaction_policy.default, |profile| &profile.action);
+        if !action.masks() && redaction_active(action) {
             return Some(AUDIT_ONLY_OPAQUE_REFUSAL);
         }
         let explicit_redaction = profile
@@ -334,6 +335,22 @@ mod server_tests {
             Some("destination requires reversible replacement over typed HTTP")
         );
         assert_eq!(service.opaque_refusal_reason("opaque.example"), None);
+    }
+
+    /// An audit-only default refuses an opaque tunnel with the audit-only
+    /// reason and its `--allow-endpoint` remedy, as an audit-only profile does.
+    #[test]
+    fn an_audit_only_default_names_the_audit_only_remedy() {
+        let redaction = mvm_core::policy::RedactionPolicy {
+            default: mvm_core::policy::RedactionAction::audit_only(),
+            profiles: Vec::new(),
+        };
+        let (service, _placeholder, _forwarder, _dir) =
+            service_with_policies("sk-live-zzz", &["secret.example"], Some(redaction), None);
+        assert_eq!(
+            service.opaque_refusal_reason("anything.example"),
+            Some(AUDIT_ONLY_OPAQUE_REFUSAL)
+        );
     }
 
     #[test]
