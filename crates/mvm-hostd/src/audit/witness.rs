@@ -434,13 +434,29 @@ pub(crate) fn mark_path(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) 
 }
 
 fn read_mark(path: &Path) -> u64 {
+    read_mark_with_hash(path).0
+}
+
+/// The mark: the tree size of the newest root the sink accepted, and that
+/// root's hash where the mark records it (a mark written before it did holds
+/// only the size).
+fn read_mark_with_hash(path: &Path) -> (u64, Option<String>) {
     // An unreadable or malformed mark is treated as "nothing witnessed yet".
     // Re-sending a root a sink already has is harmless; skipping one it never
     // got is the failure worth avoiding.
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (0, None);
+    };
+    let mut fields = text.split_whitespace();
+    match fields.next().and_then(|size| size.parse::<u64>().ok()) {
+        Some(size) => (size, fields.next().map(str::to_string)),
+        None => (0, None),
+    }
+}
+
+fn write_mark(path: &Path, root: &SignedAuditRoot) -> Result<()> {
+    std::fs::write(path, format!("{} {}", root.tree_size, root.root_hash))
+        .with_context(|| format!("recording the witness mark at {}", path.display()))
 }
 
 /// Send every root this sink has not yet acknowledged, oldest first, and
@@ -473,13 +489,9 @@ pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> 
 
     // Only after the sink accepted them. A mark advanced first would silently
     // drop the batch on the next flush if the send had actually failed.
-    let newest = pending
-        .iter()
-        .map(|r| r.tree_size)
-        .max()
-        .unwrap_or(watermark);
-    std::fs::write(&mark, newest.to_string())
-        .with_context(|| format!("recording the witness mark at {}", mark.display()))?;
+    if let Some(newest) = pending.iter().max_by_key(|root| root.tree_size) {
+        write_mark(&mark, newest)?;
+    }
     Ok(pending.len())
 }
 
@@ -495,10 +507,14 @@ pub enum RootDelivery {
     /// The witness's mark is past the published root: nothing it acknowledged
     /// proves this root.
     MarkAhead,
+    /// The witness acknowledged a different root at the same tree size.
+    Diverged,
 }
 
-/// Deliver the root of `tree_size` just published, and every earlier one the
-/// sink lacks, as [`flush_to_sink`] does, saying what that came to.
+/// Deliver `root`, just published, and every earlier root the sink lacks, as
+/// [`flush_to_sink`] does, saying what that came to. The sink holds `root`
+/// only when its mark names both its tree size and its hash; a mark written
+/// before marks recorded the hash proves nothing, so `root` is sent again.
 ///
 /// # Errors
 ///
@@ -507,16 +523,26 @@ pub fn deliver_root(
     audit_dir: &Path,
     tenant: &str,
     sink: &dyn WitnessSink,
-    tree_size: u64,
+    root: &SignedAuditRoot,
 ) -> Result<RootDelivery> {
     let history = crate::audit::emitter::audit_root_history_path_for_tenant(audit_dir, tenant);
     if std::fs::read_to_string(&history).is_err() {
         return Ok(RootDelivery::HistoryUnreadable);
     }
-    let watermark = read_mark(&mark_path(audit_dir, tenant, sink));
-    Ok(match watermark.cmp(&tree_size) {
+    let mark = mark_path(audit_dir, tenant, sink);
+    let (size, hash) = read_mark_with_hash(&mark);
+    Ok(match size.cmp(&root.tree_size) {
         std::cmp::Ordering::Greater => RootDelivery::MarkAhead,
-        std::cmp::Ordering::Equal => RootDelivery::UpToDate,
+        std::cmp::Ordering::Equal => match hash {
+            Some(hash) if hash == root.root_hash => RootDelivery::UpToDate,
+            Some(_) => RootDelivery::Diverged,
+            None => {
+                sink.witness(std::slice::from_ref(root))
+                    .with_context(|| format!("witnessing a root to {}", sink.name()))?;
+                write_mark(&mark, root)?;
+                RootDelivery::Sent(1)
+            }
+        },
         std::cmp::Ordering::Less => match flush_to_sink(audit_dir, tenant, sink)? {
             0 => RootDelivery::HistoryUnreadable,
             sent => RootDelivery::Sent(sent),
@@ -749,33 +775,33 @@ pub(crate) mod tests {
         std::fs::write(path, out).unwrap();
     }
 
-    /// One published root's delivery, by the history and the mark.
+    /// One published root's delivery, by the history and the mark: the mark
+    /// proves the root only by its size and its hash.
     #[test]
     fn a_published_root_is_sent_up_to_date_or_unproven() {
         let dir = tempfile::tempdir().unwrap();
         let sink = RecordingSink::default();
-        assert_eq!(
-            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
-            RootDelivery::HistoryUnreadable
-        );
+        let deliver = |root: &SignedAuditRoot| deliver_root(dir.path(), "local", &sink, root);
+        assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::HistoryUnreadable);
         seed_history(dir.path(), &[3]);
-        assert_eq!(
-            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
-            RootDelivery::Sent(1)
-        );
-        assert_eq!(
-            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
-            RootDelivery::UpToDate
-        );
+        assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::Sent(1));
+        assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::UpToDate);
+        // Another root at the same size: the witness holds something else.
+        let mut other = root(3);
+        other.root_hash = "ff".repeat(32);
+        assert_eq!(deliver(&other).unwrap(), RootDelivery::Diverged);
         // A mark past the root, and a root the history does not hold.
+        assert_eq!(deliver(&root(2)).unwrap(), RootDelivery::MarkAhead);
+        assert_eq!(deliver(&root(9)).unwrap(), RootDelivery::HistoryUnreadable);
+        // A mark of the earlier format, size only: sent again, then recorded.
+        let mark = mark_path(dir.path(), "local", &sink);
+        std::fs::write(&mark, "3").unwrap();
+        assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::Sent(1));
         assert_eq!(
-            deliver_root(dir.path(), "local", &sink, 2).unwrap(),
-            RootDelivery::MarkAhead
+            std::fs::read_to_string(&mark).unwrap(),
+            format!("3 {}", root(3).root_hash)
         );
-        assert_eq!(
-            deliver_root(dir.path(), "local", &sink, 9).unwrap(),
-            RootDelivery::HistoryUnreadable
-        );
+        assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::UpToDate);
     }
 
     #[test]

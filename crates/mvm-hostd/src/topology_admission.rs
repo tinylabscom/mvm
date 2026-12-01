@@ -1096,12 +1096,7 @@ fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery 
         }
     };
     witness_delivery(
-        crate::audit::witness::deliver_root(
-            request.emitter.audit_dir(),
-            tenant,
-            sink,
-            root.tree_size,
-        ),
+        crate::audit::witness::deliver_root(request.emitter.audit_dir(), tenant, sink, &root),
         &sink.name(),
     )
 }
@@ -1121,6 +1116,9 @@ fn witness_delivery(
         Ok(RootDelivery::MarkAhead) => WitnessDelivery::Failed(format!(
             "nothing was sent to {sink}: its mark is past this root"
         )),
+        Ok(RootDelivery::Diverged) => {
+            WitnessDelivery::Failed(format!("{sink} holds a different root at this tree size"))
+        }
         Err(_) => WitnessDelivery::Failed(format!("{sink} did not accept the root")),
     }
 }

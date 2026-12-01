@@ -2294,6 +2294,20 @@ fn a_repeat_reports_the_witness_by_the_same_rule_as_a_fresh_admission() {
 
     let sink = FileWitnessSink::new(host.witness_path());
     let audit = host.home.path().join("audit");
+    let mark = crate::audit::witness::mark_path(&audit, TENANT, &sink);
+    // The same tree size with another hash: the witness holds a different
+    // root.
+    let size = std::fs::read_to_string(&mark)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    std::fs::write(&mark, format!("{size} {}", "ff".repeat(32))).unwrap();
+    assert!(
+        matches!(repeat(&host), WitnessDelivery::Failed(_)),
+        "diverged"
+    );
     std::fs::write(
         crate::audit::witness::mark_path(&audit, TENANT, &sink),
         u64::MAX.to_string(),
