@@ -1884,7 +1884,6 @@ mod tests {
         let resolve = |name| {
             crate::exec::resolve_launch(
                 &shape(name),
-                None,
                 &mut crate::exec::LaunchResolveMarks::new(false),
                 &mut crate::commands::vm::phase_timing::LaunchSubMarks::new(false),
             )
@@ -2289,7 +2288,6 @@ fn resolve_warm_launch(req: &WarmRequest) -> Result<mvm_client::standby::Prepare
     };
     let resolved = crate::exec::resolve_launch(
         &shape,
-        None,
         &mut crate::exec::LaunchResolveMarks::new(false),
         &mut crate::commands::vm::phase_timing::LaunchSubMarks::new(false),
     )
