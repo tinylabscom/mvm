@@ -961,7 +961,10 @@ fn raw_rule_resources_and_workdir_preserve_native_bytes() {
         #[cfg(target_os = "macos")]
         {
             assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
-            eprintln!("raw-byte directory capability unavailable on this filesystem: {error}");
+            eprintln!(
+                "SKIPPED: this filesystem refuses a raw-byte directory name ({error}); \
+                 Linux CI is this test's witness"
+            );
             return;
         }
         #[cfg(not(target_os = "macos"))]
@@ -1101,7 +1104,7 @@ fn every_staged_file_is_covered_by_the_identity() {
     std::fs::write(root.join("a"), b"$Id$\n").unwrap();
     std::fs::write(
         root.join(".gitignore"),
-        b"gitignored\nnested-ignored/\nlink\n.mvm-home/\n",
+        b"gitignored\nnested-ignored/\nlink\n.mvm-home/\ntarget-x.nix\n",
     )
     .unwrap();
     fixture::commit_all(root, "fixture");
@@ -1122,6 +1125,7 @@ fn every_staged_file_is_covered_by_the_identity() {
         "info-only",
         "global-only",
         "nested-ignored/deep/file",
+        "target-x.nix",
     ] {
         let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1144,6 +1148,7 @@ fn every_staged_file_is_covered_by_the_identity() {
             "info-only",
             "link",
             "nested-ignored/deep/file",
+            "target-x.nix",
         ]
         .map(PathBuf::from)
     );
@@ -1188,7 +1193,13 @@ fn every_staged_file_is_covered_by_the_identity() {
         "ignored staged files read as clean"
     );
 
-    for file in ["gitignored", "info-only", "global-only", "link"] {
+    for file in [
+        "gitignored",
+        "info-only",
+        "global-only",
+        "link",
+        "target-x.nix",
+    ] {
         std::fs::remove_file(root.join(file)).unwrap();
     }
     std::fs::remove_dir_all(root.join("nested-ignored")).unwrap();
@@ -1202,4 +1213,37 @@ fn every_staged_file_is_covered_by_the_identity() {
         probe_identity(root).is_err(),
         "a staged .GIT name was skipped"
     );
+}
+
+/// A streamed untracked body is hashed only if it is still the regular file of
+/// the length first observed; a swapped-in FIFO refuses instead of blocking.
+#[cfg(unix)]
+#[test]
+fn a_streamed_body_that_changes_after_observation_refuses() {
+    let _env = mvm_core::util::test_env::TestEnv::new();
+    let tmp = repo();
+    let path = tmp.path().join("u");
+    std::fs::write(&path, b"first").unwrap();
+    let observed = read_file(tmp.path(), b"u", true).unwrap();
+    let digest = || fingerprint(&[0; 20], &[], &[], std::slice::from_ref(&observed));
+    assert!(digest().is_ok());
+    std::fs::write(&path, b"first and more").unwrap();
+    assert!(digest().unwrap_err().contains("changed while"));
+    std::fs::write(&path, b"one").unwrap();
+    assert!(digest().unwrap_err().contains("changed while"));
+    // A link to a file of the same length is not followed.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(tmp.path().join("other"), b"other").unwrap();
+    std::os::unix::fs::symlink("other", &path).unwrap();
+    assert!(digest().unwrap_err().contains("changed while"));
+    // A FIFO where an empty file was observed refuses rather than blocking.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    let empty = read_file(tmp.path(), b"u", true).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `fifo` is a valid NUL-terminated path for the call's duration.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let refused = fingerprint(&[0; 20], &[], &[], std::slice::from_ref(&empty)).unwrap_err();
+    assert!(refused.contains("changed while"), "{refused}");
 }

@@ -23,9 +23,9 @@ struct FileEntry {
     path: Vec<u8>,
     mode: u32,
     body: Vec<u8>,
-    /// A regular file whose body is hashed from disk in bounded chunks
-    /// instead of held in `body`.
-    stream: Option<PathBuf>,
+    /// A regular file, and its observed length, whose body is hashed from disk
+    /// in bounded chunks instead of held in `body`.
+    stream: Option<(PathBuf, u64)>,
 }
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -312,7 +312,7 @@ fn read_file(root: &Path, name: &[u8], stream: bool) -> Result<FileEntry, String
             #[cfg(not(unix))]
             let executable = false;
             let body = if stream {
-                streamed = Some(path.clone());
+                streamed = Some((path.clone(), meta.len()));
                 Vec::new()
             } else {
                 std::fs::read(&path).map_err(message)?
@@ -419,7 +419,7 @@ fn fingerprint(
             field(&mut h, &e.path);
             h.update(e.mode.to_le_bytes());
             match &e.stream {
-                Some(path) => stream_field(&mut h, path)?,
+                Some((path, length)) => stream_field(&mut h, path, *length)?,
                 None => field(&mut h, &e.body),
             }
         }
@@ -430,28 +430,36 @@ fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
-/// `field` over a file's bytes, read in bounded chunks. A file that is no
-/// longer the regular file of the length first observed refuses.
-fn stream_field(h: &mut Sha256, path: &Path) -> Result<(), String> {
+/// `field` over a file's bytes, read in bounded chunks. The file must still be
+/// the regular file of `length` bytes `read_file` observed; anything else, a
+/// swapped-in link or FIFO included, refuses without blocking.
+fn stream_field(h: &mut Sha256, path: &Path, length: u64) -> Result<(), String> {
     use std::io::Read;
     let changed = || format!("{} changed while it was observed", path.display());
-    if !std::fs::symlink_metadata(path).map_err(message)?.is_file() {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", changed()))?;
+    if !file.metadata().map_err(message)?.is_file() {
         return Err(changed());
     }
-    let mut file = std::fs::File::open(path).map_err(message)?;
-    let length = file.metadata().map_err(message)?.len();
     h.update(length.to_le_bytes());
+    // One byte past `length` is enough to see that the file grew.
+    let mut reader = file.take(length.saturating_add(1));
     let mut buffer = vec![0; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let read = file.read(&mut buffer).map_err(message)?;
+        let read = reader.read(&mut buffer).map_err(message)?;
         if read == 0 {
             break;
         }
         total += read as u64;
-        if total > length {
-            return Err(changed());
-        }
         h.update(&buffer[..read]);
     }
     if total == length {

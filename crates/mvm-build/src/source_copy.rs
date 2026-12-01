@@ -29,9 +29,9 @@ const WORKSPACE_SNAPSHOT_SKIP: &[&str] = &[
     ".ruff_cache",
 ];
 
-/// Name prefixes of the same kind: `result-*` build links, inactive `.mvm-*`
-/// homes and `target-*` build directories.
-const WORKSPACE_SNAPSHOT_SKIP_PREFIXES: &[&str] = &["result-", ".mvm-", "target-"];
+/// Directory name prefixes of the same kind: inactive `.mvm-*` homes and
+/// `target-*` build directories. Files with these names are still staged.
+const WORKSPACE_SNAPSHOT_SKIP_DIR_PREFIXES: &[&str] = &[".mvm-", "target-"];
 
 /// Copy a source tree, pruning local state at every depth.
 ///
@@ -61,9 +61,12 @@ pub(crate) fn is_staged(path: &Path, is_dir: bool, home: Option<&Path>) -> bool 
     let trail_cache = name == "cache"
         && path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(".trail"));
     !(WORKSPACE_SNAPSHOT_SKIP.contains(&name.as_ref())
-        || WORKSPACE_SNAPSHOT_SKIP_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+        // `result-*` out-links are symlinks, so they match any entry.
+        || name.starts_with("result-")
+        || is_dir
+            && WORKSPACE_SNAPSHOT_SKIP_DIR_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
         || trail_cache
         || is_dir
             && home.is_some_and(|home| std::fs::canonicalize(path).is_ok_and(|dir| dir == home)))
@@ -124,6 +127,8 @@ mod tests {
             "target-linux/object",
             ".trail/cache/graph",
             ".trail/learnings/note.md",
+            "nix/target-x86_64.nix",
+            ".mvm-config.toml",
         ] {
             let path = source.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -134,7 +139,13 @@ mod tests {
             std::fs::read(destination.path().join("nested/source")).unwrap(),
             b"source"
         );
-        assert!(destination.path().join(".trail/learnings/note.md").exists());
+        for staged in [
+            ".trail/learnings/note.md",
+            "nix/target-x86_64.nix",
+            ".mvm-config.toml",
+        ] {
+            assert!(destination.path().join(staged).exists(), "{staged}");
+        }
         for path in [
             "nested/target",
             ".git",
