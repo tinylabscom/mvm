@@ -60,6 +60,26 @@ fn inspect_bootarg_environment(
     Ok(())
 }
 
+/// The initramfs a supervisor loads. A legacy launch sends the bare path, as
+/// it always has; checked startup refuses that form before its registration is
+/// spent and requires the path with its verified digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum HvfInitramfs {
+    /// A legacy launch: the path alone, with no digest to check.
+    Path(PathBuf),
+    /// Checked startup: the path and the digest the verified runtime declares.
+    Checked { path: PathBuf, sha256: String },
+}
+
+impl HvfInitramfs {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Path(path) | Self::Checked { path, .. } => path,
+        }
+    }
+}
+
 /// Descriptor locators only, never authenticated facts or launch authority.
 /// Rootfs and verity occupy guest disk slots zero and one respectively;
 /// metadata and root-hash text are verification inputs, not guest disks.
@@ -309,9 +329,10 @@ pub struct HvfSupervisorConfig {
     /// cannot disagree.
     #[serde(default)]
     pub vcpus: u32,
-    /// Optional initramfs (cpio, gzip-or-raw).
+    /// Optional initramfs (cpio, gzip-or-raw), with the digest checked startup
+    /// requires.
     #[serde(default)]
-    pub initramfs: Option<PathBuf>,
+    pub initramfs: Option<HvfInitramfs>,
     /// virtio-blk devices in `/dev/vda`, `/dev/vdb`, … order. Empty ⇒ a disk-less
     /// (initramfs / freestanding) boot.
     #[serde(default)]
@@ -771,7 +792,10 @@ mod tests {
             cmdline: Some("console=ttyAMA0 root=/dev/vda ro init=/sbin/mvm-host-vm-init".into()),
             memory_mib: 8192,
             vcpus: 1,
-            initramfs: Some("/k/initrd.cpio".into()),
+            initramfs: Some(HvfInitramfs::Checked {
+                path: "/k/initrd.cpio".into(),
+                sha256: "cd".repeat(32),
+            }),
             disks: vec![
                 HvfDisk {
                     path: "/k/rootfs.ext4".into(),

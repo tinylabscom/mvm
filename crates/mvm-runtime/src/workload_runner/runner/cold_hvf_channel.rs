@@ -320,6 +320,7 @@ impl ColdHvfChannel {
                     &preparation.prepared.spec,
                     preparation.launch.verified_kernel(),
                     Some(&preparation.images),
+                    config.initrd_sha256.as_deref(),
                 ))
             },
             || preparation.streamer.start(&capture),
@@ -814,7 +815,7 @@ mod tests {
         };
         // Invalid naming refuses before any state directory or process creation.
         let failure = HvfDriver::new()
-            .boot_cold_owned_verified(&spec, None, None)
+            .boot_cold_owned_verified(&spec, None, None, None)
             .err()
             .expect("invalid name must fail before launch");
         struct Guard(std::sync::Arc<AtomicUsize>);

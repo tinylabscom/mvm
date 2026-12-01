@@ -86,6 +86,7 @@ impl HvfDriver {
         spec: &VmmSpec,
         kernel: Option<&crate::host::restore_image::VerifiedRestoreFile>,
         images: Option<&crate::host::boot_images::FrozenBootImageBytes>,
+        initramfs_sha256: Option<&str>,
     ) -> std::result::Result<ColdHvfOwner, ColdHvfBootFailure> {
         boot_with_custody(
             spec,
@@ -95,6 +96,7 @@ impl HvfDriver {
             BootInputFiles {
                 kernel,
                 images,
+                initramfs_sha256,
                 writable: None,
                 data: None,
             },
@@ -343,7 +345,10 @@ fn relay_supervisor_config_with_handoff(
         cmdline,
         memory_mib: spec.memory_mib,
         vcpus: spec.vcpus,
-        initramfs: spec.initramfs.clone(),
+        initramfs: spec
+            .initramfs
+            .clone()
+            .map(crate::host::hvf_supervisor::HvfInitramfs::Path),
         disks,
         vsock: true,
         trusted_builder_egress: spec.trusted_builder,
@@ -455,6 +460,7 @@ fn boot_with_handoff(
         BootInputFiles {
             kernel,
             images: None,
+            initramfs_sha256: None,
             writable: None,
             data: None,
         },
@@ -2262,7 +2268,13 @@ mod tests {
         let cfg = relay_supervisor_config(&spec, &paths).unwrap();
 
         assert_eq!(cfg.kernel, PathBuf::from("/img/Image"));
-        assert_eq!(cfg.initramfs, Some(PathBuf::from("/img/initrd.cpio")));
+        assert_eq!(
+            cfg.initramfs,
+            Some(crate::host::hvf_supervisor::HvfInitramfs::Path(
+                PathBuf::from("/img/initrd.cpio")
+            )),
+            "a legacy launch carries no digest"
+        );
         assert_eq!(
             cfg.egress_relay_socket,
             Some(PathBuf::from("/run/egress.sock"))

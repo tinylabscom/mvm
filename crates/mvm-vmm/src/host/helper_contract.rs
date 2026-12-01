@@ -6,7 +6,7 @@
 /// in that module recomputes this and compares — changing the struct's
 /// fields without updating this pin (and bumping the contract version)
 /// fails the test suite.
-pub(crate) const HVF_CONFIG_SHAPE_HASH: u64 = 0xd635_aac1_89ac_99dc;
+pub(crate) const HVF_CONFIG_SHAPE_HASH: u64 = 0xd5e3_0256_8630_7094;
 
 /// 64-bit FNV-1a, implemented inline so the shape pins have no dependency.
 pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
