@@ -529,11 +529,7 @@ impl SupervisorStandbyPool {
     pub fn release_preloaded_child(&self, gate: &MachineLifecycleLock) -> bool {
         let child = gate.name();
         let state_dir = mvm_core::config::vm_state_dir(child);
-        if api_socket_answers(child) && !serves_own_socket(&state_dir) {
-            tracing::warn!(
-                child,
-                "a preloaded child's API socket answers but its fc.pid does not name that Firecracker; its state is kept"
-            );
+        if served_by_an_unnamed_vmm(&state_dir) {
             return false;
         }
         let stopped = (self.stop_child)(&state_dir)
@@ -541,17 +537,27 @@ impl SupervisorStandbyPool {
                 tracing::warn!(child, error = %format!("{error:#}"), "stopping a released preloaded child failed");
             })
             .is_ok()
-            && !api_socket_answers(child);
+            && !api_socket_answers(&state_dir);
         stopped && remove_preloaded_child_state(child)
     }
 }
 
-/// Whether something still serves the child's Firecracker API socket. The
-/// teardown treats a missing or foreign `fc.pid` as already stopped; a VMM that
-/// still answers must not lose the dir that is the only trace of it.
-fn api_socket_answers(child: &str) -> bool {
-    std::os::unix::net::UnixStream::connect(mvm_core::config::vm_state_dir(child).join("fc.socket"))
-        .is_ok()
+/// Whether something still serves the Firecracker API socket in `state_dir`.
+/// The teardown treats a missing or foreign `fc.pid` as already stopped; a VMM
+/// that still answers must not lose the dir that is the only trace of it.
+fn api_socket_answers(state_dir: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(state_dir.join("fc.socket")).is_ok()
+}
+
+/// Whether something answers on the API socket in `state_dir` that its
+/// `fc.pid` does not name. Such a dir is the only trace of a live VMM: neither
+/// a release nor the orphan sweep may stop through it or remove it.
+pub(crate) fn served_by_an_unnamed_vmm(state_dir: &Path) -> bool {
+    let unnamed = api_socket_answers(state_dir) && !serves_own_socket(state_dir);
+    if unnamed {
+        tracing::warn!(state_dir = %state_dir.display(), "a VM's API socket answers but its fc.pid does not name that Firecracker; its state is kept");
+    }
+    unnamed
 }
 
 /// Whether the child's `fc.pid` names the Firecracker serving its API socket.

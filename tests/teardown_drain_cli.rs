@@ -32,7 +32,7 @@ impl Home {
             std::fs::create_dir_all(dir).expect("idle-pool entry");
         }
         std::fs::write(
-            crashed.join("claim.journal"),
+            crashed.join("claim.journal.aabbccdd"),
             home.root.join("vms/gone").to_string_lossy().as_bytes(),
         )
         .expect("claim journal");

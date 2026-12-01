@@ -260,20 +260,25 @@ pub fn drain(client: &crate::LocalBackend) -> Result<()> {
         {
             let state_dir = mvm_core::config::vm_state_dir(child.name());
             failed.push(format!(
-                "preloaded child {} kept: its Firecracker could not be confirmed stopped. \
-                 Check what serves {}; once nothing does, remove {}",
+                "preloaded child {0} kept: something still answers on {1} that its fc.pid \
+                 does not name, or its Firecracker did not stop. Find it with \
+                 `ps -o pid,args -C firecracker`: its --api-sock is {1}, or an idle-pool \
+                 socket under {2} if it came from the idle pool. Once no such process runs, \
+                 remove {3}",
                 child.name(),
                 state_dir.join("fc.socket").display(),
+                mvm_core::config::fc_idle_pool_dir().display(),
                 state_dir.display()
             ));
         }
     }
-    for entry in mvm_vmm::fc::idle_pool::drain() {
+    for kept in mvm_vmm::fc::idle_pool::drain() {
         failed.push(format!(
             "idle Firecracker entry {0} kept: a live process may still be its Firecracker. \
-             Check the pid in {0}/fc.pid (`ps -p <pid> -o args`); if it is not a firecracker \
-             serving {0}/fc.socket, remove {0}; otherwise stop that process first",
-            entry.display()
+             Check the pid in {0}/fc.pid with `ps -o pid,args -p <pid>`: if it is not a \
+             firecracker whose --api-sock is {1}, remove {0}; otherwise stop that process first",
+            kept.dir.display(),
+            kept.api_socket.display()
         ));
     }
     anyhow::ensure!(
@@ -672,13 +677,25 @@ mod tests {
         let child_state = mvm_core::config::vm_state_dir("pre-child");
         std::fs::create_dir_all(&child_state).unwrap();
         std::fs::write(child_state.join("mem.snap"), b"plaintext").unwrap();
+        std::fs::write(
+            child_state.join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE),
+            "standby-pre",
+        )
+        .unwrap();
         let _still_served =
             std::os::unix::net::UnixListener::bind(child_state.join("fc.socket")).unwrap();
 
         let drained = drain(&crate::LocalBackend::with_hypervisor("mock"));
+        // The next lifecycle command's reconcile, whose orphan sweep finds a
+        // child no record names any more.
+        mvm_runtime::vm::reconcile::converge(&mvm_runtime::vm::reconcile::ConvergeOpts::default());
 
         let error = format!("{:#}", drained.expect_err("the kept child is reported"));
         assert!(error.contains("preloaded child pre-child kept"), "{error}");
+        assert!(
+            child_state.join("fc.socket").exists(),
+            "its socket was unlinked"
+        );
         assert!(
             child_state.join("mem.snap").is_file(),
             "the live child's state was removed"

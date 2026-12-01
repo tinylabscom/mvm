@@ -319,7 +319,7 @@ fn reap_orphaned_preloaded_child(
         .load_selected(owner)
         .map_err(|e| format!("{e:#}"))?
         .is_some_and(|record| record.preloaded_child_vm_name.as_deref() == child);
-    if owned {
+    if owned || crate::standby_pool::served_by_an_unnamed_vmm(state_dir) {
         return Ok(false);
     }
     if state_dir_has_live_process(state_dir) {
@@ -1475,7 +1475,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(
-            claimed.join("claim.journal"),
+            claimed.join("claim.journal.aabbccdd"),
             tmp.path().join("vms/x").to_string_lossy().as_bytes(),
         )
         .unwrap();
@@ -1800,6 +1800,22 @@ mod tests {
         );
         assert_eq!(actions.reap_orphan("orphan-child"), Ok(true));
         assert!(!dir.exists());
+    }
+
+    /// A child whose `fc.pid` is lost while something still answers on its
+    /// API socket is the only trace of a live VMM: the sweep neither stops
+    /// through it nor removes it, though no record names it.
+    #[test]
+    fn a_preloaded_child_whose_socket_answers_unnamed_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (vms_root, _pool_root, _view, actions) = preloaded_sweep(tmp.path());
+        let dir = preloaded_child_dir(&vms_root, "served-child", "standby-gone");
+        std::fs::remove_file(dir.join("libkrun.pid")).unwrap();
+        std::fs::write(dir.join("mem.bin"), b"plaintext").unwrap();
+        let _still_served = std::os::unix::net::UnixListener::bind(dir.join("fc.socket")).unwrap();
+
+        assert_eq!(actions.reap_orphan("served-child"), Ok(false));
+        assert!(dir.join("mem.bin").is_file());
     }
 
     #[test]
