@@ -6,20 +6,15 @@
 //!
 //! - `schema_version` — wire format version (currently 1). The
 //!   verifier refuses anything > `SCHEMA_VERSION`.
-//! - `boot_measurement` — hex SHA-256 of the boot integrity state.
-//!   The boot-attestation tier ships the real measurement pipeline
-//!   later; for v0 callers populate this from
-//!   `BootMeasurement::placeholder()` and the comment trails point
-//!   at the dm-verity root hash that will replace it.
 //! - `identity_pubkey_hex` — the Ed25519 verifying key whose
 //!   signature seals the body. Echoed inside the body (rather than
 //!   sourced from a side channel) so the report is self-describing.
 //! - `nonce_hex` — 24 random bytes generated per report. Verifiers
 //!   that pin freshness (mvmd hosted) reject reports whose nonces
 //!   they have seen before within an observation window.
-//! - `hw_measurement` — optional `HwMeasurement` if a hardware
-//!   provider produced one; `None` means "no hardware backend was
-//!   asked for a quote" (the v0 default).
+//!
+//! The report binds the host identity and a fresh nonce only: it carries no
+//! boot or hardware measurement and is not evidence of a measured boot.
 //!
 //! The envelope reuses `crate::protocol::signing::SignedPayload`
 //! verbatim — same canonical-JSON-then-Ed25519 pattern that
@@ -38,7 +33,6 @@
 //! `serde_json::from_slice` to attacker-controlled bytes.
 
 use crate::crypto::attestation::error::AttestationError;
-use crate::crypto::attestation::provider::HwMeasurement;
 use crate::protocol::signing::SignedPayload;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::Rng;
@@ -60,11 +54,6 @@ pub const NONCE_BYTES: usize = 24;
 #[serde(deny_unknown_fields)]
 pub struct AttestationBody {
     pub schema_version: u32,
-    /// SHA-256 hex of the boot integrity measurement. v0 ships a
-    /// placeholder until the boot-attestation tier wires the real
-    /// dm-verity root-hash pipeline; the field is here so the format
-    /// is stable across the transition.
-    pub boot_measurement: String,
     /// Hex of the Ed25519 verifying key whose signature seals this
     /// report. Echoed inside the body for self-describing reports;
     /// verifiers MUST cross-check this against the trusted-keys
@@ -72,27 +61,17 @@ pub struct AttestationBody {
     pub identity_pubkey_hex: String,
     /// Per-report random nonce. Hex-encoded; `NONCE_BYTES` raw bytes.
     pub nonce_hex: String,
-    /// Optional hardware measurement (TPM2). `None` unless the caller
-    /// invokes the feature-gated provider's `measure()` and folds the
-    /// result into the body.
-    pub hw_measurement: Option<HwMeasurement>,
 }
 
 impl AttestationBody {
     /// Build a body with a fresh random nonce.
-    pub fn new(
-        boot_measurement: impl Into<String>,
-        identity: &VerifyingKey,
-        hw_measurement: Option<HwMeasurement>,
-    ) -> Self {
+    pub fn new(identity: &VerifyingKey) -> Self {
         let mut nonce = [0u8; NONCE_BYTES];
         rand::rng().fill_bytes(&mut nonce);
         Self {
             schema_version: SCHEMA_VERSION,
-            boot_measurement: boot_measurement.into(),
             identity_pubkey_hex: hex::encode(identity.to_bytes()),
             nonce_hex: hex::encode(nonce),
-            hw_measurement,
         }
     }
 }
@@ -183,7 +162,6 @@ pub fn verify_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::attestation::provider::HwProviderKind;
     use ed25519_dalek::SigningKey;
 
     fn fresh_key() -> SigningKey {
@@ -195,7 +173,7 @@ mod tests {
     }
 
     fn fresh_body(verifying: &VerifyingKey) -> AttestationBody {
-        AttestationBody::new("ab".repeat(32), verifying, None)
+        AttestationBody::new(verifying)
     }
 
     #[test]
@@ -205,17 +183,6 @@ mod tests {
         let s = serde_json::to_string(&body).unwrap();
         let back: AttestationBody = serde_json::from_str(&s).unwrap();
         assert_eq!(back, body);
-    }
-
-    #[test]
-    fn body_includes_optional_hw_measurement_when_present() {
-        let key = fresh_key();
-        let hw = HwMeasurement {
-            provider: HwProviderKind::Tpm2,
-            measurement_hex: "cafebabe".to_string(),
-        };
-        let body = AttestationBody::new("00".repeat(32), &key.verifying_key(), Some(hw.clone()));
-        assert_eq!(body.hw_measurement, Some(hw));
     }
 
     #[test]

@@ -6,8 +6,8 @@
 //!   refuse-on-loose-perms; mirrors the host signer pattern).
 //! - [`header`]   — `AttestationBody` + `AttestationReport`,
 //!   `sign_report` / `verify_report`.
-//! - [`provider`] — the `HwAttestationProvider` trait and its one
-//!   implementation, TPM2, behind the `attestation-tpm2` feature.
+//! - [`provider`] — `HwProviderKind`, the provider name a runtime quote
+//!   verifier reports. No hardware provider ships.
 //!
 //! Re-exports below collapse the module path so callers can write
 //! `use crate::crypto::attestation::{IdentityKey, sign_report, ...}`.
@@ -20,8 +20,6 @@ pub mod error;
 pub mod header;
 pub mod identity;
 pub mod provider;
-#[cfg(all(target_os = "linux", feature = "attestation-tpm2"))]
-pub mod tpm2;
 
 pub use error::AttestationError;
 pub use header::{
@@ -31,4 +29,4 @@ pub use identity::{
     IdentityKey, KEY_BYTES, PUBLIC_FILENAME, PUBLIC_MODE, SECRET_FILENAME, SECRET_MODE,
     default_identity_dir, identity_signer_id, load_or_init, load_or_init_at,
 };
-pub use provider::{HwAttestationProvider, HwMeasurement, HwProviderKind};
+pub use provider::HwProviderKind;

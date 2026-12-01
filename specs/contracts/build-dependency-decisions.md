@@ -6,6 +6,11 @@ Validation: none — this records decisions taken on measurements; it is not a c
 Several issues asked for a smaller or faster release build. Each was measured and
 declined; the reasons are recorded so they are not re-derived.
 
+> Superseded in part: the TPM2 attestation provider, its `attestation-tpm2`
+> feature and the `tss-esapi` dependency were removed by
+> [#6071](https://github.com/tinylabscom/mvm/pull/6071). The dated
+> measurements below that list them are kept as recorded.
+
 ## Decisions
 
 | Issue | Decision | Evidence | What would reopen it |

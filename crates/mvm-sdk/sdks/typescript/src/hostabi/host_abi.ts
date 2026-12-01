@@ -295,16 +295,10 @@ reply: AttestationStatusData
 request: AttestationEmpty1
 }
 export interface AttestationStatusData {
-providers: AttestationProviderData[]
 pubkey_hex: string
 public_path: string
 secret_path: string
 signer_id: string
-}
-export interface AttestationProviderData {
-compiled: boolean
-feature: string
-name: string
 }
 export interface AttestationEmpty1 {
 
@@ -319,15 +313,9 @@ signer_id: string
 trust: AttestationTrust
 }
 export interface AttestationBodyData {
-boot_measurement: string
-hw_measurement?: (HardwareMeasurementData | null)
 identity_pubkey_hex: string
 nonce_hex: string
 schema_version: number
-}
-export interface HardwareMeasurementData {
-measurement_hex: string
-provider: string
 }
 export interface AttestationVerifyRequest {
 report_path: string

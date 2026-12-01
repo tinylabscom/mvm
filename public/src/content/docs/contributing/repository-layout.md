@@ -124,8 +124,8 @@ still being decided it is listed as such.
 | Flake entry | `flake.nix`, `flake.lock` | The library flake that workload flakes import. |
 
 `packages/` by file, each verified to have a consumer (none is unreferenced,
-so none is removed): `mvmctl.nix` and the three `mvm-core-tpm2*.nix` files
-are the host and TPM2 variants exported by `nix/flake.nix`; `libkrun.nix`,
+so none is removed): `mvmctl.nix` is the host package exported by
+`nix/flake.nix`; `libkrun.nix`,
 `libkrunfw.nix` and `embedded-rust-toolchain.nix` are wired from
 `packages/default.nix` and pinned by `xtask check-kernel-pin-freshness` and
 `scripts/check-cargo-toolchain.sh`; `rust-platform.nix` supplies the root-pinned
