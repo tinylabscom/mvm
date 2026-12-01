@@ -2318,6 +2318,7 @@ mod tests {
                 // Enabled only through mvm-client's and mvm-cli's
                 // dev-dependency, so their test lanes compile and run it.
                 "crates/mvm-hostd/src/seal_gate.rs",
+                "crates/mvm-hostd/src/topology_admission.rs",
                 "crates/mvm-hostd/src/mailbox_service.rs",
                 "crates/mvm-hostd/src/plan_admission/cli_cold.rs",
                 // Enabled through mvm-client's dev-dependency so its retained

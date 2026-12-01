@@ -117,13 +117,16 @@ mod tests {
     #[test]
     fn a_charge_that_fails_to_record_refuses_the_cli_boot() {
         let home = tempfile::tempdir().expect("home");
-        // A regular file where the vms dir must be: the record's create_dir_all
-        // then fails with NotADirectory.
-        std::fs::write(home.path().join("vms"), b"not a directory").expect("blocker file");
+        let vm = "vm-budget-blocked";
+        // A regular file where this VM's state dir must be: the charge record's
+        // create_dir_all then fails with NotADirectory. The machines dir itself
+        // stays readable, so admission still places the boot.
+        let vms = mvm_core::config::vms_dir_at(home.path());
+        std::fs::create_dir_all(&vms).expect("machines dir");
+        std::fs::write(vms.join(vm), b"not a directory").expect("blocker file");
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(home.path());
 
-        let vm = "vm-budget-blocked";
         let (ctx, _keys, audit_dir) = admitted_libkrun(vm, None);
         let mock = mvm_runtime::MockBackend::new();
         let started = started_on_mock(&mock, vm);
