@@ -8,6 +8,7 @@ use std::time::Duration;
 /// `args` as `$0` onward. Takes the env lock, and retries while exec answers
 /// ETXTBSY: a fork elsewhere in the test process can still hold the copy's
 /// write descriptor for a moment.
+#[cfg(test)]
 pub(crate) fn spawn(
     bin_dir: &Path,
     script: &str,
