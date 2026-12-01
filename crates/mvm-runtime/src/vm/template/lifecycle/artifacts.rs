@@ -131,7 +131,7 @@ pub(super) fn install_revision_artifacts(
         copy_artifact(initrd, &rev_dst.join("initrd"))?;
     }
 
-    staged.place(&sources.rootfs, rev_dst)?;
+    staged.place_into(&sources.rootfs, rev_dst)?;
 
     copy_artifact(
         &sources.sidecar,
@@ -286,7 +286,7 @@ fn process_is_alive(pid: libc::pid_t) -> bool {
 
 impl StagedRootfs {
     /// Put the staged rootfs, and its pair or none, into the revision.
-    fn place(self, built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Result<()> {
+    fn place_into(self, built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Result<()> {
         match self {
             Self::Unsealed => {
                 // Rootfs first: a failure before the pair goes leaves the old
