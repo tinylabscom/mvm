@@ -3285,8 +3285,13 @@ command
 prints whether it arrived (`witness sent`, or `witness NOT delivered` with
 the reason, which names an HTTP witness by its scheme and host only; `--json`
 reports `witness` as `sent`, `failed` or `not_sent`).
-A failed send does not undo the admission: the root stays queued for the
-next flush.
+A failed send does not undo the admission. A root the witness refused, or
+a root history that could not be read, goes out with the next admission. A
+witness mark past this root, or naming a root the chain does not hold at
+that tree size, is never sent past: every admission reports it until the
+mark is resolved. Delivery reads only the host's own mark;
+`mvmctl trust audit verify` compares a file witness's roots with the chain. A
+file witness detects nothing a host that can rewrite both files can do.
 
 Every refusal is written to the tenant's chain as
 `topology.admission_refused` with its `stage` and a fixed reason, and
@@ -3322,7 +3327,9 @@ one; launches boot cold on their granted cores.
 
 Exclusive cores are refused at `requirements` ("this host cannot confine a
 workload to exclusive cores") where a throwaway scope asked for one core is
-not confined to it; `mvmctl doctor` (core placement) reports the probe. A
+not confined to it; `mvmctl doctor` (core placement) reports the probe:
+WARN on such a host, and a failure where an admitted topology holds
+exclusive cores (or the records cannot be read). A
 placed unnamed launch that had reserved a preloaded child releases it, as
 any cold boot under a reserved child's name does, and no new standby is
 prepared while cores are held.
@@ -3330,7 +3337,9 @@ prepared while cores are held.
 An admission interrupted after it wrote its record leaves it pending
 (`topologies/<tenant>/generation-<N>.json.pending`): not in force, never
 blocking a launch, and listed by `mvmctl doctor`. Admit the same document
-again while it is valid to complete it, or sign a higher generation to
+again while it is valid to complete it (the signed document the pending
+record holds, byte for byte: the same topology signed by another key is
+refused), or sign a higher generation to
 abandon it; a pending record that cannot be parsed refuses every admission
 for its tenant until it is deleted. Admission waits at most 30 seconds for
 the topology lock.

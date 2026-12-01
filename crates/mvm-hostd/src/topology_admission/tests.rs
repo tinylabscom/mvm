@@ -1131,8 +1131,34 @@ fn a_witness_that_cannot_keep_roots_is_refused() {
     }
 }
 
+/// Each failed delivery says what happens next, and says it truly: a refused
+/// send or an unreadable history goes out with the next admission, a
+/// disagreeing mark is reported until it is resolved.
+#[test]
+fn a_failed_delivery_says_what_happens_next() {
+    use crate::audit::witness::RootDelivery;
+    let said = |outcome| match witness_delivery(outcome, "the sink") {
+        WitnessDelivery::Failed(message) => message,
+        other => panic!("{other:?}"),
+    };
+    for outcome in [Ok(RootDelivery::Diverged), Ok(RootDelivery::MarkAhead)] {
+        assert!(said(outcome).ends_with(UNTIL_RESOLVED));
+    }
+    for outcome in [
+        Ok(RootDelivery::HistoryUnreadable),
+        Err(anyhow::anyhow!("refused")),
+    ] {
+        assert!(said(outcome).ends_with("the next admission sends it"));
+    }
+    let unrecorded = said(Err(
+        anyhow::anyhow!("disk full").context(crate::audit::witness::MarkNotRecorded)
+    ));
+    assert!(unrecorded.contains("reached the sink"), "{unrecorded}");
+    assert!(!unrecorded.contains("did not accept"), "{unrecorded}");
+}
+
 /// A send that fails after the admission is reported, not hidden: the
-/// generation stays admitted and the root stays queued.
+/// generation stays admitted.
 #[test]
 fn a_failed_witness_send_is_reported_with_the_admission() {
     let host = Host::new();
@@ -1776,6 +1802,31 @@ fn a_failed_first_record_leaves_no_tenant_directory() {
     assert!(!host.tenant_dir().exists());
 }
 
+/// A lock held past the wait is refused with its own reason, not as
+/// unreadable records, and the refusal is audited with that reason.
+#[test]
+fn a_held_lock_is_refused_as_held() {
+    let host = Host::new();
+    let _held = record::lock(host.home.path()).unwrap();
+    record::LOCK_WAIT.set(Some(std::time::Duration::from_millis(50)));
+    let err = host
+        .admit(&host.sign(&topology(1)))
+        .expect_err("the lock is held");
+    record::LOCK_WAIT.set(None);
+    let refusal = refusal(&err);
+    assert_eq!(refusal.stage, RefusalStage::Record);
+    assert_eq!(refusal.reason, LOCK_HELD, "{err:#}");
+    let chain = std::fs::read_to_string(
+        host.home
+            .path()
+            .join("audit")
+            .join(format!("{TENANT}.jsonl")),
+    )
+    .unwrap();
+    assert!(chain.contains(LOCK_HELD), "{chain}");
+    assert!(!chain.contains(RECORDS_UNREADABLE), "{chain}");
+}
+
 /// The generation in force for `TENANT`, read as launches read it.
 fn in_force(host: &Host) -> Option<u64> {
     last_admitted_topology(
@@ -1878,6 +1929,89 @@ fn an_audited_pending_generation_is_reserved_for_its_digest() {
     assert_eq!(in_force(&host), Some(4));
     assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
     assert!(pending_records(host.home.path()).unwrap().is_empty());
+}
+
+/// An abandonment whose higher generation then fails leaves the abandoned
+/// generation admissible again: the chain then reads admitted, abandoned,
+/// admitted for it, and the last entry for a generation is what holds.
+#[test]
+fn the_last_entry_for_a_generation_is_what_holds() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&host.sign(&topology(2)))
+        .expect_err("the rename fails");
+    record::FAIL_PERSIST.set(None);
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Write));
+    host.admit(&host.sign(&topology(3)))
+        .expect_err("the record write fails after the abandonment");
+    record::FAIL_PERSIST.set(None);
+    assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
+    admitted(host.admit(&host.sign(&topology(2))).unwrap());
+    assert_eq!(in_force(&host), Some(2));
+    let chain = std::fs::read_to_string(
+        host.home
+            .path()
+            .join("audit")
+            .join(format!("{TENANT}.jsonl")),
+    )
+    .unwrap();
+    let abandoned = chain.find(TOPOLOGY_ADMISSION_ABANDONED_EVENT).unwrap();
+    assert!(
+        chain[abandoned..].contains(&format!("\"{TOPOLOGY_ADMITTED_EVENT}\"")),
+        "generation 2 is admitted after its abandonment"
+    );
+}
+
+/// A cell no generation in force declares, left by an interrupted
+/// abandonment, never blocks a later generation that declares it at another
+/// size: every new admission removes undeclared cells first.
+#[test]
+fn a_leftover_undeclared_cell_does_not_block_a_later_generation() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    let cells = mvm_core::config::state_cells_dir_at(host.home.path()).join(TENANT);
+    std::fs::create_dir_all(&cells).unwrap();
+    let leftover = cells.join(format!(
+        "{}.cell",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest("setpoint"))
+    ));
+    std::fs::write(&leftover, b"short").unwrap();
+    let mut second = topology(2);
+    second.cells.push(mvm_contract::plan::topology::StateCell {
+        name: "setpoint".to_string(),
+        writer: WorkloadId("controller".to_string()),
+        readers: Vec::new(),
+        size_bytes: std::num::NonZeroU64::new(16).unwrap(),
+        update: Default::default(),
+        per_write_audit: false,
+    });
+    admitted(host.admit(&host.sign(&second)).unwrap());
+    assert_ne!(std::fs::metadata(&leftover).unwrap().len(), 5);
+}
+
+/// A pending generation completes only with the document it was written
+/// from: the same topology, so the same digest, signed by another trusted
+/// key is refused.
+#[test]
+fn a_pending_generation_completes_only_with_its_own_signed_document() {
+    let host = Host::new();
+    admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    let fleet = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+    let mut config = mvm_core::user_config::load(None);
+    config.trusted_plan_signers = vec![mvm_core::user_config::TrustedPlanSigner {
+        signer_id: "fleet".into(),
+        ed25519_pubkey_hex: hex::encode(fleet.verifying_key().as_bytes()),
+    }];
+    mvm_core::user_config::save(&config, None).unwrap();
+    record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
+    host.admit(&host.sign(&topology(2)))
+        .expect_err("the rename fails");
+    record::FAIL_PERSIST.set(None);
+    let other = mvm_contract::plan::topology::sign_topology(&topology(2), &fleet, "fleet").unwrap();
+    let err = host.admit(&other).expect_err("another signed document");
+    assert_eq!(refusal(&err).stage, RefusalStage::Generation, "{err:#}");
+    admitted(host.admit(&host.sign(&topology(2))).unwrap());
 }
 
 /// Renamed but the directory cannot be synced: the admission is reported not
@@ -2234,10 +2368,11 @@ fn a_standby_being_prepared_is_refused_with_a_retry_message() {
     );
 }
 
-/// Abandonment removes cells only by a generation known durable: with the
-/// generation in force renamed but not durable, a higher generation that
-/// would abandon a pending one is refused and removes nothing, so the cells
-/// of an earlier generation a power loss could bring back stay.
+/// Cells are removed only by a generation known durable: with the generation
+/// in force renamed but not durable, a higher generation that would remove
+/// an earlier generation's cells, or abandon a pending one, is refused and
+/// removes nothing, so the cells of an earlier generation a power loss could
+/// bring back stay.
 #[test]
 fn abandonment_removes_cells_only_by_a_durable_generation() {
     let host = Host::new();
@@ -2248,14 +2383,22 @@ fn abandonment_removes_cells_only_by_a_durable_generation() {
     second.cells.push(cell("two", 16));
     record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
     host.admit(&host.sign(&second)).expect_err("not durable");
+    assert_eq!(cell_files(&host), 2);
     let mut third = topology(3);
     third.cells.push(cell("three", 16));
+
+    // Generation 2 still cannot be made durable: generation 1's cell stays.
+    let err = host.admit(&host.sign(&third)).expect_err("not durable yet");
+    assert_eq!(refusal(&err).stage, RefusalStage::Record);
+    assert_eq!(cell_files(&host), 2, "generation 1's cell stays");
+
+    // Once it is, generation 1's cell goes; generation 3 is left pending.
     record::FAIL_PERSIST.set(Some(record::PersistFailure::Activate));
     host.admit(&host.sign(&third))
         .expect_err("the rename fails");
-    assert_eq!(cell_files(&host), 3);
+    assert_eq!(cell_files(&host), 2, "two and three");
 
-    // Generation 2 still cannot be made durable: nothing abandoned or removed.
+    // A failing rewrite again: nothing abandoned or removed.
     record::FAIL_PERSIST.set(Some(record::PersistFailure::SyncAfterRename));
     let err = host
         .admit(&host.sign(&topology(4)))
@@ -2263,10 +2406,10 @@ fn abandonment_removes_cells_only_by_a_durable_generation() {
     record::FAIL_PERSIST.set(None);
     assert_eq!(refusal(&err).stage, RefusalStage::Record);
     assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 0);
-    assert_eq!(cell_files(&host), 3, "generation 1's and 2's cells stay");
+    assert_eq!(cell_files(&host), 2);
     assert_eq!(pending_records(host.home.path()).unwrap().len(), 1);
 
-    // Once it is, generation 3 is abandoned with its cell.
+    // Once it succeeds, generation 3 is abandoned with its cell.
     admitted(host.admit(&host.sign(&topology(4))).unwrap());
     assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
     assert_eq!(cell_files(&host), 0, "generation 4 declares no cell");

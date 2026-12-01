@@ -88,15 +88,34 @@ pub fn confinement_gap() -> Option<CpusetGap> {
     *PROBED.get_or_init(|| cpuset_gap().or_else(probe_confinement))
 }
 
-/// Ask a throwaway scope for the first online CPU and read back where its
-/// process may run. A host with one online CPU cannot tell confined from
-/// unconfined, and has no core to hold exclusively anyway.
+/// Where `cat` is looked for, by absolute path only: one found through `PATH`
+/// could report a confinement that never happened.
+const CAT: [&str; 3] = ["/usr/bin/cat", "/bin/cat", "/run/current-system/sw/bin/cat"];
+
+/// Ask a throwaway scope for the last CPU the user manager may use and read
+/// back where its process may run. A pass proves the manager applies
+/// `AllowedCPUs=` to the scopes it creates; it does not prove that every
+/// core a topology asks for is reachable, nor exclusive. The binding check
+/// is the exact read-back of each placed launch's effective set. A manager
+/// with one CPU cannot tell confined from unconfined, and has no core to
+/// hold exclusively anyway.
 fn probe_confinement() -> Option<CpusetGap> {
-    let online = online_cpus()?;
-    let wanted = online.iter().next()?;
-    if online.iter().count() < 2 {
+    let usable = current_uid()
+        .and_then(|uid| {
+            read_cpu_list(
+                &user_manager_controllers(Path::new(CGROUP_ROOT), uid)
+                    .with_file_name(EFFECTIVE_CPUS_FILE),
+            )
+        })
+        .or_else(online_cpus)?;
+    let wanted = usable.iter().last()?;
+    if usable.iter().count() < 2 {
         return None;
     }
+    // No `cat` at a known path: confinement cannot be shown, so it is not assumed.
+    let Some(cat) = CAT.into_iter().find(|path| Path::new(path).is_file()) else {
+        return Some(CpusetGap::NotApplied);
+    };
     let launcher = super::mechanism_launcher().ok()?;
     let mut cmd = crate::env_hygiene::helper_command(&launcher);
     cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit"])
@@ -104,7 +123,7 @@ fn probe_confinement() -> Option<CpusetGap> {
         .arg(allowed_cpus_property(
             &CpuSet::parse(&wanted.to_string()).ok()?,
         ))
-        .args(["--", "cat", "/proc/self/status"]);
+        .args(["--", cat, "/proc/self/status"]);
     let output = crate::bounded_run::run_bounded(
         cmd,
         crate::bounded_run::RunBounds::new(std::time::Duration::from_secs(5), 64 * 1024),

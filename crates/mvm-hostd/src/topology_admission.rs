@@ -183,7 +183,10 @@ pub struct AdmittedTopology {
 }
 
 /// Whether the root covering a new admission reached the witness. A failure
-/// does not undo the admission: the root stays queued for the next flush.
+/// does not undo the admission. The message says what happens next: a root
+/// the sink refused, or a history that could not be read, goes out with the
+/// next admission; a mark past this root or naming a root this chain does
+/// not hold is reported on every admission until an operator resolves it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WitnessDelivery {
     Sent,
@@ -405,7 +408,13 @@ fn decide(
             format_args!("{e:#}"),
         )
     };
-    let lock = record::lock(&home).map_err(unreadable)?;
+    let lock = record::lock(&home).map_err(|e| {
+        if e.downcast_ref::<record::LockHeld>().is_some() {
+            refused(RefusalStage::Record, LOCK_HELD, format_args!("{e:#}"))
+        } else {
+            unreadable(e)
+        }
+    })?;
     let last = record::last_admitted(&home, tenant).map_err(unreadable)?;
     let same = check_generation(&topology, &digest, last.as_ref())?;
     let settlement = pending_settlement(request, &home, &topology, &digest)?;
@@ -462,9 +471,20 @@ fn decide(
         });
     }
     // Every check passed, the cells' among them: only now may a lower
-    // pending generation go, and with it the cells only it declared, before
-    // this generation's own are reserved.
-    if let Settlement::Abandon(pending) = &settlement {
+    // pending generation go, and with it every cell the generation in force
+    // does not declare (an abandoned generation's, or one an interrupted
+    // abandonment left), before this generation's own are reserved.
+    let leftover = matches!(settlement, Settlement::Nothing)
+        && !crate::state_cells::undeclared(&home, request.tenant, previous.as_ref())
+            .map_err(|e| {
+                refused(
+                    RefusalStage::StateCells,
+                    "the state cells cannot be reserved",
+                    format_args!("{e:#}"),
+                )
+            })?
+            .is_empty();
+    if matches!(settlement, Settlement::Abandon(_)) || leftover {
         crate::state_cells::check_reservable(&home, &topology, previous.as_ref()).map_err(|e| {
             refused(
                 RefusalStage::StateCells,
@@ -484,12 +504,14 @@ fn decide(
                 )
             })?;
         }
-        abandon_pending(request, &home, pending, topology.generation)?;
+        if let Settlement::Abandon(pending) = &settlement {
+            abandon_pending(request, &home, pending, topology.generation)?;
+        }
         crate::state_cells::remove_all_but(&home, request.tenant, previous.as_ref()).map_err(
             |e| {
                 refused(
                     RefusalStage::StateCells,
-                    "the abandoned generation's cells cannot be removed",
+                    "the undeclared state cells cannot be removed",
                     format_args!("{e:#}"),
                 )
             },
@@ -631,6 +653,7 @@ pub const OTHER_TENANT: &str = "the topology names another tenant";
 /// The running machines, or what one of them holds, cannot be read.
 pub const MACHINES_UNREADABLE: &str = "which machines run cannot be read";
 const RECORDS_UNREADABLE: &str = "the admitted topology records cannot be read";
+const LOCK_HELD: &str = "another admission or a launch holds the topology lock; retry";
 
 /// Refuse while a machine of the tenant runs that the topology would not
 /// admit: once a generation is admitted, every later plan of the tenant must
@@ -1101,6 +1124,10 @@ fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery 
     )
 }
 
+/// Why a disagreeing mark is never skipped: it may be the only sign of a
+/// rewritten log.
+const UNTIL_RESOLVED: &str = "every admission reports this until the mark is resolved";
+
 /// What the operator is told about one root's delivery.
 fn witness_delivery(
     outcome: Result<crate::audit::witness::RootDelivery>,
@@ -1111,15 +1138,28 @@ fn witness_delivery(
         Ok(RootDelivery::Sent(_)) => WitnessDelivery::Sent,
         Ok(RootDelivery::UpToDate) => WitnessDelivery::NotSent,
         Ok(RootDelivery::HistoryUnreadable) => WitnessDelivery::Failed(format!(
-            "nothing was sent to {sink}: the root history is unreadable or lacks this root"
+            "nothing was sent to {sink}: the root history is unreadable or lacks this root; \
+             the next admission sends it"
         )),
         Ok(RootDelivery::MarkAhead) => WitnessDelivery::Failed(format!(
-            "nothing was sent to {sink}: its mark is past this root"
+            "nothing was sent to {sink}: its mark is past this root; {UNTIL_RESOLVED}"
         )),
-        Ok(RootDelivery::Diverged) => {
-            WitnessDelivery::Failed(format!("{sink} holds a different root at this tree size"))
+        Ok(RootDelivery::Diverged) => WitnessDelivery::Failed(format!(
+            "nothing was sent to {sink}: its mark names a root this chain does not hold at \
+             that tree size; {UNTIL_RESOLVED}"
+        )),
+        Err(e)
+            if e.downcast_ref::<crate::audit::witness::MarkNotRecorded>()
+                .is_some() =>
+        {
+            WitnessDelivery::Failed(format!(
+                "the root reached {sink}, but its mark could not be recorded; the next \
+                 admission sends it again"
+            ))
         }
-        Err(_) => WitnessDelivery::Failed(format!("{sink} did not accept the root")),
+        Err(_) => WitnessDelivery::Failed(format!(
+            "{sink} did not accept the root; the next admission sends it"
+        )),
     }
 }
 

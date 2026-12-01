@@ -101,6 +101,19 @@ impl DoctorWorkflow {
     }
 }
 
+/// The prefix of a passing check's info that still deserves attention: it
+/// is shown as WARN, and does not fail `doctor`.
+const WARNING: &str = "warning: ";
+
+/// The status word shown for `check`.
+fn status_of(check: &Check) -> &'static str {
+    match (check.ok, check.info.starts_with(WARNING)) {
+        (false, _) => "MISSING",
+        (true, true) => "WARN",
+        (true, false) => "OK",
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Check {
     name: &'static str,
@@ -442,7 +455,7 @@ fn render_text(report: &DoctorReport) {
             println!("\n{}", title);
             println!("{}", "-".repeat(title.len()));
         }
-        let status = if c.ok { "OK" } else { "MISSING" };
+        let status = status_of(c);
         ui::status_line(
             &format!("  {}:", c.name),
             &format!("{} ({})", status, c.info),

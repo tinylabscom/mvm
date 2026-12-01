@@ -84,13 +84,29 @@ pub(super) fn lock(home: &Path) -> Result<atomic_io::FileLock> {
     let dir = mvm_core::config::topologies_dir_at(home);
     mvm_core::config::create_private_dir(&dir)
         .with_context(|| format!("creating {} privately", dir.display()))?;
-    wait_for(home, ADMISSION_LOCK_WAIT, atomic_io::FileLock::try_acquire).map_err(|held| {
+    #[cfg(test)]
+    let wait = LOCK_WAIT.get().unwrap_or(ADMISSION_LOCK_WAIT);
+    #[cfg(not(test))]
+    let wait = ADMISSION_LOCK_WAIT;
+    wait_for(home, wait, atomic_io::FileLock::try_acquire).map_err(|held| {
         held.context(format!(
             "a standby being prepared, a launch's recheck or another admission held the \
-             topology record for longer than {ADMISSION_LOCK_WAIT:?}; admit again"
+             topology record for longer than {wait:?}; admit again"
         ))
     })
 }
+
+/// The admission lock stayed held for the whole wait.
+#[derive(Debug)]
+pub(super) struct LockHeld;
+
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the lock is held")
+    }
+}
+
+impl std::error::Error for LockHeld {}
 
 /// Take the admission lock with `take`, retrying on a short backoff until
 /// `wait` runs out: the holder is another process with no event to wait on.
@@ -107,7 +123,9 @@ fn wait_for(
             return Ok(lock);
         }
         let now = std::time::Instant::now();
-        anyhow::ensure!(now < deadline, "the lock is held");
+        if now >= deadline {
+            return Err(LockHeld.into());
+        }
         std::thread::sleep(backoff.min(deadline - now));
         backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
     }
@@ -482,6 +500,8 @@ pub(super) enum PersistFailure {
 thread_local! {
     /// Fail one step of committing an admission.
     pub(super) static FAIL_PERSIST: std::cell::Cell<Option<PersistFailure>> = const { std::cell::Cell::new(None) };
+    /// How long admission waits for the lock, in place of the 30 s.
+    pub(super) static LOCK_WAIT: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

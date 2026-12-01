@@ -131,9 +131,13 @@ exclusively. A placed unnamed launch that had already reserved a preloaded
 child releases it, child and standby, as any launch that boots cold under a
 reserved child's name does; with no refill while cores are held, the pool
 empties. Exclusive cores are admitted only where a throwaway scope asked for
-one core is confined to it: a host whose user manager does not apply
+one core (the last the user manager may use; `cat` found by absolute path
+only) is confined to it: a host whose user manager does not apply
 `AllowedCPUs=` refuses them ("this host cannot confine a workload to
-exclusive cores"), and `mvmctl doctor` reports the probe. A child that was idle when cores were admitted therefore sits
+exclusive cores"), and `mvmctl doctor` reports the probe. A pass proves the
+manager applies `AllowedCPUs=` to its scopes, not that every requested core
+is reachable or exclusive; the binding check is the exact read-back of each
+placed launch's effective set. A child that was idle when cores were admitted therefore sits
 paused on every core until the pool retires it; it costs memory, not
 isolation. A floating unit that was running before any core was held is
 unconfined, so it blocks a generation that adds an exclusive core until it
@@ -202,7 +206,10 @@ declared and the new one dropped.
   removes it. A pending record a crash left behind is treated the same way,
   whether or not its entry was written, and `mvmctl doctor` lists it. It
   never blocks launches. The way out: admit the same document again while
-  it is valid, or sign a higher generation. A pending record that cannot be
+  it is valid (the same signed document as the pending record holds, byte
+  for byte; the same topology signed by another key is refused), or sign a
+  higher generation. A host that loses confinement refuses repeats, so a
+  generation that is not yet durable cannot be completed there. A pending record that cannot be
   parsed refuses every admission for its tenant until it is deleted by hand
   (`topologies/<tenant>/generation-<N>.json.pending`; `doctor` names it).
 - A rename whose directory sync fails is reported as not durable (one
@@ -216,7 +223,14 @@ declared and the new one dropped.
   own, its cells' limits and sizes included, and only once the generation in
   force is written durably afresh (else it is refused and nothing is
   removed); the abandonment then removes every cell the generation in force
-  does not declare, before the new generation's cells are reserved.
+  does not declare, before the new generation's cells are reserved. Every
+  new generation does the same, so a cell an interrupted abandonment left
+  never blocks a later one.
+- An abandonment entry does not end a generation for good: if the higher
+  generation then fails, or the pending record outlives a failed removal,
+  the abandoned generation can still be admitted, and the chain reads
+  `topology.admitted`, `topology.admission_abandoned`, `topology.admitted`
+  for it. The last entry for a generation is what holds.
 
 Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
@@ -724,10 +738,17 @@ undetectable.
   sent to the sink once, fail-open.
 - **Still fail-open.** Delivery of roots does not change. An unreachable
   sink costs delay, not evidence: unsent roots stay above the per-sink mark
-  and go out on the next flush. A running unit never depends on the sink.
+  and go out on the next flush. A mark past the newest root, or one naming
+  a root the chain does not hold at that tree size, is never sent past: every
+  admission and flush reports it until an operator resolves the mark, since
+  it may be the only sign of a rewritten log. A running unit never depends on
+  the sink.
 - **Not checked.** Whether the sink is really off-host. A
   `FileWitnessSink` on the host's own disk passes the check and witnesses
-  nothing. `HttpWitnessSink` is an unauthenticated POST that follows no
+  nothing. Delivery reads only the host's own mark, never the witness file;
+  `mvmctl trust audit verify` compares the witness file's roots with the
+  chain and prints any disagreement. A file witness detects nothing a host
+  that can rewrite both files can do. `HttpWitnessSink` is an unauthenticated POST that follows no
   redirects.
 - **Limits.** A witness detects a host that rewrites the log after a root
   reached the sink, nothing more. Everything before the first witnessed root

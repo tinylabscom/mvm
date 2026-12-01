@@ -433,10 +433,6 @@ pub(crate) fn mark_path(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) 
     audit_dir.join(format!("{tenant}.witness-{}.mark", &digest[..16]))
 }
 
-fn read_mark(path: &Path) -> u64 {
-    read_mark_with_hash(path).0
-}
-
 /// The mark: the tree size of the newest root the sink accepted, and that
 /// root's hash where the mark records it (a mark written before it did holds
 /// only the size).
@@ -448,40 +444,86 @@ fn read_mark_with_hash(path: &Path) -> (u64, Option<String>) {
         return (0, None);
     };
     let mut fields = text.split_whitespace();
-    match fields.next().and_then(|size| size.parse::<u64>().ok()) {
-        Some(size) => (size, fields.next().map(str::to_string)),
-        None => (0, None),
+    let size = fields.next().and_then(|size| size.parse::<u64>().ok());
+    let hash = fields.next();
+    match (size, hash, fields.next()) {
+        (Some(size), None, None) => (size, None),
+        (Some(size), Some(hash), None) if is_root_hash(hash) => (size, Some(hash.to_string())),
+        _ => (0, None),
     }
 }
 
-fn write_mark(path: &Path, root: &SignedAuditRoot) -> Result<()> {
-    std::fs::write(path, format!("{} {}", root.tree_size, root.root_hash))
-        .with_context(|| format!("recording the witness mark at {}", path.display()))
+/// A root hash as roots carry it: 64 lowercase hex digits.
+fn is_root_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
+
+/// Written whole or not at all: a torn mark would read as a divergence.
+fn write_mark(path: &Path, root: &SignedAuditRoot) -> Result<()> {
+    mvm_core::util::atomic_io::atomic_write_durable(
+        path,
+        format!("{} {}", root.tree_size, root.root_hash).as_bytes(),
+    )
+    .with_context(|| format!("recording the witness mark at {}", path.display()))
+}
+
+/// The sink's mark names a root this chain does not hold at that tree size.
+/// Nothing is sent past it until the mark is resolved, so the disagreement is
+/// reported on every flush rather than skipped over.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the witness mark names a root this chain does not hold at that tree size")]
+pub struct MarkDiverged;
 
 /// Send every root this sink has not yet acknowledged, oldest first, and
 /// advance its mark only on success.
 ///
 /// Returns how many roots were delivered. Zero is the common case — nothing
 /// new since the last flush — and is not an error.
+///
+/// # Errors
+///
+/// [`MarkDiverged`] when the mark records a hash the history does not hold
+/// at the mark's tree size; the sink refused the roots; the mark could not
+/// be recorded.
 pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> Result<usize> {
+    send_unwitnessed(audit_dir, tenant, sink).map(|sent| sent.len())
+}
+
+/// The sink accepted the roots, but its mark could not be recorded. The next
+/// flush sends them again, which a witness takes as the same roots.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the witness accepted the roots, but its mark could not be recorded")]
+pub struct MarkNotRecorded;
+
+/// [`flush_to_sink`], returning the roots it sent.
+fn send_unwitnessed(
+    audit_dir: &Path,
+    tenant: &str,
+    sink: &dyn WitnessSink,
+) -> Result<Vec<SignedAuditRoot>> {
     let history = crate::audit::emitter::audit_root_history_path_for_tenant(audit_dir, tenant);
     let Ok(content) = std::fs::read_to_string(&history) else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     let mark = mark_path(audit_dir, tenant, sink);
-    let watermark = read_mark(&mark);
+    let (watermark, marked_hash) = read_mark_with_hash(&mark);
 
     let mut pending: Vec<SignedAuditRoot> = Vec::new();
+    let mut mark_held = marked_hash.is_none();
     for line in content.lines().filter(|l| !l.is_empty()) {
         let root: SignedAuditRoot = serde_json::from_str(line)
             .with_context(|| format!("decoding a root from {}", history.display()))?;
         if root.tree_size > watermark {
             pending.push(root);
+        } else if root.tree_size == watermark && marked_hash.as_deref() == Some(&root.root_hash) {
+            mark_held = true;
         }
     }
+    if !mark_held {
+        return Err(MarkDiverged.into());
+    }
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(pending);
     }
 
     sink.witness(&pending)
@@ -490,9 +532,9 @@ pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> 
     // Only after the sink accepted them. A mark advanced first would silently
     // drop the batch on the next flush if the send had actually failed.
     if let Some(newest) = pending.iter().max_by_key(|root| root.tree_size) {
-        write_mark(&mark, newest)?;
+        write_mark(&mark, newest).map_err(|e| e.context(MarkNotRecorded))?;
     }
-    Ok(pending.len())
+    Ok(pending)
 }
 
 /// What delivering one published root to a witness came to.
@@ -507,7 +549,8 @@ pub enum RootDelivery {
     /// The witness's mark is past the published root: nothing it acknowledged
     /// proves this root.
     MarkAhead,
-    /// The witness acknowledged a different root at the same tree size.
+    /// The witness's mark names a root this chain does not hold at that
+    /// tree size. Reported on every delivery until the mark is resolved.
     Diverged,
 }
 
@@ -518,7 +561,8 @@ pub enum RootDelivery {
 ///
 /// # Errors
 ///
-/// The sink refused the roots, or the mark could not be recorded.
+/// The sink refused the roots, or [`MarkNotRecorded`] after it accepted
+/// them.
 pub fn deliver_root(
     audit_dir: &Path,
     tenant: &str,
@@ -539,13 +583,16 @@ pub fn deliver_root(
             None => {
                 sink.witness(std::slice::from_ref(root))
                     .with_context(|| format!("witnessing a root to {}", sink.name()))?;
-                write_mark(&mark, root)?;
+                write_mark(&mark, root).map_err(|e| e.context(MarkNotRecorded))?;
                 RootDelivery::Sent(1)
             }
         },
-        std::cmp::Ordering::Less => match flush_to_sink(audit_dir, tenant, sink)? {
-            0 => RootDelivery::HistoryUnreadable,
-            sent => RootDelivery::Sent(sent),
+        std::cmp::Ordering::Less => match send_unwitnessed(audit_dir, tenant, sink) {
+            Err(e) if e.downcast_ref::<MarkDiverged>().is_some() => RootDelivery::Diverged,
+            Err(e) => return Err(e),
+            // Sent only if this very root went out.
+            Ok(sent) if sent.contains(root) => RootDelivery::Sent(sent.len()),
+            Ok(_) => RootDelivery::HistoryUnreadable,
         },
     })
 }
@@ -802,6 +849,60 @@ pub(crate) mod tests {
             format!("3 {}", root(3).root_hash)
         );
         assert_eq!(deliver(&root(3)).unwrap(), RootDelivery::UpToDate);
+    }
+
+    /// A mark naming a root the chain does not hold is never sent past: every
+    /// later root reports it, and nothing goes out until the mark is resolved.
+    #[test]
+    fn a_disagreeing_mark_is_reported_until_resolved_never_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        let mark = mark_path(dir.path(), "local", &sink);
+        seed_history(dir.path(), &[3, 5]);
+        let deliver = |size| deliver_root(dir.path(), "local", &sink, &root(size));
+        // Diverged at 3, then a later root: still diverged, nothing sent.
+        std::fs::write(&mark, format!("3 {}", "ff".repeat(32))).unwrap();
+        assert_eq!(deliver(5).unwrap(), RootDelivery::Diverged);
+        let err = flush_to_sink(dir.path(), "local", &sink).unwrap_err();
+        assert!(err.downcast_ref::<MarkDiverged>().is_some(), "{err:#}");
+        // Ahead, then the chain grows past it: diverged, not skipped.
+        std::fs::write(&mark, format!("4 {}", root(3).root_hash)).unwrap();
+        assert_eq!(deliver(3).unwrap(), RootDelivery::MarkAhead);
+        assert_eq!(deliver(5).unwrap(), RootDelivery::Diverged);
+        assert!(sink.accepted.lock().unwrap().is_empty(), "nothing went out");
+        // Resolved: the next delivery catches up.
+        std::fs::write(&mark, format!("3 {}", root(3).root_hash)).unwrap();
+        assert_eq!(deliver(5).unwrap(), RootDelivery::Sent(1));
+    }
+
+    /// A torn mark reads as nothing witnessed, never as a divergence; a mark
+    /// that cannot be recorded after the sink accepted says so; and roots sent
+    /// without the published one are not reported as its delivery.
+    #[test]
+    fn torn_unrecorded_and_missing_marks_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        let mark = mark_path(dir.path(), "local", &sink);
+        seed_history(dir.path(), &[3, 5]);
+        let deliver = |size| deliver_root(dir.path(), "local", &sink, &root(size));
+        assert_eq!(deliver(7).unwrap(), RootDelivery::HistoryUnreadable);
+        assert_eq!(sink.accepted.lock().unwrap().len(), 2, "3 and 5 went out");
+        std::fs::write(&mark, "5 abab").unwrap();
+        assert_eq!(deliver(5).unwrap(), RootDelivery::Sent(2));
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::create_dir(&mark).unwrap();
+        let err = deliver(5).unwrap_err();
+        assert!(err.downcast_ref::<MarkNotRecorded>().is_some(), "{err:#}");
+        // A size-only mark at this root resends it alone; its mark cannot be
+        // rewritten in a read-only directory.
+        std::fs::remove_dir(&mark).unwrap();
+        std::fs::write(&mark, "5").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let err = deliver(5).unwrap_err();
+        mode(0o700).unwrap();
+        assert!(err.downcast_ref::<MarkNotRecorded>().is_some(), "{err:#}");
     }
 
     #[test]

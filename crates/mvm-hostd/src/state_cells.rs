@@ -380,8 +380,9 @@ pub(crate) fn reserve(home: &Path, topology: &Topology) -> Result<Vec<PathBuf>> 
 }
 
 /// Whether [`reserve`] of `topology` would succeed once every cell `in_force`
-/// does not declare is removed: its limits, and no cell `in_force` holds at
-/// another size. Changes nothing.
+/// does not declare is removed: its limits, and no cell `in_force` declares
+/// is on disk at another size, by the rule [`reserve`] applies. Changes
+/// nothing.
 ///
 /// # Errors
 ///
@@ -396,13 +397,9 @@ pub(crate) fn check_reservable(
         return Ok(());
     };
     for cell in &topology.cells {
-        if let Some(held) = in_force.cells.iter().find(|held| held.name == cell.name) {
-            let path = cell_path(home, &topology.tenant, &cell.name);
-            ensure!(
-                held.size_bytes == cell.size_bytes || !path.exists(),
-                "reserving cell {}: it is already reserved at another size",
-                cell.name
-            );
+        if in_force.cells.iter().any(|held| held.name == cell.name) {
+            fits_if_held(&cell_path(home, &topology.tenant, &cell.name), cell)
+                .with_context(|| format!("reserving cell {}", cell.name))?;
         }
     }
     Ok(())
@@ -415,17 +412,23 @@ fn reserve_one(path: &Path, cell: &StateCell) -> Result<bool> {
         .with_context(|| format!("writing {}", path.display()))?
     {
         NewFile::Created => Ok(true),
-        NewFile::AlreadyPresent => {
-            let held = std::fs::metadata(path)
-                .with_context(|| format!("reading {}", path.display()))?
-                .len();
-            ensure!(
-                held == slots::file_len(size),
-                "it is already reserved at another size ({held} bytes on disk)"
-            );
-            Ok(false)
-        }
+        NewFile::AlreadyPresent => fits_if_held(path, cell).map(|_| false),
     }
+}
+
+/// The one size rule: a cell already on disk is kept only at the length
+/// `cell` declares. Returns whether it is on disk.
+fn fits_if_held(path: &Path, cell: &StateCell) -> Result<bool> {
+    let held = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    ensure!(
+        held == slots::file_len(cell.size_bytes.get()),
+        "it is already reserved at another size ({held} bytes on disk)"
+    );
+    Ok(true)
 }
 
 /// Remove cells a failed admission reserved.
@@ -457,25 +460,11 @@ pub(crate) fn remove_all_but(
     tenant: &TenantId,
     in_force: Option<&Topology>,
 ) -> Result<()> {
-    let dir = tenant_dir(home, tenant);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-    };
-    let declared: std::collections::BTreeSet<PathBuf> = in_force
-        .map(|topology| topology.cells.as_slice())
-        .unwrap_or_default()
-        .iter()
-        .map(|c| cell_path(home, tenant, &c.name))
-        .collect();
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("reading {}", dir.display()))?
-            .path();
-        if path.extension().is_none_or(|e| e != "cell") || declared.contains(&path) {
-            continue;
-        }
+    let undeclared = undeclared(home, tenant, in_force)?;
+    if undeclared.is_empty() {
+        return Ok(());
+    }
+    for path in undeclared {
         let _lock = FileLock::acquire(&path)?;
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         let marker = digest::marker_path(&path);
@@ -485,7 +474,41 @@ pub(crate) fn remove_all_but(
             return Err(e).with_context(|| format!("removing {}", marker.display()));
         }
     }
-    atomic_io::sync_dir(&dir)
+    atomic_io::sync_dir(&tenant_dir(home, tenant))
+}
+
+/// The cells of `tenant` on disk that `in_force` does not declare.
+///
+/// # Errors
+///
+/// The tenant's cell directory cannot be read.
+pub(crate) fn undeclared(
+    home: &Path,
+    tenant: &TenantId,
+    in_force: Option<&Topology>,
+) -> Result<Vec<PathBuf>> {
+    let dir = tenant_dir(home, tenant);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let declared: std::collections::BTreeSet<PathBuf> = in_force
+        .map(|topology| topology.cells.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|c| cell_path(home, tenant, &c.name))
+        .collect();
+    let mut undeclared = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", dir.display()))?
+            .path();
+        if path.extension().is_some_and(|e| e == "cell") && !declared.contains(&path) {
+            undeclared.push(path);
+        }
+    }
+    Ok(undeclared)
 }
 
 #[cfg(test)]

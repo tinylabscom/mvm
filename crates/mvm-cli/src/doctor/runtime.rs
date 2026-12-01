@@ -41,26 +41,45 @@ pub(super) fn runtime_backend_check(plat: platform::Platform) -> Check {
 }
 
 /// Whether this host's spawn scope can carry an allowed-CPU set, which is what
-/// exclusive core placement needs. Informational: a host without it refuses a
-/// placed topology at admission, and runs everything else as before.
+/// exclusive core placement needs. A host without it refuses a placed
+/// topology at admission, and runs everything else as before.
 pub(super) fn core_placement_check() -> Check {
-    describe_core_placement(mvm_core::spawn_scope::confinement_gap())
+    let held = mvm_client::diagnostics::exclusive_cores_held_on_host()
+        .map_or(true, |held| !held.is_empty());
+    describe_core_placement(mvm_core::spawn_scope::confinement_gap(), held)
 }
 
-fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>) -> Check {
-    let info = match gap {
-        None => "a probe scope was confined to the core it asked for — exclusive core \
-                 placement can be served on firecracker"
-            .to_string(),
-        Some(gap) => format!(
-            "exclusive core placement is refused here: {}",
-            gap.describe()
+/// A gap is a warning on a host where nothing holds a core exclusively, and a
+/// failure where something does (or the held cores cannot be read): those
+/// cores cannot be kept.
+fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>, held: bool) -> Check {
+    let (ok, info) = match gap {
+        None => (
+            true,
+            "a probe scope was confined to the core it asked for — exclusive core \
+             placement can be served on firecracker"
+                .to_string(),
+        ),
+        Some(gap) if held => (
+            false,
+            format!(
+                "cores are held exclusively here, and this host cannot keep them: {}",
+                gap.describe()
+            ),
+        ),
+        Some(gap) => (
+            true,
+            format!(
+                "{}exclusive core placement is refused here: {}",
+                super::WARNING,
+                gap.describe()
+            ),
         ),
     };
     Check {
         name: "core placement",
         category: "platform",
-        ok: true,
+        ok,
         info,
     }
 }
@@ -167,14 +186,22 @@ mod tests {
 
     #[test]
     fn core_placement_reports_delegation_or_the_gap() {
-        assert!(describe_core_placement(None).info.contains("confined"));
-        let gap = describe_core_placement(Some(mvm_core::spawn_scope::CpusetGap::NotDelegated));
+        use mvm_core::spawn_scope::CpusetGap;
+        let fine = describe_core_placement(None, true);
+        assert!(fine.ok && fine.info.contains("confined"));
+        assert_eq!(super::super::status_of(&fine), "OK");
+        let gap = describe_core_placement(Some(CpusetGap::NotDelegated), false);
         assert!(gap.info.contains("refused"), "{}", gap.info);
         assert!(gap.info.contains("Delegate="), "{}", gap.info);
+        assert_eq!(super::super::status_of(&gap), "WARN", "nothing is held");
         // Delegated, yet the probe scope ran on every core.
-        let gap = describe_core_placement(Some(mvm_core::spawn_scope::CpusetGap::NotApplied));
-        assert!(gap.info.contains("refused"), "{}", gap.info);
+        let gap = describe_core_placement(Some(CpusetGap::NotApplied), false);
         assert!(gap.info.contains("subtree_control"), "{}", gap.info);
+        assert_eq!(super::super::status_of(&gap), "WARN");
+        // Cores are held exclusively: a failure.
+        let held = describe_core_placement(Some(CpusetGap::NotApplied), true);
+        assert!(!held.ok, "{}", held.info);
+        assert_eq!(super::super::status_of(&held), "MISSING");
     }
 
     #[test]

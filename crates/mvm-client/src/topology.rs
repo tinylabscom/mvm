@@ -96,6 +96,15 @@ pub fn admit_as_host(
             e.to_string(),
         )
     })?;
+    // The helper signs only a valid topology, and says only that it is not.
+    if let Err(e) = topology.validate() {
+        return Err(refuse(
+            &bytes,
+            RefusalStage::Document,
+            "the document is not a valid topology",
+            format!("{e}; every list is sorted by its key, units by name"),
+        ));
+    }
     if topology.tenant != *tenant {
         return Err(refuse(
             &bytes,

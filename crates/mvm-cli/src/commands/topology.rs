@@ -54,8 +54,9 @@ signed plan names that tenant, such as a fleet controller's.
 
 Refused, audited as topology.admission_refused, and nothing persisted:
   - when MVM_AUDIT_WITNESS is not an http(s) URL or an absolute path to a
-    regular file outside /dev (a file on this host's own disk is accepted,
-    and witnesses nothing against this host);
+    regular file outside /dev (a file on this host's own disk is accepted:
+    a file witness detects nothing a host that can rewrite both files can
+    do);
   - when FILE names a tenant other than the resolved one;
   - outside FILE's validity window, or below the last admitted generation;
   - while a machine of the tenant runs that is not a unit bound to the
@@ -159,7 +160,7 @@ fn admit(
     );
     match &row.witness_error {
         Some(e) => {
-            println!("  witness NOT delivered; the root stays queued for the next flush: {e}")
+            println!("  witness NOT delivered: {e}")
         }
         None => println!("  witness {}", row.witness.replace('_', " ")),
     }

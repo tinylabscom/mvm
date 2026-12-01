@@ -278,6 +278,16 @@ fn an_unparseable_document_leaves_none_of_its_content_in_the_chain() {
     );
 }
 
+#[test]
+fn unsorted_units_are_refused_before_signing_with_the_rule() {
+    let home = Home::new();
+    let mut unsorted = topology(1);
+    unsorted.units = vec![unit("zeta"), unit("alpha")];
+    let stderr = refused_at(&home, &home.admit(&unsorted, true), "document");
+    assert!(stderr.contains("not a valid topology"), "{stderr}");
+    assert!(stderr.contains("units by name"), "{stderr}");
+}
+
 /// Every refusal `mvmctl topology admit` can reach leaves a
 /// `topology.admission_refused` entry with its stage, and persists nothing.
 #[test]
