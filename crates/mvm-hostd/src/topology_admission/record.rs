@@ -49,8 +49,6 @@ pub(super) fn record_path(home: &Path, tenant: &str, generation: u64) -> PathBuf
     tenant_dir(home, tenant).join(file_name(generation))
 }
 
-/// Serialize admissions across tenants. Admission is rare, and one lock keeps
-/// a refusal from creating anything under the tenant's own directory.
 /// [`lock`], waiting at most `wait` for an admission in progress to finish.
 /// The holder is another process with no event to wait on, so this retries on
 /// a short backoff; admission holds the lock only while it decides, never
@@ -77,6 +75,8 @@ pub(crate) fn lock_within(home: &Path, wait: std::time::Duration) -> Result<atom
     }
 }
 
+/// Serialize admissions across tenants. Admission is rare, and one lock keeps
+/// a refusal from creating anything under the tenant's own directory.
 pub(super) fn lock(home: &Path) -> Result<atomic_io::FileLock> {
     let dir = mvm_core::config::topologies_dir_at(home);
     mvm_core::config::create_private_dir(&dir)

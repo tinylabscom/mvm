@@ -384,11 +384,16 @@ fn an_unreachable_witness_is_reported_without_its_url_secrets() {
         .local_addr()
         .unwrap()
         .port();
-    let url = format!("http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN");
-    for (generation, extra) in [(1, &[][..]), (2, &["--json"][..])] {
+    let lower = format!("http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN");
+    let upper = format!(" HTTPS://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN");
+    for (generation, url, extra) in [
+        (1, &lower, &[][..]),
+        (2, &lower, &["--json"][..]),
+        (3, &upper, &[][..]),
+    ] {
         let home = Home::new();
         let file = home.write(&topology(generation));
-        let output = home.admit_with(&file, Some(&url), extra);
+        let output = home.admit_with(&file, Some(url), extra);
         assert!(output.status.success(), "{}", stderr(&output));
         let stdout = String::from_utf8_lossy(&output.stdout);
         if extra.is_empty() {

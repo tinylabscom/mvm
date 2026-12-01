@@ -3256,7 +3256,8 @@ refused for it until it is relaunched. FILE reaches the signer helper in one
 16 KiB of compact JSON (roughly 100 units with no cells or edges).
 
 Admission requires an audit witness: `MVM_AUDIT_WITNESS` set to an
-`http(s)` URL or an absolute path to a file outside `/dev`. Otherwise it is
+`http(s)` URL (any case) or an absolute path to a regular file outside
+`/dev` that is not a link. Otherwise it is
 refused at stage `witness`. A file on the host's own disk passes the check
 and witnesses nothing against this host. After an admission a root covering
 `topology.admitted` is published and sent to the witness once, after the
@@ -3284,12 +3285,14 @@ listed. A first admission therefore refuses every running machine of the
 tenant. A running machine of any tenant whose plan cannot be read counts
 too, except a builder VM (a builder-reserved name, no plan, and the marker
 only the builder launch path writes; no workload is admitted under such a
-name). A launch admitted just before a topology is stopped by its post-start
+name), an idle warm standby the pool's own record names, and a claimed warm
+parent, which is judged by its child's plan. A launch admitted just before a topology is stopped by its post-start
 recheck if the topology does not bind it, or holds cores it may use.
 
 While any tenant on the host holds cores exclusively, every launch on a
-backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
+backend other than Firecracker (libkrun, QEMU, HVF, apple-container, Wasm)
+is refused, for every tenant,
 because only Firecracker launches can be kept off the held cores.
 Firecracker launches of floating units run on the cores left over. On a host
-where no topology was ever admitted, launches never read the machine list
+where no admitted topology holds a core, launches never read the machine list
 for placement.

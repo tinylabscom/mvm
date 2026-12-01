@@ -3687,6 +3687,8 @@ fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
         // The CLI transient's caller records its own failure.
         if !cli_transient {
             assert!(chain.contains("plan.failed"), "{chain}");
+            // The chain gets the fixed reason, never the error chain.
+            assert!(!chain.contains("no longer admit"), "{chain}");
         }
     }
 }

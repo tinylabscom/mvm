@@ -866,16 +866,29 @@ fn without_an_admitted_topology_an_unreadable_machine_list_refuses_nothing() {
     }
 }
 
-/// Once a topology is admitted, a launch is refused, audited at core placement
-/// with a fixed reason, while which machines run cannot be read.
+/// A topology that holds no core exclusively (every profile on macOS) gives
+/// placement nothing to read either.
 #[test]
-fn with_an_admitted_topology_an_unreadable_machine_list_refuses_the_launch() {
+fn with_no_core_held_an_unreadable_machine_list_refuses_nothing() {
     for break_listing in BREAKAGES {
         let host = Host::new();
         let plan = plan();
         let mut other = topology_for(&plan, 1);
         other.tenant = TenantId("other-tenant".to_string());
         host.admit_topology(&other);
+        break_listing(host.home.path());
+        host.admit(&plan).expect("admitted: nothing is held");
+    }
+}
+
+/// Once a topology holds cores, a launch is refused, audited at core placement
+/// with a fixed reason, while which machines run cannot be read.
+#[test]
+fn with_an_admitted_topology_an_unreadable_machine_list_refuses_the_launch() {
+    for break_listing in BREAKAGES {
+        let host = Host::new();
+        let plan = plan();
+        host.admit_topology_on(&holding_core_zero(&plan), true);
         break_listing(host.home.path());
 
         let err = host.admit(&plan).expect_err("refused");

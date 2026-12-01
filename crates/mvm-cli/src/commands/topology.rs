@@ -50,22 +50,23 @@ as a number, which bounds it to about 16 KiB of compact JSON: roughly 100
 units with no cells or edges.
 
 Refused, audited as topology.admission_refused, and nothing persisted:
-  - when MVM_AUDIT_WITNESS is not an http(s) URL or an absolute path
-    outside /dev (a file on this host's own disk is accepted, and
-    witnesses nothing against this host);
+  - when MVM_AUDIT_WITNESS is not an http(s) URL or an absolute path to a
+    regular file outside /dev (a file on this host's own disk is accepted,
+    and witnesses nothing against this host);
   - when FILE names a tenant other than the resolved one;
   - outside FILE's validity window, or below the last admitted generation;
   - while a machine of the tenant runs that is not a unit bound to the
     last admitted generation and still declared here, listed by name: a
     first admission refuses every running machine of the tenant, and a
     machine of any tenant whose plan cannot be read counts (builder VMs
-    excepted);
+    and idle warm standbys excepted);
   - when the backend cannot enforce a requirement, a core is missing or
     held, or the host budget cannot hold every unit at once.
 
 While any tenant on this host holds cores exclusively, every launch on a
-backend other than Firecracker (libkrun, QEMU) is refused, for every
-tenant; Firecracker launches of floating units run on the cores left over.";
+backend other than Firecracker (libkrun, QEMU, HVF, apple-container,
+Wasm) is refused, for every tenant; Firecracker launches of floating units
+run on the cores left over.";
 
 pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Result<()> {
     match args.action {

@@ -92,11 +92,9 @@ pub(super) fn undo_launch_with(
     }
     if (audit_policy == FailureAuditPolicy::LegacyImmediate || stopped.is_ok())
         && let Some(emitter) = undo.emitter
-        && let Err(e) = emitter.emit_failed(
-            undo.admitted.plan(),
-            undo.stage,
-            &format!("{err:#}", err = undo.err),
-        )
+        // The chain gets the fixed reason; the error, which can carry host
+        // paths and io text, goes to the caller only.
+        && let Err(e) = emitter.emit_failed(undo.admitted.plan(), undo.stage, undo.reason)
     {
         tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
     }

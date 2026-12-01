@@ -316,6 +316,7 @@ pub(crate) fn admitted_topologies(
         Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
     };
     let mut admitted = Vec::new();
+    let mut trusted = None;
     for entry in entries {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -328,8 +329,11 @@ pub(crate) fn admitted_topologies(
             continue;
         }
         let tenant = TenantId(name);
-        if let Some(topology) = super::last_admitted_topology(home, &tenant, host_signer_keys_dir)?
-        {
+        let trusted = match &mut trusted {
+            Some(trusted) => trusted,
+            slot @ None => slot.insert(super::trusted_topology_signers(host_signer_keys_dir)?),
+        };
+        if let Some(topology) = super::verified_last_record(home, &tenant, trusted)? {
             admitted.push((tenant, topology));
         }
     }

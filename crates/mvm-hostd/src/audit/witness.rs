@@ -94,9 +94,15 @@ impl WitnessSink for FileWitnessSink {
         format!("file:{}", self.path.display())
     }
 
-    /// An absolute path that is not a device.
+    /// An absolute path outside /dev that is a regular file, not a link, or
+    /// does not exist yet.
     fn keeps_roots(&self) -> bool {
-        self.path.is_absolute() && !self.path.starts_with("/dev")
+        self.path.is_absolute()
+            && !self.path.starts_with("/dev")
+            && match std::fs::symlink_metadata(&self.path) {
+                Ok(meta) => meta.file_type().is_file(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            }
     }
 
     fn witness(&self, roots: &[SignedAuditRoot]) -> Result<()> {
@@ -118,11 +124,22 @@ impl WitnessSink for FileWitnessSink {
                 format!("creating witness directory {} privately", parent.display())
             })?;
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("opening witness file {}", self.path.display()))?;
+        // Never follow a link, never block on a FIFO, and write only to a
+        // regular file: a pipe nobody reads would hang the caller forever.
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.path)
+                .with_context(|| format!("opening witness file {}", self.path.display()))?
+        };
+        anyhow::ensure!(
+            file.metadata()?.file_type().is_file(),
+            "witness {} is not a regular file",
+            self.path.display()
+        );
         file.write_all(&buf)
             .with_context(|| format!("writing to witness file {}", self.path.display()))?;
         file.sync_data()
@@ -202,7 +219,7 @@ fn post_failure(error: &mvm_http::Error) -> &'static str {
 
 impl WitnessSink for HttpWitnessSink {
     fn name(&self) -> String {
-        format!("http:{}", self.display())
+        self.display()
     }
 
     fn mark_key(&self) -> String {
@@ -456,12 +473,19 @@ pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> 
 /// is the default: a witness the operator did not choose would be a network
 /// call they did not ask for.
 pub fn configured_sink() -> Option<Box<dyn WitnessSink>> {
-    let raw = std::env::var("MVM_AUDIT_WITNESS").ok()?;
+    sink_for(&std::env::var("MVM_AUDIT_WITNESS").ok()?)
+}
+
+/// The sink a configured value names: HTTP when the client's own URL parser
+/// reads an http(s) scheme, in any case; a file otherwise.
+pub(crate) fn sink_for(raw: &str) -> Option<Box<dyn WitnessSink>> {
     let value = raw.trim();
     if value.is_empty() {
         return None;
     }
-    if value.starts_with("http://") || value.starts_with("https://") {
+    let http =
+        mvm_http::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if http {
         Some(Box::new(HttpWitnessSink::new(value)))
     } else {
         Some(Box::new(FileWitnessSink::new(value)))
@@ -508,7 +532,7 @@ pub fn flush_configured(audit_dir: &Path, tenant: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audit::test_fixtures::AuditDir;
     use std::sync::Mutex;
@@ -541,7 +565,7 @@ mod tests {
         }
     }
 
-    fn root(tree_size: u64) -> SignedAuditRoot {
+    pub(crate) fn root(tree_size: u64) -> SignedAuditRoot {
         SignedAuditRoot {
             tenant: "local".to_string(),
             tree_size,
@@ -856,8 +880,31 @@ mod tests {
                 .and_then(|u| u.host_str().map(str::to_string))
             {
                 Some(host) => assert!(name.contains(&host), "{raw:?}: {name} vs {host}"),
-                None => assert_eq!(name, format!("http:{INVALID_WITNESS_URL}"), "{raw:?}"),
+                None => assert_eq!(name, INVALID_WITNESS_URL, "{raw:?}"),
             }
         }
+    }
+
+    /// A configured value is classified by the client's own URL parser, in
+    /// any case, so a URL never falls through to a file sink whose name would
+    /// echo it.
+    #[test]
+    fn a_configured_url_in_any_case_is_an_http_sink_whose_name_hides_its_secrets() {
+        for (raw, secrets) in [
+            (
+                " HTTPS://user:SECRETA@127.0.0.1:1/x?t=SECRETB",
+                &["SECRETA", "SECRETB"][..],
+            ),
+            ("Http://SECRETC@127.0.0.1:1/", &["SECRETC"]),
+            ("http:/\\/SECRETL@127.0.0.1:1/", &["SECRETL"]),
+        ] {
+            let sink = sink_for(raw).expect("a sink");
+            assert!(sink.keeps_roots(), "{raw:?} is an http(s) URL");
+            for secret in secrets {
+                assert!(!sink.name().contains(secret), "{raw:?}: {}", sink.name());
+            }
+        }
+        assert!(!sink_for("relative/path").expect("a sink").keeps_roots());
+        assert!(sink_for("  ").is_none());
     }
 }

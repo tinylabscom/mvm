@@ -857,10 +857,18 @@ fn a_first_admission_refuses_every_running_machine_of_the_tenant() {
     // Even one that shares a unit's name: nothing could have bound it yet.
     running_plan(&host, "worker-vm", &plan_for(TENANT, "worker"));
     running_plan(&host, "stray-vm", &plan_for(TENANT, "stray"));
-    running(&host, "mystery-vm");
+    // A process of its own: one the planned machines' does not explain.
+    let mut other_process = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mystery = running(&host, "mystery-vm");
+    std::fs::write(mystery.join("libkrun.pid"), other_process.id().to_string()).unwrap();
     running_plan(&host, "globex-vm", &plan_for("globex", "stray"));
 
     let mut listed = strays(&host, &topology(1));
+    other_process.kill().unwrap();
+    other_process.wait().unwrap();
     listed.sort();
     assert_eq!(
         listed,
@@ -1127,10 +1135,8 @@ fn a_witness_that_cannot_keep_roots_is_refused() {
 #[test]
 fn a_failed_witness_send_is_reported_with_the_admission() {
     let host = Host::new();
-    let blocker = host.home.path().join("not-a-dir");
-    std::fs::write(&blocker, b"file").unwrap();
     let keys = host.keys();
-    let sink = FileWitnessSink::new(blocker.join("roots.jsonl"));
+    let sink = FailingSink;
     let outcome = admit_topology(&TopologyAdmissionRequest {
         tenant: &TenantId(TENANT.to_string()),
         signed: &host.sign(&topology(1)),
@@ -1315,4 +1321,150 @@ fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
         "{err:#}"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// Record `name` in the warm pool, as its launcher does, at this process.
+fn pool_record(name: &str, state: mvm_contract::protocol::vm_backend::StandbyState) {
+    let dir = mvm_core::config::pool_standby_dir(name).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({
+        "id": name,
+        "control_socket": dir.join("control.sock"),
+        "pid": std::process::id(),
+        "kernel_sha256": "00",
+        "vcpus": 1,
+        "mem_mib": 256,
+        "binding_nonce": "n",
+        "spawned_unix_secs": 0,
+        "state": state,
+    });
+    std::fs::write(dir.join("standby.json"), record.to_string()).unwrap();
+}
+
+/// An idle implicit standby holds no plan and runs no workload: it does not
+/// hold back admission. Its pool record is the evidence, not its name.
+#[test]
+fn an_idle_warm_standby_does_not_block_admission_but_its_name_alone_proves_nothing() {
+    use mvm_contract::protocol::vm_backend::StandbyState;
+    let standby = "standby-0123456789abcdef";
+    {
+        let host = Host::new();
+        running(&host, standby);
+        // No pool record: a forged name.
+        assert_eq!(
+            strays(&host, &topology(1)),
+            [format!("{standby} (its plan cannot be read)")]
+        );
+        pool_record(standby, StandbyState::Idle);
+        admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    }
+    {
+        // Claimed, with no plan yet beside it: not exempt.
+        let host = Host::new();
+        running(&host, standby);
+        pool_record(standby, StandbyState::Claimed);
+        assert_eq!(
+            strays(&host, &topology(1)),
+            [format!("{standby} (its plan cannot be read)")]
+        );
+    }
+    {
+        // A standby-named machine with a plan is judged on its plan.
+        let host = Host::new();
+        running_plan(&host, standby, &plan_for(TENANT, "stray"));
+        pool_record(standby, StandbyState::Idle);
+        assert_eq!(strays(&host, &topology(1)), [standby]);
+    }
+}
+
+/// After a warm claim the parent's dir names the process that now runs the
+/// claimed child; the child's plan decides, so a stray child is still refused.
+#[test]
+fn a_claimed_standby_is_judged_by_the_childs_plan() {
+    let host = Host::new();
+    running(&host, "standby-00000000000000aa");
+    running_plan(&host, "child-vm", &plan_for(TENANT, "stray"));
+    assert_eq!(strays(&host, &topology(1)), ["child-vm"]);
+}
+
+/// A FIFO or a link is no witness: it is refused before anything persists,
+/// and writing to one fails at once rather than blocking.
+#[test]
+fn a_witness_that_is_a_fifo_or_a_link_is_refused_and_never_blocks() {
+    let host = Host::new();
+    let fifo = host.home.path().join("witness.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let link = host.home.path().join("witness.link");
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    for target in [&fifo, &link] {
+        let sink = FileWitnessSink::new(target);
+        assert!(check_witness(Some(&sink)).is_err(), "{}", target.display());
+        let started = std::time::Instant::now();
+        assert!(
+            crate::audit::witness::WitnessSink::witness(
+                &sink,
+                &[crate::audit::witness::tests::root(1)]
+            )
+            .is_err()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+    assert!(host.records().is_empty());
+}
+
+/// Signatures carry no domain tag: a signed verb grant never verifies as a
+/// topology, nor a topology as a verb grant.
+#[test]
+fn a_signed_verb_grant_and_a_signed_topology_never_verify_as_each_other() {
+    let host = Host::new();
+    let trusted = trusted_topology_signers(Some(&host.keys())).unwrap();
+    let refs: Vec<(&str, &VerifyingKey)> = trusted.iter().map(|(i, k)| (i.as_str(), k)).collect();
+    let grant = br#"{"session_id":"s","verbs":["Exec"]}"#.to_vec();
+    let signature = ed25519_dalek::Signer::sign(&host.signer.signing, &grant)
+        .to_bytes()
+        .to_vec();
+    let as_topology = SignedTopology {
+        sig_alg: mvm_contract::plan::topology::SignatureSuite::Ed25519,
+        signed: mvm_contract::protocol::signing::SignedPayload {
+            payload: grant,
+            signature,
+            signer_id: host_signer_id(),
+        },
+    };
+    assert!(verify_topology(&as_topology, &refs).is_err());
+
+    let signed_topology = host.sign(&topology(1));
+    assert!(
+        serde_json::from_slice::<mvm_contract::plan::verb_grant::VerbGrant>(
+            &signed_topology.signed.payload
+        )
+        .is_err()
+    );
+}
+
+/// A refused witness value is never echoed: it may carry credentials.
+#[test]
+fn a_refused_witness_value_is_never_echoed() {
+    let sink = crate::audit::witness::sink_for("relative/SECRETVALUE").unwrap();
+    let refusal = check_witness(Some(&*sink)).unwrap_err();
+    assert!(!refusal.to_string().contains("SECRETVALUE"), "{refusal}");
+}
+
+/// A sink that accepts the configuration and refuses every root.
+struct FailingSink;
+
+impl crate::audit::witness::WitnessSink for FailingSink {
+    fn name(&self) -> String {
+        "test:failing".to_string()
+    }
+    fn keeps_roots(&self) -> bool {
+        true
+    }
+    fn witness(&self, _roots: &[mvm_contract::merkle::SignedAuditRoot]) -> Result<()> {
+        anyhow::bail!("unreachable")
+    }
 }

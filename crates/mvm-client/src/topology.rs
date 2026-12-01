@@ -16,7 +16,7 @@ use mvm_hostd::audit::emitter::AuditEmitter;
 use mvm_hostd::audit::host_keypair;
 use mvm_hostd::topology_admission::{
     HostCpus, MACHINES_UNREADABLE, OTHER_TENANT, RefusalStage, TopologyAdmissionRequest,
-    admit_topology, refuse_before_admission, refuse_unnamed_tenant,
+    admit_topology, check_witness, refuse_before_admission, refuse_unnamed_tenant,
 };
 
 pub use mvm_hostd::topology_admission::{
@@ -105,6 +105,16 @@ pub fn admit_as_host(
                 "it names {}, admission is for {}",
                 topology.tenant.0, tenant.0
             ),
+        ));
+    }
+    // Before anything starts: a refused witness must not leave a daemon.
+    let witness = mvm_hostd::audit::witness::configured_sink();
+    if let Err(refusal) = check_witness(witness.as_deref()) {
+        return Err(refuse(
+            &bytes,
+            refusal.stage,
+            refusal.reason,
+            refusal.detail,
         ));
     }
     let host_cpus = probe(&emitter, tenant, &bytes, backend)?;

@@ -104,9 +104,12 @@ before and boot, with the same image, size, placement and isolation, a unit
 the new generation still declares. A first admission therefore refuses every
 running machine of the tenant. A running machine of any tenant whose plan
 cannot be read counts against admission, unless its placement owner record
-names another tenant or it is a builder VM: a builder-reserved name, no plan,
-no owner record, and the marker only the builder launch path writes (plan
-admission refuses a workload under a builder-reserved name); so does a
+names another tenant, or it has no plan file and no owner record and is one
+of: a builder VM (a builder-reserved name and the marker only the builder
+launch path writes; plan admission refuses a workload under such a name), an
+idle warm standby (the pool's own record names it, at this process, and it is
+not claimed), or the process of another listed machine that has a plan (a
+warm parent after its claim, judged by its child's plan); so does a
 machine list that cannot be read at all, and a machine whose owner record
 names another unit than its plan. There is no override and no withdrawal:
 once admitted, a tenant stays under the profile, and a change is a new
@@ -130,9 +133,15 @@ contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
 recheck sees the new record, or the admission, which reads the running
 machines under the same lock afterwards, sees the VM. This holds where the
 VM's live marker is on disk before the start returns: Firecracker writes
-`fc.pid` when it spawns the VMM, libkrun and HVF wait for their supervisor's
-marker, and QEMU writes `qemu.pid` before it daemonizes. Apple-container
-starts through the HVF supervisor, which was not checked separately.
+`fc.pid` when it spawns the VMM (cold start, idle-pool claim, and fork
+restore, which starts its VMM through the same daemon path), libkrun and HVF
+wait for their supervisor's marker, an HVF warm claim links the child's
+marker to the live parent's before resuming it, apple-container starts
+through the HVF supervisor, and QEMU writes `qemu.pid` before it daemonizes.
+It is not closed for Wasm: a Wasm module leaves no live marker and has
+already run to completion when the recheck fires, so a Wasm launch admitted
+just before a tenant's first topology runs unbound. Wasm holds no cores and
+is opt-in.
 
 Limit: the persisted plan beside a machine is not bound to its boot's pid, as
 the placement owner record is. Firecracker, libkrun, HVF and apple-container
@@ -143,11 +152,12 @@ left by an earlier boot of the same machine name is read as the running
 one's.
 
 While any tenant on a host holds cores exclusively, every launch there on a
-backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,
+backend other than Firecracker (libkrun, QEMU, HVF, apple-container, Wasm) is
+refused, for every tenant,
 since only Firecracker's spawn scope keeps a launch off the held cores.
 Firecracker launches of floating units run on the cores left over. Scoping
-this to the tenant that holds the cores is open. A host on which no topology
-was ever admitted does not read its machine list to place a launch.
+this to the tenant that holds the cores is open. A host on which no admitted
+topology holds a core does not read its machine list to place a launch.
 
 The topology is a new signed format, so it names its algorithms from its first
 version (section 12).

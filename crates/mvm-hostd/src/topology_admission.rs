@@ -235,10 +235,23 @@ pub(crate) fn last_admitted_topology(
             tenant.0
         )
     })?;
+    if record::last_admitted(home, &tenant.0)?.is_none() {
+        return Ok(None);
+    }
+    let trusted = trusted_topology_signers(host_signer_keys_dir)?;
+    verified_last_record(home, tenant, &trusted)
+}
+
+/// [`last_admitted_topology`] against signers the caller already loaded, so
+/// reading every tenant's record loads them once.
+pub(crate) fn verified_last_record(
+    home: &Path,
+    tenant: &TenantId,
+    trusted: &[(String, VerifyingKey)],
+) -> Result<Option<Topology>> {
     let Some(last) = record::last_admitted(home, &tenant.0)? else {
         return Ok(None);
     };
-    let trusted = trusted_topology_signers(host_signer_keys_dir)?;
     let trusted_refs: Vec<(&str, &VerifyingKey)> =
         trusted.iter().map(|(id, key)| (id.as_str(), key)).collect();
     let topology = verify_topology(&last.signed, &trusted_refs)
@@ -329,17 +342,7 @@ fn decide(
     known: &mut Option<Known>,
 ) -> Result<Decision, TopologyRefused> {
     let tenant = request.tenant.0.as_str();
-    match request.witness {
-        None => return Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, "")),
-        Some(sink) if !sink.keeps_roots() => {
-            return Err(refused(
-                RefusalStage::Witness,
-                WITNESS_UNUSABLE,
-                sink.name(),
-            ));
-        }
-        Some(_) => {}
-    }
+    check_witness(request.witness)?;
     let (topology, signer_id) = verify(request)?;
     let digest = topology.digest();
     *known = Some(Known {
@@ -501,7 +504,25 @@ fn check_window(topology: &Topology, now: UtcTimestamp) -> Result<(), TopologyRe
 const WITNESS_REQUIRED: &str = "the critical-systems profile requires an off-host audit \
      witness; set MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite";
 const WITNESS_UNUSABLE: &str = "MVM_AUDIT_WITNESS must be an http(s) URL or an absolute path \
-     to a file outside /dev";
+     to a regular file outside /dev";
+
+/// Refuse a missing witness, or one that cannot keep what it is sent. The
+/// configured value is never echoed: it may carry credentials.
+///
+/// # Errors
+///
+/// The refusal, at stage witness.
+pub fn check_witness(witness: Option<&dyn WitnessSink>) -> Result<(), TopologyRefused> {
+    match witness {
+        None => Err(refused(RefusalStage::Witness, WITNESS_REQUIRED, "")),
+        Some(sink) if !sink.keeps_roots() => Err(refused(
+            RefusalStage::Witness,
+            WITNESS_UNUSABLE,
+            "<invalid witness sink>",
+        )),
+        Some(_) => Ok(()),
+    }
+}
 
 /// A document naming another tenant than admission is for.
 pub const OTHER_TENANT: &str = "the topology names another tenant";
@@ -563,8 +584,12 @@ pub(crate) fn recheck_admission(
         return Ok(());
     }
     let _lock = record::lock_within(home, wait)?;
-    let own = last_admitted_topology(home, &plan.tenant, None)?;
-    let unit = check_topology_binding(plan, own.as_ref())?;
+    let topologies = placement::admitted_topologies(home, None)?;
+    let own = topologies
+        .iter()
+        .find(|(tenant, _)| *tenant == plan.tenant)
+        .map(|(_, topology)| topology);
+    let unit = check_topology_binding(plan, own)?;
     use mvm_contract::plan::topology::CorePlacement;
     use mvm_contract::protocol::cpu_set::CpuSet;
     // The launch's own exclusive cores are its to use.
@@ -572,7 +597,7 @@ pub(crate) fn recheck_admission(
         Some(CorePlacement::Exclusive(cores)) => CpuSet::from_cores(cores),
         Some(CorePlacement::Floating) | None => CpuSet::default(),
     };
-    let held = placement::admitted_topologies(home, None)?
+    let held = topologies
         .iter()
         .fold(CpuSet::default(), |held, (_, topology)| {
             held.union(&placement::exclusive_cores(topology))
@@ -596,6 +621,25 @@ fn check_running_units(
     previous: Option<&Topology>,
     topology: &Topology,
 ) -> Result<(), TopologyRefused> {
+    let pid_of = |name: &str| {
+        use mvm_vmm::host::process_liveness::{live_process_pid_file, read_pid_file};
+        live_process_pid_file(&mvm_core::config::vm_state_dir_at(home, name))
+            .and_then(|marker| read_pid_file(&marker))
+    };
+    // The processes some machine with a readable plan runs. A planless dir
+    // whose process is one of these (a warm parent after its claim) is that
+    // machine, and is judged by its plan.
+    let planned: std::collections::BTreeSet<i32> = live
+        .iter()
+        .filter(|machine| {
+            crate::audit::plan_persist::read_plan_at(
+                &mvm_core::config::vm_state_dir_at(home, &machine.name)
+                    .join(crate::audit::plan_persist::PLAN_FILENAME),
+            )
+            .is_ok()
+        })
+        .filter_map(|machine| pid_of(&machine.name))
+        .collect();
     let stray: Vec<String> = live
         .iter()
         .filter_map(|machine| {
@@ -617,9 +661,19 @@ fn check_running_units(
                 Ok(plan) if still_admitted(&plan, previous, topology) => None,
                 Ok(_) => Some(machine.name.clone()),
                 Err(_) if owner.is_some_and(|owner| owner.tenant != *tenant) => None,
-                // A builder VM: no plan at all, no owner, and the marker only the
-                // builder launch path writes. A name alone proves nothing.
-                Err(_) if owner.is_none() && is_builder(home, &machine.name, &plan_path) => None,
+                // No plan at all and no owner: a builder VM (its marker), an idle
+                // warm standby (its pool record, at this pid), or the process of
+                // a machine judged by its own plan. A name alone proves nothing.
+                Err(_)
+                    if owner.is_none()
+                        && plan_absent(&plan_path)
+                        && (is_builder(home, &machine.name)
+                            || pid_of(&machine.name).is_some_and(|pid| {
+                                planned.contains(&pid) || is_idle_standby(&machine.name, pid)
+                            })) =>
+                {
+                    None
+                }
                 Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
             }
         })
@@ -634,11 +688,33 @@ fn check_running_units(
     ))
 }
 
-fn is_builder(home: &Path, name: &str, plan_path: &Path) -> bool {
-    let dir = mvm_core::config::vm_state_dir_at(home, name);
+fn plan_absent(plan_path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_builder(home: &Path, name: &str) -> bool {
     mvm_core::naming::is_builder_owned_vm_name(name)
-        && dir.join(mvm_core::naming::BUILDER_STATE_MARKER).is_file()
-        && matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && mvm_core::config::vm_state_dir_at(home, name)
+            .join(mvm_core::naming::BUILDER_STATE_MARKER)
+            .is_file()
+}
+
+/// An idle warm standby: the pool's own record for `name` names this process
+/// and has not been claimed. A claimed standby becomes a workload with a plan.
+fn is_idle_standby(name: &str, pid: i32) -> bool {
+    let Ok(dir) = mvm_core::config::pool_standby_dir(name) else {
+        return false;
+    };
+    std::fs::read(dir.join("standby.json"))
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
+        })
+        .is_some_and(|record| {
+            record.id == name
+                && i64::from(record.pid) == i64::from(pid)
+                && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
+        })
 }
 
 /// Whether `plan` is bound to `previous` and would be admitted, unchanged but
@@ -865,11 +941,7 @@ pub fn refuse_before_admission(
 ///
 /// The unaudited [`TopologyRefused`] at stage tenant.
 pub fn refuse_unnamed_tenant(tenant: &TenantId) -> Result<()> {
-    // A NUL or a name past the filesystem's limit names no file either.
-    if crate::audit::prune_pins::validate_tenant(&tenant.0).is_err()
-        || tenant.0.contains('\0')
-        || tenant.0.len() > 200
-    {
+    if crate::audit::prune_pins::validate_tenant(&tenant.0).is_err() {
         return Err(refused(
             RefusalStage::Tenant,
             "the tenant is not a single path component, so no audit chain can be named",

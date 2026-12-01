@@ -108,12 +108,27 @@ pub(super) fn admit_core_placement(
             refusal,
         )
     };
-    // No topology admitted on this host: nothing holds a core, and no machine
-    // entry is read, so one unreadable entry cannot refuse every launch here.
-    if crate::topology_admission::placement::admitted_topologies(home, host_signer_keys_dir)
-        .map_err(audit)?
-        .is_empty()
-    {
+    // An exclusive unit gets its own cores; nothing else is read.
+    if let Some(cpus) = unit.and_then(exclusive) {
+        return Ok(Some(AdmittedPlacement {
+            cpus,
+            exclusive: true,
+        }));
+    }
+    // No admitted topology holds a core: nothing is held (a running machine
+    // keeps its placement across generations, so none holds one either), and
+    // no machine entry is read, so one unreadable entry refuses nothing.
+    let topologies =
+        crate::topology_admission::placement::admitted_topologies(home, host_signer_keys_dir)
+            .map_err(|e| {
+                audit(anyhow::anyhow!(
+                    "the admitted topology records cannot be read"
+                ))
+                .context(format!("{e:#}"))
+            })?;
+    if topologies.iter().all(|(_, topology)| {
+        crate::topology_admission::placement::exclusive_cores(topology).is_empty()
+    }) {
         return Ok(None);
     }
     // The chain gets a fixed reason; paths and io text reach the caller only.
