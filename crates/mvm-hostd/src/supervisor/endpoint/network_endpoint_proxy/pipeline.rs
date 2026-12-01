@@ -317,8 +317,8 @@ impl SubstitutionService {
         let action = flow.redaction_action.clone();
         let producer_destination = destination.clone();
         let producer = tokio::spawn(async move {
-            // What fired on bytes already handed on; recorded on every failure
-            // exit too, since an audit-only destination received them unmasked.
+            // What fired on bytes already handed on; recorded on every exit, so
+            // an audit-only destination's unmasked bytes are always named.
             let mut hits = RedactionHits::default();
             let mut forwarded = false;
             let masks = action.masks();
@@ -1259,6 +1259,39 @@ mod server_tests {
         );
     }
 
+    /// The buffered `process` and `process_stream` paths record the request's
+    /// hits before awaiting the upstream, so a request dropped while it waits
+    /// still names the rule, unmasked.
+    #[tokio::test]
+    async fn a_buffered_request_dropped_while_waiting_on_the_upstream_records_its_hit() {
+        for streamed_response in [false, true] {
+            let upstream_has_it = Arc::new(tokio::sync::Notify::new());
+            let (service, signer, _dir) =
+                audit_only_service_with(Arc::new(StalledForwarder(Arc::clone(&upstream_has_it))));
+            let wire = mvm_core::substitution_wire::WireRequest {
+                method: "POST".into(),
+                url: "https://logs.example.com/ingest".into(),
+                headers: Vec::new(),
+                body_b64: B64.encode(b"key AKIAIOSFODNN7EXAMPLE"),
+            };
+            let task_service = Arc::clone(&service);
+            let request = tokio::spawn(async move {
+                if streamed_response {
+                    let _ = task_service.process_stream(wire).await;
+                } else {
+                    let _ = task_service.process(wire).await;
+                }
+            });
+            upstream_has_it.notified().await;
+            request.abort();
+            let hit = redacted_entries(&signer)
+                .into_iter()
+                .find(|labels| labels.get("categories").is_some_and(|c| c.contains("aws")))
+                .unwrap_or_else(|| panic!("streamed_response={streamed_response}: no hit"));
+            assert_eq!(hit.get("masked").map(String::as_str), Some("false"));
+        }
+    }
+
     /// A completed stream records each hit once: the header's key and the
     /// body's email are each named in exactly one entry.
     #[tokio::test]
@@ -1287,12 +1320,7 @@ mod server_tests {
                 .filter(|labels| labels.get("categories").is_some_and(|c| c.contains(rule)))
                 .count()
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while (naming("aws") == 0 || naming("email") == 0) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        // Let any duplicate land before counting.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Every entry is written before the response channel closes.
         assert_eq!(naming("aws"), 1, "{:?}", redacted_entries(&signer));
         assert_eq!(naming("email"), 1, "{:?}", redacted_entries(&signer));
     }

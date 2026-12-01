@@ -413,8 +413,8 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
   the rules it matched are on the chain, with `masked=false`, even if the
   upstream then fails, the response is refused, or the guest resets the
   request while it waits for an answer. What fires on the response is
-  recorded when the exchange ends, so a streamed exchange records the request
-  and the response in separate entries.
+  recorded when the exchange ends. An exchange can therefore write up to three
+  entries (request head, streamed request body, response), in no fixed order.
 - A destination that a bound secret may reach cannot be audit-only: the
   endpoint refuses to start, naming the secret. That includes a wildcard that
   covers a bound host, and a plan whose default action is audit-only.

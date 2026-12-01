@@ -443,20 +443,7 @@ impl AuditEmitter {
         plan: &ExecutionPlan,
         destinations: &[mvm_core::network_policy::HostPort],
     ) -> Result<()> {
-        // `*` stands for the default action, which covers every destination
-        // no profile names. One predicate decides this and the
-        // `secret.redacted` `masked` label.
-        let audit_only: Vec<&str> = (!plan.redaction.default.masks())
-            .then_some("*")
-            .into_iter()
-            .chain(
-                plan.redaction
-                    .profiles
-                    .iter()
-                    .filter(|profile| !profile.action.masks())
-                    .map(|profile| profile.host.as_str()),
-            )
-            .collect();
+        let audit_only = plan.redaction.audit_only_hosts();
         if destinations.is_empty() && audit_only.is_empty() {
             return Ok(());
         }

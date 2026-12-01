@@ -1264,8 +1264,7 @@ fn record_egress_destinations(
     plan: &mvm_core::plan::ExecutionPlan,
     emit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let downgrades = !plan.redaction.default.masks()
-        || plan.redaction.profiles.iter().any(|p| !p.action.masks());
+    let downgrades = !plan.redaction.audit_only_hosts().is_empty();
     match emit() {
         Err(e) if downgrades => {
             Err(e.context("recording the plan's audit-only redaction destinations"))

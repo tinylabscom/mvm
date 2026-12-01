@@ -109,9 +109,6 @@ impl SubstitutionService {
         })
     }
 
-    /// Record how a forward that carried a substituted credential ended. A
-    /// flow that substituted nothing records nothing: without a credential
-    /// there is no hand-off for the outcome to complete.
     /// Record what fired on the request as it leaves, before the forward is
     /// awaited, and clear it from the flow: a request future dropped while it
     /// waits on the upstream (a guest reset, a client disconnect) still leaves
@@ -127,6 +124,10 @@ impl SubstitutionService {
         .await;
     }
 
+    /// Record how a forward ended: the hits the flow still holds when it did
+    /// not complete, and, for a flow that carried a substituted credential,
+    /// the outcome. A flow that substituted nothing records no outcome:
+    /// without a credential there is no hand-off for it to complete.
     pub(super) async fn audit_forward_outcome(&self, flow: &PreparedFlow, outcome: ForwardOutcome) {
         // An exit that holds a flow and ends other than `Completed` reports
         // here once, so this is where it records what fired on the response
