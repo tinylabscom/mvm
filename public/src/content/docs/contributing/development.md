@@ -886,7 +886,14 @@ Two rules keep that split honest:
   enforcement is `security-lane-watch.yml`, which opens or updates one
   tracking issue, and the release-tag run before anything ships.
   `cargo-deny` and `cargo-audit` are the exception: `ci.yml` calls
-  `supply-chain.yml` when a pull request changes dependencies. Moving the
+  `supply-chain.yml` when a pull request changes dependencies. Both tools
+  skip crates Cargo builds from a local path, so the `cargo-audit` jobs also
+  run `xtask check-vendored-advisories`: it scans the crates vendored under
+  `third_party/` at their vendored versions with the same advisory database
+  and `deny.toml` ignore list, and fails when `third_party/` holds a crate the
+  root `[patch.crates-io]` table does not name. It needs the network for yank
+  status; with `CARGO_NET_OFFLINE=true` it uses the local database and index
+  cache, and fails on any yank it cannot check. Moving the
   cheap claim lanes onto pull requests would add runner cost but little
   wall-clock time; that trade is a maintainer's decision and is not taken.
 
@@ -921,7 +928,7 @@ out of `check-all` without a recorded reason.
 | Fuzz targets compile | `ci.yml` `lint-policy` (when a manifest or fuzz dir changes) | `cargo check --locked --manifest-path crates/<crate>/fuzz/Cargo.toml --all-targets` |
 | Fuzz runs | `security.yml` `fuzz` (nightly, tags) | `just test fuzz fuzz_guest_request`, or `cargo +nightly fuzz run <target>` in the fuzz directory |
 | eBPF telemetry | `ci-main.yml` `test-ebpf-telemetry` | `just check ebpf`, then `cargo test -p mvm-hostd --features ebpf-telemetry --lib` |
-| Supply chain | `security.yml` `cargo-deny`, `cargo-audit` (nightly, tags) | `just lint supply-chain` |
+| Supply chain | `security.yml` `cargo-deny`, `cargo-audit` (nightly, tags; `cargo-audit` also runs `check-vendored-advisories`) | `just lint supply-chain` |
 | Release build | `release.yml` `build` | `just build release` |
 | Linux-gated and feature-gated type checks | `ci.yml` `test-workspace-build` | `just check gated` |
 

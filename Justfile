@@ -281,6 +281,7 @@ lint SUBSET="all":
       supply-chain)
         cargo audit
         cargo deny check
+        cargo run -p xtask -- check-vendored-advisories
         ;;
       all)
         fmt
