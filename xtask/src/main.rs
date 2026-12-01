@@ -697,7 +697,7 @@ fn main() -> Result<()> {
                 "  check-duplicate-majors                  Plan 200: assert no new crate resolves at two incompatible majors"
             );
             eprintln!(
-                "  check-vendored-advisories               scan the crates vendored under third_party/ for advisories, as cargo audit skips path dependencies"
+                "  check-vendored-advisories               match the crates vendored under third_party/ against RustSec and crates.io yanks, as cargo audit skips path dependencies"
             );
             eprintln!(
                 "  check-binary-size --path P --budget-bytes N  Plan 200: assert a built release binary stays within a byte budget"

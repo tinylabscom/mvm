@@ -320,8 +320,8 @@ pub(crate) const NOT_IN_LINT_LANE: &[(&str, &str)] = &[
     ),
     (
         "check-vendored-advisories",
-        "needs cargo-audit and the advisory database; runs in the cargo-audit \
-         jobs of security.yml and supply-chain.yml",
+        "needs the freshly fetched advisory database and the crates.io index; runs \
+         after cargo-audit in the cargo-audit jobs of security.yml and supply-chain.yml",
     ),
     (
         "check-kernel-pin-freshness",

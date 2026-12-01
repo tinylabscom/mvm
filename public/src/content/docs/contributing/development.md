@@ -888,19 +888,17 @@ Two rules keep that split honest:
   `cargo-deny` and `cargo-audit` are the exception: `ci.yml` calls
   `supply-chain.yml` when a pull request changes dependencies. Both tools
   skip crates Cargo builds from a local path, so the `cargo-audit` jobs also
-  run `xtask check-vendored-advisories`: it scans the crates vendored under
-  `third_party/` at their vendored versions with the same advisory database
-  and `deny.toml` ignore list, and fails when `third_party/` holds a crate the
-  root `[patch.crates-io]` table does not name. It runs the `cargo-audit`
-  binary directly, at the version `.github/actions/supply-chain-check` pins,
-  with a cleared environment, a cargo home of its own and its own config
-  file, so a local `audit.toml` or cargo config cannot relax it or point it
-  at another index (a cargo config that redirects crates.io fails the gate),
-  and the same scan
-  includes one crate only the advisory database flags and one only the yank
-  check flags: the gate fails unless both are reported. With
-  `CARGO_NET_OFFLINE=true` it uses the local database and copies the index
-  cache entries it needs, and it fails if either is missing. Moving the
+  run `xtask check-vendored-advisories`. It reads the crates vendored under
+  `third_party/` from the root `[patch.crates-io]` table, matches each
+  version against the advisory database that job has just fetched (with the
+  `deny.toml` ignore list), and asks the crates.io index whether that version
+  is yanked. It fails on any match or yank, and it fails whenever it cannot
+  decide: when `third_party/` holds a crate the patch table does not name,
+  when a version has a pre-release or build-metadata part, when the index
+  lookup fails (so a crate that is not on crates.io can never pass), when the
+  newest advisory in the database is more than 30 days old, or when the
+  known advisory it uses as a check (RUSTSEC-2020-0071 against `time 0.1.43`)
+  stops matching. Moving the
   cheap claim lanes onto pull requests would add runner cost but little
   wall-clock time; that trade is a maintainer's decision and is not taken.
 
