@@ -286,7 +286,7 @@ fn arm_suite_builds_only_after_its_final_environment_is_set() {
         .split("\n  test-release-witness:")
         .next()
         .unwrap();
-    let selection = "cargo nextest run --workspace --exclude mvm-fs --all-targets";
+    let selection = "cargo nextest run --workspace --all-targets";
     assert_eq!(
         arm.matches(selection).count(),
         1,

@@ -350,7 +350,15 @@ unsafe fn access(
     let context = unsafe { &*context.cast::<ContextOwner>() };
     let mut state = match context.state.try_lock() {
         Ok(state) => state,
-        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::Poisoned(_)) => {
+            // Never silently recovered: a panic outside the caught dispatch
+            // left the retained state unverified, so every later access
+            // refuses instead of continuing with it.
+            let outcome = Outcome::poisoned("owned context");
+            // SAFETY: out is writable and receives a fresh owned buffer.
+            unsafe { *out = into_c_buf(outcome.body) };
+            return outcome.status;
+        }
         Err(TryLockError::WouldBlock) => {
             let outcome = conflict("context is busy or reentered");
             // SAFETY: out is writable and receives a fresh owned buffer.
@@ -509,7 +517,9 @@ pub unsafe extern "C" fn mvm_hostlib_context_checked_free(
         let context = unsafe { &*pointer.cast::<ContextOwner>() };
         let state = match context.state.try_lock() {
             Ok(state) => state,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            // The phase cannot be verified on a poisoned lock, so the free is
+            // refused and the allocation stays retained.
+            Err(TryLockError::Poisoned(_)) => return MVM_HOSTLIB_INTERNAL,
             Err(TryLockError::WouldBlock) => return crate::status::MVM_HOSTLIB_CONFLICT,
         };
         if !matches!(state.phase, Phase::Empty | Phase::Closed) {
@@ -661,6 +671,54 @@ mod tests {
         // SAFETY: Closed exclusively owned allocation.
         assert_eq!(unsafe { mvm_hostlib_context_checked_free(&mut pointer) }, 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// A panic that poisons the context lock is never silently recovered:
+    /// calls refuse with a typed, non-retryable error and the free is
+    /// refused, because neither the retained state nor the phase can be
+    /// verified any more.
+    #[test]
+    fn a_poisoned_context_lock_refuses_calls_and_free() {
+        let mut pointer = create();
+        // SAFETY: the live context from `create()`; the test holds exclusive
+        // access and never frees it while borrowed.
+        let owner = unsafe { &*pointer.cast::<ContextOwner>() };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _poison = owner.state.lock().expect("the lock before poisoning");
+            panic!("leave the context lock poisoned");
+        }));
+        assert!(panicked.is_err());
+
+        let mut out = MvmHostlibBuf::empty();
+        // SAFETY: live context, valid inputs, writable output; the refusal
+        // touches no retained state.
+        let status = unsafe {
+            mvm_hostlib_context_call(
+                pointer,
+                b"machine.list".as_ptr(),
+                12,
+                b"{}".as_ptr(),
+                2,
+                &mut out,
+            )
+        };
+        assert_eq!(status, MVM_HOSTLIB_INTERNAL);
+        // SAFETY: the refusal wrote a fresh owned buffer, freed exactly once.
+        let body = unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec();
+        // SAFETY: `out` came from the ABI call above and is freed once.
+        unsafe { crate::mvm_hostlib_free(out) };
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], mvm_core::error_codes::INTERNAL);
+        assert_eq!(body["retryable"], false);
+
+        assert_eq!(
+            // SAFETY: exclusive access; the refusal leaves `pointer` live.
+            unsafe { mvm_hostlib_context_checked_free(&mut pointer) },
+            MVM_HOSTLIB_INTERNAL
+        );
+        assert!(!pointer.is_null());
+        // Deliberately retained: a poisoned context is never freed on
+        // unverified state, so the allocation leaks until process exit.
     }
 
     #[test]

@@ -68,14 +68,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
-name = "am-fs-ext4"
-version = "0.4.0"
-dependencies = [
- "bitflags 2.13.2",
- "crc32c",
-]
-
-[[package]]
 name = "ambient-authority"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -450,6 +442,15 @@ dependencies = [
  "rustix-linux-procfs",
  "windows-sys 0.61.2",
  "winx",
+]
+
+[[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -917,9 +918,9 @@ dependencies = [
 
 [[package]]
 name = "crc32c"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
 dependencies = [
  "rustc_version",
 ]
@@ -3681,7 +3682,6 @@ dependencies = [
 name = "mvm-fs"
 version = "0.28.0-rc.11"
 dependencies = [
- "am-fs-ext4",
  "async-trait",
  "base64 0.23.1",
  "criterion",
@@ -3693,6 +3693,7 @@ dependencies = [
  "mvm-contract",
  "mvm-core",
  "mvm-http",
+ "rust-fs-ext4",
  "rustix",
  "secrecy",
  "serde",
@@ -4860,6 +4861,26 @@ name = "roff"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
+
+[[package]]
+name = "rust-fs-core"
+version = "0.3.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c73c72ed61d0d97993e46d1e4e5df6cd6c21a4dc05085e3eb5887766e0a8e7fa"
+
+[[package]]
+name = "rust-fs-ext4"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "935fd35ddcd26853677042ffff62084b65273cf978031e2905a081af094d97a0"
+dependencies = [
+ "bitflags 2.13.2",
+ "caseless",
+ "crc32c",
+ "js-sys",
+ "rust-fs-core",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "rustc-demangle"
