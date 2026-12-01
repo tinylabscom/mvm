@@ -66,6 +66,7 @@ impl VerifiedLegacyPortableRuntime {
             .archive = generation.path().join("bundle.mvmpkg");
         bound.rootfs_path = generation.path().join("rootfs").display().to_string();
         bound.kernel_path = Some(generation.path().join("kernel").display().to_string());
+        bound.initrd_sha256 = Some(mvm_core::plan::bundle::sha256_hex(&self.initrd));
         bound.runtime_overlay_path =
             Some(generation.path().join("overlay.ext4").display().to_string());
         bound.runtime_overlay_verity_path = Some(

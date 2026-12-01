@@ -13,6 +13,8 @@ use super::{
 pub(super) struct BootInputFiles<'a> {
     pub(super) kernel: Option<&'a crate::host::restore_image::VerifiedRestoreFile>,
     pub(super) images: Option<&'a crate::host::boot_images::FrozenBootImageBytes>,
+    /// The digest the verified runtime declares for the spec's initramfs.
+    pub(super) initramfs_sha256: Option<&'a str>,
     pub(super) writable: Option<&'a crate::driver::prepared_disks::PreparedWritableDisks>,
     pub(super) data: Option<&'a crate::driver::readonly_data::PreparedReadOnlyDataDisk>,
 }
@@ -35,6 +37,19 @@ impl BootInputFiles<'_> {
                 cfg.kernel_fd.is_some() && cfg.caller_registration.is_some(),
                 "frozen images require the original kernel and caller registration"
             );
+            let path = cfg
+                .initramfs
+                .as_ref()
+                .context("a checked boot needs its initramfs")?
+                .path()
+                .to_path_buf();
+            cfg.initramfs = Some(crate::host::hvf_supervisor::HvfInitramfs::Checked {
+                path,
+                sha256: self
+                    .initramfs_sha256
+                    .context("a checked boot needs its initramfs's verified digest")?
+                    .to_owned(),
+            });
             let claims = cfg.boot_image_claims().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 claims.root_hash() == images.root_hash(),
@@ -121,6 +136,7 @@ pub(super) fn boot_prepared(
         BootInputFiles {
             kernel: files.kernel,
             images: None,
+            initramfs_sha256: None,
             writable: Some(&files.writable),
             data: files.data.as_ref(),
         },
@@ -904,6 +920,7 @@ mod tests {
         BootInputFiles {
             kernel: None,
             images: None,
+            initramfs_sha256: None,
             writable: None,
             data: Some(&data),
         }
@@ -956,6 +973,7 @@ mod tests {
             BootInputFiles {
                 kernel: None,
                 images: None,
+                initramfs_sha256: None,
                 writable: None,
                 data: Some(&data),
             }
