@@ -228,7 +228,7 @@ pub(in crate::commands) struct RunArgs {
     /// Allow one HTTP endpoint only, e.g. GET https://h/p/**.
     #[arg(long = "allow-endpoint", value_name = "[METHOD ]URL")]
     pub allow_endpoint: Vec<String>,
-    /// Audit, don't mask, secrets and PII sent to HOST (repeatable).
+    /// Audit-only redaction to HOST
     #[arg(long = "redact", value_name = "HOST=audit", value_parser = super::redaction_flags::parse_redact)]
     pub redact: Vec<String>,
     /// Answer `ask` rules with tty, deny, or webhook=URL (repeatable).
