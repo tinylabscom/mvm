@@ -122,14 +122,16 @@ pub(super) fn install_revision_artifacts(
     std::fs::create_dir_all(rev_dst)
         .with_context(|| format!("creating revision directory {}", rev_dst.display()))?;
 
+    // Nothing in the revision changes until the rootfs and its pair verify.
+    let staged = stage_rootfs(&sources.rootfs, rev_dst)?;
+
     copy_artifact(&sources.kernel, &rev_dst.join("vmlinux"))?;
 
     if let Some(initrd) = &sources.initrd {
         copy_artifact(initrd, &rev_dst.join("initrd"))?;
     }
 
-    copy_artifact(&sources.rootfs, &rev_dst.join("rootfs.ext4"))?;
-    reseal_like_build(&sources.rootfs, &rev_dst.join("rootfs.ext4"))?;
+    staged.place(&sources.rootfs, rev_dst)?;
 
     copy_artifact(
         &sources.sidecar,
@@ -158,15 +160,33 @@ pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
     )
 }
 
-/// Gives the installed rootfs the dm-verity pair its build carries, or none.
+/// The dm-verity pair beside a rootfs.
+const PAIR: [&str; 2] = ["rootfs.verity", "rootfs.roothash"];
+
+/// A staged sealed rootfs enters the revision pair first and rootfs last. A
+/// crash between renames leaves the old rootfs under a newer pair, which
+/// dm-verity refuses; a new rootfs never sits beside an old pair.
+const SEALED_PLACEMENT: [&str; 3] = ["rootfs.verity", "rootfs.roothash", "rootfs.ext4"];
+
+/// A build's rootfs and its dm-verity pair, checked before the revision is
+/// touched, so a refusal leaves the live revision exactly as it was.
+enum StagedRootfs {
+    /// An unsealed build: its rootfs goes in and any old pair comes out.
+    Unsealed,
+    /// The same build again: the revision's pair is kept.
+    KeptPair,
+    /// A sealed build's rootfs and pair, verified in this private directory.
+    Sealed(std::path::PathBuf),
+}
+
+/// Stage and verify a build's rootfs for the revision at `rev_dst`.
 ///
-/// The pair is never copied by name. It is recomputed in a private directory,
-/// over a hard link to the installed bytes, and moved beside the rootfs only
-/// once its root hash equals the build's. A refused build (half a pair, a link
-/// or malformed root hash, or bytes that seal to another hash) leaves the
-/// revision with no pair; an unsealed build clears any old one. A failure while
-/// computing leaves the previous pair in place. The tree moves before the root
-/// hash, so a revision never holds a root hash without its tree.
+/// The pair is never copied by name. The build's rootfs is copied into a
+/// private directory, its pair recomputed there, and the stage refused unless
+/// that root hash is the build's. A refusal (half a pair, a link or malformed
+/// root hash, bytes that seal to another hash, or a failed write) changes
+/// nothing in the revision. A new revision being built therefore ends with no
+/// pair, and a live one keeps its sealed rootfs and pair.
 ///
 /// A revision whose pair is byte-identical to the build's keeps it without a
 /// recompute: an earlier install verified that pair over the then-current build
@@ -178,36 +198,14 @@ pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
 /// The writer reads the whole rootfs into memory, so a recompute needs memory
 /// the size of the image. It runs when a build's pair differs from the
 /// revision's: a fresh build or image, never a cached launch of the same build.
-fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path) -> Result<()> {
-    let names = ["rootfs.verity", "rootfs.roothash"];
-    let (Some(built_dir), Some(dir)) = (built_rootfs.parent(), installed.parent()) else {
-        anyhow::bail!("rootfs {} has no directory", installed.display());
-    };
-    let clear = || -> Result<()> {
-        for path in names.map(|name| dir.join(name)) {
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("removing {}", path.display()));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    };
-    if !build_is_sealed(built_dir)? {
-        return clear();
-    }
-    let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
-    else {
-        clear()?;
-        anyhow::bail!(
-            "build {} is sealed but its dm-verity pair is missing, incomplete or malformed; \
-             refusing to install it unsealed",
-            built_dir.display()
-        );
-    };
-    // A crashed install leaves its directory, and the link in it pins an old rootfs.
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+fn stage_rootfs(built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Result<StagedRootfs> {
+    let built_dir = built_rootfs
+        .parent()
+        .with_context(|| format!("rootfs {} has no directory", built_rootfs.display()))?;
+    // A crashed install leaves its directory, and the copy in it pins an image.
+    for entry in
+        std::fs::read_dir(rev_dst).with_context(|| format!("reading {}", rev_dst.display()))?
+    {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(".reseal-")
             && entry.file_type()?.is_dir()
@@ -216,42 +214,79 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
                 .with_context(|| format!("removing {}", entry.path().display()))?;
         }
     }
+    if !build_is_sealed(built_dir)? {
+        return Ok(StagedRootfs::Unsealed);
+    }
+    let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
+    else {
+        anyhow::bail!(
+            "build {} is sealed but its dm-verity pair is missing, incomplete or malformed; \
+             refusing to install it unsealed",
+            built_dir.display()
+        );
+    };
     // A reinstall of the same build (every cached `--flake` launch) already holds
     // the pair an earlier install verified over these build bytes: keep it.
-    if names.iter().all(|name| {
+    if PAIR.iter().all(|name| {
         matches!(
-            (std::fs::read(built_dir.join(name)), std::fs::read(dir.join(name))),
+            (std::fs::read(built_dir.join(name)), std::fs::read(rev_dst.join(name))),
             (Ok(built), Ok(installed)) if built == installed
         )
     }) {
-        return Ok(());
+        return Ok(StagedRootfs::KeptPair);
     }
-    let scratch = dir.join(format!(".reseal-{}", std::process::id()));
+    let scratch = rev_dst.join(format!(".reseal-{}", std::process::id()));
     std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
         .create(&scratch)
         .with_context(|| format!("creating {}", scratch.display()))?;
-    let sealed = (|| -> Result<()> {
-        let staged = scratch.join("rootfs.ext4");
-        std::fs::hard_link(installed, &staged)
-            .with_context(|| format!("linking {}", staged.display()))?;
-        let resealed = mvm_build::rootfs::emit_verity_sidecars(&staged)
-            .with_context(|| format!("sealing {}", installed.display()))?;
-        if !resealed.eq_ignore_ascii_case(&built) {
-            clear()?;
-            anyhow::bail!(
-                "installed rootfs {} seals to {resealed}, not the build's root hash {built}",
-                installed.display()
-            );
-        }
-        for name in names {
-            std::fs::rename(scratch.join(name), dir.join(name))
-                .with_context(|| format!("installing {name} into {}", dir.display()))?;
-        }
+    let staged = (|| -> Result<()> {
+        let rootfs = scratch.join("rootfs.ext4");
+        copy_artifact(built_rootfs, &rootfs)?;
+        let resealed = mvm_build::rootfs::emit_verity_sidecars(&rootfs)
+            .with_context(|| format!("sealing {}", built_rootfs.display()))?;
+        anyhow::ensure!(
+            resealed.eq_ignore_ascii_case(&built),
+            "build rootfs {} seals to {resealed}, not the build's root hash {built}",
+            built_rootfs.display()
+        );
         Ok(())
     })();
-    let removed = std::fs::remove_dir_all(&scratch)
-        .with_context(|| format!("removing {}", scratch.display()));
-    sealed.and(removed)
+    match staged {
+        Ok(()) => Ok(StagedRootfs::Sealed(scratch)),
+        Err(error) => {
+            std::fs::remove_dir_all(&scratch)
+                .with_context(|| format!("removing {}", scratch.display()))?;
+            Err(error)
+        }
+    }
+}
+
+impl StagedRootfs {
+    /// Put the staged rootfs, and its pair or none, into the revision.
+    fn place(self, built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Result<()> {
+        match self {
+            Self::Unsealed => {
+                for path in PAIR.map(|name| rev_dst.join(name)) {
+                    match std::fs::remove_file(&path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(e).with_context(|| format!("removing {}", path.display()));
+                        }
+                        _ => {}
+                    }
+                }
+                copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4"))
+            }
+            Self::KeptPair => copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4")),
+            Self::Sealed(scratch) => {
+                for name in SEALED_PLACEMENT {
+                    std::fs::rename(scratch.join(name), rev_dst.join(name))
+                        .with_context(|| format!("installing {name} into {}", rev_dst.display()))?;
+                }
+                std::fs::remove_dir_all(&scratch)
+                    .with_context(|| format!("removing {}", scratch.display()))
+            }
+        }
+    }
 }
 
 /// Installs one build output into the revision directory, owner-writable.
@@ -1070,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_or_half_verity_pair_is_refused_and_clears_a_stale_pair() {
+    fn a_tampered_or_half_verity_pair_is_refused_and_leaves_the_live_revision_untouched() {
         type Tamper = fn(&std::path::Path);
         let malformed = "incomplete or malformed";
         let cases: [(&str, Tamper, &str); 5] = [
@@ -1110,25 +1145,112 @@ mod tests {
         for (what, tamper, expected) in cases {
             let tmp = tempfile::tempdir().unwrap();
             let (build, _) = sealed_build(tmp.path());
-            let rev_dst = tmp.path().join("slot/artifacts/revisions/rev-1");
-            std::fs::create_dir_all(&rev_dst).unwrap();
-            std::fs::write(rev_dst.join("rootfs.verity"), b"stale tree").unwrap();
-            std::fs::write(
-                rev_dst.join("rootfs.roothash"),
-                format!("{}\n", "c".repeat(64)),
-            )
-            .unwrap();
+            let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+            let before = revision_snapshot(tmp.path());
             tamper(&build);
 
             let error = format!("{:#}", install_sealed(&build, tmp.path()).expect_err(what));
 
             assert!(error.contains(expected), "{what}: {error}");
-            for name in ["rootfs.verity", "rootfs.roothash"] {
-                assert!(
-                    std::fs::symlink_metadata(rev_dst.join(name)).is_err(),
-                    "{what}: {name}"
-                );
+            assert_eq!(revision_snapshot(tmp.path()), before, "{what}");
+            assert!(
+                crate::microvm::probe_verity_sidecar(
+                    &rev_dst.join("rootfs.ext4").display().to_string()
+                )
+                .1
+                .is_some(),
+                "{what}: the live revision stays sealed"
+            );
+        }
+    }
+
+    /// Every file of the installed slot, by relative path, and where `current`
+    /// points: what a refused install must leave byte-identical.
+    fn revision_snapshot(
+        root: &std::path::Path,
+    ) -> (
+        std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        std::path::PathBuf,
+    ) {
+        let rev_dst = root.join("slot/artifacts/revisions/rev-1");
+        let files = std::fs::read_dir(&rev_dst)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.strip_prefix(&rev_dst).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                )
+            })
+            .collect();
+        (
+            files,
+            std::fs::read_link(root.join("slot/current")).unwrap(),
+        )
+    }
+
+    /// A changed build pair over rootfs bytes it does not describe is refused,
+    /// and the sealed revision `current` names is left exactly as it was.
+    #[test]
+    fn a_refused_reseal_leaves_the_live_revision_and_current_byte_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let before = revision_snapshot(tmp.path());
+        let pair = PAIR.map(|name| std::fs::read(build.join(name)).unwrap());
+        rebuild(&build);
+        // The build's pair now describes other bytes than its rootfs.
+        let mut image = std::fs::read(build.join("rootfs.ext4")).unwrap();
+        image[4096] ^= 1;
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+        assert_ne!(
+            PAIR.map(|name| std::fs::read(build.join(name)).unwrap()),
+            pair
+        );
+
+        let error = format!(
+            "{:#}",
+            install_sealed(&build, tmp.path()).expect_err("refused")
+        );
+
+        assert!(error.contains("seals to"), "{error}");
+        assert_eq!(revision_snapshot(tmp.path()), before);
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+    }
+
+    /// A crash at any point while a verified rootfs is placed leaves a revision
+    /// that still probes sealed: never a new rootfs beside an old pair, and never
+    /// a sealed revision without its pair.
+    #[test]
+    fn every_intermediate_placement_still_boots_sealed() {
+        for crashed_after in 0..SEALED_PLACEMENT.len() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (build, old) = sealed_build(tmp.path());
+            let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+            let new = rebuild(&build);
+            let StagedRootfs::Sealed(scratch) =
+                stage_rootfs(&build.join("rootfs.ext4"), &rev_dst).unwrap()
+            else {
+                panic!("a changed build stages a sealed rootfs");
+            };
+            for name in &SEALED_PLACEMENT[..crashed_after] {
+                std::fs::rename(scratch.join(name), rev_dst.join(name)).unwrap();
             }
+
+            let (_, probed) = crate::microvm::probe_verity_sidecar(
+                &rev_dst.join("rootfs.ext4").display().to_string(),
+            );
+            let probed = probed.expect("still sealed");
+            let new_rootfs = std::fs::read(rev_dst.join("rootfs.ext4")).unwrap()
+                == std::fs::read(build.join("rootfs.ext4")).unwrap();
+            assert!(
+                !new_rootfs || probed == new,
+                "after {crashed_after} renames: a new rootfs sits beside the old pair"
+            );
+            assert!(probed == old || probed == new, "after {crashed_after}");
         }
     }
 
