@@ -10,16 +10,20 @@
 //! manifest, writes a throwaway lockfile that names each one as a crates.io
 //! package at the vendored version, and scans that lockfile with
 //! `cargo audit` against the advisory database and ignore list `deny.toml`
-//! configures. It denies every warning class, matching `deny.toml`'s
-//! `yanked = "deny"` and cargo-deny's default `unmaintained = "all"`.
-//! It fetches the database and index like the `cargo-audit` job; with
-//! `CARGO_NET_OFFLINE=true` it uses the local copies, and a yank it cannot
-//! check there fails the gate rather than passing unseen.
+//! configures, under a config file of its own so no user or runner
+//! `audit.toml` can relax it. Any vulnerability, unmaintained, unsound,
+//! notice or yanked finding on a vendored crate fails, matching `deny.toml`'s
+//! `yanked = "deny"` and cargo-deny's default `unmaintained = "all"`. It
+//! fetches the database and index like the `cargo-audit` job; with
+//! `CARGO_NET_OFFLINE=true` it uses the local copies.
 //!
-//! It also fails when `third_party/` holds a crate the patch table does not
-//! name, so a crate that stops being patched cannot silently leave the scan,
-//! and it first scans a known-vulnerable crate and fails if that passes, so
-//! a scanner that stopped reporting cannot turn the gate green.
+//! It fails closed. The same scan carries two canaries, one only the
+//! advisory database flags and one only the yank check flags, and the gate
+//! fails unless both are reported, the package count is exact, the reported
+//! settings are the controlled ones and cargo-audit printed no lookup
+//! failure. It also fails when `third_party/` holds a crate the patch table
+//! does not name, so a crate that stops being patched cannot silently leave
+//! the scan.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -27,8 +31,6 @@ use std::process::Command;
 
 const VENDOR_DIR: &str = "third_party";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
-/// Flagged by RUSTSEC-2020-0071; the scan must reject it.
-const CANARY: (&str, &str) = ("time", "0.1.43");
 
 type Crate = (String, String);
 
@@ -121,55 +123,168 @@ fn ignored(deny_toml: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// cargo-audit prints this and still exits 0 when it cannot read a crate's
-/// index entry, which would pass a yanked crate unseen.
-const YANK_UNKNOWN: &str = "couldn't check if the package is yanked";
+/// Reported by the advisory database only.
+const ADVISORY_CANARY: (&str, &str, &str) = ("time", "0.1.43", "RUSTSEC-2020-0071");
+/// Yanked on crates.io and named by no RustSec advisory, so only the yank
+/// check can report it.
+const YANK_CANARY: (&str, &str) = ("serde", "1.0.95");
 
-/// The scan's verdict from cargo-audit's exit status and combined output.
-fn verdict(success: bool, report: String) -> std::result::Result<(), String> {
-    if success && !report.contains(YANK_UNKNOWN) {
-        Ok(())
-    } else {
-        Err(report)
-    }
+/// What cargo-audit 0.22 and 0.23 print when they could not consult the
+/// crates.io index or the advisory database. Several still exit 0.
+const LOOKUP_FAILURES: &[&str] = &[
+    "couldn't update crates.io index",
+    "couldn't open crates.io index",
+    "couldn't check if the package is yanked",
+    "couldn't fetch advisory database",
+    "error loading advisory database",
+];
+
+/// cargo-audit reads `./.cargo/audit.toml` in preference to
+/// `$CARGO_HOME/audit.toml`; written into the scan's working directory, this
+/// replaces any user or runner config.
+fn audit_toml(ignore: &[String], offline: bool) -> String {
+    let ids: Vec<String> = ignore.iter().map(|id| format!("{id:?}")).collect();
+    let fetch = !offline;
+    format!(
+        "[advisories]\nignore = [{}]\n\
+         informational_warnings = [\"unmaintained\", \"unsound\", \"notice\"]\n\n\
+         [database]\nfetch = {fetch}\nstale = false\n\n\
+         [yanked]\nenabled = true\nupdate_index = {fetch}\n",
+        ids.join(", ")
+    )
 }
 
-/// `cargo audit` over `lock`, denying every warning class. Its default
-/// database is `deny.toml`'s `db-path`, the one the `cargo-audit` job uses.
-fn audit(lock: &Path, ignore: &[String], offline: bool) -> Command {
+/// `cargo audit` over `dir/Cargo.lock`, run in `dir` so `dir/.cargo/audit.toml`
+/// is its config.
+fn audit(dir: &Path) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.args(["audit", "--deny", "warnings", "--file"])
-        .arg(lock);
-    if offline {
-        cmd.arg("--no-fetch");
-    }
-    for id in ignore {
-        cmd.args(["--ignore", id]);
-    }
+    cmd.args(["audit", "--json", "--file", "Cargo.lock"])
+        .current_dir(dir);
     cmd
 }
 
-/// Scan `crates` with `cargo audit`; the report on failure names each
-/// crate, version and advisory id. `offline` uses the local advisory
-/// database and index cache instead of fetching them.
+/// `(name, version, finding)` for every vulnerability and warning in a
+/// cargo-audit JSON report.
+fn findings(report: &serde_json::Value) -> Vec<(String, String, String)> {
+    let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let vulns = report["vulnerabilities"]["list"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let warns = report["warnings"]
+        .as_object()
+        .into_iter()
+        .flat_map(|w| w.values())
+        .filter_map(serde_json::Value::as_array)
+        .flatten();
+    vulns
+        .map(|v| (v, s(&v["advisory"], "id")))
+        .chain(warns.map(|w| {
+            let id = s(&w["advisory"], "id");
+            (w, format!("{} {id}", s(w, "kind")).trim_end().to_string())
+        }))
+        .map(|(entry, what)| {
+            (
+                s(&entry["package"], "name"),
+                s(&entry["package"], "version"),
+                what,
+            )
+        })
+        .collect()
+}
+
+/// The verdict on one scan of `crates` plus both canaries. Fails closed:
+/// a lookup failure, a settings drift, a wrong package count or a canary
+/// that was not reported all fail, as does any finding on a vendored crate.
+fn verdict(
+    stdout: &str,
+    stderr: &str,
+    crates: &[Crate],
+    ignore: &[String],
+) -> std::result::Result<(), String> {
+    if let Some(f) = LOOKUP_FAILURES.iter().find(|f| stderr.contains(**f)) {
+        return Err(format!(
+            "cargo-audit reported `{f}`, so the scan is incomplete. Run `cargo audit` \
+             once online to fetch the database and index.\n{stderr}"
+        ));
+    }
+    let report: serde_json::Value = serde_json::from_str(stdout)
+        .map_err(|e| format!("cargo-audit printed no JSON report ({e}):\n{stderr}"))?;
+    let count = report["lockfile"]["dependency-count"].as_u64();
+    if count != u64::try_from(crates.len() + 2).ok() {
+        return Err(format!(
+            "cargo-audit scanned {count:?} packages, expected {}",
+            crates.len() + 2
+        ));
+    }
+    let settings = &report["settings"];
+    let informational = settings["informational_warnings"].to_string();
+    if settings["ignore"] != serde_json::json!(ignore)
+        || !informational.contains("\"unmaintained\"")
+        || !informational.contains("\"unsound\"")
+        || !settings["severity"].is_null()
+        || settings["target_arch"] != serde_json::json!([])
+        || settings["target_os"] != serde_json::json!([])
+    {
+        return Err(format!(
+            "cargo-audit ran with settings other than the controlled config: {settings}"
+        ));
+    }
+    let found = findings(&report);
+    let has = |n: &str, v: &str, w: &str| {
+        found
+            .iter()
+            .any(|f| (f.0.as_str(), f.1.as_str(), f.2.as_str()) == (n, v, w))
+    };
+    let (an, av, aid) = ADVISORY_CANARY;
+    let (yn, yv) = YANK_CANARY;
+    if !has(an, av, aid) || !has(yn, yv, "yanked") {
+        return Err(format!(
+            "cargo-audit did not report the canaries ({an} {av} {aid}, {yn} {yv} yanked); \
+             the scan is not working, so its verdict on {VENDOR_DIR}/ means nothing"
+        ));
+    }
+    let bad: Vec<String> = found
+        .iter()
+        .filter(|(n, v, _)| {
+            (n.as_str(), v.as_str()) != (an, av) && (n.as_str(), v.as_str()) != (yn, yv)
+        })
+        .map(|(n, v, w)| format!("{n} {v}: {w}"))
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+/// Scan `crates` and both canaries in one cargo-audit run under the
+/// controlled config.
 fn scan(
     crates: &[Crate],
     ignore: &[String],
     offline: bool,
 ) -> Result<std::result::Result<(), String>> {
     let dir = tempfile::tempdir().context("creating a temporary directory")?;
-    let lock = dir.path().join("Cargo.lock");
-    std::fs::write(&lock, lockfile(crates)).context("writing the synthetic lockfile")?;
-    let out = audit(&lock, ignore, offline)
+    let mut all = crates.to_vec();
+    all.push((ADVISORY_CANARY.0.into(), ADVISORY_CANARY.1.into()));
+    all.push((YANK_CANARY.0.into(), YANK_CANARY.1.into()));
+    std::fs::write(dir.path().join("Cargo.lock"), lockfile(&all))
+        .context("writing the synthetic lockfile")?;
+    std::fs::create_dir(dir.path().join(".cargo")).context("creating .cargo")?;
+    std::fs::write(
+        dir.path().join(".cargo/audit.toml"),
+        audit_toml(ignore, offline),
+    )
+    .context("writing audit.toml")?;
+    let out = audit(dir.path())
         .output()
         .context("running `cargo audit` (install it with `cargo install --locked cargo-audit`)")?;
     Ok(verdict(
-        out.status.success(),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        crates,
+        ignore,
     ))
 }
 
@@ -180,26 +295,11 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
         &std::fs::read_to_string(&deny).with_context(|| format!("reading {}", deny.display()))?,
     )?;
     let offline = std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true");
-
-    let canary = [(CANARY.0.to_string(), CANARY.1.to_string())];
-    match scan(&canary, &[], offline)? {
-        Ok(()) => bail!(
-            "check-vendored-advisories: `cargo audit` passed {} {}, which RUSTSEC-2020-0071 \
-             covers; the scan is not working, so its verdict on {VENDOR_DIR}/ means nothing",
-            CANARY.0,
-            CANARY.1
-        ),
-        Err(report) if report.contains("error loading advisory database") => bail!(
-            "check-vendored-advisories: no usable advisory database; run `cargo audit` \
-             once online to fetch it.\n{report}"
-        ),
-        Err(_) => {}
-    }
     if let Err(report) = scan(&crates, &ignore, offline)? {
         bail!(
-            "check-vendored-advisories: a vendored crate fails the advisory policy. \
-             Fix or replace the copy under {VENDOR_DIR}/; do not ignore it. A yank \
-             status that could not be checked also fails: rerun online.\n{report}"
+            "check-vendored-advisories: a vendored crate fails the advisory policy, or the \
+             scan could not prove it ran. Fix or replace the copy under {VENDOR_DIR}/; do \
+             not ignore it.\n{report}"
         );
     }
     let names: Vec<String> = crates.iter().map(|(n, v)| format!("{n} {v}")).collect();
@@ -292,33 +392,115 @@ mod tests {
         assert_eq!(ignore, ["RUSTSEC-1", "RUSTSEC-2"]);
     }
 
-    #[test]
-    fn an_unchecked_yank_fails_even_when_cargo_audit_exits_zero() {
-        let report =
-            format!("error: {YANK_UNKNOWN}: not found: No such crate in crates.io index: gix");
-        assert!(verdict(true, report).is_err());
-        assert!(verdict(true, "Scanning 6 crate dependencies".into()).is_ok());
-        assert!(verdict(false, "ID: RUSTSEC-2020-0071".into()).is_err());
+    /// A cargo-audit JSON report over `count` packages, the controlled
+    /// settings with `ignore`, and `found` as `(name, version, id-or-yanked)`.
+    fn report(count: usize, ignore: &[&str], found: &[(&str, &str, &str)]) -> String {
+        let pkg = |n: &str, v: &str| serde_json::json!({ "name": n, "version": v });
+        let vulns: Vec<_> = found
+            .iter()
+            .filter(|f| f.2 != "yanked")
+            .map(|(n, v, id)| serde_json::json!({ "advisory": { "id": id }, "package": pkg(n, v) }))
+            .collect();
+        let yanked: Vec<_> = found
+            .iter()
+            .filter(|f| f.2 == "yanked")
+            .map(|(n, v, _)| serde_json::json!({ "kind": "yanked", "advisory": null, "package": pkg(n, v) }))
+            .collect();
+        serde_json::json!({
+            "lockfile": { "dependency-count": count },
+            "settings": {
+                "target_arch": [], "target_os": [], "severity": null, "ignore": ignore,
+                "informational_warnings": ["unmaintained", "unsound", "notice"]
+            },
+            "vulnerabilities": { "list": vulns },
+            "warnings": { "yanked": yanked },
+        })
+        .to_string()
+    }
+
+    const CANARIES: [(&str, &str, &str); 2] = [
+        ("time", "0.1.43", "RUSTSEC-2020-0071"),
+        ("serde", "1.0.95", "yanked"),
+    ];
+
+    fn one() -> Vec<Crate> {
+        vec![("gix".into(), "0.87.1".into())]
     }
 
     #[test]
-    fn the_scan_denies_every_warning_and_applies_the_ignore_list() {
-        let cmd = audit(Path::new("L"), &["RUSTSEC-1".into()], false);
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+    fn a_clean_scan_with_both_canaries_reported_passes() {
+        assert_eq!(verdict(&report(3, &[], &CANARIES), "", &one(), &[]), Ok(()));
+    }
+
+    #[test]
+    fn every_lookup_failure_fails_even_with_a_clean_report() {
+        // Copied from cargo-audit 0.23.0's source, not from LOOKUP_FAILURES.
+        for f in [
+            "warning: couldn't update crates.io index: timed out",
+            "warning: couldn't open crates.io index: not found",
+            "error: couldn't check if the package is yanked: not found",
+            "error: couldn't fetch advisory database: offline",
+            "error: error loading advisory database: I/O operation failed",
+        ] {
+            let stderr = f;
+            let v = verdict(&report(3, &[], &CANARIES), stderr, &one(), &[]);
+            assert!(v.is_err(), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_missing_canary_fails() {
+        for keep in CANARIES {
+            let v = verdict(&report(3, &[], &[keep]), "", &one(), &[]);
+            assert!(v.unwrap_err().contains("canaries"), "{keep:?}");
+        }
+    }
+
+    #[test]
+    fn an_unexpected_package_count_fails() {
+        for n in [2, 4] {
+            assert!(verdict(&report(n, &[], &CANARIES), "", &one(), &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_finding_on_a_vendored_crate_fails_with_its_name_version_and_id() {
+        let mut found = CANARIES.to_vec();
+        found.push(("gix", "0.87.1", "RUSTSEC-2099-0001"));
+        let err = verdict(&report(3, &[], &found), "", &one(), &[]).unwrap_err();
+        assert_eq!(err, "gix 0.87.1: RUSTSEC-2099-0001");
+        found.pop();
+        found.push(("gix", "0.87.1", "yanked"));
+        let err = verdict(&report(3, &[], &found), "", &one(), &[]).unwrap_err();
+        assert_eq!(err, "gix 0.87.1: yanked");
+    }
+
+    #[test]
+    fn settings_that_differ_from_the_controlled_config_fail() {
+        let extra_ignore = report(3, &["RUSTSEC-2020-0071"], &CANARIES);
+        assert!(verdict(&extra_ignore, "", &one(), &[]).is_err());
+        let no_unmaintained = report(3, &[], &CANARIES).replace("\"unmaintained\",", "");
+        assert!(verdict(&no_unmaintained, "", &one(), &[]).is_err());
+        assert!(verdict("not json", "", &one(), &[]).is_err());
+    }
+
+    #[test]
+    fn the_controlled_config_enables_yanks_and_carries_the_ignore_list() {
+        let online: toml::Value = audit_toml(&["RUSTSEC-1".into()], false).parse().unwrap();
+        assert_eq!(online["yanked"]["enabled"].as_bool(), Some(true));
+        assert_eq!(online["yanked"]["update_index"].as_bool(), Some(true));
+        assert_eq!(online["database"]["fetch"].as_bool(), Some(true));
         assert_eq!(
-            args,
-            [
-                "audit",
-                "--deny",
-                "warnings",
-                "--file",
-                "L",
-                "--ignore",
-                "RUSTSEC-1"
-            ]
+            online["advisories"]["ignore"][0].as_str(),
+            Some("RUSTSEC-1")
         );
-        let offline = audit(Path::new("L"), &[], true);
-        assert!(offline.get_args().any(|a| a == "--no-fetch"));
+        let offline: toml::Value = audit_toml(&[], true).parse().unwrap();
+        assert_eq!(offline["yanked"]["enabled"].as_bool(), Some(true));
+        assert_eq!(offline["yanked"]["update_index"].as_bool(), Some(false));
+        assert_eq!(offline["database"]["fetch"].as_bool(), Some(false));
+        let cmd = audit(Path::new("D"));
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("D")));
+        assert!(cmd.get_args().any(|a| a == "--json"));
     }
 
     #[test]

@@ -891,9 +891,12 @@ Two rules keep that split honest:
   run `xtask check-vendored-advisories`: it scans the crates vendored under
   `third_party/` at their vendored versions with the same advisory database
   and `deny.toml` ignore list, and fails when `third_party/` holds a crate the
-  root `[patch.crates-io]` table does not name. It needs the network for yank
-  status; with `CARGO_NET_OFFLINE=true` it uses the local database and index
-  cache, and fails on any yank it cannot check. Moving the
+  root `[patch.crates-io]` table does not name. It runs cargo-audit under its
+  own config file, so a local `audit.toml` cannot relax it, and the same scan
+  includes one crate only the advisory database flags and one only the yank
+  check flags: the gate fails unless both are reported. With
+  `CARGO_NET_OFFLINE=true` it uses the local database and index cache, and it
+  fails if either is missing. Moving the
   cheap claim lanes onto pull requests would add runner cost but little
   wall-clock time; that trade is a maintainer's decision and is not taken.
 
