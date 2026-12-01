@@ -305,7 +305,7 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             complete(request, &home, &lock, &admitted.topology)?;
             drop(lock);
             Ok(TopologyAdmission::AlreadyAdmitted(AdmittedTopology {
-                witness: witness_admission(request, true),
+                witness: witness_admission(request),
                 ..admitted
             }))
         }
@@ -348,7 +348,7 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
             drop(lock);
             let admitted = result?;
             Ok(TopologyAdmission::Admitted(AdmittedTopology {
-                witness: witness_admission(request, false),
+                witness: witness_admission(request),
                 ..admitted
             }))
         }
@@ -1075,26 +1075,53 @@ fn audit_admitted(
 /// unreadable history, or a mark already past the root) is not a delivery.
 /// The reason names the sink only by its redacted name, never the error text,
 /// which can carry the URL.
-/// `repeat` is an admission of the document already in force: it sends what
-/// an interrupted earlier admission did not, and nothing left to send means
-/// the witness already holds it (not sent), not a failure.
-fn witness_admission(request: &TopologyAdmissionRequest<'_>, repeat: bool) -> WitnessDelivery {
+/// Publish a root covering the admission and send it to the witness once.
+/// The same rule for a fresh admission and a repeat: sent when the root went
+/// out, not sent when the witness already holds it, and a failure when
+/// nothing proves it does (an unreadable history, or a mark past the root).
+/// The reason names the sink only by its redacted name, never the error
+/// text, which can carry the URL.
+fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery {
     let tenant = &request.tenant.0;
     let Some(sink) = request.witness else {
         return WitnessDelivery::NotSent;
     };
-    if let Err(e) = request.emitter.publish_root(tenant) {
-        tracing::warn!(error = %format!("{e:#}"), "publishing the admission's audit root");
-        return WitnessDelivery::Failed("the admission's audit root could not be published".into());
-    }
-    match crate::audit::witness::flush_to_sink(request.emitter.audit_dir(), tenant, sink) {
-        Ok(sent) if sent > 0 => WitnessDelivery::Sent,
-        Ok(_) if repeat => WitnessDelivery::NotSent,
-        Ok(_) => WitnessDelivery::Failed(format!(
-            "nothing was sent to {}: the root history is unreadable or its mark is past this root",
-            sink.name()
+    let root = match request.emitter.publish_root(tenant) {
+        Ok(root) => root,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "publishing the admission's audit root");
+            return WitnessDelivery::Failed(
+                "the admission's audit root could not be published".into(),
+            );
+        }
+    };
+    witness_delivery(
+        crate::audit::witness::deliver_root(
+            request.emitter.audit_dir(),
+            tenant,
+            sink,
+            root.tree_size,
+        ),
+        &sink.name(),
+    )
+}
+
+/// What the operator is told about one root's delivery.
+fn witness_delivery(
+    outcome: Result<crate::audit::witness::RootDelivery>,
+    sink: &str,
+) -> WitnessDelivery {
+    use crate::audit::witness::RootDelivery;
+    match outcome {
+        Ok(RootDelivery::Sent(_)) => WitnessDelivery::Sent,
+        Ok(RootDelivery::UpToDate) => WitnessDelivery::NotSent,
+        Ok(RootDelivery::HistoryUnreadable) => WitnessDelivery::Failed(format!(
+            "nothing was sent to {sink}: the root history is unreadable or lacks this root"
         )),
-        Err(_) => WitnessDelivery::Failed(format!("{} did not accept the root", sink.name())),
+        Ok(RootDelivery::MarkAhead) => WitnessDelivery::Failed(format!(
+            "nothing was sent to {sink}: its mark is past this root"
+        )),
+        Err(_) => WitnessDelivery::Failed(format!("{sink} did not accept the root")),
     }
 }
 

@@ -2271,3 +2271,45 @@ fn abandonment_removes_cells_only_by_a_durable_generation() {
     assert_eq!(chain_count(&host, TOPOLOGY_ADMISSION_ABANDONED_EVENT), 1);
     assert_eq!(cell_files(&host), 0, "generation 4 declares no cell");
 }
+
+/// A repeat follows the fresh admission's rule: not sent only when the
+/// witness holds the root, a failure when nothing proves it does.
+#[test]
+fn a_repeat_reports_the_witness_by_the_same_rule_as_a_fresh_admission() {
+    let host = Host::new();
+    let signed = host.sign(&topology(1));
+    assert_eq!(
+        admitted(host.admit(&signed).unwrap()).witness,
+        WitnessDelivery::Sent
+    );
+    let repeat = |host: &Host| match host.admit(&signed).unwrap() {
+        TopologyAdmission::AlreadyAdmitted(again) => again.witness,
+        TopologyAdmission::Admitted(_) => panic!("expected the admission in force"),
+    };
+    assert_eq!(
+        repeat(&host),
+        WitnessDelivery::NotSent,
+        "the witness holds it"
+    );
+
+    let sink = FileWitnessSink::new(host.witness_path());
+    let audit = host.home.path().join("audit");
+    std::fs::write(
+        crate::audit::witness::mark_path(&audit, TENANT, &sink),
+        u64::MAX.to_string(),
+    )
+    .unwrap();
+    assert!(
+        matches!(repeat(&host), WitnessDelivery::Failed(_)),
+        "mark past the root"
+    );
+
+    std::fs::remove_file(crate::audit::witness::mark_path(&audit, TENANT, &sink)).unwrap();
+    let history = crate::audit::emitter::audit_root_history_path_for_tenant(&audit, TENANT);
+    std::fs::remove_file(&history).unwrap();
+    std::fs::create_dir(&history).unwrap();
+    assert!(
+        matches!(repeat(&host), WitnessDelivery::Failed(_)),
+        "history unreadable"
+    );
+}

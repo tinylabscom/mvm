@@ -483,6 +483,47 @@ pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> 
     Ok(pending.len())
 }
 
+/// What delivering one published root to a witness came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootDelivery {
+    /// This many roots went out, the published one among them.
+    Sent(usize),
+    /// The witness's mark is the published root's tree size: it holds it.
+    UpToDate,
+    /// The root history cannot be read, or does not hold the published root.
+    HistoryUnreadable,
+    /// The witness's mark is past the published root: nothing it acknowledged
+    /// proves this root.
+    MarkAhead,
+}
+
+/// Deliver the root of `tree_size` just published, and every earlier one the
+/// sink lacks, as [`flush_to_sink`] does, saying what that came to.
+///
+/// # Errors
+///
+/// The sink refused the roots, or the mark could not be recorded.
+pub fn deliver_root(
+    audit_dir: &Path,
+    tenant: &str,
+    sink: &dyn WitnessSink,
+    tree_size: u64,
+) -> Result<RootDelivery> {
+    let history = crate::audit::emitter::audit_root_history_path_for_tenant(audit_dir, tenant);
+    if std::fs::read_to_string(&history).is_err() {
+        return Ok(RootDelivery::HistoryUnreadable);
+    }
+    let watermark = read_mark(&mark_path(audit_dir, tenant, sink));
+    Ok(match watermark.cmp(&tree_size) {
+        std::cmp::Ordering::Greater => RootDelivery::MarkAhead,
+        std::cmp::Ordering::Equal => RootDelivery::UpToDate,
+        std::cmp::Ordering::Less => match flush_to_sink(audit_dir, tenant, sink)? {
+            0 => RootDelivery::HistoryUnreadable,
+            sent => RootDelivery::Sent(sent),
+        },
+    })
+}
+
 /// A configured witness value, parsed once. Nothing past this type sees the
 /// raw string, which may carry credentials.
 #[derive(Debug, Clone)]
@@ -706,6 +747,35 @@ pub(crate) mod tests {
             out.push('\n');
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    /// One published root's delivery, by the history and the mark.
+    #[test]
+    fn a_published_root_is_sent_up_to_date_or_unproven() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        assert_eq!(
+            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
+            RootDelivery::HistoryUnreadable
+        );
+        seed_history(dir.path(), &[3]);
+        assert_eq!(
+            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
+            RootDelivery::Sent(1)
+        );
+        assert_eq!(
+            deliver_root(dir.path(), "local", &sink, 3).unwrap(),
+            RootDelivery::UpToDate
+        );
+        // A mark past the root, and a root the history does not hold.
+        assert_eq!(
+            deliver_root(dir.path(), "local", &sink, 2).unwrap(),
+            RootDelivery::MarkAhead
+        );
+        assert_eq!(
+            deliver_root(dir.path(), "local", &sink, 9).unwrap(),
+            RootDelivery::HistoryUnreadable
+        );
     }
 
     #[test]
