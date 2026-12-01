@@ -36,9 +36,6 @@ pub(crate) enum ColdStartReason {
     StandbysDisabled,
     /// The backend has no standby pool.
     BackendUnsupported,
-    /// The launch carries no admitted plan, so there is nothing to bind a
-    /// claimed child to.
-    Unadmitted,
     /// The paused child prepared for this launch could not be resumed, so it
     /// was discarded before it ran and the launch boots cold under its
     /// admission.
@@ -55,7 +52,6 @@ impl ColdStartReason {
             Self::IneligibleShape => "ineligible_shape",
             Self::StandbysDisabled => "standbys_disabled",
             Self::BackendUnsupported => "backend_unsupported",
-            Self::Unadmitted => "unadmitted",
             Self::PreloadedChildUnusable => "preloaded_child_unusable",
         }
     }
@@ -86,8 +82,7 @@ impl ColdStartReason {
             Self::Named
             | Self::IneligibleShape
             | Self::StandbysDisabled
-            | Self::BackendUnsupported
-            | Self::Unadmitted => None,
+            | Self::BackendUnsupported => None,
         }
     }
 }
@@ -160,13 +155,12 @@ fn lost_the_reservation(reason: &str) -> bool {
 mod tests {
     use super::*;
 
-    const ALL: [ColdStartReason; 7] = [
+    const ALL: [ColdStartReason; 6] = [
         ColdStartReason::NoStandbyReady,
         ColdStartReason::Named,
         ColdStartReason::IneligibleShape,
         ColdStartReason::StandbysDisabled,
         ColdStartReason::BackendUnsupported,
-        ColdStartReason::Unadmitted,
         ColdStartReason::PreloadedChildUnusable,
     ];
 

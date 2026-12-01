@@ -166,7 +166,7 @@ fn claim_warm_standby(
         attempt.backend,
         attempt.start_config,
         attempt.user_named,
-        Some(attempt.admission),
+        attempt.admission,
         attempt.preloaded,
     )
 }
@@ -724,12 +724,13 @@ mod tests {
         name: &str,
         rootfs: &Path,
         home: &Path,
+        mailbox: Option<mvm_contract::protocol::mailbox::MailboxGrant>,
     ) -> (mvm_client::admission::CliAdmission, VmStartConfig) {
         let ledger = mvm_client::admission::InMemoryNonceLedger::new();
         let context = mvm_client::admission::admit_plan_for_boot(
             mvm_client::admission::AdmitPlanForBootParams {
                 bundle_sizing: Default::default(),
-                mailbox: None,
+                mailbox,
                 gpu: false,
                 instructions: Default::default(),
                 outputs: Vec::new(),
@@ -785,6 +786,60 @@ mod tests {
         )
     }
 
+    /// A plan granting a mailbox the backend cannot serve is refused by the
+    /// admitted start before the backend is touched, rather than booting a
+    /// guest that asserts a mailbox nobody serves.
+    #[test]
+    fn a_granted_mailbox_the_backend_cannot_serve_is_refused_before_the_backend_starts() {
+        use mvm_contract::protocol::mailbox::{ExecutionEpoch, MailboxGrant, MailboxId};
+        let mut env = TestEnv::new();
+        let home = tempfile::tempdir().expect("home");
+        env.isolate_mvm_home(home.path());
+        env.remove("MVM_RESIDENCY");
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
+        let grant = MailboxGrant {
+            mailbox: MailboxId::from_bytes([1; 32]),
+            authority_key: [2; 32],
+            epoch: ExecutionEpoch::new(1).expect("epoch"),
+            report: None,
+            retention: None,
+            service_blind: None,
+        };
+        // A mailbox grant's authority is derived from the host signing key.
+        mvm_hostd::audit::host_keypair::load_or_init_at(&home.path().join("keys"))
+            .expect("host key");
+        let name = "mailbox-unservable";
+        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path(), Some(grant));
+        let admitted = std::cell::RefCell::new(Some(owner));
+        let mock = mvm_runtime::MockBackend::new();
+        let backend = AnyBackend::Mock(mock.clone());
+        let mut images = Vec::new();
+        let mut attempt = BootAttempt {
+            backend: &backend,
+            start_config: &config,
+            admission: &admitted,
+            user_named: true,
+            writable_images: &mut images,
+            preloaded: None,
+        };
+        let mut sub = crate::commands::vm::phase_timing::LaunchSubMarks::new(false);
+        let error = boot_transient_vm(
+            name.into(),
+            TemplateAcceleration::AdmittedRestoreDisabled,
+            &mut attempt,
+            None,
+            &mut sub,
+        )
+        .err()
+        .expect("an unservable mailbox grant must refuse");
+        assert!(
+            format!("{error:#}").contains("grants a mailbox, which the Mock backend cannot serve"),
+            "{error:#}"
+        );
+        assert_eq!(mock.count(), 0, "the backend must never start");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_projection_check_leaves_the_admission_free_for_the_cold_boot() {
@@ -793,7 +848,7 @@ mod tests {
         env.isolate_mvm_home(home.path());
         let rootfs = home.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
-        let (owner, config) = admitted_mock_cold("projection-borrow", &rootfs, home.path());
+        let (owner, config) = admitted_mock_cold("projection-borrow", &rootfs, home.path(), None);
         let admitted = std::cell::RefCell::new(Some(owner));
 
         check_admitted_projection(&admitted, &config).expect("projection matches");
@@ -821,7 +876,7 @@ mod tests {
         let rootfs = home.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
         let name = "traced-admitted-cold";
-        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path());
+        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path(), None);
         let signed = config.plan_json.clone().expect("signed plan projection");
         let admitted = std::cell::RefCell::new(Some(owner));
         let backend =
@@ -898,7 +953,7 @@ mod tests {
             } else {
                 "admitted-cli-cold"
             };
-            let (owner, mut config) = admitted_mock_cold(name, &rootfs, home.path());
+            let (owner, mut config) = admitted_mock_cold(name, &rootfs, home.path(), None);
             let id = owner.plan().plan_id.0.clone();
             let signed = config.plan_json.clone().expect("signed plan projection");
             if gate_refusal {
@@ -1382,7 +1437,6 @@ mod tests {
             ColdStartReason::IneligibleShape,
             ColdStartReason::StandbysDisabled,
             ColdStartReason::BackendUnsupported,
-            ColdStartReason::Unadmitted,
         ] {
             assert_eq!(standby_to_leave(Some(&refill), Some(reason)), None);
         }
@@ -1465,7 +1519,7 @@ mod tests {
         env.remove("MVM_HVF_WARM_REQUIRE_CLAIM");
         let rootfs = home.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
-        let (owner, start_config) = admitted_mock_cold("vm-snap", &rootfs, home.path());
+        let (owner, start_config) = admitted_mock_cold("vm-snap", &rootfs, home.path(), None);
         let admitted = std::cell::RefCell::new(Some(owner));
         let shell_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_shell_calls = std::sync::Arc::clone(&shell_calls);
@@ -1501,6 +1555,22 @@ mod tests {
             crate::commands::vm::phase_timing::LaunchMode::Cold
         );
         assert_eq!(mock.count(), 1, "the cold path must boot the VM");
+        let mut stashed: Vec<String> = std::fs::read_dir(mvm_core::config::vm_state_dir("vm-snap"))
+            .expect("the admitted cold path stashes the bridge plan")
+            .map(|entry| {
+                entry
+                    .expect("state entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        stashed.sort();
+        assert_eq!(
+            stashed,
+            ["plan.json"],
+            "no partial restore state may be assembled beside the bridge stash"
+        );
         assert_eq!(
             shell_calls.load(std::sync::atomic::Ordering::SeqCst),
             0,

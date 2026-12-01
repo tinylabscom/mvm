@@ -27,8 +27,7 @@ pub mod workload;
 pub use admission::{AdmittedEntrypoint, EntrypointAdmission, EntrypointAdmissionBuilder};
 // Entrypoint output types a frontend renders or records with.
 pub use boot::{
-    AdmitInputs, SessionAdmit, SessionAuditSubstrate, SessionBoot, SessionVm, SessionVmName,
-    boot_session_vm, tear_down_session_vm,
+    AdmitInputs, SessionAuditSubstrate, SessionBoot, SessionVm, SessionVmName, tear_down_session_vm,
 };
 pub use call::{
     AGENT_WAIT_SECS, BootedEntrypoint, CallLifecycle, EntrypointCall, EntrypointVm,
