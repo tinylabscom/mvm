@@ -740,6 +740,12 @@ pub fn prepare_startup(
             && cfg.restore_fds.is_none(),
         "caller registration currently requires a cold workload launch"
     );
+    anyhow::ensure!(
+        cfg.initramfs
+            .as_ref()
+            .is_some_and(|initramfs| initramfs.sha256.is_some()),
+        "checked startup requires an initramfs with its verified runtime digest"
+    );
     mvm_core::naming::validate_vm_name(&cfg.vm_name)?;
     anyhow::ensure!(
         cfg.pid_file.parent() == Some(config::vm_state_dir(&cfg.vm_name).as_path()),
@@ -768,11 +774,50 @@ pub fn load_boot_inputs(
             cfg.kernel.display()
         );
     }
-    cfg.initramfs
-        .as_ref()
-        .map(std::fs::read)
-        .transpose()
-        .context("read initramfs")
+    cfg.initramfs.as_ref().map(read_initramfs).transpose()
+}
+
+/// The largest initramfs a checked startup reads, the same bound the runtime
+/// check puts on a retained runtime artifact.
+const INITRAMFS_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Read the initramfs once. In checked startup those exact bytes must hash to
+/// the digest the verified runtime declares, and the VMM loads this buffer, so
+/// nothing swapped on disk after the check can reach the guest.
+fn read_initramfs(initramfs: &mvm_vmm::host::hvf_supervisor::HvfInitramfs) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(expected) = &initramfs.sha256 else {
+        return std::fs::read(&initramfs.path).context("read initramfs");
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&initramfs.path)
+        .with_context(|| format!("opening initramfs {}", initramfs.path.display()))?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o777 == 0o400
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            && metadata.uid() == unsafe { libc::geteuid() },
+        "initramfs is not a private read-only regular file"
+    );
+    anyhow::ensure!(
+        metadata.len() <= INITRAMFS_LIMIT,
+        "initramfs exceeds {INITRAMFS_LIMIT} bytes"
+    );
+    let mut bytes = Vec::new();
+    file.take(INITRAMFS_LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= INITRAMFS_LIMIT,
+        "initramfs exceeds {INITRAMFS_LIMIT} bytes"
+    );
+    anyhow::ensure!(
+        mvm_core::plan::bundle::sha256_hex(&bytes) == *expected,
+        "initramfs differs from its verified runtime declaration"
+    );
+    Ok(bytes)
 }
 
 /// Mint only after actual plan admission and possession of the pinned native key.

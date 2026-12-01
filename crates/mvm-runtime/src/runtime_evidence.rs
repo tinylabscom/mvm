@@ -1209,6 +1209,7 @@ impl RuntimeLifecycleLease {
         bound.runtime_overlay_verity_path =
             Some(artifacts.overlay_verity_path().display().to_string());
         bound.initrd_path = Some(artifacts.initramfs_path().display().to_string());
+        bound.initrd_sha256 = Some(artifacts.declaration().initramfs_sha256.clone());
         let binding = artifacts.directory_path().join("launch.json");
         let record = serde_json::json!({
             "vm_name": config.name,
@@ -1282,6 +1283,31 @@ impl RuntimeLifecycleLease {
 
 #[cfg(test)]
 mod tests {
+
+    /// A bound generation records the digest of the initramfs it retained,
+    /// taken from the runtime declaration it verified, for checked startup.
+    #[test]
+    fn a_bound_generation_records_its_verified_initramfs_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let (fixture, _) =
+            checked_source_runtime_fixture("initrd-digest", Path::new("/img/rootfs.ext4")).unwrap();
+        let lease = RuntimeLifecycleLease::acquire("initrd-digest").unwrap();
+
+        let bound = lease.bind(&fixture).unwrap();
+
+        let initrd = bound.initrd_path.as_deref().expect("a retained initramfs");
+        assert_ne!(
+            Some(initrd),
+            fixture.initrd_path.as_deref(),
+            "a fresh generation"
+        );
+        assert_eq!(
+            bound.initrd_sha256,
+            Some(mvm_core::crypto::image_verify::sha256_file(Path::new(initrd)).unwrap())
+        );
+    }
     use super::*;
 
     #[test]

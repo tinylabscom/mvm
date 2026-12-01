@@ -60,6 +60,16 @@ fn inspect_bootarg_environment(
     Ok(())
 }
 
+/// The initramfs a supervisor loads. A bare path does not parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HvfInitramfs {
+    pub path: PathBuf,
+    /// The digest the verified runtime declares for these bytes. Checked
+    /// startup refuses an initramfs without one; legacy launches carry none.
+    pub sha256: Option<String>,
+}
+
 /// Descriptor locators only, never authenticated facts or launch authority.
 /// Rootfs and verity occupy guest disk slots zero and one respectively;
 /// metadata and root-hash text are verification inputs, not guest disks.
@@ -309,9 +319,10 @@ pub struct HvfSupervisorConfig {
     /// cannot disagree.
     #[serde(default)]
     pub vcpus: u32,
-    /// Optional initramfs (cpio, gzip-or-raw).
+    /// Optional initramfs (cpio, gzip-or-raw), with the digest checked startup
+    /// requires.
     #[serde(default)]
-    pub initramfs: Option<PathBuf>,
+    pub initramfs: Option<HvfInitramfs>,
     /// virtio-blk devices in `/dev/vda`, `/dev/vdb`, … order. Empty ⇒ a disk-less
     /// (initramfs / freestanding) boot.
     #[serde(default)]
@@ -771,7 +782,10 @@ mod tests {
             cmdline: Some("console=ttyAMA0 root=/dev/vda ro init=/sbin/mvm-host-vm-init".into()),
             memory_mib: 8192,
             vcpus: 1,
-            initramfs: Some("/k/initrd.cpio".into()),
+            initramfs: Some(HvfInitramfs {
+                path: "/k/initrd.cpio".into(),
+                sha256: Some("cd".repeat(32)),
+            }),
             disks: vec![
                 HvfDisk {
                     path: "/k/rootfs.ext4".into(),

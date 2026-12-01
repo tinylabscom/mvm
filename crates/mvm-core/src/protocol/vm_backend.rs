@@ -125,6 +125,9 @@ pub struct VmStartConfig {
     pub canonical_kernel: Option<std::sync::Arc<crate::canonical_linux::PreparedCanonicalLinux>>,
     /// Absolute path to the initial ramdisk (NixOS stage-1), if present.
     pub initrd_path: Option<String>,
+    /// Digest of `initrd_path`'s bytes, set only by the runtime generation
+    /// that verified them against their runtime declaration or signed archive.
+    pub initrd_sha256: Option<String>,
     /// Untrusted pinned bundle inputs for a baked runtime and per-image initrd.
     /// External CLI runtime selections still require their own release/source proof.
     pub legacy_bundle_runtime: Option<LegacyBundleRuntimeProof>,

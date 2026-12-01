@@ -921,7 +921,8 @@ fn run() -> anyhow::Result<()> {
         kernel: None,
         initramfs: cfg
             .initramfs
-            .clone()
+            .as_ref()
+            .map(|initramfs| initramfs.path.clone())
             .zip(initramfs.as_deref())
             .map(|(path, bytes)| mvm_vmm::runtime_artifacts::RuntimeArtifact::loaded(path, bytes))
             .transpose()?,
