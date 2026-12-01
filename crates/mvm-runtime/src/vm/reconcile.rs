@@ -390,23 +390,22 @@ pub fn served_by_an_unnamed_vmm(state_dir: &Path) -> bool {
 /// teardown. Removing the dir by hand is the last resort.
 pub fn unnamed_vmm_advice(state_dir: &Path) -> String {
     let socket = state_dir.join("fc.socket");
-    let firecracker = match mvm_vmm::fc::idle_pool::claim_origin_for(&socket) {
-        Some(origin) => format!(
-            "its --api-sock is {}, the idle-pool socket this VM was claimed from",
-            origin.display()
-        ),
-        None => format!("its --api-sock is {}", socket.display()),
-    };
+    // A Firecracker claimed from the idle pool listens on, and names, the
+    // pool socket it was started with, not this one.
+    let listening =
+        mvm_vmm::fc::idle_pool::claim_origin_for(&socket).unwrap_or_else(|| socket.clone());
     format!(
         "{dir} kept: something still answers on {socket} that its fc.pid does not name. \
-         Find the process listening there with `ss -xlp | grep {socket}` or `lsof {socket}`; \
-         if it is a Firecracker, `ps -o pid,args -C firecracker` shows it ({firecracker}). \
-         Stop that process. Once it has exited, run the same mvmctl command again: it \
-         completes the teardown. Remove {dir} by hand only as a last resort, and never while \
-         the process runs: that skips deregistering the name, releasing volume leases and \
-         sealing the session",
+         Find the process with `ss -xlp | grep {listening}` or `lsof {listening}`; if it is a \
+         Firecracker, `ps -o pid,args -C firecracker` shows it with --api-sock {listening}. \
+         Stop that process. Once it has exited, run the same mvmctl command again: it removes \
+         the state, deregisters the name and releases volume leases. It does not seal the \
+         session of a VM whose process exited outside a stop; that session stays unsealed. \
+         Remove {dir} by hand only as a last resort, and never while the process runs: that \
+         also skips the name and lease cleanup",
         dir = state_dir.display(),
         socket = socket.display(),
+        listening = listening.display(),
     )
 }
 

@@ -228,6 +228,14 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
                 targets.join(", ")
             )
         };
+        let prompt = if drains && !nothing_to_remove {
+            format!(
+                "{prompt} This also stops and removes every unclaimed standby and idle \
+                 Firecracker process."
+            )
+        } else {
+            prompt
+        };
         let confirmed = std::io::stdin().is_terminal() && crate::ui::confirm(&prompt);
         if !confirmed {
             println!("aborted");

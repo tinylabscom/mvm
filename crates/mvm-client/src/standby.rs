@@ -274,9 +274,10 @@ pub fn drain(client: &crate::LocalBackend) -> Result<DrainReport> {
             "idle Firecracker entry {0} kept: a live process may still be its Firecracker, \
              and its fc.pid may name another process. Find what listens on {1} with \
              `ss -xlp | grep {1}` or `lsof {1}`; a Firecracker also shows it as --api-sock in \
-             `ps -o pid,args -C firecracker`. Stop that process. Once it has exited, run the \
-             same mvmctl command again: it retires the entry. Remove {0} by hand only as a \
-             last resort, and never while the process runs: its reaper will not stop it then",
+             `ps -o pid,args -C firecracker`. Stop that process. The entry is retired only once \
+             no process serves {1} and the pid in {0}/fc.pid is no longer a live process; then \
+             run the same mvmctl command again. Remove {0} by hand only as a last resort, and \
+             never while a Firecracker serves {1}: its reaper will not stop it then",
             kept.dir.display(),
             kept.api_socket.display()
         ));
