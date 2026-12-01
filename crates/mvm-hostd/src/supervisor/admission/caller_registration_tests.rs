@@ -1518,10 +1518,11 @@ fn checked_startup_admits_only_the_checked_initramfs_shape() {
     );
 }
 
-/// A standby parent's supervisor starts without a caller registration; it
-/// still reads a checked initramfs only against its verified digest.
+/// `load_boot_inputs` checks a checked initramfs whatever the startup policy,
+/// with no caller registration involved. The supervisor binary's unregistered
+/// branch that a standby parent takes is covered by the live HVF witness.
 #[test]
-fn an_unregistered_boot_checks_a_checked_initramfs() {
+fn load_boot_inputs_checks_a_checked_initramfs_without_a_registration() {
     let dir = tempfile::tempdir().unwrap();
     let kernel = dir.path().join("Image");
     std::fs::write(&kernel, b"kernel").unwrap();

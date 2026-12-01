@@ -28,13 +28,17 @@ startup and of a warm-pool standby parent once, checks those bytes against the
 digest the verified guest runtime declares, and loads that same buffer, so a
 file swapped after the check never reaches the guest. It also records the
 digest of the bytes it loaded. A warm claim compares that record, authenticated
-in the parent's checkpoint, with the verified runtime generation the admitted
-plan names, and refuses a parent whose loaded initramfs differs.
+in the parent's checkpoint, with the parent's verified runtime generation, and
+refuses a parent whose loaded initramfs differs. For a release runtime that
+generation must also be the one the admitted plan names; a source runtime has
+no plan identity, so the comparison stops at its checked source declaration.
 
 Intended exceptions: the builder VM, which is trusted-tier and runs no admitted
 workload, and restore and resident handoff, which resume saved or live memory
-and never execute the initramfs again; a restore keeps the form its captured
-launch configuration recorded. Ordinary HVF workload launches outside
+and never execute the initramfs again. A restore keeps the form its captured
+launch configuration recorded, so restoring a checked capture re-reads the
+initramfs under the same checks and fails if the file is no longer a private
+read-only file owned by the host user. Ordinary HVF workload launches outside
 checked startup still hand the supervisor the path without a digest. A standby
 parent's kernel is read by path: kernel descriptor custody is cold-only.
 

@@ -1305,10 +1305,12 @@ fn public_claim_requires_authenticated_vm_full_runtime_observation_before_child_
         } else {
             let message = error.to_string();
             assert!(
-                message.contains(if failure == "filesystem-only" {
-                    "requires a vm_full"
-                } else {
-                    "verify paused runtime"
+                message.contains(match failure {
+                    "filesystem-only" => "requires a vm_full",
+                    "unverified-initramfs-bytes" => {
+                        "paused runtime artifact changed from the authenticated generation"
+                    }
+                    _ => "verify paused runtime",
                 }),
                 "{failure}: {message}"
             );
