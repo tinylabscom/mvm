@@ -8,7 +8,13 @@ Internal, unpublished shared cryptographic primitives.
 ## Purpose
 
 Keep low-level crypto operations together, organized as modules rather than
-separate crates per algorithm. The current `aead` module provides AES-256-GCM.
+separate crates per algorithm. The `backend` module defines the crypto-backend
+trait family (AEAD, hash, HMAC, HKDF, Ed25519 signing) with compile-time
+selection: default builds get the `software` backend (pure-Rust crates), and
+the Linux-only opt-in `fips` feature swaps in the `fips` backend (the
+AWS-LC-FIPS validated module) and compiles the software backend out. The
+`aead` module provides the lower-level AES-256-GCM algorithm interface that
+predates the family.
 
 AES-GCM's generic encryption loops are instantiated in their caller. Optimizing
 the entire `mvm-core` crate to accelerate those loops makes development builds
@@ -43,5 +49,9 @@ Run `cargo test -p mvm-crypto` for the AES-256-GCM known-answer vector and rejec
 of wrong keys, nonces, associated data, truncated tags, and tampered bytes.
 Integration tests exercise trait-object dispatch and a downstream refusal-only
 test implementation with different key, nonce, and error types.
+`tests/backend_family.rs` runs published known-answer vectors (SHA-256,
+RFC 4231, RFC 5869, RFC 8032) against the selected backend, so a Linux
+`--features fips` run checks the validated-module backend against the same
+vectors a default run checks the software backend against.
 `mvm-core` retains its independent direct-cipher compatibility tests, at-rest
 frame tests, and authenticated-session tests.
