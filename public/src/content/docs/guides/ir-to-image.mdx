@@ -735,7 +735,7 @@ A few choices look unusual until you've seen them play out.
 - **Agent** — The Rust binary in the guest that handles vsock RPCs. Forks the wrapper.
 - **ExecutionPlan** — Signed admission contract; carries the IR hash and policy refs.
 - **Audit chain** — Hash-chained log of `plan.admitted` / `plan.launched` / `plan.failed` entries.
-- **Threat tier** — `Untrusted` (default) or `Trusted`. Drives mvmd's SMT-affinity scheduler (ADR-0018).
+- **Threat tier** — `Untrusted` (default) or `Trusted`. Recorded in the plan; no scheduler consumes it today.
 - **Addon** — Composable sibling microVM bridged into the workload mesh (ADR-0018/0020).
 
 ## Where to read next

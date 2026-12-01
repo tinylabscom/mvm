@@ -261,7 +261,7 @@ impl SignerHelper {
             return Err("signer helper has no host signing key path".into());
         };
         let keystore = Keystore::load_from_file(path).map_err(|e| e.to_string())?;
-        Ok(crate::host_signer::server::dispatch_local(req, &keystore))
+        Ok(crate::host_signer::dispatch::dispatch_local(req, &keystore))
     }
 }
 

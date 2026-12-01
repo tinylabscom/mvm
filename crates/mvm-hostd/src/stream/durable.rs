@@ -650,6 +650,10 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    /// How long to wait for an event that arrives as soon as its thread runs.
+    /// A bound on hangs, not on host speed, so it sits well clear of load.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
     fn writer_at(dir: &Path) -> TranscriptWriter {
         TranscriptWriter::new(
             dir,
@@ -759,7 +763,7 @@ mod tests {
             let _ = finished.send(());
             sink
         });
-        let returned = pushing.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = pushing.recv_timeout(HANG_GUARD).is_ok();
         // Only now: a pusher the queue held has to be released to join.
         drop(wedged);
 
@@ -854,7 +858,7 @@ mod tests {
             let _ = finished.send(());
             sink
         });
-        let returned = pushing.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = pushing.recv_timeout(HANG_GUARD).is_ok();
         drop(wedged);
         assert!(
             returned,
@@ -922,7 +926,7 @@ mod tests {
             finished.send(sink.seal()).unwrap();
         });
         let snapshot = sealing
-            .recv_timeout(SEAL_JOIN_TIMEOUT + Duration::from_secs(5))
+            .recv_timeout(SEAL_JOIN_TIMEOUT + HANG_GUARD)
             .unwrap();
         assert!(snapshot.sealed_unix_secs.is_none());
         assert!(
@@ -931,7 +935,7 @@ mod tests {
         );
         drop(wedged);
         drop(held);
-        exited.recv_timeout(Duration::from_secs(5)).unwrap();
+        exited.recv_timeout(HANG_GUARD).unwrap();
         assert!(CaptureDirectory::open(root.path(), Path::new("generation")).is_ok());
     }
 
@@ -955,7 +959,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = finished.send(sink.seal());
         });
-        let outcome = sealing.recv_timeout(SEAL_JOIN_TIMEOUT + Duration::from_secs(5));
+        let outcome = sealing.recv_timeout(SEAL_JOIN_TIMEOUT + HANG_GUARD);
         // Only now: the writer thread these records were handed to is stuck
         // acquiring this same lock, and would otherwise hold it forever.
         drop(wedged);

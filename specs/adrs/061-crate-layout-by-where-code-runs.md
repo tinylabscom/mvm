@@ -487,7 +487,7 @@ Within `supervisor/`:
 | `aggregate`, `artifact`, `backend`, `lifecycle`, `state` | Supervisor composition; move lower-layer policy validators/DTOs out of the aggregate |
 | `services/audit_signer_proxy` | Audit |
 | `services/broker_proxy` | Broker |
-| `services/config_signer`, `services/host_signer_proxy` | Admission |
+| `services/config_signer` | Admission |
 | `services/frame`, `services/spawn`, `services/binary_integrity` | Shared host support, after separating service-specific adapters |
 | `telemetry/ai_meter`, action enforcement, egress eBPF support | Egress |
 | `telemetry/instance_sampler`, `telemetry/self_usage` | Supervisor |

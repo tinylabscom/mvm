@@ -801,6 +801,9 @@ impl VmFullRestore for SeenRestore {
 #[test]
 fn a_protected_vm_full_checkpoint_restores_from_private_staging_it_then_removes() {
     let tmp = tempfile::tempdir().unwrap();
+    // Forks and restores take the activation barrier under MVM_HOME.
+    let mut env = mvm_core::util::test_env::TestEnv::new();
+    env.isolate_mvm_home(tmp.path().join("home"));
     let store = protected_store(&tmp.path().join("store"));
     let meta = capture_full(&store, &tmp.path().join("vm"), "full");
     let restorer = SeenRestore::default();
@@ -841,6 +844,9 @@ fn a_protected_vm_full_checkpoint_restores_from_private_staging_it_then_removes(
 #[test]
 fn a_protected_vm_full_fork_hands_the_restorer_plaintext_digests() {
     let tmp = tempfile::tempdir().unwrap();
+    // Forks and restores take the activation barrier under MVM_HOME.
+    let mut env = mvm_core::util::test_env::TestEnv::new();
+    env.isolate_mvm_home(tmp.path().join("home"));
     let store = protected_store(&tmp.path().join("store"));
     let parent = capture_full(&store, &tmp.path().join("vm"), "parent");
     let plan = mvm_core::plan::test_support::PlanFixture::new()
