@@ -479,7 +479,7 @@ impl StartupFiles {
             ..Default::default()
         };
         let (facts, declaration) =
-            reopen_caller_image(&launch.plan, &launch.vm, &projection, &root_hash)?;
+            reopen_caller_image(&launch.plan, &launch.vm, &projection, &root_hash, &kernel)?;
         verify_kernel_contents(&kernel, &declaration)?;
         for (role, file) in [
             (Role::Rootfs, &rootfs),
@@ -539,6 +539,7 @@ fn reopen_caller_image(
     vm: &str,
     projection: &mvm_core::vm_backend::VmStartConfig,
     root_hash: &std::fs::File,
+    kernel: &std::fs::File,
 ) -> Result<(
     mvm_core::registry_pack_boot::AuthenticatedBootImageExpectations,
     mvm_core::image_set::MemberArtifact,
@@ -551,6 +552,31 @@ fn reopen_caller_image(
     let arch = mvm_core::arch::GuestArch::Aarch64;
     let backend = BackendKind::Hvf;
     let protocols = mvm_build::stage0_kernel::current_image_set_protocol_support();
+    // A local build's members are its signed identities; it never also binds a pack.
+    if mvm_core::registry_pack_boot::local_build_identities(plan)?.is_some() {
+        let pinned = plan
+            .environment
+            .as_ref()
+            .context("a local-build plan pins no kernel")?;
+        let facts = AuthenticatedBootImageExpectations::for_local_build(
+            plan,
+            projection,
+            BootReader {
+                file: root_hash,
+                offset: 0,
+            },
+        )?;
+        let kernel = mvm_core::image_set::MemberArtifact {
+            name: mvm_core::image_set::ArtifactName::new("vmlinux")?,
+            format: mvm_core::image_set::ArtifactFormat::Kernel(
+                mvm_core::kernel_format::KernelFormat::Image,
+            ),
+            sha256: mvm_core::packs::Sha256Hex::new(&pinned.kernel_sha256)?,
+            // The plan pins the kernel by digest alone, which binds its length.
+            size: kernel.metadata()?.len(),
+        };
+        return Ok((facts, kernel));
+    }
     let mut selected = None;
     for asset in plan
         .asset_identities

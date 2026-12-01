@@ -99,6 +99,7 @@ mod tests {
             kind: AssetKind::Policy,
             name: "request-budget-policy-fixture".into(),
             digest: "2".repeat(64),
+            size_bytes: None,
         });
         plan.action_budget = Some(
             mvm_contract::policy::action_budget::ActionBudget::default().with_max_egress_flows(1),

@@ -228,6 +228,13 @@ jobs:
             artifact_acquisition
           cargo test -p mvm-build --features release-channel --lib \
             official_build_does_not_detect
+          # A release build must refuse the contributor source runtime that a
+          # local-build HVF boot runs on. The test asserts only in this build.
+          set -o pipefail
+          cargo test -p mvm-runtime --features mvm-build/release-channel --lib -- --exact \
+            runtime_evidence::tests::a_release_channel_build_cannot_take_the_local_build_source_route \
+            2>&1 | tee "$RUNNER_TEMP/release-channel-runtime.log"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/release-channel-runtime.log"
 
       - name: Assert builder auto-detect picks hvf, firecracker or qemu and never libkrun
         # The names are exact and the count is checked: a filter that matched
