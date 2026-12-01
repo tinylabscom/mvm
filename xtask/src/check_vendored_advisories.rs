@@ -154,13 +154,78 @@ fn audit_toml(ignore: &[String], offline: bool) -> String {
     )
 }
 
-/// `cargo audit` over `dir/Cargo.lock`, run in `dir` so `dir/.cargo/audit.toml`
-/// is its config.
-fn audit(dir: &Path) -> Command {
-    let mut cmd = Command::new("cargo");
+/// The action that installs cargo-audit for CI, and so pins its version.
+const ACTION: &str = ".github/actions/supply-chain-check/action.yml";
+
+/// The `cargo-audit` binary on `PATH`, called directly rather than through
+/// cargo so no cargo alias or config can stand in for it. It must be an
+/// absolute path, neither it nor its directory world-writable, and its
+/// version the one `ACTION` installs.
+fn cargo_audit(workspace: &Path) -> Result<PathBuf> {
+    let action = std::fs::read_to_string(workspace.join(ACTION))
+        .with_context(|| format!("reading {ACTION}"))?;
+    let pin = regex::Regex::new(r"package=cargo-audit; version=([0-9][0-9.]*)")
+        .expect("static regex")
+        .captures(&action)
+        .map(|c| c[1].to_string())
+        .with_context(|| format!("{ACTION} pins no cargo-audit version"))?;
+    let install = format!("install it with `cargo install --locked --version ={pin} cargo-audit`");
+    let bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-audit"))
+        .find(|p| p.is_file())
+        .with_context(|| format!("cargo-audit is not on PATH; {install}"))?;
+    if !bin.is_absolute() {
+        bail!("refusing cargo-audit at relative path {}", bin.display());
+    }
+    for p in [bin.as_path(), bin.parent().unwrap_or(&bin)] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(p)?.permissions().mode();
+        if mode & 0o002 != 0 {
+            bail!("refusing cargo-audit: {} is world-writable", p.display());
+        }
+    }
+    let out = Command::new(&bin).arg("--version").env_clear().output()?;
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if version != format!("cargo-audit {pin}") {
+        bail!(
+            "{} reports `{version}`, not the pinned {pin}; {install}",
+            bin.display()
+        );
+    }
+    Ok(bin)
+}
+
+/// `bin audit` over `dir/Cargo.lock`, run in `dir` so `dir/.cargo/audit.toml`
+/// is its config. The environment is cleared but for the variables that
+/// locate the advisory database and index cache, so no `RUSTSEC_*`, proxy or
+/// cargo override reaches it. `CARGO` is the absolute path of the running
+/// cargo: cargo-audit runs `$CARGO -V` to find the index cache, and without
+/// it would search `PATH`.
+fn audit(bin: &Path, cargo: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(bin);
     cmd.args(["audit", "--json", "--file", "Cargo.lock"])
-        .current_dir(dir);
+        .current_dir(dir)
+        .env_clear()
+        .env("CARGO", cargo);
+    for key in ["HOME", "CARGO_HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     cmd
+}
+
+/// The vendored crates that share a name and version with a canary, whose
+/// findings the verdict would otherwise mistake for the canary's.
+fn canary_collisions(crates: &[Crate]) -> Vec<String> {
+    crates
+        .iter()
+        .filter(|(n, v)| {
+            [(ADVISORY_CANARY.0, ADVISORY_CANARY.1), YANK_CANARY]
+                .contains(&(n.as_str(), v.as_str()))
+        })
+        .map(|(n, v)| format!("{n} {v}"))
+        .collect()
 }
 
 /// `(name, version, finding)` for every vulnerability and warning in a
@@ -244,10 +309,12 @@ fn verdict(
              the scan is not working, so its verdict on {VENDOR_DIR}/ means nothing"
         ));
     }
+    // Only the one expected finding per canary is exempt.
     let bad: Vec<String> = found
         .iter()
-        .filter(|(n, v, _)| {
-            (n.as_str(), v.as_str()) != (an, av) && (n.as_str(), v.as_str()) != (yn, yv)
+        .filter(|(n, v, w)| {
+            let f = (n.as_str(), v.as_str(), w.as_str());
+            f != (an, av, aid) && f != (yn, yv, "yanked")
         })
         .map(|(n, v, w)| format!("{n} {v}: {w}"))
         .collect();
@@ -261,11 +328,26 @@ fn verdict(
 /// Scan `crates` and both canaries in one cargo-audit run under the
 /// controlled config.
 fn scan(
+    workspace: &Path,
     crates: &[Crate],
     ignore: &[String],
     offline: bool,
 ) -> Result<std::result::Result<(), String>> {
-    let dir = tempfile::tempdir().context("creating a temporary directory")?;
+    use std::os::unix::fs::PermissionsExt;
+    let bin = cargo_audit(workspace)?;
+    let cargo = std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("CARGO is not an absolute path; run the gate with `cargo run -p xtask`")?;
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| workspace.join("target"), PathBuf::from);
+    std::fs::create_dir_all(&target)?;
+    // A fresh, randomly named 0700 directory: creation fails rather than reuse one.
+    let dir = tempfile::Builder::new()
+        .prefix("vendored-advisories-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&target)
+        .context("creating the scan directory")?;
     let mut all = crates.to_vec();
     all.push((ADVISORY_CANARY.0.into(), ADVISORY_CANARY.1.into()));
     all.push((YANK_CANARY.0.into(), YANK_CANARY.1.into()));
@@ -277,9 +359,9 @@ fn scan(
         audit_toml(ignore, offline),
     )
     .context("writing audit.toml")?;
-    let out = audit(dir.path())
+    let out = audit(&bin, &cargo, dir.path())
         .output()
-        .context("running `cargo audit` (install it with `cargo install --locked cargo-audit`)")?;
+        .with_context(|| format!("running {}", bin.display()))?;
     Ok(verdict(
         &String::from_utf8_lossy(&out.stdout),
         &String::from_utf8_lossy(&out.stderr),
@@ -290,12 +372,20 @@ fn scan(
 
 pub(crate) fn run(workspace: &Path) -> Result<()> {
     let crates = vendored(workspace)?;
+    let collisions = canary_collisions(&crates);
+    if !collisions.is_empty() {
+        bail!(
+            "check-vendored-advisories: vendored {} share a name and version with a scan \
+             canary, so their findings cannot be told apart; change the canary",
+            collisions.join(", ")
+        );
+    }
     let deny = workspace.join("deny.toml");
     let ignore = ignored(
         &std::fs::read_to_string(&deny).with_context(|| format!("reading {}", deny.display()))?,
     )?;
     let offline = std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true");
-    if let Err(report) = scan(&crates, &ignore, offline)? {
+    if let Err(report) = scan(workspace, &crates, &ignore, offline)? {
         bail!(
             "check-vendored-advisories: a vendored crate fails the advisory policy, or the \
              scan could not prove it ran. Fix or replace the copy under {VENDOR_DIR}/; do \
@@ -476,6 +566,37 @@ mod tests {
     }
 
     #[test]
+    fn a_vendored_crate_named_like_a_canary_fails() {
+        let ws = fixture(
+            &["t", "s", "g"],
+            &[
+                ("t", "time", "0.1.43"),
+                ("s", "serde", "1.0.95"),
+                ("g", "gix", "0.87.1"),
+            ],
+        );
+        let crates = vendored(ws.path()).unwrap();
+        assert_eq!(canary_collisions(&crates), ["serde 1.0.95", "time 0.1.43"]);
+        assert!(canary_collisions(&one()).is_empty());
+        let err = format!("{:#}", run(ws.path()).unwrap_err());
+        assert!(err.contains("time 0.1.43"), "{err}");
+    }
+
+    #[test]
+    fn an_extra_finding_on_a_canary_fails() {
+        for extra in [
+            ("time", "0.1.43", "yanked"),
+            ("time", "0.1.43", "RUSTSEC-2099-0002"),
+            ("serde", "1.0.95", "RUSTSEC-2099-0003"),
+        ] {
+            let mut found = CANARIES.to_vec();
+            found.push(extra);
+            let v = verdict(&report(3, &[], &found), "", &one(), &[]);
+            assert!(v.is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
     fn settings_that_differ_from_the_controlled_config_fail() {
         let extra_ignore = report(3, &["RUSTSEC-2020-0071"], &CANARIES);
         assert!(verdict(&extra_ignore, "", &one(), &[]).is_err());
@@ -498,9 +619,24 @@ mod tests {
         assert_eq!(offline["yanked"]["enabled"].as_bool(), Some(true));
         assert_eq!(offline["yanked"]["update_index"].as_bool(), Some(false));
         assert_eq!(offline["database"]["fetch"].as_bool(), Some(false));
-        let cmd = audit(Path::new("D"));
+        let cmd = audit(
+            Path::new("/bin/cargo-audit"),
+            Path::new("/bin/cargo"),
+            Path::new("D"),
+        );
+        assert_eq!(cmd.get_program(), "/bin/cargo-audit");
         assert_eq!(cmd.get_current_dir(), Some(Path::new("D")));
-        assert!(cmd.get_args().any(|a| a == "--json"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["audit", "--json", "--file", "Cargo.lock"]);
+        assert!(
+            cmd.get_envs()
+                .all(|(k, _)| k == "HOME" || k == "CARGO_HOME" || k == "CARGO")
+        );
+        let cargo = cmd.get_envs().find(|(k, _)| *k == "CARGO");
+        assert_eq!(
+            cargo.and_then(|(_, v)| v),
+            Some(Path::new("/bin/cargo").as_os_str())
+        );
     }
 
     #[test]
