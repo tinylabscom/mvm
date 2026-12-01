@@ -18,7 +18,8 @@ pub(super) struct UndoLaunch<'a> {
     pub(super) emitter: Option<&'a crate::audit::emitter::AuditEmitter>,
     /// Wire label of the stage that refused, for the terminal audit entry.
     pub(super) stage: &'static str,
-    /// Human-readable clause naming what went wrong, for the stop-failure log.
+    /// The fixed reason the launch was undone: audited as the failure's
+    /// message, and named in the stop-failure log.
     pub(super) reason: &'static str,
     pub(super) err: anyhow::Error,
 }
@@ -114,7 +115,7 @@ pub(super) fn undo_launch_with(
     if let Err(stop_err) = &stopped {
         tracing::warn!(
             error = %stop_err,
-            "stopping a VM whose {reason} failed; it may still be running",
+            "stopping a VM failed after {reason}; it may still be running",
             reason = undo.reason,
         );
     }
@@ -254,7 +255,7 @@ pub(super) fn apply_admitted_grants_with_rollback(
                 admitted,
                 emitter,
                 stage: "grants",
-                reason: "grants could not be applied",
+                reason: "the admitted grants could not be applied",
                 err,
             },
             rollback,
@@ -355,7 +356,7 @@ fn record_charge_with_rollback(
                 admitted,
                 emitter,
                 stage: "host-budget",
-                reason: "its admitted charge could not be recorded",
+                reason: "the admitted charge could not be recorded",
                 err,
             },
             rollback,

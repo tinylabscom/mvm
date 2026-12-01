@@ -67,7 +67,7 @@ fn every_launch_failure_audits_a_fixed_reason_or_the_generic_constant() {
     use mvm_runtime::checkpoint::ForkStopUncertain;
     const R: &str = "a fixed reason";
     let secret = || anyhow::anyhow!("reading /secret/path failed");
-    let fixed = || secret().context(AuditedReason(R));
+    let fixed = || secret().context(AuditedReason::new(R));
     /// A wrapper added later that names no reason and hides its source.
     #[derive(Debug, thiserror::Error)]
     #[error("new wrapper: {0:#}")]

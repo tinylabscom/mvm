@@ -16,7 +16,15 @@ pub const CONTAINMENT_REASON: &str =
 /// paths, lock and binding text) reaches the operator, never the audit chain.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("{0}")]
-pub struct AuditedReason(pub &'static str);
+pub struct AuditedReason(&'static str);
+
+impl AuditedReason {
+    /// A fixed reason: only a `'static` string, never text built at runtime.
+    #[must_use]
+    pub const fn new(reason: &'static str) -> Self {
+        Self(reason)
+    }
+}
 
 /// What a failure audit records for a launch that failed with no fixed reason
 /// of its own. The error chain is never audited.
@@ -74,7 +82,7 @@ pub(crate) fn still_admitted(plan: &ExecutionPlan) -> Result<()> {
     super::host_gates::load_gate_and_admit(plan, &home)
         .map(|_| ())
         .context("the workload ledger no longer admits this launch")
-        .context(AuditedReason(CONTAINMENT_REASON))
+        .context(AuditedReason::new(CONTAINMENT_REASON))
 }
 
 /// A restored fork is live; stop it if contained, retaining custody on uncertain stop.
@@ -127,13 +135,9 @@ pub(super) fn stop_claimed(
     let (id, _lifecycle) = owned.into_parts();
     match backend.stop(&id) {
         Ok(_) => error,
-        Err(stop) => super::start::CliStartFailure::UncertainStop(anyhow::Error::new(
-            super::rollback::UndoLaunchFailure::undone(
-                error,
-                stop.context("stopping the contained warm child failed"),
-                CONTAINMENT_REASON,
-            ),
-        ))
+        Err(stop) => super::start::CliStartFailure::UncertainStop(error.context(format!(
+            "stopping the contained warm child failed: {stop:#}"
+        )))
         .into(),
     }
 }

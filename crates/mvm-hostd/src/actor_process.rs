@@ -33,13 +33,30 @@ pub struct ActorLaunch {
 /// This path is explicit: ordinary workload launches never call it or allocate
 /// actor state. Unsupported native ownership refuses before spawning anything.
 pub fn launch(bootstrap: &crate::actor_bootstrap::ActorBootstrap) -> Result<ActorLaunch> {
-    let (launch, mut child) = launch_controller(bootstrap, Stdio::null())?;
+    let (launch, mut child) = launch_controller(bootstrap, controller_log(bootstrap)?)?;
     // A library caller may remain alive after launch. Reap its child on exit;
     // dropping the CLI itself does not terminate the independent controller.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(launch)
+}
+
+/// The detached controller's stderr: its diagnostic log, appended, owner-only.
+fn controller_log(bootstrap: &crate::actor_bootstrap::ActorBootstrap) -> Result<Stdio> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = mvm_core::config::actor_controller_log(&bootstrap.parent.workload.0);
+    if let Some(dir) = path.parent() {
+        mvm_core::config::create_private_dir(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Ok(Stdio::from(file))
 }
 
 /// Live validation retains the actual controller child instead of polling a PID.
