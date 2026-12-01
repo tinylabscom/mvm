@@ -204,7 +204,7 @@ jobs:
             echo "architecture=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if grep -zE '(^|/)(Cargo\.toml|Cargo\.lock|deny\.toml|audit\.toml|rust-toolchain[^/]*)$|^third_party/|(^|/)\.cargo/|^\.github/(actions|workflows)/|^tests/test_.*supply_chain.*\.py$' "$CHANGED_FILE" >/dev/null; then
+          if grep -zE '(^|/)(Cargo\.toml|Cargo\.lock|deny\.toml|audit\.toml|rust-toolchain[^/]*)$|^third_party/|(^|/)\.cargo/|^\.github/(actions|workflows)/|^tests/test_.*supply_chain.*\.py$|^xtask/src/check_vendored_advisories\.rs$' "$CHANGED_FILE" >/dev/null; then
             echo "dependencies=true" >> "$GITHUB_OUTPUT"
           else
             echo "dependencies=false" >> "$GITHUB_OUTPUT"

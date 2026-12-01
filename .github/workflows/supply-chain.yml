@@ -32,3 +32,6 @@ jobs:
       - uses: ./.github/actions/supply-chain-check
         with:
           checker: audit
+      # cargo audit skips path dependencies; this scans the vendored crates.
+      - name: Vendored crate advisories
+        run: cargo run --locked -p xtask -- check-vendored-advisories
