@@ -63,7 +63,7 @@ pub struct MvmdSpec {
     pub resources: ResourcesSpec,
     /// Per-app network policy.
     pub network: Option<NetworkSpec>,
-    /// Threat tier (consumer side). Drives mvmd's SMT-affinity matrix.
+    /// Threat tier (consumer side). Recorded in the plan; no scheduler consumes it today.
     pub threat_tier: String,
     /// Lifecycle-hook content hashes (per-phase). mvmd verifies these
     /// match the values folded into the rootfs verity hash so a

@@ -167,9 +167,8 @@ pub enum CredentialsKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SecuritySection {
-    /// Trust tier — drives mvmd's SMT-affinity scheduler matrix.
-    /// Default `high` (most protective; addon co-located with consumer
-    /// requires separate physical cores when consumer is `untrusted`).
+    /// Trust tier — recorded in the manifest; no scheduler consumes it today.
+    /// Default `high` (most protective).
     #[serde(default)]
     pub trust_tier: TrustTier,
     /// Seccomp profile applied to the addon-instance microVM.

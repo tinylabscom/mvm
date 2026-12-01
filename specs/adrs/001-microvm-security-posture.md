@@ -1632,7 +1632,7 @@ third-party dependency, so it is in-scope for review here).
 | X-S1 | Spoofing | G | Guest spoofs another workload's session by forging a session id | `AuthenticatedFrame` signature verification under a per-workload session key minted at admission and discarded at workload stop |
 | X-S2 | Spoofing | I | Insider runs a fake broker subprocess binary | Cosign-verify at spawn; TOCTOU-resistant verify-then-exec; subprocess config signed under the release key |
 | X-T1 | Tampering | I | Insider tampers with the audit chain on disk | Append-only file descriptor held by the audit-signing subprocess; a persisted chain head is independently verified; per-tenant encryption at rest |
-| X-T2 | Tampering | I | Insider tampers with the host signer key on disk | On enclave-equipped hosts the key never leaves the enclave; on non-enclave hosts the key file is mode 0600, immutable once written, and rollback-detected by a monotonic counter |
+| X-T2 | Tampering | I | Insider tampers with the host signer key on disk | No hardware-backed key yet: on every host the key is a file under the mvm keys directory. The secret half is created without overwriting at mode 0600 in a 0700 directory, and the checked loader refuses a secret half that is not exactly 0600, a half of the wrong length, and a public half that does not match the secret. Several processes still read the file directly without that check. Nothing makes the file immutable once written and no monotonic counter detects a rollback, so an insider running as the host user can read or replace the key (see Residual risk) |
 | X-R1 | Repudiation | G | Guest denies having made a call | Every dispatch, allowed or denied, emits a chain-signed audit entry with the service, verb, outcome, and correlation id |
 | X-I1 | Information disclosure | G | Guest reads another workload's local IPC socket | Per-VM socket paths under a supervisor-owned directory, mode 0600 |
 | X-I2 | Information disclosure | G | Guest infers state from response timing | A latency floor pads responses for the sensitive service class; a per-workload call-rate budget escalates to an audited abuse signal |
@@ -1653,14 +1653,22 @@ audit noise a guest can inject. The introspection service returns only a
 workload's own bound service set, so an unbound service is invisible to
 probing.
 
-**Residual risk, named and accepted.** A non-enclave host retains a
-trust-on-first-use posture for the host signer key until hardware-enclave
-support lands; `mvmctl doctor` surfaces this as a downgrade. All
+**Residual risk, named and accepted.** No host has a hardware-backed
+host signer key yet, so the key is trusted on first use; `mvmctl doctor`
+does not report this, and the audit posture self-test checks only that
+the key file exists at mode 0600. All
 workloads on a host share one audit-signing subprocess per VM, so a
 defect there affects that workload's whole audit stream — mitigated by
-keeping that subprocess minimal and security-reviewed. The host signer is
-a single point of admission availability; loss of the key means no plan
-can be admitted, with no recovery path today.
+keeping that subprocess minimal and security-reviewed. The host signer
+key has no rotation and no revocation: each mvm home keeps one long-lived
+key, nothing re-signs or retires the plans, grants, bundles or audit
+entries made under an earlier key, and no verifier consults a revocation
+list for it. Before 1.0 the only recovery from a lost or exposed key is to
+reinstall: delete the key and the state signed under it, let the next
+admission mint a new key, and have every host that trusted the old public
+key as a bundle publisher trust the new one. Several host processes load
+the secret key rather than one signer; reducing them to one is tracked in
+#6062 and is not a claim.
 
 ## Appendix: Claim implementation notes
 
