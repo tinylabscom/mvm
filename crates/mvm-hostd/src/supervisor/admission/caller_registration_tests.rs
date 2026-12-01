@@ -1472,3 +1472,48 @@ fn checked_startup_refuses_an_initramfs_without_its_digest() {
         "a mismatched digest is refused"
     );
 }
+
+/// No initramfs shape other than the checked `{ path, sha256 }` object reaches
+/// a checked boot: each is refused at parse or at `prepare_startup`, before the
+/// caller registration is spent.
+#[test]
+fn checked_startup_admits_only_the_checked_initramfs_shape() {
+    let (_env, _home) = isolate();
+    let admitted = admit_fixture("initramfs-shapes", 1);
+    let registration = registration_fixture(&admitted, "initramfs-shapes", 1);
+    let cfg = startup_config(&admitted, &registration);
+    let checked = cfg.initramfs.clone().unwrap();
+    let path = checked.path().to_path_buf();
+    for (what, shape) in [
+        ("bare path", serde_json::json!(path)),
+        ("empty string", serde_json::json!("")),
+        ("path-only object", serde_json::json!({ "path": path })),
+        (
+            "null digest",
+            serde_json::json!({ "path": path, "sha256": null }),
+        ),
+        (
+            "unknown extra field",
+            serde_json::json!({ "path": path, "sha256": "0".repeat(64), "skip": true }),
+        ),
+    ] {
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value["initramfs"] = shape;
+        if let Ok(parsed) =
+            serde_json::from_value::<mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig>(value)
+        {
+            let error = format!("{:#}", prepare_startup(&parsed).err().expect(what));
+            assert!(error.contains("verified runtime digest"), "{what}: {error}");
+        }
+        assert!(
+            !config::vm_state_dir("initramfs-shapes")
+                .join("caller-registration.used")
+                .exists(),
+            "{what}: refused before the registration is spent"
+        );
+    }
+    assert!(
+        prepare_startup(&cfg).unwrap().is_some(),
+        "the checked shape boots"
+    );
+}
