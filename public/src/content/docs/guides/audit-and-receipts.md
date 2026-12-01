@@ -164,7 +164,7 @@ session remains unsealed:
   exit record or the seal could not be written). For `stop-failed`,
   `error_message` carries a fixed reason, never the error text, which is
   printed to the operator; for `seal-failed` it still carries the seal
-  error (tracked in #6106). It is synced to disk before the call returns, like every
+  error (tracked in #6130). It is synced to disk before the call returns, like every
   terminal event.
 - **`session_unsealed`** in the local audit log, which
   `mvmctl trust audit tail` reads without `--chain`, when there is no verified
