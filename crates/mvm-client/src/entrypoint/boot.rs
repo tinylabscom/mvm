@@ -491,15 +491,6 @@ impl SessionAuditSubstrate {
     }
 }
 
-/// Admission callback: given what the boot resolved, produce the substrate the
-/// admitted plan contributes, or `None` when the caller admits nothing.
-///
-/// The kernel rides along for the same reason the rootfs does. A plan that
-/// names the image but not the kernel pins what the workload *is* and nothing
-/// about what confines it, so the callback cannot bind the environment it was
-/// admitted onto unless it is told which kernel that is.
-pub type SessionAdmit<'a> = dyn Fn(AdmitInputs<'_>) -> Result<Option<SessionAuditSubstrate>> + 'a;
-
 /// What the launch resolution has established by the time admission runs.
 ///
 /// A struct rather than a positional list because every field is something the
@@ -661,25 +652,6 @@ pub fn resolve_backend(hypervisor: Option<&str>) -> Result<AnyBackend> {
         }
         None => Ok(AnyBackend::auto_select()),
     }
-}
-
-/// Compatibility entrypoint for callers holding only a serialized boot substrate.
-///
-/// The substrate alone is not admission authority: without the original
-/// `AdmittedPlan`, this API refuses before backend dispatch. Use the
-/// entrypoint admission path for a boot that can actually run.
-///
-/// # Errors
-/// Always refuses: a serialized substrate cannot prove original admission.
-pub fn boot_session_vm(
-    _boot: SessionBoot<'_>,
-    _admit: &SessionAdmit<'_>,
-    _pair: Option<&mut PairArtifactSource<'_>>,
-) -> Result<SessionVm> {
-    anyhow::bail!(
-        "boot_session_vm requires an original EntrypointAdmission; use boot_session_vm_owned \
-         for native ownership or the admitted entrypoint/session API for supported backends"
-    )
 }
 
 /// Host-owned admission and resources, with no DTO/name downgrade on success.
@@ -1609,29 +1581,5 @@ mod tests {
             format!("{error:#}").contains("Loading template"),
             "{error:#}"
         );
-    }
-
-    #[test]
-    fn legacy_substrate_callback_refuses_before_it_can_admit_or_start() {
-        let invoked = std::cell::Cell::new(false);
-        let callback = |_: AdmitInputs<'_>| -> Result<Option<SessionAuditSubstrate>> {
-            invoked.set(true);
-            Ok(None)
-        };
-        let error = boot_session_vm(
-            SessionBoot::builder("irrelevant-slot", SessionVmName::Exact("unstarted")).build(),
-            &callback,
-            None,
-        )
-        .expect_err("serialized substrate cannot prove signed admission");
-        assert!(
-            error.to_string().contains("EntrypointAdmission"),
-            "{error:#}"
-        );
-        assert!(
-            error.to_string().contains("boot_session_vm_owned"),
-            "{error:#}"
-        );
-        assert!(!invoked.get(), "legacy callback may not mint an authority");
     }
 }

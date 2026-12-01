@@ -49,7 +49,6 @@ impl ResolvedLaunch {
             self.backend,
             self.start_config,
             self.verified_runtime,
-            None,
         )
     }
 }

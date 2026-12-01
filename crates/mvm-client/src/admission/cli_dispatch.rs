@@ -38,13 +38,11 @@ pub fn prepare_cli_cold(
                 verified_runtime: _,
             } = *pending;
             let host_budget = authority.host_budget_permit();
-            let mailbox_posture = authority.mailbox_posture();
             Ok(mvm_hostd::plan_admission::LaunchAdmission {
                 admitted: authority,
                 emitter: audit.emitter,
                 continuation: super::CliColdContinuation {
                     host_budget,
-                    mailbox_posture,
                     _built_runtime: built_runtime,
                 },
             })
@@ -53,12 +51,10 @@ pub fn prepare_cli_cold(
     let continuation = prepared.continuation();
     let config = prepared.config().clone();
     let host_budget = std::sync::Arc::clone(&continuation.host_budget);
-    let mailbox_posture = continuation.mailbox_posture.clone();
     Ok(super::PreparedCliCold {
         admission: CliAdmission::PreparedCold(Box::new(prepared)),
         config,
         host_budget,
-        mailbox_posture,
     })
 }
 
