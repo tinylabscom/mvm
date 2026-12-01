@@ -51,8 +51,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::prose_citations::{
-    PROSE, Resolver, backticked, ignored_set, is_kebab_job, is_screaming_env, is_snake_ident,
-    quoted, strip_rs_suffix,
+    Resolver, backticked, ignored_set, is_kebab_job, is_screaming_env, is_snake_ident, quoted,
+    strip_rs_suffix,
 };
 
 /// Opens a region asserting that the names inside it do not exist.
@@ -227,12 +227,13 @@ pub(crate) fn run(root: &Path) -> Result<()> {
     let mut checked = 0usize;
     let mut region_count = 0usize;
 
-    for rel in PROSE {
-        let path = root.join(rel);
+    // The same files `check-witness-citations` reads, so a region it skips is always policed here.
+    for rel in crate::check_witness_citations::prose_files(root) {
+        let path = root.join(&rel);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let outcome = check_text(rel, &text, &resolver);
+        let outcome = check_text(&rel, &text, &resolver);
         errors.extend(outcome.errors);
         checked += outcome.checked;
         region_count += outcome.regions;
@@ -377,5 +378,27 @@ mod tests {
         let out = check_text("fixture.md", &format!("{BEGIN}\nbody\n"), &resolver);
         assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
         assert!(out.errors[0].contains("never closed"), "{:?}", out.errors);
+    }
+
+    /// An Accepted ADR may hold a region too; the gate must police it.
+    #[test]
+    fn a_region_in_an_accepted_adr_is_checked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("crates/mvm-core/src");
+        std::fs::create_dir_all(&src).expect("create crate fixture");
+        std::fs::write(src.join("lib.rs"), "pub fn now_written_witness() {}\n")
+            .expect("write crate root");
+        let adrs = tmp.path().join("specs/adrs");
+        std::fs::create_dir_all(&adrs).expect("create ADR fixture directory");
+        std::fs::write(
+            adrs.join("001-fixture.md"),
+            format!(
+                "# Fixture\n\nStatus: Accepted\n\n{}",
+                wrap("`now_written_witness`")
+            ),
+        )
+        .expect("write ADR fixture");
+
+        assert!(run(tmp.path()).is_err());
     }
 }

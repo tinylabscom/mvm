@@ -260,7 +260,7 @@ fn rust_tree_contains(path: &Path, token: &str) -> bool {
     })
 }
 
-fn prose_files(root: &Path) -> Vec<String> {
+pub(crate) fn prose_files(root: &Path) -> Vec<String> {
     let mut files: Vec<String> = PROSE.iter().map(|rel| (*rel).to_string()).collect();
     let adrs = root.join("specs/adrs");
     let Ok(entries) = std::fs::read_dir(&adrs) else {
@@ -292,7 +292,9 @@ fn prose_files(root: &Path) -> Vec<String> {
 fn is_accepted_adr(text: &str) -> bool {
     let mut after_status_heading = false;
     for line in text.lines().take(30) {
-        let normalized = line.trim().trim_matches('*').trim();
+        // Drop markdown emphasis so `**Status:** Accepted` and `**Status**: Accepted` read alike.
+        let line: String = line.chars().filter(|c| !matches!(c, '*' | '_')).collect();
+        let normalized = line.trim();
         if let Some(status) = normalized.strip_prefix("Status:") {
             return status.trim_start().starts_with("Accepted");
         }
@@ -429,5 +431,57 @@ mod tests {
         );
 
         assert!(run(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn every_markdown_form_of_an_accepted_status_is_accepted() {
+        for status in [
+            "Status: Accepted",
+            "**Status:** Accepted",
+            "**Status**: Accepted",
+            "**Status: Accepted**",
+            "__Status:__ Accepted",
+            "Status: Accepted in part",
+            "**Status:** Accepted in part \u{2014} 2026-11-19.",
+            "Status: Accepted (amended 2026-11-20)",
+            "## Status\n\nAccepted.",
+            "## Status\n\n**Accepted**",
+        ] {
+            assert!(
+                is_accepted_adr(&format!("# Fixture\n\n{status}\n")),
+                "{status:?} must be Accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_other_than_accepted_is_not_accepted() {
+        for status in [
+            "Status: Proposed",
+            "**Status:** Proposed",
+            "**Status**: Superseded",
+            "**Status: Deprecated**",
+            "Status: Rejected",
+            "## Status\n\nProposed.",
+            "## Status\n\n**Superseded**",
+        ] {
+            assert!(
+                !is_accepted_adr(&format!("# Fixture\n\n{status}\n")),
+                "{status:?} must not be Accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bold_status_adrs_in_the_tree_are_accepted() {
+        let adrs = crate::workspace_root().join("specs/adrs");
+        for name in [
+            "048-mvm-client-mcp-server.md",
+            "057-mailbox-semantics-and-threat-model.md",
+            "064-critical-systems-profile.md",
+        ] {
+            let text = std::fs::read_to_string(adrs.join(name)).expect("read ADR");
+            assert!(is_accepted_adr(&text), "{name} must be Accepted");
+        }
     }
 }
