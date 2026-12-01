@@ -8,7 +8,6 @@ use mvm_core::checkpoint::{CheckpointDigest, CheckpointId, CheckpointMeta};
 use mvm_core::vm_backend::{
     RuntimeSourceRootStrategy, StandbyCompat, StandbyHandle, StandbySpec, VmStartConfig,
 };
-use mvm_hostd::plan_admission::PreparedBuiltPackRuntime;
 use mvm_runtime::checkpoint::{CheckpointChainAnchor, CheckpointStore};
 use mvm_runtime::runtime_evidence::VerifiedRuntimeSet;
 use rand::Rng;
@@ -25,7 +24,6 @@ pub struct PreparedWarmParent {
     config: VmStartConfig,
     compat: StandbyCompat,
     _verified_runtime: Option<Arc<VerifiedRuntimeSet>>,
-    _built_runtime: Option<PreparedBuiltPackRuntime>,
 }
 
 /// Summary of a best-effort warm-parent refill.
@@ -50,7 +48,6 @@ impl PreparedWarmParent {
         backend: AnyBackend,
         config: VmStartConfig,
         verified_runtime: Option<Arc<VerifiedRuntimeSet>>,
-        built_runtime: Option<PreparedBuiltPackRuntime>,
     ) -> Result<Self> {
         ensure_planless(&config)?;
         let compat = standby_compat(&config)?;
@@ -59,7 +56,6 @@ impl PreparedWarmParent {
             config,
             compat,
             _verified_runtime: verified_runtime,
-            _built_runtime: built_runtime,
         })
     }
 
@@ -640,13 +636,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = planless_config(dir.path());
         let expected = standby_compat(&config).unwrap();
-        let prepared = PreparedWarmParent::from_resolved(
-            AnyBackend::from_hypervisor("qemu"),
-            config,
-            None,
-            None,
-        )
-        .unwrap();
+        let prepared =
+            PreparedWarmParent::from_resolved(AnyBackend::from_hypervisor("qemu"), config, None)
+                .unwrap();
 
         assert_eq!(prepared.compat(), &expected);
     }
@@ -720,14 +712,10 @@ mod tests {
         config.plan_json = Some("{\"signed\":\"plan\"}".into());
         config.tenant_id = Some("tenant-a".into());
 
-        let error = PreparedWarmParent::from_resolved(
-            AnyBackend::from_hypervisor("qemu"),
-            config,
-            None,
-            None,
-        )
-        .err()
-        .expect("workload authority must be refused");
+        let error =
+            PreparedWarmParent::from_resolved(AnyBackend::from_hypervisor("qemu"), config, None)
+                .err()
+                .expect("workload authority must be refused");
 
         assert!(
             error.to_string().contains("refuses workload authority"),
@@ -748,7 +736,6 @@ mod tests {
         let prepared = PreparedWarmParent::from_resolved(
             AnyBackend::Mock(mvm_runtime::mock::MockBackend::new().with_standby()),
             config,
-            None,
             None,
         )
         .unwrap();
@@ -780,7 +767,6 @@ mod tests {
                 mvm_runtime::mock::MockBackend::new().with_preloaded_standby(paused.id()),
             ),
             planless_config(home.path()),
-            None,
             None,
         )
         .unwrap();
@@ -825,7 +811,6 @@ mod tests {
                 mvm_runtime::mock::MockBackend::new().with_preloaded_standby(paused.id()),
             ),
             planless_config(home.path()),
-            None,
             None,
         )
         .unwrap();
