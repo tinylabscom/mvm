@@ -266,8 +266,8 @@ One-time per clone: `just setup hooks` points `core.hooksPath` at
 `.githooks/`. The pre-commit hook runs `cargo fmt --all` (auto-restaging),
 scoped stable clippy `-D warnings`, and `actionlint` for workflow changes —
 never Nix on the host or the full test suite. Nix flake checks run in CI;
-local Nix evaluation and builds run only in the builder VM. CI does not
-currently enforce Nix formatting because the flake declares no formatter.
+local Nix evaluation and builds run only in the builder VM. The flake declares
+nixfmt-rfc-style as its formatter, but no CI job runs it.
 `MVM_SKIP_CLIPPY=1` bypasses the clippy pass.
 
 ## The DX rule: binary development is single-repo
@@ -286,20 +286,13 @@ base root filesystems), and even then this repo stays the front door
 contributor who clones only `mvm` and follows the quickstart never needs to
 know the image repository exists.
 
-The queue-wall tripwire this rule used to carry (keep the merge-group wall
-under 20 minutes or re-open the repo split) assumed the merge queue builds
-images. Under the boundary it builds none: the lanes that still build guest
-pieces through `mvm-images` move to the pinned base set with a tree-built
-guest runtime under [#4108](https://github.com/tinylabscom/mvm/issues/4108),
-which measures the wall before and after over at least ten merge-group runs.
-
 ## Definition of Done
 
 No task is complete without all of:
 
 1. **Tests first**: Write or update tests covering the new/changed behavior before marking a task done. Unit tests for logic, integration tests for CLI and cross-crate interactions.
 2. **All tests green**: Run `cargo nextest run --workspace` and `cargo test --workspace --doc` (nextest skips doctests) and confirm zero failures. New tests must pass alongside all existing tests.
-3. **Zero clippy warnings/errors**: Run `cargo clippy --workspace -- -D warnings` and fix all findings before calling a feature done. Never suppress a clippy lint with `#[allow(...)]` — fix the underlying issue instead.
+3. **Zero clippy warnings/errors**: Run `cargo clippy --workspace --all-targets -- -D warnings` and fix all findings before calling a feature done. Never suppress a clippy lint with `#[allow(...)]` — fix the underlying issue instead.
 4. **Compiling workspace**: Run `cargo check --workspace` (or full `cargo test`/`cargo build`) and fix any errors before you finish. Never leave the workspace in a non-compiling state. **`--all-targets` is not exhaustive**: it silently skips targets behind `required-features` (the `mvm-conformance` cucumber runner needs `--features bdd`), and on macOS it cannot compile `cfg(target_os = "linux")` files at all — including Linux-gated _test_ files, which `just check linux` also misses because that recipe is `--lib` only. Changing the shape of a shared type (adding a struct field, a trait method, an enum variant) therefore needs `just check gated` before pushing. Skipping it costs a CI round trip: the break surfaces there as a compile error in the "Build workspace tests" job.
 5. **Keep the issue authoritative**: GitHub issues own work status, remaining
    scope, dependencies, and acceptance criteria. Every PR for issue-related
@@ -433,8 +426,8 @@ Every change is evaluated through a security lens:
 
 ## Clippy: zero warnings, always
 
-Run `cargo clippy --workspace -- -D warnings` after every code change; the CI
-pre-commit hook treats warnings as errors.
+Run `cargo clippy --workspace --all-targets -- -D warnings` after every code
+change; CI and the pre-commit hook treat warnings as errors.
 
 - **Never suppress with `#[allow(...)]`** — fix the underlying issue; a
   genuinely necessary suppression needs a comment and explicit approval.
