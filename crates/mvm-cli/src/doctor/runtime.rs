@@ -45,14 +45,18 @@ pub(super) fn runtime_backend_check(plat: platform::Platform) -> Check {
 /// topology at admission, and runs everything else as before.
 pub(super) fn core_placement_check() -> Check {
     let held = mvm_client::diagnostics::exclusive_cores_held_on_host()
-        .map_or(true, |held| !held.is_empty());
+        .ok()
+        .map(|held| !held.is_empty());
     describe_core_placement(mvm_core::spawn_scope::confinement_gap(), held)
 }
 
 /// A gap is a warning on a host where nothing holds a core exclusively, and a
-/// failure where something does (or the held cores cannot be read): those
-/// cores cannot be kept.
-fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>, held: bool) -> Check {
+/// failure where something does, or where the records cannot be read
+/// (`held` is `None`): held cores could not be kept.
+fn describe_core_placement(
+    gap: Option<mvm_core::spawn_scope::CpusetGap>,
+    held: Option<bool>,
+) -> Check {
     let (ok, info) = match gap {
         None => (
             true,
@@ -60,10 +64,18 @@ fn describe_core_placement(gap: Option<mvm_core::spawn_scope::CpusetGap>, held: 
              placement can be served on firecracker"
                 .to_string(),
         ),
-        Some(gap) if held => (
+        Some(gap) if held == Some(true) => (
             false,
             format!(
                 "cores are held exclusively here, and this host cannot keep them: {}",
+                gap.describe()
+            ),
+        ),
+        Some(gap) if held.is_none() => (
+            false,
+            format!(
+                "the topology records cannot be read, so whether cores are held is unknown, \
+                 and this host cannot keep exclusive cores: {}",
                 gap.describe()
             ),
         ),
@@ -187,21 +199,31 @@ mod tests {
     #[test]
     fn core_placement_reports_delegation_or_the_gap() {
         use mvm_core::spawn_scope::CpusetGap;
-        let fine = describe_core_placement(None, true);
+        let fine = describe_core_placement(None, Some(true));
         assert!(fine.ok && fine.info.contains("confined"));
         assert_eq!(super::super::status_of(&fine), "OK");
-        let gap = describe_core_placement(Some(CpusetGap::NotDelegated), false);
+        let gap = describe_core_placement(Some(CpusetGap::NotDelegated), Some(false));
         assert!(gap.info.contains("refused"), "{}", gap.info);
         assert!(gap.info.contains("Delegate="), "{}", gap.info);
         assert_eq!(super::super::status_of(&gap), "WARN", "nothing is held");
         // Delegated, yet the probe scope ran on every core.
-        let gap = describe_core_placement(Some(CpusetGap::NotApplied), false);
+        let gap = describe_core_placement(Some(CpusetGap::NotApplied), Some(false));
         assert!(gap.info.contains("subtree_control"), "{}", gap.info);
         assert_eq!(super::super::status_of(&gap), "WARN");
         // Cores are held exclusively: a failure.
-        let held = describe_core_placement(Some(CpusetGap::NotApplied), true);
+        let held = describe_core_placement(Some(CpusetGap::NotApplied), Some(true));
         assert!(!held.ok, "{}", held.info);
         assert_eq!(super::super::status_of(&held), "MISSING");
+        assert!(held.info.contains("are held exclusively"), "{}", held.info);
+        // The records cannot be read: a failure that says it does not know.
+        let unknown = describe_core_placement(Some(CpusetGap::NotApplied), None);
+        assert!(!unknown.ok, "{}", unknown.info);
+        assert!(unknown.info.contains("is unknown"), "{}", unknown.info);
+        assert!(
+            !unknown.info.contains("are held exclusively"),
+            "{}",
+            unknown.info
+        );
     }
 
     #[test]

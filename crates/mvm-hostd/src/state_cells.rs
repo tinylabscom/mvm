@@ -447,7 +447,7 @@ pub(crate) fn release(created: &[PathBuf]) {
 /// cell. Each removal holds the cell's lock, so it waits out an operation
 /// that read the previous generation; one that takes the lock afterwards
 /// finds no file and fails. A generation that declares the cell again later
-/// starts it empty. Lock files are left in place, since removing one would
+/// starts it empty, and reuses the lock file. Lock files are left in place, since removing one would
 /// let two holders lock different inodes.
 pub(crate) fn remove_undeclared(home: &Path, topology: &Topology) -> Result<()> {
     remove_all_but(home, &topology.tenant, Some(topology))

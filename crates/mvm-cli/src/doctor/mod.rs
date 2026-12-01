@@ -456,10 +456,8 @@ fn render_text(report: &DoctorReport) {
             println!("{}", "-".repeat(title.len()));
         }
         let status = status_of(c);
-        ui::status_line(
-            &format!("  {}:", c.name),
-            &format!("{} ({})", status, c.info),
-        );
+        let info = c.info.strip_prefix(WARNING).unwrap_or(&c.info);
+        ui::status_line(&format!("  {}:", c.name), &format!("{status} ({info})"));
     }
     security::render_security_posture(&report.security_posture);
     security::render_balloon_support(&report.balloon_support);

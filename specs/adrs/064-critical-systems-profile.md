@@ -217,7 +217,8 @@ declared and the new one dropped.
   prove nothing): the record is in force on disk, the cells stay reserved,
   and nothing the previous generation declared is removed. Admitting the
   same document again writes the record afresh (a new inode, synced, renamed
-  over it, the directory synced once), then completes the admission and
+  over it, the directory synced once; every repeat does this, so the
+  record's modification time changes even when nothing else does), then completes the admission and
   sends the witness its root; a write that fails again removes nothing.
 - A higher generation abandons a pending one only after every check of its
   own, its cells' limits and sizes included, and only once the generation in
@@ -225,7 +226,10 @@ declared and the new one dropped.
   removed); the abandonment then removes every cell the generation in force
   does not declare, before the new generation's cells are reserved. Every
   new generation does the same, so a cell an interrupted abandonment left
-  never blocks a later one.
+  never blocks a later one. A removed cell keeps its empty lock file, since
+  removing it would let two holders lock different inodes; a cell declared
+  again under the same name reuses it, so lock files grow only with the
+  distinct cell names a tenant ever declared.
 - An abandonment entry does not end a generation for good: if the higher
   generation then fails, or the pending record outlives a failed removal,
   the abandoned generation can still be admitted, and the chain reads

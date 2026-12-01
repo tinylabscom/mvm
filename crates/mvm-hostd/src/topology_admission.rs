@@ -1094,11 +1094,6 @@ fn audit_admitted(
 }
 
 /// Publish a root covering the admission and send it to the witness once.
-/// Sent only when that root went out: a flush that sends nothing (an
-/// unreadable history, or a mark already past the root) is not a delivery.
-/// The reason names the sink only by its redacted name, never the error text,
-/// which can carry the URL.
-/// Publish a root covering the admission and send it to the witness once.
 /// The same rule for a fresh admission and a repeat: sent when the root went
 /// out, not sent when the witness already holds it, and a failure when
 /// nothing proves it does (an unreadable history, or a mark past the root).
