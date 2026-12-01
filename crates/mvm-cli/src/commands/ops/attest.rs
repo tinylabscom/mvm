@@ -5,8 +5,8 @@
 //! initialize the verifier's local identity. Default/self trust, export and
 //! status retain their documented identity initialization behavior.
 //!
-//! The current report has a zero boot measurement and no hardware measurement;
-//! it is not evidence of native boot attestation or workload execution.
+//! A report binds the host identity and a fresh nonce only; it is not evidence
+//! of a measured boot or of workload execution.
 
 use anyhow::{Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
@@ -45,7 +45,7 @@ pub(in crate::commands) enum AttestAction {
         #[arg(long)]
         trust_self: bool,
     },
-    /// Show the host identity public key + provider availability.
+    /// Show the host identity public key.
     Status,
 }
 
@@ -93,16 +93,9 @@ fn verify(report_path: PathBuf, trust: Option<PathBuf>, _trust_self: bool) -> Re
     let body = verified.body;
 
     println!("OK  signer_id={signer_id}  trusted_by={source_label}");
-    println!(
-        "    schema_version={}  boot_measurement={}",
-        body.schema_version, body.boot_measurement
-    );
+    println!("    schema_version={}", body.schema_version);
     println!("    identity_pubkey={}", body.identity_pubkey_hex);
     println!("    nonce={}", body.nonce_hex);
-    if let Some(hw) = body.hw_measurement {
-        println!("    hw_measurement.provider={:?}", hw.provider);
-        println!("    hw_measurement.bytes={}", hw.measurement_hex);
-    }
     Ok(())
 }
 
@@ -112,19 +105,6 @@ fn status() -> Result<()> {
     println!("identity.pubkey_hex  = {}", status.pubkey_hex);
     println!("identity.secret_path = {}", status.secret_path.display());
     println!("identity.public_path = {}", status.public_path.display());
-    println!();
-    println!("hardware providers:");
-    for provider in status.providers {
-        let state = if provider.compiled {
-            "compiled"
-        } else {
-            "not compiled (rebuild with feature flag to enable)"
-        };
-        println!(
-            "  {:<8} feature={:<22}  {state}",
-            provider.name, provider.feature
-        );
-    }
     Ok(())
 }
 
@@ -133,7 +113,6 @@ mod tests {
     use super::*;
     use crate::commands::dispatch::TopLevelCommand;
     use clap::Parser;
-    use mvm_client::attestation::PLACEHOLDER_BOOT_MEASUREMENT;
     use mvm_core::crypto::attestation::{
         AttestationBody, AttestationReport, IdentityKey, SCHEMA_VERSION, identity, sign_report,
         verify_report,
@@ -151,11 +130,7 @@ mod tests {
     fn signed_fixture() -> (tempfile::TempDir, IdentityKey, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let key = identity::load_or_init_at(&root.path().join("producer")).unwrap();
-        let body = AttestationBody::new(
-            mvm_client::attestation::PLACEHOLDER_BOOT_MEASUREMENT,
-            &key.verifying,
-            None,
-        );
+        let body = AttestationBody::new(&key.verifying);
         let report = sign_report(&body, &key.signing, &identity::identity_signer_id());
         let path = root.path().join("report.json");
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
@@ -233,7 +208,8 @@ mod tests {
         env.isolate_mvm_home(home.path());
         let original = std::fs::read(&report_path).unwrap();
         let marker = "private-cli-authenticated-body-must-not-escape";
-        for field in ["schema_version", "hw_measurement"] {
+        // A mistyped field and an unknown key both make serde quote the marker.
+        for field in ["schema_version", marker] {
             let mut report: AttestationReport = serde_json::from_slice(&original).unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&report.0.payload).unwrap();
             body[field] = serde_json::json!(marker);
@@ -279,8 +255,6 @@ mod tests {
         let body: AttestationBody =
             serde_json::from_slice(&report.0.payload).expect("inner body parses");
         assert_eq!(body.schema_version, SCHEMA_VERSION);
-        assert_eq!(body.boot_measurement, PLACEHOLDER_BOOT_MEASUREMENT);
-        assert!(body.hw_measurement.is_none(), "v0 emits no hw measurement");
     }
 
     #[test]

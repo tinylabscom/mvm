@@ -46,19 +46,6 @@
     "AttestationBodyData": {
       "additionalProperties": false,
       "properties": {
-        "boot_measurement": {
-          "type": "string"
-        },
-        "hw_measurement": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/HardwareMeasurementData"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "identity_pubkey_hex": {
           "type": "string"
         },
@@ -72,7 +59,6 @@
         }
       },
       "required": [
-        "boot_measurement",
         "identity_pubkey_hex",
         "nonce_hex",
         "schema_version"
@@ -115,26 +101,6 @@
       "title": "AttestationEmpty",
       "type": "object"
     },
-    "AttestationProviderData": {
-      "additionalProperties": false,
-      "properties": {
-        "compiled": {
-          "type": "boolean"
-        },
-        "feature": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "compiled",
-        "feature",
-        "name"
-      ],
-      "type": "object"
-    },
     "AttestationPublicKeyFileKind": {
       "enum": [
         "public_key_file"
@@ -150,12 +116,6 @@
     "AttestationStatusReply": {
       "additionalProperties": false,
       "properties": {
-        "providers": {
-          "items": {
-            "$ref": "#/definitions/AttestationProviderData"
-          },
-          "type": "array"
-        },
         "pubkey_hex": {
           "type": "string"
         },
@@ -170,7 +130,6 @@
         }
       },
       "required": [
-        "providers",
         "pubkey_hex",
         "public_path",
         "secret_path",
@@ -1665,22 +1624,6 @@
         "token"
       ],
       "title": "WaitRequest",
-      "type": "object"
-    },
-    "HardwareMeasurementData": {
-      "additionalProperties": false,
-      "properties": {
-        "measurement_hex": {
-          "type": "string"
-        },
-        "provider": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "measurement_hex",
-        "provider"
-      ],
       "type": "object"
     },
     "HostPort": {

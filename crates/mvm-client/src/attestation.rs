@@ -1,6 +1,6 @@
-//! Host-identity attestation operations. v0 reports contain a zero boot
-//! measurement and no hardware measurement; a valid signature is not evidence
-//! of a measured boot. No operation accepts caller-authored signing bytes.
+//! Host-identity attestation operations. A report binds the host identity and
+//! a fresh nonce only; a valid signature is not evidence of a measured boot.
+//! No operation accepts caller-authored signing bytes.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -8,11 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use ed25519_dalek::VerifyingKey;
 pub use mvm_core::crypto::attestation::{AttestationBody, AttestationReport};
-use mvm_core::crypto::attestation::{HwProviderKind, identity, sign_report, verify_report};
+use mvm_core::crypto::attestation::{identity, sign_report, verify_report};
 
-/// The existing v0 sentinel, not a measured boot hash.
-pub const PLACEHOLDER_BOOT_MEASUREMENT: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
 /// Maximum serialized report size accepted by verification.
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 
@@ -38,14 +35,6 @@ pub struct AttestationStatus {
     pub pubkey_hex: String,
     pub secret_path: PathBuf,
     pub public_path: PathBuf,
-    pub providers: Vec<ProviderStatus>,
-}
-
-#[derive(Debug)]
-pub struct ProviderStatus {
-    pub name: &'static str,
-    pub feature: &'static str,
-    pub compiled: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -54,7 +43,7 @@ pub struct AttestationError(#[from] anyhow::Error);
 
 type Result<T> = std::result::Result<T, AttestationError>;
 
-/// Produce a fresh, host-signed v0 report, initializing identity if needed.
+/// Produce a fresh, host-signed report, initializing identity if needed.
 pub fn export() -> Result<AttestationReport> {
     export_at(&identity::default_identity_dir().map_err(AttestationError::from)?)
         .map_err(Into::into)
@@ -74,7 +63,7 @@ pub fn status() -> Result<AttestationStatus> {
 
 fn export_at(dir: &Path) -> anyhow::Result<AttestationReport> {
     let key = identity::load_or_init_at(dir).context("loading host identity key")?;
-    let body = AttestationBody::new(PLACEHOLDER_BOOT_MEASUREMENT, &key.verifying, None);
+    let body = AttestationBody::new(&key.verifying);
     Ok(sign_report(
         &body,
         &key.signing,
@@ -124,17 +113,11 @@ fn verify_with(
 
 fn status_at(dir: &Path) -> anyhow::Result<AttestationStatus> {
     let key = identity::load_or_init_at(dir).context("loading host identity key")?;
-    let kind = HwProviderKind::Tpm2;
     Ok(AttestationStatus {
         signer_id: identity::identity_signer_id(),
         pubkey_hex: hex::encode(key.verifying.to_bytes()),
         secret_path: key.secret_path,
         public_path: key.public_path,
-        providers: vec![ProviderStatus {
-            name: kind.as_str(),
-            feature: kind.cargo_feature(),
-            compiled: kind.compiled_in(),
-        }],
     })
 }
 
@@ -204,11 +187,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(verified.body.schema_version, SCHEMA_VERSION);
-        assert_eq!(verified.body.boot_measurement, PLACEHOLDER_BOOT_MEASUREMENT);
-        assert!(
-            verified.body.hw_measurement.is_none(),
-            "v0 emits no hw measurement"
-        );
     }
 
     #[test]
@@ -237,7 +215,7 @@ mod tests {
             panic!("explicit trust must not resolve local identity")
         })
         .unwrap();
-        assert_eq!(result.body.boot_measurement, PLACEHOLDER_BOOT_MEASUREMENT);
+        assert_eq!(result.body.schema_version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -287,8 +265,6 @@ mod tests {
         let second: AttestationBody = serde_json::from_slice(&second.0.payload).unwrap();
         assert_eq!(first.identity_pubkey_hex, second.identity_pubkey_hex);
         assert_ne!(first.nonce_hex, second.nonce_hex);
-        assert!(first.hw_measurement.is_none());
-        assert!(second.hw_measurement.is_none());
     }
 
     #[test]
@@ -303,7 +279,7 @@ mod tests {
             .is_err()
         );
         let key = identity::load_or_init_at(&dir.path().join("identity")).unwrap();
-        let mut body = AttestationBody::new(PLACEHOLDER_BOOT_MEASUREMENT, &key.verifying, None);
+        let mut body = AttestationBody::new(&key.verifying);
         body.schema_version = SCHEMA_VERSION + 1;
         let report = sign_report(&body, &key.signing, &identity::identity_signer_id());
         std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
@@ -338,7 +314,8 @@ mod tests {
         let identity_dir = root.path().join("identity");
         let key = identity::load_or_init_at(&identity_dir).unwrap();
         let marker = "private-authenticated-body-must-not-be-logged";
-        for field in ["schema_version", "hw_measurement"] {
+        // A mistyped field and an unknown key both make serde quote the marker.
+        for field in ["schema_version", marker] {
             let mut report = export_at(&identity_dir).unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&report.0.payload).unwrap();
             body[field] = serde_json::json!(marker);

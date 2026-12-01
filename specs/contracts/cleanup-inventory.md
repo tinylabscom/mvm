@@ -885,6 +885,10 @@ Documented names with no reader anywhere (docs-only):
 
 ### 3.5 Backend x platform x feature combinations
 
+> Superseded in part: the `attestation-tpm2` feature and its `tss-esapi`
+> dependency were removed by [#6071](https://github.com/tinylabscom/mvm/pull/6071);
+> the feature counts below are as measured on the commit above.
+
 Selectors come from `BACKEND_DESCRIPTORS` in `crates/mvm-runtime/src/catalog.rs` (selector, aliases, tier); the platform column is `public/src/content/docs/reference/platform-support.md` plus CLAUDE.md's builder section. Eight `BackendKind`s exist (`crates/mvm-contract/src/protocol/vm_backend.rs:1276`).
 
 | `--hypervisor` selector (alias) | Tier | Workload host | Builder role | Auto-detected? | Cargo gate |

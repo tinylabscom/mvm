@@ -43,8 +43,8 @@ session generation. A checkpoint revert launches a fresh, re-admitted VM. A
 paused instance's snapshot resume verifies its snapshot and replay epoch and,
 on the sealed Firecracker path, waits for post-restore reseeding before marking
 the guest admitted; this is not the same operation as creating a new signed
-plan. The `trust attest` export is a host-signed identity report with a zero
-boot-measurement sentinel, and its verifier checks signer trust and signature,
+plan. The `trust attest` export is a host-signed identity report carrying no boot
+or hardware measurement, and its verifier checks signer trust and signature,
 not the freshness of a measured workload state.
 
 These are useful but distinct kinds of evidence. Treating any one as a

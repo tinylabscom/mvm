@@ -1,4 +1,4 @@
-"""Host identity data. A valid v0 signature is not measured-boot evidence."""
+"""Host identity data. A valid signature is not measured-boot evidence."""
 
 from typing import Literal, TypedDict, Union, cast
 
@@ -24,17 +24,10 @@ class ReportData(TypedDict):
     signer_id: str
 
 
-class HardwareMeasurementData(TypedDict):
-    provider: str
-    measurement_hex: str
-
-
 class BodyData(TypedDict):
     schema_version: int
-    boot_measurement: str
     identity_pubkey_hex: str
     nonce_hex: str
-    hw_measurement: HardwareMeasurementData | None
 
 
 class VerificationData(TypedDict):
@@ -43,22 +36,15 @@ class VerificationData(TypedDict):
     trust: Trust
 
 
-class ProviderData(TypedDict):
-    name: str
-    feature: str
-    compiled: bool
-
-
 class StatusData(TypedDict):
     signer_id: str
     pubkey_hex: str
     secret_path: str
     public_path: str
-    providers: list[ProviderData]
 
 
 def export() -> ReportData:
-    """Export v0 data; may initialize identity, never returns secret key bytes."""
+    """Export a host-signed report; may initialize identity, never returns secret key bytes."""
     return cast(ReportData, _hostlib.call(ATTESTATION_EXPORT, {}))
 
 
