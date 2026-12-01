@@ -25,6 +25,15 @@
 
 #![deny(unreachable_pub)]
 
+// Tracing tools in the operating environment invalidate the FIPS module's
+// validation, so the FIPS profile must not carry the eBPF telemetry probe.
+#[cfg(all(feature = "fips", feature = "ebpf-telemetry"))]
+compile_error!(
+    "features `fips` and `ebpf-telemetry` are mutually exclusive: eBPF tracing in the \
+     operating environment invalidates the FIPS module's validation; fix: build the FIPS \
+     profile without `ebpf-telemetry`"
+);
+
 pub mod actor_authority;
 pub mod actor_bootstrap;
 pub mod actor_controller;

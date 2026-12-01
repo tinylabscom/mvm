@@ -18,6 +18,11 @@
 //!    HTTP client stack nothing in `mvm` calls. `mvm` enables none of their
 //!    client features, and the client crates must stay out of that closure.
 //!
+//! 4. **FIPS-profile closure ban.** With mvm-crypto's `fips` feature on, the
+//!    at-rest AEAD routes through the embedded validated module and non-module
+//!    crypto for the same purpose must be compiled out, not merely
+//!    deprioritized — so `ring` must not appear in that closure at all.
+//!
 //! `tokio` staying out of `mvm-core` is covered by the separate
 //! `check-core-runtime-free` gate, not here.
 
@@ -46,6 +51,15 @@ const FORBIDDEN_IN_PRODUCT_CLOSURE: &[&str] = &[
     "tower-http",
     "sigstore-tuf",
 ];
+
+/// Banned from mvm-crypto's `fips` closure: non-module crypto for the same
+/// purposes is compiled out of the FIPS profile, so `ring` must be absent
+/// from the feature's dependency graph, not just unused.
+const FORBIDDEN_IN_FIPS_CLOSURE: &[&str] = &["ring"];
+
+/// Target the FIPS closure is measured on: the feature is Linux-only, and a
+/// pinned target keeps the answer identical on every contributor host.
+const FIPS_CLOSURE_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 pub(crate) fn run(workspace: &Path) -> Result<()> {
     let mut failures: Vec<String> = Vec::new();
@@ -91,14 +105,33 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
         ));
     }
 
+    // (4) FIPS-profile closure ban.
+    let tree = package_closure(
+        workspace,
+        "mvm-crypto",
+        Some("fips"),
+        Some(FIPS_CLOSURE_TARGET),
+        "normal,build",
+    )?;
+    let names: Vec<&str> = package_names_from_tree(&tree).collect();
+    let fips_hits = closure_violations(&names, FORBIDDEN_IN_FIPS_CLOSURE);
+    if !fips_hits.is_empty() {
+        failures.push(format!(
+            "non-module crypto re-entered mvm-crypto's `fips` closure: {} \
+             (the FIPS profile compiles non-module crypto out, not merely deprioritizes it)",
+            fips_hits.join(", ")
+        ));
+    }
+
     if !failures.is_empty() {
         bail!("check-forbidden-deps:\n  - {}", failures.join("\n  - "));
     }
 
     eprintln!(
         "check-forbidden-deps: clean (no sea-*/mysql in Cargo.lock; \
-         {} absent from mvmctl's default closure)",
+         {} absent from mvmctl's default closure; {} absent from mvm-crypto's fips closure)",
         FORBIDDEN_IN_DEFAULT_CLOSURE.join(", "),
+        FORBIDDEN_IN_FIPS_CLOSURE.join(", "),
     );
     Ok(())
 }
@@ -108,20 +141,36 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
 /// parent invocation was launched with so the gate honours the active
 /// toolchain in CI.
 fn mvmctl_closure(workspace: &Path, features: Option<&str>) -> Result<String> {
+    package_closure(workspace, "mvmctl", features, None, "normal")
+}
+
+/// Resolve one package's dependency closure via `cargo tree`. `target` pins
+/// resolution for closures whose membership is platform-dependent; `None`
+/// resolves for the host.
+fn package_closure(
+    workspace: &Path,
+    package: &str,
+    features: Option<&str>,
+    target: Option<&str>,
+    edges: &str,
+) -> Result<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut command = std::process::Command::new(&cargo);
-    command.current_dir(workspace).args([
-        "tree", "-p", "mvmctl", "--edges", "normal", "--prefix", "none",
-    ]);
+    command
+        .current_dir(workspace)
+        .args(["tree", "-p", package, "--edges", edges, "--prefix", "none"]);
     if let Some(features) = features {
         command.args(["--features", features]);
     }
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
     let output = command
         .output()
-        .with_context(|| format!("running `{cargo} tree` for the mvmctl closure"))?;
+        .with_context(|| format!("running `{cargo} tree` for the {package} closure"))?;
     if !output.status.success() {
         bail!(
-            "`cargo tree -p mvmctl` failed: {}",
+            "`cargo tree -p {package}` failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -231,6 +280,18 @@ rustls v0.23.37
         // verifier is expected in the closure.
         let names = ["mvmctl", "sigstore-verify", "sigstore-crypto"];
         assert!(closure_violations(&names, FORBIDDEN_IN_DEFAULT_CLOSURE).is_empty());
+    }
+
+    #[test]
+    fn ring_is_banned_from_the_fips_closure() {
+        let with_ring = ["mvm-crypto", "aes-gcm", "ring"];
+        assert_eq!(
+            closure_violations(&with_ring, FORBIDDEN_IN_FIPS_CLOSURE),
+            ["ring"]
+        );
+        // The module binding itself is the approved crypto path, not a hit.
+        let fips = ["mvm-crypto", "aws-lc-rs", "aws-lc-fips-sys", "zeroize"];
+        assert!(closure_violations(&fips, FORBIDDEN_IN_FIPS_CLOSURE).is_empty());
     }
 
     #[test]
