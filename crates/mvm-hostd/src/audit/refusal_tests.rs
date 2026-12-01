@@ -132,7 +132,7 @@ fn invented_cell_names_fold_into_one_kind_past_the_cap() {
     // One entry per tracked kind, plus the first of the folded kind.
     assert_eq!(f.entries().len(), MAX_TRACKED_REFUSAL_KINDS + 1);
     assert_eq!(
-        f.throttle.kinds.lock().unwrap().len(),
+        f.throttle.throttle.kinds.lock().unwrap().len(),
         MAX_TRACKED_REFUSAL_KINDS + 1
     );
     f.advance(REFUSAL_AUDIT_INTERVAL);

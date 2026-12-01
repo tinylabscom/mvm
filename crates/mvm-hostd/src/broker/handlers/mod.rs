@@ -40,11 +40,15 @@ pub struct BoundHandlers {
 /// supplies `refusals`, the signer that records its refusals on the tenant's
 /// chain. Those are recorded at a bounded rate per registration
 /// ([`crate::audit::refusal::ThrottledRefusals`]).
+///
+/// # Errors
+///
+/// A typed capability's registration could not be audited.
 pub fn register_bound_handlers(
     registry: &mut Registry,
     bindings: &[ServiceId],
     refusals: Option<Arc<dyn RefusalAudit>>,
-) -> BoundHandlers {
+) -> Result<BoundHandlers, super::registry::RegistryError> {
     let mut bound = BoundHandlers::default();
 
     let host_cell = ServiceId::parse(mvm_core::protocol::host_cell::HOST_CELL_SERVICE)
@@ -83,8 +87,7 @@ pub fn register_bound_handlers(
         let as_service: Arc<dyn mvm_core::protocol::handler::ServiceHandler> = handler.clone();
         registry.register(Arc::clone(&as_service));
         registry
-            .register_capability(as_service, HostAssuranceV1Handler::capability_descriptor())
-            .expect("built-in assurance capability descriptor is valid");
+            .register_capability(as_service, HostAssuranceV1Handler::capability_descriptor())?;
         // Publish it process-wide so the admit path can open a session on the
         // same instance the broker dispatches against. A second registry in one
         // process keeps its own handler and does not displace the first — the
@@ -94,5 +97,5 @@ pub fn register_bound_handlers(
         bound.assurance = Some(handler);
     }
 
-    bound
+    Ok(bound)
 }

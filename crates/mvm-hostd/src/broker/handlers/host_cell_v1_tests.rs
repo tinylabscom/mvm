@@ -417,13 +417,14 @@ async fn over_the_socket(
 }
 
 fn bound_registry(host: &Host, unit: &str, n: u64, bindings: &[ServiceId]) -> Registry {
-    let mut registry = Registry::new();
+    let mut registry = Registry::for_tests();
     registry.bind_epoch_gate(Some(gate_at(host.home.path(), unit, n)));
     crate::broker::handlers::register_bound_handlers(
         &mut registry,
         bindings,
         Some(host.emitter.clone()),
-    );
+    )
+    .unwrap();
     registry
 }
 
