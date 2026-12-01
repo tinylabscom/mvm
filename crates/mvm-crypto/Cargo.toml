@@ -22,7 +22,7 @@ aes-gcm.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pinned below 1.18: aws-lc-rs 1.17.x binds the AWS-LC-FIPS 3.1.0 module
-# (CMVP certs #5298/#5314); 1.18.0 and later bind the uncertified 4.x module
+# (CMVP certs 5298 and 5314); 1.18.0 and later bind the uncertified 4.x module
 # branch. Declared under the Linux target table so non-Linux builds never
 # fetch or build it. Default features off: they would also compile the
 # non-FIPS aws-lc-sys library and the ring-compat io helpers.
