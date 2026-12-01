@@ -391,7 +391,7 @@ role = "host"
 owner = "Independent host actor controller"
 signals = ["diagnostics", "events"]
 entrypoint = "fn main("
-gap = "Installs no tracing subscriber; cleanup errors and entrypoint diagnostics have no certified bounded host collection path. The private bootstrap socket carries protocol bytes, not telemetry."
+gap = "Writes diagnostics, failed child launches and failed actor operations among them, to the local <vm_state_dir>/actor-controller.log only; no certified bounded host collection path. The private bootstrap socket carries protocol bytes, not telemetry."
 required_witness = "Host collector receives controller startup, cleanup failures and exit correlated to the workflow after CLI detach; slow sinks cannot stall lifecycle."
 
 [[binary]]
