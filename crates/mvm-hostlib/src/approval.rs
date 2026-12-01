@@ -14,7 +14,7 @@ use mvm_client::approval_broker::{
 };
 use mvm_client::launch::detached::{BootCommand, CommandStarter, GuestAgentStarter};
 
-use crate::status::MVM_HOSTLIB_OK;
+use crate::status::{MVM_HOSTLIB_INTERNAL, MVM_HOSTLIB_OK};
 
 /// Deny the request. Every unknown callback result is treated this way.
 const CALLBACK_DENY: i32 = 0;
@@ -51,13 +51,16 @@ fn servers() -> &'static Mutex<HashMap<String, ApprovalServer>> {
 #[unsafe(no_mangle)]
 pub extern "C" fn mvm_hostlib_set_approval_callback(callback: Option<ApprovalCallback>) -> i32 {
     let (state, idle) = callback_state();
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A poisoned lock is never silently recovered: the setter refuses, and
+    // `answer` below denies, while the registration stays unverified.
+    let Ok(mut state) = state.lock() else {
+        return MVM_HOSTLIB_INTERNAL;
+    };
     while state.active_calls != 0 {
-        state = idle
-            .wait(state)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(waited) = idle.wait(state) else {
+            return MVM_HOSTLIB_INTERNAL;
+        };
+        state = waited;
     }
     state.callback = callback;
     MVM_HOSTLIB_OK
@@ -69,9 +72,9 @@ fn answer(prompt: &ApprovalPrompt) -> ApprovalAnswer {
     };
     let (state, idle) = callback_state();
     let callback = {
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut state) = state.lock() else {
+            return ApprovalAnswer::denied(prompt.request_id.clone(), "sdk_callback_poisoned");
+        };
         let Some(callback) = state.callback else {
             return ApprovalAnswer::denied(prompt.request_id.clone(), "sdk_callback_unset");
         };
@@ -84,6 +87,8 @@ fn answer(prompt: &ApprovalPrompt) -> ApprovalAnswer {
     }
     impl Drop for ActiveCall<'_> {
         fn drop(&mut self) {
+            // Best-effort even under poison: the decrement keeps the
+            // setter's in-flight count meaningful, and a Drop cannot refuse.
             let mut state = self
                 .state
                 .lock()
@@ -118,18 +123,22 @@ fn answer(prompt: &ApprovalPrompt) -> ApprovalAnswer {
 ///
 /// Failure leaves no broker, which is the endpoint's fail-closed denial path.
 pub(crate) fn ensure_server(name: &str) {
-    if callback_state()
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .callback
-        .is_none()
-    {
+    // A poisoned lock leaves the callback registration unverified, so no
+    // broker is bound — the endpoint's fail-closed denial path.
+    let Ok(state) = callback_state().0.lock() else {
+        return;
+    };
+    if state.callback.is_none() {
         return;
     }
-    let mut live = servers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(state);
+    let Ok(mut live) = servers().lock() else {
+        tracing::warn!(
+            machine = name,
+            "approval broker table is poisoned; ask decisions will be denied"
+        );
+        return;
+    };
     if live.contains_key(name) {
         return;
     }
@@ -151,10 +160,14 @@ pub(crate) fn ensure_server(name: &str) {
 
 /// Stop retaining `name`'s broker. Dropping it removes the private socket.
 pub(crate) fn remove_server(name: &str) {
-    servers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(name);
+    let Ok(mut live) = servers().lock() else {
+        tracing::warn!(
+            machine = name,
+            "approval broker table is poisoned; the broker stays retained"
+        );
+        return;
+    };
+    live.remove(name);
 }
 
 /// Starts a launch command only after its machine has an approval broker.
@@ -224,6 +237,33 @@ mod tests {
         let absent = answer(&prompt());
         assert_eq!(absent.outcome, ApprovalOutcome::Denied);
         assert_eq!(absent.reason_label(), "sdk_callback_unset");
+    }
+
+    /// A panic that poisons the callback lock is never silently recovered:
+    /// answers deny and the setter refuses until the process restarts.
+    #[test]
+    fn a_poisoned_callback_lock_denies_and_the_setter_refuses() {
+        let _guard = TEST_LOCK.lock().expect("approval test lock");
+        mvm_hostlib_set_approval_callback(Some(once));
+        let (state, _) = callback_state();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _poison = state.lock().expect("the lock before poisoning");
+            panic!("leave the callback lock poisoned");
+        }));
+        assert!(panicked.is_err());
+
+        let refused = answer(&prompt());
+        assert_eq!(refused.outcome, ApprovalOutcome::Denied);
+        assert_eq!(refused.reason_label(), "sdk_callback_poisoned");
+        assert_eq!(
+            mvm_hostlib_set_approval_callback(None),
+            MVM_HOSTLIB_INTERNAL
+        );
+
+        // Poisoning is process-wide, so this test owes the others a clean
+        // lock on every exit path past this point.
+        state.clear_poison();
+        mvm_hostlib_set_approval_callback(None);
     }
 
     #[test]

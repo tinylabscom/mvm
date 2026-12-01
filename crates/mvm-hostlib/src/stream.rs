@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -169,13 +169,15 @@ impl StreamTable {
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, TableState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> Result<MutexGuard<'_, TableState>, Outcome> {
+        self.inner
+            .lock()
+            .map_err(|_| Outcome::poisoned("stream table"))
     }
 
     /// Reserve an id for a new stream, or refuse when too many are open.
     fn insert(&self, stream: Stream) -> Result<u64, Outcome> {
-        let mut state = self.state();
+        let mut state = self.state()?;
         if state.open.len() >= MAX_OPEN_STREAMS {
             return Err(Outcome::from(MvmError::Unavailable {
                 reason: format!("{MAX_OPEN_STREAMS} streams are already open; close one first"),
@@ -191,7 +193,7 @@ impl StreamTable {
     /// other family reads as absent, so neither family's methods can reach
     /// the other's streams.
     fn get(&self, id: u64, family: Family) -> Result<Arc<Stream>, Outcome> {
-        self.state()
+        self.state()?
             .open
             .get(&id)
             .filter(|stream| stream.family == family)
@@ -199,8 +201,8 @@ impl StreamTable {
             .ok_or_else(|| Outcome::invalid_input(&format!("no open stream {id}")))
     }
 
-    fn remove(&self, id: u64, family: Family) {
-        let mut state = self.state();
+    fn remove(&self, id: u64, family: Family) -> Result<(), Outcome> {
+        let mut state = self.state()?;
         if state
             .open
             .get(&id)
@@ -208,11 +210,12 @@ impl StreamTable {
         {
             state.open.remove(&id);
         }
+        Ok(())
     }
 
     #[cfg(test)]
     fn open_count(&self) -> usize {
-        self.state().open.len()
+        self.state().expect("test stream table lock").open.len()
     }
 }
 
@@ -420,7 +423,7 @@ fn poll(table: &StreamTable, family: Family, request: &[u8]) -> Result<Outcome, 
 
 fn close(table: &StreamTable, family: Family, request: &[u8]) -> Result<Outcome, Outcome> {
     let r: CloseRequest = parse(request)?;
-    table.remove(r.stream, family);
+    table.remove(r.stream, family)?;
     Ok(Outcome::ok(&Empty {}))
 }
 
@@ -441,7 +444,9 @@ fn spawn_reader(
         .name("mvm-hostlib-stream".into())
         .spawn(move || read(&sender));
     if let Err(e) = spawned {
-        table.remove(id, family);
+        // The table lock outlives this call; a poisoned one refuses every
+        // later call anyway, so cleanup here is best-effort.
+        let _ = table.remove(id, family);
         return Err(Outcome::failure(
             MVM_HOSTLIB_INTERNAL,
             mvm_core::error_codes::INTERNAL,
@@ -490,7 +495,8 @@ fn open_logs(
     match opened {
         Ok(()) => Ok(id),
         Err(refused) => {
-            table.remove(id, Family::Logs);
+            // Best-effort cleanup, as in `spawn_reader`.
+            let _ = table.remove(id, Family::Logs);
             Err(refused)
         }
     }
@@ -570,12 +576,15 @@ fn next(
     let mut held = stream
         .held_end
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+        .map_err(|_| Outcome::poisoned("stream end"))?;
     if let Some(end) = held.take() {
-        table.remove(id, family);
+        table.remove(id, family)?;
         return finish(Vec::new(), end);
     }
-    let queue = stream.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let queue = stream
+        .queue
+        .lock()
+        .map_err(|_| Outcome::poisoned("stream queue"))?;
     let mut events = Vec::new();
     let mut bytes = 0_usize;
     let mut end = None;
@@ -625,7 +634,7 @@ fn next(
             outcome: None,
         });
     }
-    table.remove(id, family);
+    table.remove(id, family)?;
     finish(events, end)
 }
 
@@ -653,7 +662,8 @@ fn parse<T: serde::de::DeserializeOwned>(request: &[u8]) -> Result<T, Outcome> {
 mod tests {
     use super::*;
     use crate::status::{
-        MVM_HOSTLIB_BACKEND, MVM_HOSTLIB_INVALID_INPUT, MVM_HOSTLIB_OK, MVM_HOSTLIB_UNAVAILABLE,
+        MVM_HOSTLIB_BACKEND, MVM_HOSTLIB_INTERNAL, MVM_HOSTLIB_INVALID_INPUT, MVM_HOSTLIB_OK,
+        MVM_HOSTLIB_UNAVAILABLE,
     };
     use anyhow::Result;
     use mvm_agentd::vsock::{FsStat, ProcInfo};
@@ -973,6 +983,67 @@ mod tests {
             serde_json::json!({"stream": stream}),
         );
         assert_eq!(status, MVM_HOSTLIB_INVALID_INPUT);
+    }
+
+    /// Poison `lock` the way a panicking holder would, and prove it took.
+    fn poison<T>(lock: &Mutex<T>) {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock().expect("the lock before poisoning");
+            panic!("leave the lock poisoned");
+        }));
+        assert!(panicked.is_err());
+        assert!(lock.is_poisoned());
+    }
+
+    /// A panic that poisons the table lock must not be silently recovered:
+    /// every stream call refuses with a typed, non-retryable internal error.
+    #[test]
+    fn a_poisoned_table_lock_refuses_every_stream_call() {
+        let table = StreamTable::new();
+        poison(&table.inner);
+        for (status, body) in [
+            call(
+                &table,
+                unused(),
+                STREAM_OPEN,
+                serde_json::json!({"id": "web", "token": "tok"}),
+            ),
+            call(
+                &table,
+                unused(),
+                STREAM_NEXT,
+                serde_json::json!({"stream": 1}),
+            ),
+            call(
+                &table,
+                unused(),
+                STREAM_CLOSE,
+                serde_json::json!({"stream": 1}),
+            ),
+        ] {
+            assert_eq!(status, MVM_HOSTLIB_INTERNAL, "{body}");
+            assert_eq!(body["code"], mvm_core::error_codes::INTERNAL);
+            assert_eq!(body["retryable"], false);
+            assert!(body["message"].as_str().unwrap().contains("poisoned"));
+        }
+    }
+
+    /// A poisoned per-stream queue lock refuses the poll the same way.
+    #[test]
+    fn a_poisoned_stream_queue_lock_refuses_the_poll() {
+        let table = StreamTable::new();
+        let stream = open_on(&table, unused());
+        let handle = table.get(stream, Family::Process).expect("the open stream");
+        poison(&handle.queue);
+        let (status, body) = call(
+            &table,
+            unused(),
+            STREAM_NEXT,
+            serde_json::json!({"stream": stream}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_INTERNAL, "{body}");
+        assert_eq!(body["code"], mvm_core::error_codes::INTERNAL);
+        assert_eq!(body["retryable"], false);
     }
 
     #[test]
