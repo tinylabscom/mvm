@@ -168,8 +168,14 @@ pub(super) fn build_is_sealed(build_dir: &std::path::Path) -> Result<bool> {
 /// computing leaves the previous pair in place. The tree moves before the root
 /// hash, so a revision never holds a root hash without its tree.
 ///
-/// The writer reads the whole rootfs into memory, so this needs memory the size
-/// of the image; it runs when a build or image is installed, never on a launch.
+/// A revision whose pair is byte-identical to the build's keeps it without a
+/// recompute: an earlier install verified that pair over the same build bytes.
+/// A same-size change to the build's rootfs after that install is then caught
+/// by dm-verity in the guest, not here.
+///
+/// The writer reads the whole rootfs into memory, so a recompute needs memory
+/// the size of the image. It runs when a build's pair differs from the
+/// revision's: a fresh build or image, never a cached launch of the same build.
 fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path) -> Result<()> {
     let names = ["rootfs.verity", "rootfs.roothash"];
     let (Some(built_dir), Some(dir)) = (built_rootfs.parent(), installed.parent()) else {
@@ -198,6 +204,16 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
             built_dir.display()
         );
     };
+    // A reinstall of the same build (every cached `--flake` launch) already holds
+    // the pair an earlier install verified over these build bytes: keep it.
+    if names.iter().all(|name| {
+        matches!(
+            (std::fs::read(built_dir.join(name)), std::fs::read(dir.join(name))),
+            (Ok(built), Ok(installed)) if built == installed
+        )
+    }) {
+        return Ok(());
+    }
     // A crashed install leaves its directory, and the link in it pins an old rootfs.
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
@@ -1018,6 +1034,14 @@ mod tests {
         Ok(rev_dst)
     }
 
+    /// The next build of the same slot: other rootfs bytes, sealed again.
+    fn rebuild(build: &std::path::Path) -> String {
+        let mut image = std::fs::read(build.join("rootfs.ext4")).unwrap();
+        image[4096..4100].copy_from_slice(b"next");
+        std::fs::write(build.join("rootfs.ext4"), &image).unwrap();
+        mvm_build::rootfs::emit_verity_sidecars(&build.join("rootfs.ext4")).unwrap()
+    }
+
     #[test]
     fn a_revision_installed_from_a_sealed_build_exposes_the_builds_verity_pair() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1111,6 +1135,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (build, roothash) = sealed_build(tmp.path());
         let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let previous_tree = std::fs::read(rev_dst.join("rootfs.verity")).unwrap();
+        rebuild(&build);
         // The private directory cannot be created, so the new pair is never written.
         std::fs::write(rev_dst.join(format!(".reseal-{}", std::process::id())), b"").unwrap();
 
@@ -1126,7 +1152,7 @@ mod tests {
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
         assert_eq!(
             std::fs::read(verity.expect("previous tree kept")).unwrap(),
-            std::fs::read(build.join("rootfs.verity")).unwrap()
+            previous_tree
         );
     }
 
@@ -1166,8 +1192,9 @@ mod tests {
     #[test]
     fn a_stale_sealing_directory_is_removed_and_does_not_block_an_install() {
         let tmp = tempfile::tempdir().unwrap();
-        let (build, roothash) = sealed_build(tmp.path());
+        let (build, _) = sealed_build(tmp.path());
         let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let roothash = rebuild(&build);
         let stale = rev_dst.join(format!(".reseal-{}", std::process::id()));
         std::fs::create_dir(&stale).unwrap();
         std::fs::hard_link(rev_dst.join("rootfs.ext4"), stale.join("rootfs.ext4")).unwrap();
@@ -1188,6 +1215,12 @@ mod tests {
         let rev_dst = install_sealed(&build, tmp.path()).unwrap();
         let previous_tree = std::fs::read(rev_dst.join("rootfs.verity")).unwrap();
         std::fs::write(build.join("rootfs.ext4"), b"no superblock").unwrap();
+        // A different build pair, so the reseal runs and fails inside the writer.
+        std::fs::write(
+            build.join("rootfs.roothash"),
+            format!("{}\n", "d".repeat(64)),
+        )
+        .unwrap();
 
         let error = format!(
             "{:#}",
@@ -1212,6 +1245,42 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".reseal")),
             "the private sealing directory is removed"
+        );
+    }
+
+    /// A cached launch reinstalls the same build: the pair the first install
+    /// verified is kept, not recomputed; a changed build pair still reseals.
+    #[test]
+    fn reinstalling_the_same_build_keeps_its_verified_pair_without_resealing() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, _) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        let inodes = |dir: &std::path::Path| {
+            ["rootfs.verity", "rootfs.roothash"]
+                .map(|name| std::fs::metadata(dir.join(name)).unwrap().ino())
+        };
+        let first = inodes(&rev_dst);
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        assert_eq!(
+            inodes(&rev_dst),
+            first,
+            "the pair is neither recomputed nor moved"
+        );
+
+        let next = rebuild(&build);
+
+        install_sealed(&build, tmp.path()).unwrap();
+
+        let (_, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(
+            probed.as_deref(),
+            Some(next.as_str()),
+            "a changed build reseals"
         );
     }
 
