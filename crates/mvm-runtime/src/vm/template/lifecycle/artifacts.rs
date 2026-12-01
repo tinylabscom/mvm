@@ -139,11 +139,16 @@ pub(super) fn install_revision_artifacts(
 
 /// Gives the installed rootfs the dm-verity pair its build carries, or none.
 ///
-/// The pair is never copied by name: it is recomputed over the installed
-/// bytes, and the install is refused unless that root hash is the one the
-/// build produced. A build with half a pair or a malformed root hash is
-/// refused rather than installed unsealed. The pair is a pure function of the
-/// rootfs bytes, so it adds nothing the revision id does not already name.
+/// The pair is never copied by name. It is recomputed in a private directory,
+/// over a hard link to the installed bytes, and moved beside the rootfs only
+/// once its root hash equals the build's. A refused build (half a pair, a link
+/// or malformed root hash, or bytes that seal to another hash) leaves the
+/// revision with no pair; an unsealed build clears any old one. A failure while
+/// computing leaves the previous pair in place. The tree moves before the root
+/// hash, so a revision never holds a root hash without its tree.
+///
+/// The writer reads the whole rootfs into memory, so this needs memory the size
+/// of the image; it runs when a build or image is installed, never on a launch.
 fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path) -> Result<()> {
     let names = ["rootfs.verity", "rootfs.roothash"];
     let (Some(built_dir), Some(dir)) = (built_rootfs.parent(), installed.parent()) else {
@@ -160,28 +165,46 @@ fn reseal_like_build(built_rootfs: &std::path::Path, installed: &std::path::Path
         }
         Ok(())
     };
-    clear()?;
-    if !names.iter().any(|name| built_dir.join(name).exists()) {
-        return Ok(());
+    // A link at either name counts as present, so the probe below refuses it.
+    if !names
+        .iter()
+        .any(|name| std::fs::symlink_metadata(built_dir.join(name)).is_ok())
+    {
+        return clear();
     }
     let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
     else {
+        clear()?;
         anyhow::bail!(
             "build {} has an incomplete or malformed dm-verity pair; refusing to install it \
              unsealed",
             built_dir.display()
         );
     };
-    let resealed = mvm_build::rootfs::emit_verity_sidecars(installed)
-        .with_context(|| format!("sealing {}", installed.display()))?;
-    if !resealed.eq_ignore_ascii_case(&built) {
-        clear()?;
-        anyhow::bail!(
-            "installed rootfs {} seals to {resealed}, not the build's root hash {built}",
-            installed.display()
-        );
-    }
-    Ok(())
+    let scratch = dir.join(format!(".reseal-{}", std::process::id()));
+    std::fs::create_dir(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    let sealed = (|| -> Result<()> {
+        let staged = scratch.join("rootfs.ext4");
+        std::fs::hard_link(installed, &staged)
+            .with_context(|| format!("linking {}", staged.display()))?;
+        let resealed = mvm_build::rootfs::emit_verity_sidecars(&staged)
+            .with_context(|| format!("sealing {}", installed.display()))?;
+        if !resealed.eq_ignore_ascii_case(&built) {
+            clear()?;
+            anyhow::bail!(
+                "installed rootfs {} seals to {resealed}, not the build's root hash {built}",
+                installed.display()
+            );
+        }
+        for name in names {
+            std::fs::rename(scratch.join(name), dir.join(name))
+                .with_context(|| format!("installing {name} into {}", dir.display()))?;
+        }
+        Ok(())
+    })();
+    let removed = std::fs::remove_dir_all(&scratch)
+        .with_context(|| format!("removing {}", scratch.display()));
+    sealed.and(removed)
 }
 
 /// Installs one build output into the revision directory, owner-writable.
@@ -957,33 +980,101 @@ mod tests {
             std::fs::read(verity.expect("tree beside the revision rootfs")).unwrap(),
             std::fs::read(build.join("rootfs.verity")).unwrap()
         );
+        assert!(
+            std::fs::read_dir(&rev_dst).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".reseal")),
+            "the private sealing directory is removed"
+        );
     }
 
     #[test]
-    fn a_tampered_or_half_verity_pair_is_refused_not_installed_unsealed() {
+    fn a_tampered_or_half_verity_pair_is_refused_and_clears_a_stale_pair() {
         type Tamper = fn(&std::path::Path);
-        let cases: [(&str, Tamper); 3] = [
-            ("foreign root hash", |b| {
-                std::fs::write(b.join("rootfs.roothash"), format!("{}\n", "a".repeat(64))).unwrap()
-            }),
-            ("malformed root hash", |b| {
-                std::fs::write(b.join("rootfs.roothash"), b"not-a-hash").unwrap()
-            }),
-            ("missing root hash", |b| {
-                std::fs::remove_file(b.join("rootfs.roothash")).unwrap()
-            }),
+        let malformed = "incomplete or malformed";
+        let cases: [(&str, Tamper, &str); 5] = [
+            (
+                "foreign root hash",
+                |b| {
+                    std::fs::write(b.join("rootfs.roothash"), format!("{}\n", "a".repeat(64)))
+                        .unwrap()
+                },
+                "seals to",
+            ),
+            (
+                "malformed root hash",
+                |b| std::fs::write(b.join("rootfs.roothash"), b"not-a-hash").unwrap(),
+                malformed,
+            ),
+            (
+                "missing root hash",
+                |b| std::fs::remove_file(b.join("rootfs.roothash")).unwrap(),
+                malformed,
+            ),
+            (
+                "missing tree",
+                |b| std::fs::remove_file(b.join("rootfs.verity")).unwrap(),
+                malformed,
+            ),
+            (
+                "dangling tree link and no root hash",
+                |b| {
+                    std::fs::remove_file(b.join("rootfs.verity")).unwrap();
+                    std::fs::remove_file(b.join("rootfs.roothash")).unwrap();
+                    std::os::unix::fs::symlink(b.join("gone"), b.join("rootfs.verity")).unwrap();
+                },
+                malformed,
+            ),
         ];
-        for (what, tamper) in cases {
+        for (what, tamper, expected) in cases {
             let tmp = tempfile::tempdir().unwrap();
             let (build, _) = sealed_build(tmp.path());
+            let rev_dst = tmp.path().join("slot/artifacts/revisions/rev-1");
+            std::fs::create_dir_all(&rev_dst).unwrap();
+            std::fs::write(rev_dst.join("rootfs.verity"), b"stale tree").unwrap();
+            std::fs::write(
+                rev_dst.join("rootfs.roothash"),
+                format!("{}\n", "c".repeat(64)),
+            )
+            .unwrap();
             tamper(&build);
 
-            install_sealed(&build, tmp.path()).expect_err(what);
+            let error = format!("{:#}", install_sealed(&build, tmp.path()).expect_err(what));
 
-            let rev_dst = tmp.path().join("slot/artifacts/revisions/rev-1");
-            assert!(!rev_dst.join("rootfs.verity").exists(), "{what}");
-            assert!(!rev_dst.join("rootfs.roothash").exists(), "{what}");
+            assert!(error.contains(expected), "{what}: {error}");
+            for name in ["rootfs.verity", "rootfs.roothash"] {
+                assert!(
+                    std::fs::symlink_metadata(rev_dst.join(name)).is_err(),
+                    "{what}: {name}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_reinstall_that_fails_to_write_keeps_the_previous_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (build, roothash) = sealed_build(tmp.path());
+        let rev_dst = install_sealed(&build, tmp.path()).unwrap();
+        // The private directory cannot be created, so the new pair is never written.
+        std::fs::write(rev_dst.join(format!(".reseal-{}", std::process::id())), b"").unwrap();
+
+        let error = format!(
+            "{:#}",
+            install_sealed(&build, tmp.path()).expect_err("blocked")
+        );
+
+        assert!(error.contains("creating"), "{error}");
+        let (verity, probed) = crate::microvm::probe_verity_sidecar(
+            &rev_dst.join("rootfs.ext4").display().to_string(),
+        );
+        assert_eq!(probed.as_deref(), Some(roothash.as_str()));
+        assert_eq!(
+            std::fs::read(verity.expect("previous tree kept")).unwrap(),
+            std::fs::read(build.join("rootfs.verity")).unwrap()
+        );
     }
 
     #[test]
