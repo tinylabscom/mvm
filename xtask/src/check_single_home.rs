@@ -75,6 +75,12 @@ const EXEMPTIONS: &[(&str, &[Rule], &str)] = &[
         "the single legitimate resolver: owns the MVM_HOME | $HOME/.mvm derivation and the child layout",
     ),
     (
+        "xtask/src/check_vendored_advisories.rs",
+        &[Rule::HomeRead],
+        "locates cargo's own home (advisory database, index cache, global config) \
+         when CARGO_HOME is unset, as cargo-audit does; it derives no mvm path",
+    ),
+    (
         "xtask/src/check_single_home.rs",
         ALL_RULES,
         "defines the very patterns it scans for",

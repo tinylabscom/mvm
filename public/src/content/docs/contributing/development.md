@@ -893,12 +893,14 @@ Two rules keep that split honest:
   and `deny.toml` ignore list, and fails when `third_party/` holds a crate the
   root `[patch.crates-io]` table does not name. It runs the `cargo-audit`
   binary directly, at the version `.github/actions/supply-chain-check` pins,
-  with a cleared environment and its own config file, so a local
-  `audit.toml` cannot relax it, and the same scan
+  with a cleared environment, a cargo home of its own and its own config
+  file, so a local `audit.toml` or cargo config cannot relax it or point it
+  at another index (a cargo config that redirects crates.io fails the gate),
+  and the same scan
   includes one crate only the advisory database flags and one only the yank
   check flags: the gate fails unless both are reported. With
-  `CARGO_NET_OFFLINE=true` it uses the local database and index cache, and it
-  fails if either is missing. Moving the
+  `CARGO_NET_OFFLINE=true` it uses the local database and copies the index
+  cache entries it needs, and it fails if either is missing. Moving the
   cheap claim lanes onto pull requests would add runner cost but little
   wall-clock time; that trade is a maintainer's decision and is not taken.
 

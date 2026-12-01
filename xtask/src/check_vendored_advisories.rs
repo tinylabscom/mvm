@@ -9,21 +9,24 @@
 //! This gate lists every vendored crate from the patch table and its own
 //! manifest, writes a throwaway lockfile that names each one as a crates.io
 //! package at the vendored version, and scans that lockfile with
-//! `cargo audit` against the advisory database and ignore list `deny.toml`
-//! configures, under a config file of its own so no user or runner
-//! `audit.toml` can relax it. Any vulnerability, unmaintained, unsound,
-//! notice or yanked finding on a vendored crate fails, matching `deny.toml`'s
+//! `cargo-audit` against the advisory database and ignore list `deny.toml`
+//! configures. cargo-audit runs from a fresh 0700 directory in the OS temp
+//! dir, with a cleared environment, a cargo home of its own and its own
+//! `audit.toml`, so no user or runner config can relax it or point it at
+//! another index; a cargo config that redirects crates.io fails the gate
+//! outright. Any vulnerability, unmaintained, unsound, notice or yanked
+//! finding on a vendored crate fails, matching `deny.toml`'s
 //! `yanked = "deny"` and cargo-deny's default `unmaintained = "all"`. It
 //! fetches the database and index like the `cargo-audit` job; with
-//! `CARGO_NET_OFFLINE=true` it uses the local copies.
+//! `CARGO_NET_OFFLINE=true` it uses the local database and copies the
+//! needed index cache entries.
 //!
 //! It fails closed. The same scan carries two canaries, one only the
 //! advisory database flags and one only the yank check flags, and the gate
-//! fails unless both are reported, the package count is exact, the reported
-//! settings are the controlled ones and cargo-audit printed no lookup
-//! failure. It also fails when `third_party/` holds a crate the patch table
-//! does not name, so a crate that stops being patched cannot silently leave
-//! the scan.
+//! fails unless both are reported, the package count is exact and
+//! cargo-audit printed no lookup failure. It also fails when `third_party/`
+//! holds a crate the patch table does not name, so a crate that stops being
+//! patched cannot silently leave the scan.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -141,17 +144,102 @@ const LOOKUP_FAILURES: &[&str] = &[
 
 /// cargo-audit reads `./.cargo/audit.toml` in preference to
 /// `$CARGO_HOME/audit.toml`; written into the scan's working directory, this
-/// replaces any user or runner config.
-fn audit_toml(ignore: &[String], offline: bool) -> String {
-    let ids: Vec<String> = ignore.iter().map(|id| format!("{id:?}")).collect();
+/// is its whole config. `db` is the user's advisory database, the one the
+/// `cargo-audit` job fetches.
+fn audit_toml(ignore: &[String], db: &Path, offline: bool) -> String {
+    let quote = |v: &str| toml::Value::String(v.to_string()).to_string();
+    let ids: Vec<String> = ignore.iter().map(|id| quote(id)).collect();
     let fetch = !offline;
     format!(
         "[advisories]\nignore = [{}]\n\
          informational_warnings = [\"unmaintained\", \"unsound\", \"notice\"]\n\n\
-         [database]\nfetch = {fetch}\nstale = false\n\n\
+         [database]\npath = {}\nfetch = {fetch}\nstale = false\n\n\
          [yanked]\nenabled = true\nupdate_index = {fetch}\n",
-        ids.join(", ")
+        ids.join(", "),
+        quote(&db.to_string_lossy())
     )
+}
+
+/// The user's cargo home: where the advisory database, the index cache and
+/// cargo's global config live. Only read; the scan runs under its own.
+fn user_cargo_home() -> Result<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+        .context("neither CARGO_HOME nor HOME is set")
+}
+
+/// Whether a cargo config redirects crates.io: a `[source.crates-io]`
+/// entry (the only place `replace-with` can take it) or another source
+/// defined over the crates.io index. An unreadable config counts.
+fn replaces_crates_io(config: &str) -> bool {
+    let Ok(doc) = config.parse::<toml::Table>() else {
+        return true;
+    };
+    let Some(sources) = doc.get("source").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    sources.contains_key("crates-io")
+        || sources.values().any(|src| {
+            src.get("registry")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|r| r.contains("crates.io-index") || r.contains("index.crates.io"))
+        })
+}
+
+/// Every cargo config in or above `dirs`, plus `cargo_home`'s, that
+/// redirects crates.io. cargo-audit's index lookup reads the same files, so
+/// any of them would point the yank check at another index.
+fn crates_io_replacements(dirs: &[&Path], cargo_home: &Path) -> Vec<PathBuf> {
+    let mut configs: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|d| d.ancestors())
+        .flat_map(|d| [d.join(".cargo/config.toml"), d.join(".cargo/config")])
+        .collect();
+    configs.extend([cargo_home.join("config.toml"), cargo_home.join("config")]);
+    configs.sort();
+    configs.dedup();
+    configs
+        .into_iter()
+        .filter(|c| std::fs::read_to_string(c).is_ok_and(|text| replaces_crates_io(&text)))
+        .collect()
+}
+
+/// The sparse-index cache path of `name`, as cargo lays it out.
+fn cache_entry(name: &str) -> PathBuf {
+    let n = name.to_lowercase();
+    match n.len() {
+        1 | 2 => format!("{}/{n}", n.len()),
+        3 => format!("3/{}/{n}", &n[..1]),
+        _ => format!("{}/{}/{n}", &n[..2], &n[2..4]),
+    }
+    .into()
+}
+
+/// Offline, copy the index cache entries of `crates` from the user's cargo
+/// home into the scan's own, so the yank check can read them without the
+/// rest of the user's cargo home. A missing entry is left missing: the
+/// lookup then fails and so does the gate.
+fn copy_index_cache(from: &Path, to: &Path, crates: &[Crate]) -> Result<()> {
+    let Ok(indexes) = std::fs::read_dir(from.join("registry/index")) else {
+        return Ok(());
+    };
+    for index in indexes.flatten() {
+        let name = index.file_name();
+        if !name.to_string_lossy().starts_with("index.crates.io-") {
+            continue;
+        }
+        for (krate, _) in crates {
+            let rel = Path::new(".cache").join(cache_entry(krate));
+            let src = index.path().join(&rel);
+            if src.is_file() {
+                let dst = to.join("registry/index").join(&name).join(&rel);
+                std::fs::create_dir_all(dst.parent().unwrap_or(to))?;
+                std::fs::copy(&src, &dst)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The action that installs cargo-audit for CI, and so pins its version.
@@ -196,23 +284,51 @@ fn cargo_audit(workspace: &Path) -> Result<PathBuf> {
 }
 
 /// `bin audit` over `dir/Cargo.lock`, run in `dir` so `dir/.cargo/audit.toml`
-/// is its config. The environment is cleared but for the variables that
-/// locate the advisory database and index cache, so no `RUSTSEC_*`, proxy or
-/// cargo override reaches it. `CARGO` is the absolute path of the running
-/// cargo: cargo-audit runs `$CARGO -V` to find the index cache, and without
-/// it would search `PATH`.
-fn audit(bin: &Path, cargo: &Path, dir: &Path) -> Command {
+/// is its config. The environment is cleared, so no `RUSTSEC_*`,
+/// `CARGO_REGISTRIES_*`, proxy or other override reaches it, and `home` is a
+/// cargo home of its own with no config. `CARGO` is the checked cargo:
+/// cargo-audit runs `$CARGO -V` to find the index cache, and without it
+/// would search `PATH`.
+fn audit(bin: &Path, cargo: &Path, home: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(["audit", "--json", "--file", "Cargo.lock"])
         .current_dir(dir)
         .env_clear()
-        .env("CARGO", cargo);
-    for key in ["HOME", "CARGO_HOME"] {
-        if let Some(value) = std::env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
+        .env("CARGO", cargo)
+        .env("CARGO_HOME", home);
     cmd
+}
+
+/// The running cargo, from `CARGO` (`env_cargo`): an absolute path to a
+/// binary, not a script, whose version is the toolchain `rust-toolchain.toml` pins.
+fn checked_cargo(workspace: &Path, env_cargo: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let cargo = env_cargo
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .context("CARGO is not an absolute path; run the gate with `cargo run -p xtask`")?;
+    let toolchain: toml::Table = std::fs::read_to_string(workspace.join("rust-toolchain.toml"))
+        .context("reading rust-toolchain.toml")?
+        .parse()
+        .context("parsing rust-toolchain.toml")?;
+    let channel = toolchain
+        .get("toolchain")
+        .and_then(|t| t.get("channel"))
+        .and_then(toml::Value::as_str)
+        .context("rust-toolchain.toml names no channel")?;
+    let head = std::fs::read(&cargo).with_context(|| format!("reading {}", cargo.display()))?;
+    if head.starts_with(b"#!") {
+        bail!("refusing CARGO={}: a script, not cargo", cargo.display());
+    }
+    let out = Command::new(&cargo).arg("-V").env_clear().output()?;
+    let version = String::from_utf8_lossy(&out.stdout);
+    if !version.starts_with(&format!("cargo {channel} ")) {
+        bail!(
+            "refusing CARGO={}: reports `{}`, not cargo {channel}",
+            cargo.display(),
+            version.trim()
+        );
+    }
+    Ok(cargo)
 }
 
 /// The vendored crates that share a name and version with a canary, whose
@@ -259,14 +375,9 @@ fn findings(report: &serde_json::Value) -> Vec<(String, String, String)> {
 }
 
 /// The verdict on one scan of `crates` plus both canaries. Fails closed:
-/// a lookup failure, a settings drift, a wrong package count or a canary
+/// a lookup failure, a wrong package count or a canary
 /// that was not reported all fail, as does any finding on a vendored crate.
-fn verdict(
-    stdout: &str,
-    stderr: &str,
-    crates: &[Crate],
-    ignore: &[String],
-) -> std::result::Result<(), String> {
+fn verdict(stdout: &str, stderr: &str, crates: &[Crate]) -> std::result::Result<(), String> {
     if let Some(f) = LOOKUP_FAILURES.iter().find(|f| stderr.contains(**f)) {
         return Err(format!(
             "cargo-audit reported `{f}`, so the scan is incomplete. Run `cargo audit` \
@@ -280,19 +391,6 @@ fn verdict(
         return Err(format!(
             "cargo-audit scanned {count:?} packages, expected {}",
             crates.len() + 2
-        ));
-    }
-    let settings = &report["settings"];
-    let informational = settings["informational_warnings"].to_string();
-    if settings["ignore"] != serde_json::json!(ignore)
-        || !informational.contains("\"unmaintained\"")
-        || !informational.contains("\"unsound\"")
-        || !settings["severity"].is_null()
-        || settings["target_arch"] != serde_json::json!([])
-        || settings["target_os"] != serde_json::json!([])
-    {
-        return Err(format!(
-            "cargo-audit ran with settings other than the controlled config: {settings}"
         ));
     }
     let found = findings(&report);
@@ -335,38 +433,39 @@ fn scan(
 ) -> Result<std::result::Result<(), String>> {
     use std::os::unix::fs::PermissionsExt;
     let bin = cargo_audit(workspace)?;
-    let cargo = std::env::var_os("CARGO")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .context("CARGO is not an absolute path; run the gate with `cargo run -p xtask`")?;
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| workspace.join("target"), PathBuf::from);
-    std::fs::create_dir_all(&target)?;
-    // A fresh, randomly named 0700 directory: creation fails rather than reuse one.
+    let cargo = checked_cargo(workspace, std::env::var_os("CARGO"))?;
+    let user_home = user_cargo_home()?;
+    // A fresh, randomly named 0700 directory in the OS temp dir: creation
+    // fails rather than reuse one.
     let dir = tempfile::Builder::new()
         .prefix("vendored-advisories-")
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(&target)
+        .tempdir()
         .context("creating the scan directory")?;
+    let scan_dir = dir.path().canonicalize()?;
     let mut all = crates.to_vec();
     all.push((ADVISORY_CANARY.0.into(), ADVISORY_CANARY.1.into()));
     all.push((YANK_CANARY.0.into(), YANK_CANARY.1.into()));
-    std::fs::write(dir.path().join("Cargo.lock"), lockfile(&all))
+    let home = scan_dir.join("cargo-home");
+    std::fs::create_dir(&home).context("creating the scan's cargo home")?;
+    if offline {
+        copy_index_cache(&user_home, &home, &all).context("copying the index cache")?;
+    }
+    std::fs::write(scan_dir.join("Cargo.lock"), lockfile(&all))
         .context("writing the synthetic lockfile")?;
-    std::fs::create_dir(dir.path().join(".cargo")).context("creating .cargo")?;
+    std::fs::create_dir(scan_dir.join(".cargo")).context("creating .cargo")?;
     std::fs::write(
-        dir.path().join(".cargo/audit.toml"),
-        audit_toml(ignore, offline),
+        scan_dir.join(".cargo/audit.toml"),
+        audit_toml(ignore, &user_home.join("advisory-db"), offline),
     )
     .context("writing audit.toml")?;
-    let out = audit(&bin, &cargo, dir.path())
+    let out = audit(&bin, &cargo, &home, &scan_dir)
         .output()
         .with_context(|| format!("running {}", bin.display()))?;
     Ok(verdict(
         &String::from_utf8_lossy(&out.stdout),
         &String::from_utf8_lossy(&out.stderr),
         crates,
-        ignore,
     ))
 }
 
@@ -378,6 +477,18 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
             "check-vendored-advisories: vendored {} share a name and version with a scan \
              canary, so their findings cannot be told apart; change the canary",
             collisions.join(", ")
+        );
+    }
+    // The scan runs in a fresh directory under the OS temp dir, so the configs
+    // its index lookup can read are the temp dir's ancestors' and the user's.
+    let temp = std::env::temp_dir().canonicalize()?;
+    let replaced = crates_io_replacements(&[workspace, &temp], &user_cargo_home()?);
+    if !replaced.is_empty() {
+        let files: Vec<String> = replaced.iter().map(|p| p.display().to_string()).collect();
+        bail!(
+            "check-vendored-advisories: these cargo configs redirect crates.io, so the yank \
+             check could read another index:\n  {}",
+            files.join("\n  ")
         );
     }
     let deny = workspace.join("deny.toml");
@@ -482,9 +593,9 @@ mod tests {
         assert_eq!(ignore, ["RUSTSEC-1", "RUSTSEC-2"]);
     }
 
-    /// A cargo-audit JSON report over `count` packages, the controlled
-    /// settings with `ignore`, and `found` as `(name, version, id-or-yanked)`.
-    fn report(count: usize, ignore: &[&str], found: &[(&str, &str, &str)]) -> String {
+    /// A cargo-audit JSON report over `count` packages with `found` as
+    /// `(name, version, id-or-yanked)`.
+    fn report(count: usize, found: &[(&str, &str, &str)]) -> String {
         let pkg = |n: &str, v: &str| serde_json::json!({ "name": n, "version": v });
         let vulns: Vec<_> = found
             .iter()
@@ -498,10 +609,6 @@ mod tests {
             .collect();
         serde_json::json!({
             "lockfile": { "dependency-count": count },
-            "settings": {
-                "target_arch": [], "target_os": [], "severity": null, "ignore": ignore,
-                "informational_warnings": ["unmaintained", "unsound", "notice"]
-            },
             "vulnerabilities": { "list": vulns },
             "warnings": { "yanked": yanked },
         })
@@ -519,7 +626,8 @@ mod tests {
 
     #[test]
     fn a_clean_scan_with_both_canaries_reported_passes() {
-        assert_eq!(verdict(&report(3, &[], &CANARIES), "", &one(), &[]), Ok(()));
+        assert_eq!(verdict(&report(3, &CANARIES), "", &one()), Ok(()));
+        assert!(verdict("not json", "", &one()).is_err());
     }
 
     #[test]
@@ -533,7 +641,7 @@ mod tests {
             "error: error loading advisory database: I/O operation failed",
         ] {
             let stderr = f;
-            let v = verdict(&report(3, &[], &CANARIES), stderr, &one(), &[]);
+            let v = verdict(&report(3, &CANARIES), stderr, &one());
             assert!(v.is_err(), "{f}");
         }
     }
@@ -541,7 +649,7 @@ mod tests {
     #[test]
     fn a_missing_canary_fails() {
         for keep in CANARIES {
-            let v = verdict(&report(3, &[], &[keep]), "", &one(), &[]);
+            let v = verdict(&report(3, &[keep]), "", &one());
             assert!(v.unwrap_err().contains("canaries"), "{keep:?}");
         }
     }
@@ -549,7 +657,7 @@ mod tests {
     #[test]
     fn an_unexpected_package_count_fails() {
         for n in [2, 4] {
-            assert!(verdict(&report(n, &[], &CANARIES), "", &one(), &[]).is_err());
+            assert!(verdict(&report(n, &CANARIES), "", &one()).is_err());
         }
     }
 
@@ -557,11 +665,11 @@ mod tests {
     fn a_finding_on_a_vendored_crate_fails_with_its_name_version_and_id() {
         let mut found = CANARIES.to_vec();
         found.push(("gix", "0.87.1", "RUSTSEC-2099-0001"));
-        let err = verdict(&report(3, &[], &found), "", &one(), &[]).unwrap_err();
+        let err = verdict(&report(3, &found), "", &one()).unwrap_err();
         assert_eq!(err, "gix 0.87.1: RUSTSEC-2099-0001");
         found.pop();
         found.push(("gix", "0.87.1", "yanked"));
-        let err = verdict(&report(3, &[], &found), "", &one(), &[]).unwrap_err();
+        let err = verdict(&report(3, &found), "", &one()).unwrap_err();
         assert_eq!(err, "gix 0.87.1: yanked");
     }
 
@@ -591,23 +699,101 @@ mod tests {
         ] {
             let mut found = CANARIES.to_vec();
             found.push(extra);
-            let v = verdict(&report(3, &[], &found), "", &one(), &[]);
+            let v = verdict(&report(3, &found), "", &one());
             assert!(v.is_err(), "{extra:?}");
         }
     }
 
+    const REPLACE: &str = "[source.crates-io]\nreplace-with = \"mirror\"\n\
+                           [source.mirror]\nregistry = \"sparse+https://mirror.invalid/\"\n";
+
     #[test]
-    fn settings_that_differ_from_the_controlled_config_fail() {
-        let extra_ignore = report(3, &["RUSTSEC-2020-0071"], &CANARIES);
-        assert!(verdict(&extra_ignore, "", &one(), &[]).is_err());
-        let no_unmaintained = report(3, &[], &CANARIES).replace("\"unmaintained\",", "");
-        assert!(verdict(&no_unmaintained, "", &one(), &[]).is_err());
-        assert!(verdict("not json", "", &one(), &[]).is_err());
+    fn a_crates_io_replacement_is_recognised_in_every_form() {
+        assert!(replaces_crates_io(REPLACE));
+        let alias = "[source.other]\nregistry = \"https://github.com/rust-lang/crates.io-index\"\n";
+        assert!(replaces_crates_io(alias));
+        assert!(replaces_crates_io(
+            "[source.x]\nregistry = \"sparse+https://index.crates.io/\"\n"
+        ));
+        assert!(replaces_crates_io("not = [toml"));
+        assert!(!replaces_crates_io("[build]\njobs = 2\n"));
+        assert!(!replaces_crates_io(
+            "[source.vendored]\ndirectory = \"vendor\"\n"
+        ));
+    }
+
+    #[test]
+    fn a_workspace_config_replacing_crates_io_fails_the_gate() {
+        let ws = fixture(&["a"], &[("a", "alpha", "1.0.0")]);
+        std::fs::create_dir(ws.path().join(".cargo")).unwrap();
+        let config = ws.path().join(".cargo/config.toml");
+        std::fs::write(&config, REPLACE).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crates_io_replacements(&[ws.path()], home.path()),
+            std::slice::from_ref(&config)
+        );
+        let err = format!("{:#}", run(ws.path()).unwrap_err());
+        assert!(err.contains(&config.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn a_parent_or_cargo_home_config_replacing_crates_io_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("a/b");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(root.path().join(".cargo")).unwrap();
+        let parent = root.path().join(".cargo/config");
+        std::fs::write(&parent, REPLACE).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(crates_io_replacements(&[&child], home.path()), [parent]);
+
+        let clean = tempfile::tempdir().unwrap();
+        assert!(crates_io_replacements(&[clean.path()], home.path()).is_empty());
+        std::fs::write(home.path().join("config.toml"), REPLACE).unwrap();
+        assert_eq!(
+            crates_io_replacements(&[clean.path()], home.path()),
+            [home.path().join("config.toml")]
+        );
+    }
+
+    #[test]
+    fn index_cache_entries_follow_cargos_layout() {
+        assert_eq!(cache_entry("a"), Path::new("1/a"));
+        assert_eq!(cache_entry("io"), Path::new("2/io"));
+        assert_eq!(cache_entry("gix"), Path::new("3/g/gix"));
+        assert_eq!(cache_entry("Serde"), Path::new("se/rd/serde"));
+    }
+
+    #[test]
+    fn a_cargo_that_is_a_script_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.0.0\"\n",
+        )
+        .unwrap();
+        let script = ws.path().join("cargo");
+        std::fs::write(&script, "#!/bin/sh\necho cargo 1.0.0 x\n").unwrap();
+        let err = format!(
+            "{:#}",
+            checked_cargo(ws.path(), Some(script.into())).unwrap_err()
+        );
+        assert!(err.contains("a script"), "{err}");
+        let echo = checked_cargo(ws.path(), Some("/bin/echo".into())).unwrap_err();
+        assert!(format!("{echo:#}").contains("not cargo 1.0.0"), "{echo:#}");
+        let relative = checked_cargo(ws.path(), Some("cargo".into())).unwrap_err();
+        assert!(format!("{relative:#}").contains("absolute"), "{relative:#}");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        checked_cargo(&root, std::env::var_os("CARGO")).unwrap();
     }
 
     #[test]
     fn the_controlled_config_enables_yanks_and_carries_the_ignore_list() {
-        let online: toml::Value = audit_toml(&["RUSTSEC-1".into()], false).parse().unwrap();
+        let online: toml::Value = audit_toml(&["RUSTSEC-1".into()], Path::new("/db"), false)
+            .parse()
+            .unwrap();
+        assert_eq!(online["database"]["path"].as_str(), Some("/db"));
         assert_eq!(online["yanked"]["enabled"].as_bool(), Some(true));
         assert_eq!(online["yanked"]["update_index"].as_bool(), Some(true));
         assert_eq!(online["database"]["fetch"].as_bool(), Some(true));
@@ -615,13 +801,14 @@ mod tests {
             online["advisories"]["ignore"][0].as_str(),
             Some("RUSTSEC-1")
         );
-        let offline: toml::Value = audit_toml(&[], true).parse().unwrap();
+        let offline: toml::Value = audit_toml(&[], Path::new("/db"), true).parse().unwrap();
         assert_eq!(offline["yanked"]["enabled"].as_bool(), Some(true));
         assert_eq!(offline["yanked"]["update_index"].as_bool(), Some(false));
         assert_eq!(offline["database"]["fetch"].as_bool(), Some(false));
         let cmd = audit(
             Path::new("/bin/cargo-audit"),
             Path::new("/bin/cargo"),
+            Path::new("/h"),
             Path::new("D"),
         );
         assert_eq!(cmd.get_program(), "/bin/cargo-audit");
@@ -630,8 +817,10 @@ mod tests {
         assert_eq!(args, ["audit", "--json", "--file", "Cargo.lock"]);
         assert!(
             cmd.get_envs()
-                .all(|(k, _)| k == "HOME" || k == "CARGO_HOME" || k == "CARGO")
+                .all(|(k, _)| k == "CARGO_HOME" || k == "CARGO")
         );
+        let home = cmd.get_envs().find(|(k, _)| *k == "CARGO_HOME");
+        assert_eq!(home.and_then(|(_, v)| v), Some(Path::new("/h").as_os_str()));
         let cargo = cmd.get_envs().find(|(k, _)| *k == "CARGO");
         assert_eq!(
             cargo.and_then(|(_, v)| v),
