@@ -680,6 +680,42 @@ pub fn verify_release_runtime_for_launch(
     Ok(*release)
 }
 
+/// Check the contributor source runtime a local-build boot is admitted with,
+/// returning its archive digest. With `expected`, the digest must equal the
+/// one the signed plan recorded. Only a source-channel build can pass: a
+/// release build refuses every source selection before reading it.
+///
+/// # Errors
+/// Refuses a release or legacy selection, a selection that does not name the
+/// archive it checked, or a checked archive other than `expected`.
+pub fn verify_local_build_source_runtime(
+    config: &VmStartConfig,
+    expected: Option<&str>,
+) -> Result<String> {
+    anyhow::ensure!(
+        config.runtime_release_proof.is_none(),
+        "a local-build boot runs this checkout's source runtime, not a release"
+    );
+    // `checked_source` holds the checked archive to this selection's name.
+    anyhow::ensure!(
+        config.source_runtime_archive_sha256.is_some(),
+        "selected source runtime does not name the archive it checks"
+    );
+    let Some(VerifiedLaunchRuntime::Source(source)) =
+        verify_runtime_for_launch(config, MIN_GUEST_RPC_PROTOCOL_VERSION)?
+    else {
+        bail!("a local-build boot requires this checkout's source runtime");
+    };
+    let checked = source.archive_sha256();
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            expected == checked,
+            "source runtime archive differs from the one the signed plan recorded"
+        );
+    }
+    Ok(checked.to_owned())
+}
+
 /// Derive a signed-plan identity only after checking the selected artifacts
 /// against the archive snapshot that was authenticated for this launch.
 pub fn verified_release_identity(
@@ -1274,6 +1310,76 @@ mod tests {
         mvm_core::private_fs::set_mode(&overlay, 0o600).unwrap();
         std::fs::write(&overlay, b"swapped").unwrap();
         assert!(verify_runtime_binding(&binding).is_err());
+    }
+
+    #[test]
+    fn a_local_build_accepts_only_the_source_archive_its_plan_recorded() {
+        let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("MVM_HOME", home.path());
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"fixture rootfs").unwrap();
+        let (config, _) = checked_source_runtime_fixture("local-build-vm", &rootfs).unwrap();
+
+        let recorded = verify_local_build_source_runtime(&config, None).unwrap();
+        assert_eq!(
+            config.source_runtime_archive_sha256.as_deref(),
+            Some(recorded.as_str())
+        );
+        assert_eq!(
+            verify_local_build_source_runtime(&config, Some(&recorded)).unwrap(),
+            recorded
+        );
+        // Another archive than the one the plan recorded.
+        assert!(verify_local_build_source_runtime(&config, Some(&"0".repeat(64))).is_err());
+        // The selection must name the archive it checked, and name one at all.
+        let mut renamed = config.clone();
+        renamed.source_runtime_archive_sha256 = Some("0".repeat(64));
+        assert!(verify_local_build_source_runtime(&renamed, Some(&recorded)).is_err());
+        let mut unnamed = config.clone();
+        unnamed.source_runtime_archive_sha256 = None;
+        assert!(verify_local_build_source_runtime(&unnamed, Some(&recorded)).is_err());
+        // A release selection never takes the source route.
+        let mut release = config.clone();
+        release.source_runtime_archive_sha256 = None;
+        release.unsigned_runtime_development = false;
+        release.runtime_release_proof =
+            Some(mvm_core::protocol::runtime_release::RuntimeReleaseProof {
+                archive: home.path().join("release"),
+                checksum: home.path().join("checksum"),
+                signature_bundle: home.path().join("bundle"),
+                archive_sha256: recorded.clone(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                arch: GuestArch::host(),
+            });
+        assert!(verify_local_build_source_runtime(&release, Some(&recorded)).is_err());
+    }
+
+    /// Run with `--features mvm-build/release-channel` for the release arm: a
+    /// release build refuses the source route before it reads any file.
+    #[test]
+    fn a_release_channel_build_cannot_take_the_local_build_source_route() {
+        let config = VmStartConfig {
+            runtime_overlay_version: Some(env!("CARGO_PKG_VERSION").into()),
+            runtime_overlay_path: Some("/nonexistent/overlay.ext4".into()),
+            runtime_overlay_verity_path: Some("/nonexistent/overlay.verity".into()),
+            runtime_overlay_roothash: Some("a".repeat(64)),
+            initrd_path: Some("/nonexistent/initramfs.cpio.gz".into()),
+            unsigned_runtime_development: true,
+            source_runtime_archive_sha256: Some("b".repeat(64)),
+            ..Default::default()
+        };
+        let error = verify_local_build_source_runtime(&config, Some(&"b".repeat(64)))
+            .expect_err("no source cache exists at these paths");
+        if !mvm_build::artifact_acquisition::compiled_channel().permits_automatic_builds() {
+            assert!(
+                format!("{error:#}").contains("requires a signed release proof"),
+                "{error:#}"
+            );
+        }
     }
 
     /// A new lease's directory entry is made durable once, at the end of

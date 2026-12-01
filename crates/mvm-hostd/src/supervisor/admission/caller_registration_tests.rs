@@ -378,7 +378,7 @@ fn caller_image_reopen_requires_an_authenticated_registry_boot_identity() {
     let plan = PlanFixture::new().build();
     let file = tempfile::tempfile().unwrap();
     let projection = mvm_core::vm_backend::VmStartConfig::default();
-    let error = reopen_caller_image(&plan, "caller-reopen", &projection, &file).unwrap_err();
+    let error = reopen_caller_image(&plan, "caller-reopen", &projection, &file, &file).unwrap_err();
     assert!(error.to_string().contains("no authenticated boot image"));
 }
 
@@ -1206,4 +1206,129 @@ fn replay_slot_and_instance_symlinks_are_never_followed() {
             .is_err()
     );
     assert_eq!(std::fs::read(target).unwrap(), b"marker");
+}
+
+/// A local-build plan as client admission signs it: four sized boot members,
+/// the source runtime archive, and the kernel pinned by digest; no registry pack.
+struct LocalBuildStartup {
+    _env: TestEnv,
+    _home: tempfile::TempDir,
+    cfg: mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig,
+    files: [std::path::PathBuf; 5],
+}
+
+fn local_build_startup(vm: &str) -> LocalBuildStartup {
+    use mvm_core::plan::{AssetIdentity, AssetKind, EnvironmentRef};
+    use mvm_core::registry_pack_boot::*;
+    let (env, home) = isolate();
+    let root_hash = "c".repeat(64);
+    let members: [(&str, &str, Vec<u8>); 5] = [
+        (LOCAL_BUILD_ROOTFS, "rootfs.ext4", vec![5; 8192]),
+        (LOCAL_BUILD_VERITY, "rootfs.verity", vec![6; 4096]),
+        (LOCAL_BUILD_METADATA, "mvm-meta.json", b"{}".to_vec()),
+        (
+            LOCAL_BUILD_ROOT_HASH,
+            "rootfs.roothash",
+            format!("{root_hash}\n").into_bytes(),
+        ),
+        ("", "vmlinux", b"local-build kernel".to_vec()),
+    ];
+    let files = members.clone().map(|(_, file, bytes)| {
+        let path = home.path().join(file);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    });
+    let sha = |bytes: &[u8]| mvm_core::plan::bundle::sha256_hex(bytes);
+    let mut plan = PlanFixture::new().workload(vm).nonce([9; 16]).build();
+    plan.image.sha256 = sha(&members[0].2);
+    plan.environment = Some(EnvironmentRef {
+        kernel_sha256: sha(&members[4].2),
+    });
+    for (name, _, bytes) in &members[..4] {
+        plan.asset_identities.push(
+            AssetIdentity::new(AssetKind::LocalBuildBootMember, *name, sha(bytes))
+                .unwrap()
+                .with_size_bytes(bytes.len() as u64),
+        );
+    }
+    plan.asset_identities.push(
+        AssetIdentity::new(
+            AssetKind::LocalBuildBootMember,
+            LOCAL_BUILD_RUNTIME_ARCHIVE,
+            "e".repeat(64),
+        )
+        .unwrap(),
+    );
+    let admitted = admit_fixture_plan(plan);
+    let registration = registration_fixture(&admitted, vm, 3);
+    let mut cfg = startup_config(&admitted, &registration);
+    cfg.disks = serde_json::from_value(serde_json::json!([
+        {"path": files[0], "read_only": true},
+        {"path": files[1], "read_only": true}
+    ]))
+    .unwrap();
+    cfg.cmdline = Some(format!(
+        "init=/init mvm.roothash={root_hash} mvm.data=/dev/vda mvm.hash=/dev/vdb"
+    ));
+    LocalBuildStartup {
+        _env: env,
+        _home: home,
+        cfg,
+        files,
+    }
+}
+
+impl LocalBuildStartup {
+    /// Consume the registration and bind the held files, as the supervisor does.
+    fn bind(&self) -> Result<BoundCallerBoot> {
+        let launch = prepare_startup(&self.cfg)?
+            .context("caller startup")?
+            .launch;
+        let open = |index: usize| std::fs::File::open(&self.files[index]).unwrap();
+        StartupFiles {
+            kernel: Some(open(4)),
+            images: Some([open(0), open(1), open(2), open(3)]),
+            restore: None,
+            writable: Vec::new(),
+            readonly_data: ReadOnlyDataStartupFiles { disks: Vec::new() },
+        }
+        .bind(launch, &self.cfg)
+    }
+}
+
+#[test]
+fn checked_startup_binds_a_local_build_plan_against_its_signed_members() {
+    let startup = local_build_startup("local-build-startup");
+
+    startup
+        .bind()
+        .expect("a local-build plan binds its signed boot members");
+}
+
+#[test]
+fn checked_startup_refuses_a_local_build_member_or_kernel_changed_after_signing() {
+    let member = "built boot artifact reader differs from its signed size or digest";
+    for (index, what, expected) in [
+        (0, "rootfs", member),
+        (1, "verity", member),
+        (2, "mvm-meta.json", member),
+        (
+            3,
+            "rootfs.roothash",
+            "built image roothash differs from its signed digest",
+        ),
+        (
+            4,
+            "kernel",
+            "held kernel differs from its authenticated bytes",
+        ),
+    ] {
+        let startup = local_build_startup(&format!("local-build-changed-{index}"));
+        let mut bytes = std::fs::read(&startup.files[index]).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&startup.files[index], bytes).unwrap();
+
+        let error = format!("{:#}", startup.bind().err().expect(what));
+        assert!(error.contains(expected), "{what}: {error}");
+    }
 }

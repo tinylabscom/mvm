@@ -516,11 +516,27 @@ impl AuditEmitter {
                 mvm_core::plan::AssetKind::Policy => "policy",
                 mvm_core::plan::AssetKind::RegistryPack => "registry_pack",
                 mvm_core::plan::AssetKind::ComputeEnvironment => "compute_environment",
+                mvm_core::plan::AssetKind::LocalBuildBootMember => "local_build_boot_member",
                 mvm_core::plan::AssetKind::Other => "other",
             };
             labels.push((format!("asset_{i}_kind"), kind.to_string()));
             labels.push((format!("asset_{i}_name"), a.name.clone()));
             labels.push((format!("asset_{i}_digest"), a.digest.clone()));
+            if let Some(size) = a.size_bytes {
+                labels.push((format!("asset_{i}_size_bytes"), size.to_string()));
+            }
+        }
+        // A local build has no publisher and boots this checkout's source
+        // guest runtime: say so where its identities are recorded.
+        if plan
+            .asset_identities
+            .iter()
+            .any(|a| a.kind == mvm_core::plan::AssetKind::LocalBuildBootMember)
+        {
+            labels.push((
+                "runtime_provenance".to_string(),
+                "source-unverified".to_string(),
+            ));
         }
         self.emit(plan, "plan.asset_identities", labels)
     }
@@ -3052,6 +3068,10 @@ mod asset_identities_emit_tests {
         assert_eq!(entry["event"], "plan.asset_identities");
         let labels = entry["labels"].as_object().expect("labels object");
         assert_eq!(labels["asset_count"].as_str().expect("count"), "3");
+        assert!(
+            !labels.contains_key("runtime_provenance"),
+            "only a local build is marked source-unverified"
+        );
         assert_eq!(
             labels["asset_0_kind"].as_str().expect("kind"),
             "compute_environment"
@@ -3070,6 +3090,47 @@ mod asset_identities_emit_tests {
             "runtime/python@1.0.0"
         );
         assert_eq!(labels["asset_2_digest"].as_str().expect("digest"), DIGEST64);
+    }
+
+    #[test]
+    fn local_build_identities_are_audited_with_their_sizes() {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let key = SigningKey::from_bytes(&[43; 32]);
+        let emitter = AuditEmitter::with_dir(key, dir.path()).unwrap();
+        let mut plan = fixture_plan("local", "plan-local-build-emit");
+        plan.asset_identities = vec![
+            mvm_core::plan::AssetIdentity::new(
+                mvm_core::plan::AssetKind::LocalBuildBootMember,
+                "local-build:rootfs",
+                DIGEST64,
+            )
+            .expect("valid digest")
+            .with_size_bytes(4096),
+            mvm_core::plan::AssetIdentity::new(
+                mvm_core::plan::AssetKind::LocalBuildBootMember,
+                "local-build:runtime-archive",
+                DIGEST64,
+            )
+            .expect("valid digest"),
+        ];
+
+        emitter.emit_asset_identities(&plan).unwrap();
+
+        let content =
+            std::fs::read_to_string(dir.path().join("local.jsonl")).expect("read the chain");
+        let envelope: serde_json::Value =
+            serde_json::from_str(content.lines().next().expect("one entry")).expect("json");
+        let labels = envelope["entry"]["labels"].as_object().expect("labels");
+        assert_eq!(labels["asset_0_kind"], "local_build_boot_member");
+        assert_eq!(labels["asset_0_name"], "local-build:rootfs");
+        assert_eq!(labels["asset_0_digest"], DIGEST64);
+        assert_eq!(labels["asset_0_size_bytes"], "4096");
+        assert_eq!(labels["asset_1_name"], "local-build:runtime-archive");
+        assert!(
+            !labels.contains_key("asset_1_size_bytes"),
+            "an identity without a size records none"
+        );
+        assert_eq!(labels["runtime_provenance"], "source-unverified");
     }
 
     #[test]

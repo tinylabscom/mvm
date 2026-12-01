@@ -244,6 +244,55 @@ pub(in crate::commands) fn run_application_entrypoint(
     Ok(())
 }
 
+/// What the owned HVF route serves: one fresh foreground call with one-shot
+/// stdin, of an installed application or a sealed local build. A held
+/// lifetime or streamed input has no owner there yet.
+fn require_native_one_shot(call: &EntrypointCall) -> Result<()> {
+    anyhow::ensure!(
+        !call.keep_alive
+            && !call.attach
+            && !call.stdin.is_streaming()
+            && call.session.is_none()
+            && !call.reset
+            && call.r#fn.is_none()
+            && call.portable_boot_assets.is_none(),
+        "native entrypoint serves one fresh foreground call with one-shot stdin: keep-alive, \
+         --attach, streamed stdin, --session, --reset, --fn and the pack health boot are \
+         unavailable on HVF; run them on Firecracker"
+    );
+    Ok(())
+}
+
+/// Says on stderr, never in the workload's stdout, that a boot has no publisher.
+fn write_local_build_notice(err: &mut impl std::io::Write) -> Result<()> {
+    writeln!(
+        err,
+        "[mvm] entrypoint: booting a local build on this checkout's source runtime; it has no \
+         publisher and the audit marks it runtime_provenance=source-unverified"
+    )?;
+    Ok(())
+}
+
+/// Whether an HVF entrypoint call takes the local-build route, decided before
+/// any work. A release build runs installed applications only, as before; a
+/// source build may also boot its own sealed local build.
+fn native_local_build(
+    call: &EntrypointCall,
+    has_application: bool,
+    channel: mvm_client::diagnostics::DistributionChannel,
+) -> Result<bool> {
+    require_native_one_shot(call)?;
+    if has_application {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        channel.permits_automatic_builds(),
+        "native entrypoint requires a fresh installed application with original signed boot \
+         inputs and one-shot stdin"
+    );
+    Ok(true)
+}
+
 fn boot_entrypoint_with_application(
     call: EntrypointCall,
     application: Option<mvm_core::registry_pack::application_bundle::ResolvedApplication>,
@@ -251,18 +300,12 @@ fn boot_entrypoint_with_application(
     let selected_backend = mvm_client::entrypoint::backend_name_for(call.hypervisor.as_deref())?;
     let native =
         mvm_client::backend_kind_for(&selected_backend) == mvm_core::vm_backend::BackendKind::Hvf;
-    anyhow::ensure!(
-        !native
-            || (application.is_some()
-                && !call.keep_alive
-                && !call.attach
-                && !call.stdin.is_streaming()
-                && call.session.is_none()
-                && !call.reset
-                && call.r#fn.is_none()
-                && call.portable_boot_assets.is_none()),
-        "native entrypoint requires a fresh installed application with original signed boot inputs and one-shot stdin"
-    );
+    let local_build = native
+        && native_local_build(
+            &call,
+            application.is_some(),
+            mvm_client::diagnostics::compiled_distribution_channel(),
+        )?;
     if let Some(application) = &application {
         anyhow::ensure!(
             call.source == application.bundle_sha256,
@@ -277,6 +320,10 @@ fn boot_entrypoint_with_application(
     let producer_identity = native
         .then(crate::commands::load_enrolled_identity)
         .transpose()?;
+    if local_build {
+        write_local_build_notice(&mut std::io::stderr().lock())?;
+    }
+    let local_build = local_build.then_some(mvm_client::admission::AssetSpec::LocalBuildBoot);
     let mut assets: Vec<mvm_client::admission::AssetSpec> = application
         .as_ref()
         .map(|application| -> Result<_> {
@@ -289,6 +336,7 @@ fn boot_entrypoint_with_application(
         })
         .transpose()?
         .into_iter()
+        .chain(local_build)
         .collect();
     if let Some(generation) = call.policy_generation {
         assets.push(mvm_client::admission::AssetSpec::CommittedPolicy(
@@ -2117,7 +2165,7 @@ mod streamed_stdin_tests {
     use super::*;
     use mvm_client::entrypoint::stdin_stream::StreamedInputReport;
 
-    fn streaming_attach_call() -> EntrypointCall {
+    pub(super) fn streaming_attach_call() -> EntrypointCall {
         EntrypointCall {
             source: "already-running".to_string(),
             stdin: EntrypointStdin::Streaming,
@@ -2224,5 +2272,76 @@ mod streamed_stdin_tests {
         });
         assert!(err.is_empty(), "{err}");
         assert!(out.is_empty(), "{out}");
+    }
+}
+
+/// The HVF gate refuses every held lifetime and streamed input, whatever the
+/// slot; a fresh one-shot call passes on to admission.
+#[cfg(test)]
+mod native_gate_tests {
+    use super::*;
+
+    fn fresh_call() -> EntrypointCall {
+        EntrypointCall {
+            attach: false,
+            stdin: EntrypointStdin::OneShot(Vec::new()),
+            ..super::streamed_stdin_tests::streaming_attach_call()
+        }
+    }
+
+    #[test]
+    fn a_fresh_one_shot_call_passes_the_native_gate() {
+        require_native_one_shot(&fresh_call()).expect("one-shot call reaches admission");
+    }
+
+    #[test]
+    fn the_local_build_notice_names_the_unverified_provenance() {
+        let mut err = Vec::new();
+        write_local_build_notice(&mut err).unwrap();
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.contains("runtime_provenance=source-unverified"),
+            "{text}"
+        );
+        assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn only_a_source_build_takes_the_local_build_route() {
+        use mvm_client::diagnostics::DistributionChannel;
+        let call = fresh_call();
+        assert!(native_local_build(&call, false, DistributionChannel::Source).unwrap());
+        assert!(!native_local_build(&call, true, DistributionChannel::Source).unwrap());
+        assert!(!native_local_build(&call, true, DistributionChannel::Release).unwrap());
+        let error = native_local_build(&call, false, DistributionChannel::Release)
+            .expect_err("a release build runs installed applications only");
+        assert!(
+            format!("{error:#}").contains("requires a fresh installed application"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn held_lifetimes_and_streamed_input_stay_refused_on_hvf() {
+        type Change = fn(&mut EntrypointCall);
+        let refused: [(&str, Change); 6] = [
+            ("keep-alive", |call| call.keep_alive = true),
+            ("attach", |call| call.attach = true),
+            ("streamed stdin", |call| {
+                call.stdin = EntrypointStdin::Streaming
+            }),
+            ("session", |call| call.session = Some("s".into())),
+            ("reset", |call| call.reset = true),
+            ("fn", |call| call.r#fn = Some("handler".into())),
+        ];
+        for (what, change) in refused {
+            let mut call = fresh_call();
+            change(&mut call);
+            let error = require_native_one_shot(&call).expect_err(what);
+            assert!(
+                format!("{error:#}").contains("unavailable on HVF"),
+                "{what}: {error:#}"
+            );
+        }
     }
 }
