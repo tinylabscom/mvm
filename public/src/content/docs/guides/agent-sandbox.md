@@ -392,8 +392,13 @@ mvmctl run --allow-host logs.example.com --redact logs.example.com=audit -- ./sh
 - Secret-shaped data and PII sent to that destination are **not masked**. The
   endpoint still detects them and records the same `secret.redacted` entry with
   the rules that fired, but the bytes leave as the workload wrote them.
-- Compressed or oversize bodies to that destination are still refused, and a
-  tunnel the endpoint cannot read is refused rather than relayed unaudited.
+- Compressed or oversize bodies to that destination are still refused.
+- An HTTPS tunnel to that destination is refused rather than relayed
+  unaudited, because the endpoint only reads a tunnel it terminates. The client
+  sees the connection refused with "destination is audit-only (--redact
+  HOST=audit) and an opaque tunnel cannot be audited". To audit HTTPS traffic
+  there, also pass `--allow-endpoint "METHOD https://HOST/PATH/**"` for the
+  requests the workload makes: that lets the host terminate and read them.
 - `HOST` is a host name, an address, or a `*.` wildcard over two or more
   labels. It is matched in canonical form, so `Api.Example.COM.` and
   `api.example.com` are the same destination. A scheme, port, path or any mode

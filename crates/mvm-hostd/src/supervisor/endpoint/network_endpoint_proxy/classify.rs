@@ -28,6 +28,12 @@ pub(crate) enum TerminationMode {
     Cleartext,
 }
 
+/// Why an opaque flow to an audit-only destination is refused, told to the
+/// guest so the cause and the fix are in the error the client prints.
+const AUDIT_ONLY_OPAQUE_REFUSAL: &str = "destination is audit-only (--redact HOST=audit) and \
+     an opaque tunnel cannot be audited; let the host read its requests with \
+     --allow-endpoint for that host, or drop --redact";
+
 /// Why an opaque flow to a destination with endpoint rules is refused.
 pub(crate) const REASON_ENDPOINT_RULES_UNENFORCEABLE: &str = "endpoint_rules_unenforceable";
 
@@ -77,12 +83,19 @@ impl SubstitutionService {
             return Some("destination requires reversible replacement over typed HTTP");
         }
 
-        let explicit_redaction = crate::supervisor::inspection::redactor::matching_profile(
+        let profile = crate::supervisor::inspection::redactor::matching_profile(
             &self.redaction_policy,
             destination,
-        )
-        .map(|profile| redaction_active(&profile.action))
-        .unwrap_or_else(|| explicit_default_redaction(&self.redaction_policy.default));
+        );
+        if profile.is_some_and(|profile| {
+            profile.action.secrets == mvm_core::policy::SecretAction::Audit
+                && redaction_active(&profile.action)
+        }) {
+            return Some(AUDIT_ONLY_OPAQUE_REFUSAL);
+        }
+        let explicit_redaction = profile
+            .map(|profile| redaction_active(&profile.action))
+            .unwrap_or_else(|| explicit_default_redaction(&self.redaction_policy.default));
         explicit_redaction.then_some("destination requires redaction over typed HTTP")
     }
 
@@ -292,8 +305,9 @@ mod server_tests {
 
         assert_eq!(
             service.opaque_refusal_reason("redact.example"),
-            Some("destination requires redaction over typed HTTP")
+            Some(AUDIT_ONLY_OPAQUE_REFUSAL)
         );
+        assert!(AUDIT_ONLY_OPAQUE_REFUSAL.contains("--allow-endpoint"));
         assert_eq!(
             service.opaque_refusal_reason("replace.example"),
             Some("destination requires reversible replacement over typed HTTP")
