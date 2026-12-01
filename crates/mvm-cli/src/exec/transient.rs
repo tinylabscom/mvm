@@ -146,11 +146,9 @@ impl RuntimeRunCustody {
 pub(super) struct BootAttempt<'a> {
     pub(super) backend: &'a AnyBackend,
     pub(super) start_config: &'a VmStartConfig,
-    pub(super) verified_release:
-        Option<&'a mvm_build::guest_runtime::evidence::VerifiedReleaseRuntime>,
-    pub(super) admission:
-        Option<&'a std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
-    pub(super) mailbox_posture: Option<&'a mvm_hostd::plan_admission::MailboxLaunchPosture>,
+    /// The signed admission the cold boot consumes. Not optional: a transient
+    /// boot without one has no path to a backend.
+    pub(super) admission: &'a std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     /// The caller named this VM. A named run has an identity a shared standby
     /// cannot take on, so it keeps its cold path instead of requiring a claim.
     pub(super) user_named: bool,
@@ -158,22 +156,6 @@ pub(super) struct BootAttempt<'a> {
     /// The paused child reserved before admission, which this launch was
     /// admitted under the name of.
     pub(super) preloaded: Option<&'a mvm_client::standby::PreloadedReservation>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColdDispatch {
-    HostAdmitted,
-    Legacy,
-}
-
-impl ColdDispatch {
-    fn select(has_admission: bool) -> Self {
-        if has_admission {
-            Self::HostAdmitted
-        } else {
-            Self::Legacy
-        }
-    }
 }
 
 /// Claim a warm standby for this attempt, or learn why it boots cold.
@@ -208,12 +190,9 @@ pub(super) struct BootedVm {
 /// cell for the duration of the boot, so a borrow that outlived this check
 /// would turn every admitted cold launch into a panic.
 pub(super) fn check_admitted_projection(
-    admission: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admission: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     start_config: &mvm_core::vm_backend::VmStartConfig,
 ) -> Result<()> {
-    let Some(admission) = admission else {
-        return Ok(());
-    };
     admission
         .borrow()
         .as_ref()
@@ -242,12 +221,11 @@ pub(super) fn boot_transient_vm(
 
     // A snapshot restores into a scope created without the admitted CPU set,
     // so a launch placed on host cores boots cold.
-    let placed = attempt.admission.is_some_and(|owner| {
-        owner
-            .borrow()
-            .as_ref()
-            .is_some_and(|o| o.allowed_cpus().is_some())
-    });
+    let placed = attempt
+        .admission
+        .borrow()
+        .as_ref()
+        .is_some_and(|o| o.allowed_cpus().is_some());
     let template_acceleration = if placed {
         TemplateAcceleration::PlacedRestoreDisabled
     } else {
@@ -332,64 +310,24 @@ pub(super) fn boot_transient_vm(
     let booted = warm_claimed;
 
     if !booted {
-        let admitted_cold =
-            ColdDispatch::select(attempt.admission.is_some()) == ColdDispatch::HostAdmitted;
-        anyhow::ensure!(
-            admitted_cold || !mvm_runtime::catalog::descriptor(attempt.backend.kind()).is_workload,
-            "workload cold boot requires signed CLI admission"
-        );
-        if !admitted_cold {
-            mvm_hostd::mailbox_process::require_servable(
-                attempt.start_config,
-                attempt.backend,
-                attempt.mailbox_posture,
-            )?;
-        }
         ui::info(&format!("Booting transient VM '{vm_name}'..."));
-        if !admitted_cold
-            && mvm_runtime::catalog::descriptor(attempt.backend.kind()).is_workload
-            && let Err(error) =
-                mvm_hostd::plan_admission::stash_plan_for_bridge(attempt.start_config)
-        {
-            remove_transient_state_dir(&mvm_core::config::vm_state_dir(&vm_name).to_string_lossy());
-            return Err(error)
-                .context("persisting admitted transient plan and guest verb grant before boot");
-        }
         let phase = mvm_runtime::ui::activity::start(format!(
             "Booting the VM ({})",
             attempt.backend.name()
         ));
         mvm_core::launch_trace::lap("start.cold_preamble");
         sub.start(SubPhase::VmmCreate);
-        let start = if let Some(admission) = attempt.admission.filter(|_| admitted_cold) {
-            let owner = admission
-                .borrow_mut()
-                .take()
-                .context("CLI cold launch lost its admitted authority")?;
-            let (owner, result) = owner.start_cold(
-                attempt.backend,
-                attempt.start_config.clone(),
-                std::mem::take(attempt.writable_images),
-            );
-            *admission.borrow_mut() = Some(owner);
-            result
-        } else {
-            #[cfg(unix)]
-            let started = attempt.backend.start_custodied_verified_release(
-                attempt.start_config,
-                std::mem::take(attempt.writable_images),
-                attempt.verified_release,
-            );
-            #[cfg(not(unix))]
-            let started = {
-                anyhow::ensure!(
-                    attempt.writable_images.is_empty(),
-                    "writable image custody is unavailable on this host"
-                );
-                attempt.backend.start(attempt.start_config)
-            };
-            started.map(|_| ())
-        };
+        let owner = attempt
+            .admission
+            .borrow_mut()
+            .take()
+            .context("CLI cold launch lost its admitted authority")?;
+        let (owner, start) = owner.start_cold(
+            attempt.backend,
+            attempt.start_config.clone(),
+            std::mem::take(attempt.writable_images),
+        );
+        *attempt.admission.borrow_mut() = Some(owner);
         if let Err(e) = start {
             drop(phase);
             emit_guest_console_diagnostic(&vm_name);
@@ -401,20 +339,6 @@ pub(super) fn boot_transient_vm(
                     &mvm_core::config::vm_state_dir(&vm_name).to_string_lossy(),
                 );
             }
-            return Err(e).context("starting transient microVM");
-        }
-        // The guest was told to serve a mailbox iff the plan grants one, and
-        // the host side of it starts here or the launch fails.
-        if !admitted_cold
-            && let Err(e) = mvm_hostd::mailbox_process::serve_started(
-                attempt.backend,
-                &VmId(vm_name.clone()),
-                attempt.start_config,
-                attempt.mailbox_posture,
-            )
-        {
-            drop(phase);
-            remove_transient_state_dir(&mvm_core::config::vm_state_dir(&vm_name).to_string_lossy());
             return Err(e).context("starting transient microVM");
         }
         // How far into guest boot `start` has already gone is backend-defined
@@ -796,83 +720,17 @@ mod tests {
     use super::*;
     use mvm_core::util::test_env::TestEnv;
 
-    #[test]
-    fn every_admitted_cold_backend_uses_the_host_tail() {
-        assert_eq!(ColdDispatch::select(true), ColdDispatch::HostAdmitted);
-        assert_eq!(ColdDispatch::select(false), ColdDispatch::Legacy);
-        for selector in [
-            "wasm",
-            "web-linux",
-            "apple-container",
-            "firecracker",
-            "libkrun",
-            "hvf",
-        ] {
-            assert!(
-                mvm_runtime::catalog::descriptor(AnyBackend::from_hypervisor(selector).kind())
-                    .is_workload,
-                "{selector} must not use the planless cold path"
-            );
-        }
-        for selector in ["qemu", "mock"] {
-            assert!(
-                !mvm_runtime::catalog::descriptor(AnyBackend::from_hypervisor(selector).kind())
-                    .is_workload,
-                "{selector} is a dev/test exception, not a security-tier claim"
-            );
-        }
-    }
-
-    #[test]
-    fn planless_workload_cold_boot_refuses_before_backend_start() {
-        let mut env = TestEnv::new();
-        let home = tempfile::tempdir().expect("home");
-        env.isolate_mvm_home(home.path());
-        env.remove("MVM_RESIDENCY");
-        for selector in ["wasm", "web-linux"] {
-            let backend = AnyBackend::from_hypervisor(selector);
-            let config = VmStartConfig {
-                name: format!("planless-{selector}"),
-                ..Default::default()
-            };
-            let mut images = Vec::new();
-            let mut attempt = BootAttempt {
-                backend: &backend,
-                start_config: &config,
-                verified_release: None,
-                admission: None,
-                mailbox_posture: None,
-                user_named: true,
-                writable_images: &mut images,
-                preloaded: None,
-            };
-            let mut sub = crate::commands::vm::phase_timing::LaunchSubMarks::new(false);
-            let error = boot_transient_vm(
-                config.name.clone(),
-                TemplateAcceleration::Ineligible,
-                &mut attempt,
-                None,
-                &mut sub,
-            )
-            .err()
-            .expect("planless workload cold boot must refuse");
-            assert!(
-                format!("{error:#}").contains("workload cold boot requires signed CLI admission"),
-                "{selector}: {error:#}"
-            );
-        }
-    }
-
     fn admitted_mock_cold(
         name: &str,
         rootfs: &Path,
         home: &Path,
+        mailbox: Option<mvm_contract::protocol::mailbox::MailboxGrant>,
     ) -> (mvm_client::admission::CliAdmission, VmStartConfig) {
         let ledger = mvm_client::admission::InMemoryNonceLedger::new();
         let context = mvm_client::admission::admit_plan_for_boot(
             mvm_client::admission::AdmitPlanForBootParams {
                 bundle_sizing: Default::default(),
-                mailbox: None,
+                mailbox,
                 gpu: false,
                 instructions: Default::default(),
                 outputs: Vec::new(),
@@ -928,6 +786,60 @@ mod tests {
         )
     }
 
+    /// A plan granting a mailbox the backend cannot serve is refused by the
+    /// admitted start before the backend is touched, rather than booting a
+    /// guest that asserts a mailbox nobody serves.
+    #[test]
+    fn a_granted_mailbox_the_backend_cannot_serve_is_refused_before_the_backend_starts() {
+        use mvm_contract::protocol::mailbox::{ExecutionEpoch, MailboxGrant, MailboxId};
+        let mut env = TestEnv::new();
+        let home = tempfile::tempdir().expect("home");
+        env.isolate_mvm_home(home.path());
+        env.remove("MVM_RESIDENCY");
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
+        let grant = MailboxGrant {
+            mailbox: MailboxId::from_bytes([1; 32]),
+            authority_key: [2; 32],
+            epoch: ExecutionEpoch::new(1).expect("epoch"),
+            report: None,
+            retention: None,
+            service_blind: None,
+        };
+        // A mailbox grant's authority is derived from the host signing key.
+        mvm_hostd::audit::host_keypair::load_or_init_at(&home.path().join("keys"))
+            .expect("host key");
+        let name = "mailbox-unservable";
+        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path(), Some(grant));
+        let admitted = std::cell::RefCell::new(Some(owner));
+        let mock = mvm_runtime::MockBackend::new();
+        let backend = AnyBackend::Mock(mock.clone());
+        let mut images = Vec::new();
+        let mut attempt = BootAttempt {
+            backend: &backend,
+            start_config: &config,
+            admission: &admitted,
+            user_named: true,
+            writable_images: &mut images,
+            preloaded: None,
+        };
+        let mut sub = crate::commands::vm::phase_timing::LaunchSubMarks::new(false);
+        let error = boot_transient_vm(
+            name.into(),
+            TemplateAcceleration::AdmittedRestoreDisabled,
+            &mut attempt,
+            None,
+            &mut sub,
+        )
+        .err()
+        .expect("an unservable mailbox grant must refuse");
+        assert!(
+            format!("{error:#}").contains("grants a mailbox, which the Mock backend cannot serve"),
+            "{error:#}"
+        );
+        assert_eq!(mock.count(), 0, "the backend must never start");
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_projection_check_leaves_the_admission_free_for_the_cold_boot() {
@@ -936,20 +848,19 @@ mod tests {
         env.isolate_mvm_home(home.path());
         let rootfs = home.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
-        let (owner, config) = admitted_mock_cold("projection-borrow", &rootfs, home.path());
+        let (owner, config) = admitted_mock_cold("projection-borrow", &rootfs, home.path(), None);
         let admitted = std::cell::RefCell::new(Some(owner));
 
-        check_admitted_projection(Some(&admitted), &config).expect("projection matches");
+        check_admitted_projection(&admitted, &config).expect("projection matches");
         assert!(
             admitted.try_borrow_mut().is_ok(),
             "the cold path takes the owner mutably, so the check must hold no borrow"
         );
 
         admitted.borrow_mut().take();
-        let error = check_admitted_projection(Some(&admitted), &config)
-            .expect_err("an emptied owner is refused");
+        let error =
+            check_admitted_projection(&admitted, &config).expect_err("an emptied owner is refused");
         assert!(format!("{error:#}").contains("no signed admission owner"));
-        check_admitted_projection(None, &config).expect("no admission, nothing to check");
     }
 
     /// The cold path names every stage it crosses, in order, and the laps
@@ -965,7 +876,7 @@ mod tests {
         let rootfs = home.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
         let name = "traced-admitted-cold";
-        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path());
+        let (owner, config) = admitted_mock_cold(name, &rootfs, home.path(), None);
         let signed = config.plan_json.clone().expect("signed plan projection");
         let admitted = std::cell::RefCell::new(Some(owner));
         let backend =
@@ -974,9 +885,7 @@ mod tests {
         let mut attempt = BootAttempt {
             backend: &backend,
             start_config: &config,
-            verified_release: None,
-            admission: Some(&admitted),
-            mailbox_posture: None,
+            admission: &admitted,
             user_named: true,
             writable_images: &mut images,
             preloaded: None,
@@ -1044,7 +953,7 @@ mod tests {
             } else {
                 "admitted-cli-cold"
             };
-            let (owner, mut config) = admitted_mock_cold(name, &rootfs, home.path());
+            let (owner, mut config) = admitted_mock_cold(name, &rootfs, home.path(), None);
             let id = owner.plan().plan_id.0.clone();
             let signed = config.plan_json.clone().expect("signed plan projection");
             if gate_refusal {
@@ -1069,9 +978,7 @@ mod tests {
             let mut attempt = BootAttempt {
                 backend: &backend,
                 start_config: &config,
-                verified_release: None,
-                admission: Some(&admitted),
-                mailbox_posture: None,
+                admission: &admitted,
                 user_named: true,
                 writable_images: &mut images,
                 preloaded: None,
@@ -1510,79 +1417,6 @@ mod tests {
         assert!(error.to_string().contains("workload failed"), "{error:#}");
     }
 
-    /// A shape the pool could serve, on a host holding no standbys.
-    fn claimable_config_without_a_pool() -> VmStartConfig {
-        VmStartConfig {
-            warm_pool_size: 0,
-            kernel_path: Some("/k/vmlinux".into()),
-            rootfs_path: "/vol/rootfs.ext4".into(),
-            cpus: 2,
-            memory_mib: 1024,
-            tenant_id: Some("tenant-a".into()),
-            plan_json: Some(
-                serde_json::to_string(
-                    &mvm_core::plan::test_support::PlanFixture::new()
-                        .tenant("tenant-a")
-                        .build(),
-                )
-                .unwrap(),
-            ),
-            ..Default::default()
-        }
-    }
-
-    /// A grant on a backend that cannot serve it refuses the cold boot before
-    /// the backend is touched, rather than booting a guest that asserts a
-    /// mailbox nobody serves. A launch with no grant is unaffected.
-    #[test]
-    fn a_granted_launch_on_a_backend_that_cannot_serve_it_never_boots() {
-        use mvm_contract::protocol::mailbox::{ExecutionEpoch, MailboxGrant, MailboxId};
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        env.isolate_mvm_home(tmp.path());
-        env.remove("MVM_RESIDENCY");
-        let boot = |grant: Option<MailboxGrant>| {
-            let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
-            plan.mailbox = grant;
-            let start_config = VmStartConfig {
-                name: "mailbox-launch".into(),
-                plan_json: Some(serde_json::to_string(&plan).unwrap()),
-                ..claimable_config_without_a_pool()
-            };
-            let backend = AnyBackend::Mock(mvm_runtime::mock::MockBackend::new());
-            let mut images = Vec::new();
-            let mut attempt = BootAttempt {
-                backend: &backend,
-                start_config: &start_config,
-                verified_release: None,
-                admission: None,
-                mailbox_posture: None,
-                user_named: true,
-                writable_images: &mut images,
-                preloaded: None,
-            };
-            let mut sub = crate::commands::vm::phase_timing::LaunchSubMarks::new(false);
-            boot_transient_vm(
-                "mailbox-launch".into(),
-                TemplateAcceleration::Ineligible,
-                &mut attempt,
-                None,
-                &mut sub,
-            )
-        };
-        let granted = MailboxGrant {
-            mailbox: MailboxId::from_bytes([1; 32]),
-            authority_key: [2; 32],
-            epoch: ExecutionEpoch::new(1).unwrap(),
-            report: None,
-            retention: None,
-            service_blind: None,
-        };
-        let error = boot(Some(granted)).err().expect("the grant is refused");
-        assert!(format!("{error:#}").contains("mailbox"), "{error:#}");
-        assert!(boot(None).is_ok());
-    }
-
     #[test]
     fn a_run_leaves_a_standby_only_where_a_later_run_could_claim_it() {
         use crate::commands::pool::{ColdStartReason, StandbyRefill};
@@ -1603,7 +1437,6 @@ mod tests {
             ColdStartReason::IneligibleShape,
             ColdStartReason::StandbysDisabled,
             ColdStartReason::BackendUnsupported,
-            ColdStartReason::Unadmitted,
         ] {
             assert_eq!(standby_to_leave(Some(&refill), Some(reason)), None);
         }
@@ -1621,94 +1454,6 @@ mod tests {
                 reason: "no_standby_ready"
             }
         );
-    }
-
-    #[test]
-    fn a_named_transient_run_keeps_its_cold_path_without_a_standby() {
-        let backend = AnyBackend::from_hypervisor("firecracker");
-        let start_config = claimable_config_without_a_pool();
-        let mut images = Vec::new();
-        let mut attempt = BootAttempt {
-            backend: &backend,
-            start_config: &start_config,
-            verified_release: None,
-            admission: None,
-            mailbox_posture: None,
-            user_named: true,
-            writable_images: &mut images,
-            preloaded: None,
-        };
-        assert!(matches!(
-            claim_warm_standby(&mut attempt).unwrap(),
-            crate::commands::pool::WarmClaimOutcome::Cold(
-                crate::commands::pool::ColdStartReason::Named
-            )
-        ));
-    }
-
-    /// The strict-startup refusal is gone: the first unnamed run of an image
-    /// on a host with an empty pool boots cold rather than failing and
-    /// telling the operator to prepare a standby first. Without a one-use CLI
-    /// admission the claim never reaches the pool: the launch keeps its
-    /// authority and boots cold as unadmitted.
-    #[test]
-    fn an_unnamed_run_with_no_standby_ready_boots_cold_instead_of_refusing() {
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let tmp = tempfile::tempdir().expect("tempdir");
-        env.isolate_mvm_home(tmp.path());
-        env.remove("MVM_RESIDENCY");
-        env.remove("MVM_HVF_WARM_REQUIRE_CLAIM");
-        let kernel = tmp.path().join("vmlinux");
-        let rootfs = tmp.path().join("rootfs.ext4");
-        std::fs::write(&kernel, b"kernel").expect("write kernel");
-        std::fs::write(&rootfs, b"rootfs").expect("write rootfs");
-        let backend = AnyBackend::from_hypervisor("firecracker");
-        let start_config = VmStartConfig {
-            warm_pool_size: 1,
-            kernel_path: Some(kernel.display().to_string()),
-            rootfs_path: rootfs.display().to_string(),
-            ..claimable_config_without_a_pool()
-        };
-        let mut images = Vec::new();
-        let mut attempt = BootAttempt {
-            backend: &backend,
-            start_config: &start_config,
-            verified_release: None,
-            admission: None,
-            mailbox_posture: None,
-            user_named: false,
-            writable_images: &mut images,
-            preloaded: None,
-        };
-        assert!(matches!(
-            claim_warm_standby(&mut attempt).unwrap(),
-            crate::commands::pool::WarmClaimOutcome::Cold(
-                crate::commands::pool::ColdStartReason::Unadmitted
-            )
-        ));
-    }
-
-    #[test]
-    fn a_host_keeping_no_standbys_boots_cold_without_looking() {
-        let backend = AnyBackend::from_hypervisor("firecracker");
-        let start_config = claimable_config_without_a_pool();
-        let mut images = Vec::new();
-        let mut attempt = BootAttempt {
-            backend: &backend,
-            start_config: &start_config,
-            verified_release: None,
-            admission: None,
-            mailbox_posture: None,
-            user_named: false,
-            writable_images: &mut images,
-            preloaded: None,
-        };
-        assert!(matches!(
-            claim_warm_standby(&mut attempt).unwrap(),
-            crate::commands::pool::WarmClaimOutcome::Cold(
-                crate::commands::pool::ColdStartReason::StandbysDisabled
-            )
-        ));
     }
 
     #[test]
@@ -1763,8 +1508,8 @@ mod tests {
         );
     }
 
-    /// A mechanically eligible template source selects cold without touching
-    /// the raw snapshot assembler, slot allocator, or transient state.
+    /// A mechanically eligible template source selects the admitted cold path
+    /// without touching the raw snapshot assembler or slot allocator.
     #[test]
     fn an_eligible_template_accelerator_selects_cold_without_restore_or_slot_allocation() {
         let mut env = mvm_core::util::test_env::TestEnv::new();
@@ -1772,28 +1517,24 @@ mod tests {
         env.isolate_mvm_home(home.path());
         env.remove("MVM_RESIDENCY");
         env.remove("MVM_HVF_WARM_REQUIRE_CLAIM");
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"mock rootfs").expect("rootfs");
+        let (owner, start_config) = admitted_mock_cold("vm-snap", &rootfs, home.path(), None);
+        let admitted = std::cell::RefCell::new(Some(owner));
         let shell_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_shell_calls = std::sync::Arc::clone(&shell_calls);
         let _shell = mvm_vmm::host::shell::mock::install_handler(move |_| {
             let _ = observed_shell_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             mvm_vmm::host::shell::mock::MockResponse::empty()
         });
-        let state_dir = mvm_core::config::vm_state_dir("vm-snap");
-        assert!(!state_dir.exists(), "test starts without transient state");
 
         let mock = mvm_runtime::MockBackend::new();
         let backend = AnyBackend::Mock(mock.clone());
-        let start_config = VmStartConfig {
-            name: "vm-snap".into(),
-            ..claimable_config_without_a_pool()
-        };
         let mut images = Vec::new();
         let mut attempt = BootAttempt {
             backend: &backend,
             start_config: &start_config,
-            verified_release: None,
-            admission: None,
-            mailbox_posture: None,
+            admission: &admitted,
             user_named: false,
             writable_images: &mut images,
             preloaded: None,
@@ -1814,14 +1555,26 @@ mod tests {
             crate::commands::vm::phase_timing::LaunchMode::Cold
         );
         assert_eq!(mock.count(), 1, "the cold path must boot the VM");
+        let mut stashed: Vec<String> = std::fs::read_dir(mvm_core::config::vm_state_dir("vm-snap"))
+            .expect("the admitted cold path stashes the bridge plan")
+            .map(|entry| {
+                entry
+                    .expect("state entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        stashed.sort();
+        assert_eq!(
+            stashed,
+            ["plan.json"],
+            "no partial restore state may be assembled beside the bridge stash"
+        );
         assert_eq!(
             shell_calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "cold selection must not invoke the shell-backed slot allocator"
-        );
-        assert!(
-            !state_dir.exists(),
-            "no partial restore state may be assembled"
         );
         assert_eq!(
             start_mode(booted.cold_reason),

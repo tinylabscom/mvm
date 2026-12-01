@@ -200,18 +200,16 @@ getent() {{
 }
 
 #[test]
-fn dedicated_linux_runners_use_their_cpus_without_changing_shared_host_limits() {
+fn shared_self_hosted_runners_keep_the_two_job_cap() {
     let cache = fs::read_to_string(".github/actions/rust-cache/action.yml").unwrap();
     let configure = cache
-        .find("- name: Configure dedicated Linux build workers")
+        .find("- name: Cap build workers on shared self-hosted runners")
         .unwrap();
     assert!(cache.find("uses: Swatinem/rust-cache@").unwrap() < configure);
     let step = &cache[configure..];
-    assert!(step.contains("runner.environment == 'github-hosted'"));
-    assert!(step.contains("runner.os == 'Linux'"));
+    assert!(step.contains("runner.environment == 'self-hosted'"));
     assert!(step.contains("env.CARGO_BUILD_JOBS == ''"));
-    assert!(step.contains("workers=\"$(nproc)\""));
-    assert!(step.contains("printf 'CARGO_BUILD_JOBS=%s\\n' \"$workers\" >> \"$GITHUB_ENV\""));
+    assert!(step.contains("printf 'CARGO_BUILD_JOBS=2\\n' >> \"$GITHUB_ENV\""));
 }
 
 #[test]

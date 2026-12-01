@@ -66,6 +66,11 @@ impl TemplateRegistry {
         // required above), so use path-style requests. `with_allow_http` permits
         // http:// only when the operator opted in via MVM_TEMPLATE_REGISTRY_INSECURE
         // (already validated above).
+        //
+        // reqwest has no bundled rustls provider here and panics without a
+        // process default. `install_default` sets it once, race-free; Err only
+        // means a provider is already installed, and ring is the only one linked.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let store = AmazonS3Builder::new()
             .with_endpoint(&endpoint)
             .with_bucket_name(bucket.trim())
@@ -190,5 +195,117 @@ impl TemplateRegistry {
 
     pub fn require_configured(&self) -> Result<()> {
         bail!("S3 template registry support is disabled in this build")
+    }
+}
+
+#[cfg(all(test, feature = "template-registry-s3"))]
+mod tests {
+    use super::TemplateRegistry;
+    use mvm_core::util::test_env::TestEnv;
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn registry_env(endpoint: &str) -> TestEnv {
+        let mut env = TestEnv::new();
+        env.set("MVM_TEMPLATE_REGISTRY_ENDPOINT", endpoint);
+        env.set("MVM_TEMPLATE_REGISTRY_INSECURE", "1");
+        env.set("MVM_TEMPLATE_REGISTRY_BUCKET", "templates");
+        env.set("MVM_TEMPLATE_REGISTRY_ACCESS_KEY_ID", "AKIDTEST");
+        env.set("MVM_TEMPLATE_REGISTRY_SECRET_ACCESS_KEY", "secret");
+        env.set("MVM_TEMPLATE_REGISTRY_REGION", "us-east-1");
+        for proxy in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            env.remove(proxy);
+        }
+        env
+    }
+
+    /// reqwest is built without a bundled rustls provider, so building the
+    /// client panics unless the registry installs ring first.
+    #[test]
+    fn builds_the_s3_client_on_the_ring_provider() {
+        let _env = registry_env("https://s3.example.invalid");
+        let registry = TemplateRegistry::from_env()
+            .expect("client builds")
+            .expect("endpoint is set");
+        registry.require_configured().expect("prefix is set");
+    }
+
+    /// One PUT through the real client to a loopback mock S3; the request
+    /// must carry a SigV4 signature over the payload hash computed by ring.
+    #[test]
+    fn signs_a_put_with_sigv4() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push(line.trim_end().to_string());
+            }
+            let header = |name: &str| {
+                head.iter().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let len: usize = header("content-length").map_or(0, |v| v.parse().expect("length"));
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).expect("read body");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("respond");
+            (
+                head[0].clone(),
+                header("authorization"),
+                header("x-amz-date"),
+                header("x-amz-content-sha256"),
+                body,
+            )
+        });
+
+        let _env = registry_env(&endpoint);
+        let registry = TemplateRegistry::from_env()
+            .expect("client builds")
+            .expect("endpoint is set");
+        registry.put_text("mvm/k", "hello").expect("put succeeds");
+
+        let (request_line, auth, date, content_sha, body) = server.join().expect("mock server");
+        assert_eq!(request_line, "PUT /templates/mvm/k HTTP/1.1");
+        assert_eq!(body, b"hello");
+        let date = date.expect("x-amz-date header");
+        assert_eq!(date.len(), 16, "x-amz-date is YYYYMMDDTHHMMSSZ: {date}");
+        assert_eq!(
+            content_sha.expect("x-amz-content-sha256 header"),
+            hex::encode(Sha256::digest(b"hello"))
+        );
+        let auth = auth.expect("authorization header");
+        let scope = format!(
+            "Credential=AKIDTEST/{}/us-east-1/s3/aws4_request, ",
+            &date[..8]
+        );
+        assert!(
+            auth.starts_with(&format!("AWS4-HMAC-SHA256 {scope}SignedHeaders=")),
+            "{auth}"
+        );
+        let signature = auth.rsplit_once("Signature=").expect("signature").1;
+        assert!(
+            signature.len() == 64 && signature.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{auth}"
+        );
     }
 }

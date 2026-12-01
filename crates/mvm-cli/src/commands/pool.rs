@@ -522,7 +522,7 @@ pub(crate) fn try_warm_claim_with_admission(
     backend: &AnyBackend,
     cfg: &VmStartConfig,
     user_named: bool,
-    admission: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admission: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     preloaded: Option<&mvm_client::standby::PreloadedReservation>,
 ) -> Result<WarmClaimOutcome> {
     let outcome = claim_for_launch(backend, cfg, user_named, admission, preloaded);
@@ -541,7 +541,7 @@ fn claim_for_launch(
     backend: &AnyBackend,
     cfg: &VmStartConfig,
     user_named: bool,
-    admission: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admission: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     preloaded: Option<&mvm_client::standby::PreloadedReservation>,
 ) -> Result<WarmClaimOutcome> {
     if let Err(reason) = claim_gate(cfg, user_named, backend.late_volume_slots()) {
@@ -564,18 +564,6 @@ fn claim_for_launch(
         }
         return Ok(WarmClaimOutcome::Cold(ColdStartReason::BackendUnsupported));
     }
-    let Some(admission) = admission else {
-        return if claim_required() {
-            outcome_for_refusal(
-                WarmClaimRefusal::PreparationFailed {
-                    reason: "warm claim has no one-use CLI admission".into(),
-                },
-                true,
-            )
-        } else {
-            Ok(WarmClaimOutcome::Cold(ColdStartReason::Unadmitted))
-        };
-    };
     {
         let owner = admission.borrow();
         let owner = owner
@@ -653,7 +641,14 @@ pub(crate) fn try_warm_claim(
     cfg: &VmStartConfig,
     user_named: bool,
 ) -> Result<WarmClaimOutcome> {
-    try_warm_claim_with_admission(backend, cfg, user_named, None, None)
+    // Every caller is refused before the claim reads its admission.
+    try_warm_claim_with_admission(
+        backend,
+        cfg,
+        user_named,
+        &std::cell::RefCell::new(None),
+        None,
+    )
 }
 
 /// Lazily reap dead/expired standbys on the launch path — the no-daemon
@@ -1329,17 +1324,6 @@ mod tests {
         assert_eq!(want.image_sha256, Some(sha256_hex_of(b"pack-rootfs")));
     }
 
-    #[test]
-    fn try_warm_claim_cold_boots_without_an_admitted_plan() {
-        let b = AnyBackend::Mock(mvm_runtime::mock::MockBackend::new().with_standby());
-        let mut c = eligible_cfg();
-        c.plan_json = None;
-        assert!(matches!(
-            try_warm_claim(&b, &c, false).unwrap(),
-            WarmClaimOutcome::Cold(ColdStartReason::Unadmitted)
-        ));
-    }
-
     /// The regression: on the HVF default tier the residency policy resolves to
     /// always-warm with nobody configuring anything, and every pool-less
     /// backend inherited it. `machine run --hypervisor libkrun` then died on
@@ -1884,7 +1868,6 @@ mod tests {
         let resolve = |name| {
             crate::exec::resolve_launch(
                 &shape(name),
-                None,
                 &mut crate::exec::LaunchResolveMarks::new(false),
                 &mut crate::commands::vm::phase_timing::LaunchSubMarks::new(false),
             )
@@ -2289,7 +2272,6 @@ fn resolve_warm_launch(req: &WarmRequest) -> Result<mvm_client::standby::Prepare
     };
     let resolved = crate::exec::resolve_launch(
         &shape,
-        None,
         &mut crate::exec::LaunchResolveMarks::new(false),
         &mut crate::commands::vm::phase_timing::LaunchSubMarks::new(false),
     )

@@ -40,13 +40,9 @@ pub struct BackendDescriptor {
     pub include_in_list_all: bool,
     pub include_in_balloon_support: bool,
     pub include_in_warm_start_support: bool,
-    /// This backend needs the admitted plan JSON stashed to disk for its
-    /// external-VMM bridge to read at spawn time, rather than taking it
-    /// in-process. False for every runner-driven backend — the runner takes the
-    /// plan in-process — so no CLI-selectable backend sets it today.
-    pub needs_plan_json: bool,
     /// This selector runs workloads rather than a dev/test substrate or mock.
-    /// It controls the CLI's bridge-plan persistence, not the security tier:
+    /// It controls whether hostd stashes a CLI transient launch's admitted
+    /// plan for the bridge, not the security tier:
     /// Wasm is a claim-free host interpreter, WebLinux is native-unavailable,
     /// and AppleContainer delegates to the HVF workload runner.
     pub is_workload: bool,
@@ -85,7 +81,6 @@ macro_rules! backend_catalog {
             list_all: $list_all:expr,
             balloon_support: $balloon_support:expr,
             warm_start_support: $warm_start_support:expr,
-            needs_plan_json: $needs_plan_json:expr,
             is_workload: $is_workload:expr
         }
     ),* $(,)?) => {
@@ -101,7 +96,6 @@ macro_rules! backend_catalog {
                     include_in_list_all: $list_all,
                     include_in_balloon_support: $balloon_support,
                     include_in_warm_start_support: $warm_start_support,
-                    needs_plan_json: $needs_plan_json,
                     is_workload: $is_workload,
                 },
             )*
@@ -152,7 +146,6 @@ backend_catalog![
         // recovery truth is `VmCapabilities` on the constructed backend.
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },
     {
@@ -168,7 +161,6 @@ backend_catalog![
         // selectable workload runner does not expose those paths yet.
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },
     {
@@ -182,7 +174,6 @@ backend_catalog![
         list_all: true,
         balloon_support: true,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: false
     },
     {
@@ -196,7 +187,6 @@ backend_catalog![
         list_all: false,
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: false
     },
     {
@@ -210,7 +200,6 @@ backend_catalog![
         list_all: true,
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },
     {
@@ -226,7 +215,6 @@ backend_catalog![
         list_all: true,
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },
     {
@@ -244,7 +232,6 @@ backend_catalog![
         list_all: true,
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },    {
         kind: WebLinux,
@@ -260,7 +247,6 @@ backend_catalog![
         list_all: false,
         balloon_support: false,
         warm_start_support: false,
-        needs_plan_json: false,
         is_workload: true
     },
 ];
@@ -353,6 +339,20 @@ mod tests {
                 via_dyn.security_profile().tier,
                 "tier mismatch for {:?}",
                 descriptor.kind
+            );
+        }
+    }
+    /// Every shipped backend is a workload backend, so hostd stashes its
+    /// admitted plan for the bridge; QEMU and the mock are the dev/test
+    /// exceptions.
+    #[test]
+    fn only_the_dev_and_test_substrates_are_not_workload_backends() {
+        for descriptor in descriptors() {
+            assert_eq!(
+                descriptor.is_workload,
+                !matches!(descriptor.kind, BackendKind::Qemu | BackendKind::Mock),
+                "{}",
+                descriptor.selector
             );
         }
     }
