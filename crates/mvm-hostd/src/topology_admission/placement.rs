@@ -422,9 +422,7 @@ pub(crate) fn held_by_tenant(
 
 /// Rebuild the held-cores index from every tenant's verified last record.
 /// Only an admission calls this, holding the exclusive lock across the
-/// stamps, the reads and the write, so no record changes meanwhile. A
-/// directory under the store with no record (nothing was ever admitted
-/// there) leaves no index: the records decide.
+/// stamps, the reads and the write, so no record changes meanwhile.
 ///
 /// # Errors
 ///
@@ -435,19 +433,18 @@ pub(crate) fn rebuild_held(
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<()> {
+    let mut cores: BTreeMap<String, CpuSet> = admitted_topologies(home, host_signer_keys_dir)?
+        .into_iter()
+        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
+        .collect();
     let mut tenants = BTreeMap::new();
-    for (tenant, topology) in admitted_topologies(home, host_signer_keys_dir)? {
-        let stamp =
-            super::record::stamp(home, &tenant.0)?.context("a verified record has no stamp")?;
-        tenants.insert(
-            tenant.0,
-            super::record::HeldEntry::new(stamp, &exclusive_cores(&topology)),
-        );
+    // A directory with no record holds no core; its entry binds it by its
+    // directory, so a record written there later invalidates the cache.
+    for tenant in tenants_on_record(home)? {
+        let held = cores.remove(&tenant.0).unwrap_or_default();
+        let stamp = super::record::stamp(home, &tenant.0)?;
+        tenants.insert(tenant.0, super::record::HeldEntry::new(stamp, &held));
     }
-    anyhow::ensure!(
-        tenants.len() == tenants_on_record(home)?.len(),
-        "a directory in the topology store holds no admitted record"
-    );
     super::record::write_held(home, &super::record::HeldIndex { tenants })
 }
 

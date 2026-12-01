@@ -131,17 +131,32 @@ cannot, verifies its own tenant's record again, reads the cores every tenant
 holds from a cache of the records, and refuses a plan its tenant's topology
 does not bind, or a launch that may use cores any topology now holds
 exclusively (unconfined, or confined to cores that overlap). The refusal stops
-the VM and records `plan.failed`. The cache
-(`topologies-held-cores.json`, beside the store) binds each tenant's entry
-to its records by the inode, size and change time of the tenant's record
-directory (a record added or removed changes them) and of its last record
-(a record rewritten or replaced in place changes them; a change time cannot
-be set back the way a modification time can). A reader uses it only when it
-has an entry for exactly the tenants on record and every binding holds;
-otherwise it verifies the records, and it never writes the cache. Only an
-admission writes it, holding the exclusive lock: it removes the cache before
-writing a record and rebuilds it from every verified record only after
-`topology.admitted` is written, so a withdrawn generation never reaches it. Admission releases the lock before it
+the VM and records `plan.failed`.
+
+The other tenants' cores come from a cache, `topologies-held-cores.json`
+beside the store. It is a staleness guard, not tamper evidence: an unsigned
+input to an isolation decision, trusted to the operator's uid exactly as the
+records are (that uid can also read the host signing key). It cannot widen
+what the signed records allow, because every reader falls back to them. Each
+entry is bound to the inode, size and change time of the tenant's record
+directory (a record added or removed changes them) and of its last record (a
+record rewritten or replaced in place changes them). A reader uses the cache
+only when it has an entry for exactly the tenant directories in the store
+and every binding holds; otherwise it verifies the records, and it never
+writes the cache. Only an admission writes it, holding the exclusive lock: it
+removes the cache before writing a record and rebuilds it from every verified
+record only after `topology.admitted` is written, so a generation withdrawn
+for a failed audit write never reaches it. `mvmctl doctor` reports the cores
+the cache says are held. If a trusted signer is removed, the records stop
+verifying (every launch is refused) while a still-valid cache keeps holding
+that tenant's cores, until the next admission's rebuild fails and the records
+decide; both paths keep the cores held.
+
+Limit: a process that dies after writing a record and before writing
+`topology.admitted` leaves that generation in force with no audit entry, and
+the next admission caches it (#6104).
+
+Admission releases the lock before it
 contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
 recheck sees the new record, or the admission, which reads the running
 machines under the same lock afterwards, sees the VM. This holds where the

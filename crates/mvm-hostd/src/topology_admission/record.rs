@@ -145,6 +145,11 @@ pub(super) fn persist(
     let dir = tenant_dir(home, tenant);
     mvm_core::config::create_private_dir(&dir)
         .with_context(|| format!("creating {} privately", dir.display()))?;
+    #[cfg(test)]
+    anyhow::ensure!(
+        !FAIL_PERSIST.get(),
+        "injected: the record cannot be written"
+    );
     let path = dir.join(file_name(record.generation));
     let bytes = serde_json::to_vec_pretty(record).context("serializing the topology record")?;
     atomic_io::atomic_write_new(&path, &bytes)
@@ -163,8 +168,9 @@ pub(super) fn persist(
 #[serde(deny_unknown_fields)]
 pub(super) struct Stamp {
     dir: FileStamp,
-    generation: u64,
-    record: FileStamp,
+    /// The last record's generation and stamp; `None` for a directory with
+    /// no record, which holds no core and is bound by its directory alone.
+    last: Option<(u64, FileStamp)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,25 +196,25 @@ impl FileStamp {
     }
 }
 
-/// The stamp of `tenant`'s last record, found by listing its directory. Only
-/// an admission takes this, under the exclusive lock.
-pub(super) fn stamp(home: &Path, tenant: &str) -> Result<Option<Stamp>> {
-    let Some(generation) = last_generation(home, tenant)? else {
-        return Ok(None);
-    };
-    Ok(Some(Stamp {
-        dir: FileStamp::of(&tenant_dir(home, tenant))?,
-        generation,
-        record: FileStamp::of(&record_path(home, tenant, generation))?,
-    }))
+/// The stamp of `tenant`'s records, found by listing its directory. Only an
+/// admission takes this, under the exclusive lock.
+pub(super) fn stamp(home: &Path, tenant: &str) -> Result<Stamp> {
+    let dir = FileStamp::of(&tenant_dir(home, tenant))?;
+    let last = last_generation(home, tenant)?
+        .map(|generation| {
+            FileStamp::of(&record_path(home, tenant, generation)).map(|record| (generation, record))
+        })
+        .transpose()?;
+    Ok(Stamp { dir, last })
 }
 
 /// Whether `stamp` still describes `tenant`'s records, by two `lstat`s and no
 /// read. Any error reads as "no": the caller then verifies the records.
 pub(super) fn stamp_holds(home: &Path, tenant: &str, stamp: &Stamp) -> bool {
     FileStamp::of(&tenant_dir(home, tenant)).is_ok_and(|dir| dir == stamp.dir)
-        && FileStamp::of(&record_path(home, tenant, stamp.generation))
-            .is_ok_and(|record| record == stamp.record)
+        && stamp.last.is_none_or(|(generation, record)| {
+            FileStamp::of(&record_path(home, tenant, generation)).is_ok_and(|now| now == record)
+        })
 }
 
 /// One tenant's entry in the held-cores index: the record it was derived
@@ -246,7 +252,11 @@ pub(super) struct HeldIndex {
 /// means the records decide. Only an admission, holding the exclusive lock,
 /// writes it.
 pub(super) fn read_held(home: &Path) -> Option<HeldIndex> {
-    let bytes = std::fs::read(mvm_core::config::held_cores_index_at(home)).ok()?;
+    let bytes = crate::audit::witness::read_regular(
+        &mvm_core::config::held_cores_index_at(home),
+        MAX_RECORD_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -265,6 +275,12 @@ pub(super) fn write_held(home: &Path, index: &HeldIndex) -> Result<()> {
     let bytes = serde_json::to_vec(index).context("serializing the held-cores index")?;
     atomic_io::atomic_write(&mvm_core::config::held_cores_index_at(home), &bytes)
         .context("writing the held-cores index")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail [`persist`] after it has created the tenant's directory.
+    pub(super) static FAIL_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

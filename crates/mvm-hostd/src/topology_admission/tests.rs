@@ -1426,16 +1426,33 @@ fn an_idle_preloaded_standby_child_does_not_block_admission() {
         )
         .unwrap();
     };
+    let other_pid = std::process::id() + 1;
     for (record, admits) in [
         (None, false),
-        (Some((Some("other-child-02"), StandbyState::Idle)), false),
-        (Some((Some(child), StandbyState::Claimed)), false),
-        (Some((Some(child), StandbyState::Idle)), true),
+        (
+            Some((Some("other-child-02"), StandbyState::Idle, None)),
+            false,
+        ),
+        (Some((Some(child), StandbyState::Claimed, None)), false),
+        (
+            Some((Some(child), StandbyState::Idle, Some(other_pid))),
+            false,
+        ),
+        (Some((Some(child), StandbyState::Idle, None)), true),
     ] {
         let host = Host::new();
         preloaded(&host);
-        if let Some((names, state)) = record {
+        if let Some((names, state, pid)) = record {
             pool_record(&host, standby, names, state);
+            if let Some(pid) = pid {
+                // The record names the child, idle, but another process.
+                let path = mvm_core::config::pool_standby_dir_at(host.home.path(), standby)
+                    .join(mvm_runtime::standby_pool::HANDLE_FILE);
+                let mut json: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                json["pid"] = pid.into();
+                std::fs::write(&path, json.to_string()).unwrap();
+            }
         }
         if admits {
             admitted(host.admit(&host.sign(&topology(1))).unwrap());
@@ -1676,4 +1693,102 @@ fn a_withdrawn_generation_that_releases_cores_leaves_them_held() {
     let theirs = plan_for("globex", "launch");
     let wait = std::time::Duration::from_millis(100);
     assert!(recheck_admission(&home, &theirs, None, wait).is_err());
+}
+
+/// The directory half of a cache entry: a generation written beside the
+/// stamped one outside an admission breaks the binding, though the stamped
+/// record is untouched, and the records decide.
+#[test]
+fn a_generation_added_outside_an_admission_breaks_the_cache() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    let entry = record::read_held(&home).unwrap().tenants[TENANT].clone();
+    assert!(record::stamp_holds(&home, TENANT, &entry.stamp));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(record::record_path(&home, TENANT, 2), b"{}").unwrap();
+    assert!(!record::stamp_holds(&home, TENANT, &entry.stamp));
+    // The records decide: the hand-written generation does not verify.
+    assert!(placement::admitted_cores(&home, None).is_err());
+}
+
+/// A tenant directory with no record neither wedges the cache nor holds a
+/// core; a record written there later breaks its entry.
+#[test]
+fn a_tenant_directory_with_no_record_does_not_disable_the_cache() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    let empty = record::tenant_dir(&home, "emptyt");
+    mvm_core::config::create_private_dir(&empty).unwrap();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    let index = record::read_held(&home).expect("the cache is written");
+    assert_eq!(index.tenants.len(), 2);
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "2-3"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(record::record_path(&home, "emptyt", 1), b"{}").unwrap();
+    assert!(!record::stamp_holds(
+        &home,
+        "emptyt",
+        &index.tenants["emptyt"].stamp
+    ));
+}
+
+/// A first generation whose record cannot be written leaves no tenant
+/// directory behind.
+#[test]
+fn a_failed_first_record_leaves_no_tenant_directory() {
+    let host = Host::new();
+    record::FAIL_PERSIST.set(true);
+    let err = host
+        .admit(&host.sign(&topology(1)))
+        .expect_err("the record write fails");
+    record::FAIL_PERSIST.set(false);
+    assert_eq!(refusal(&err).stage, RefusalStage::Record);
+    assert!(!host.tenant_dir().exists());
+}
+
+/// The cache and a preloaded child's reservation are read without following
+/// a link or blocking on a FIFO: neither hangs a launch or an admission.
+#[test]
+fn a_fifo_or_a_link_in_place_of_the_cache_or_a_reservation_hangs_nothing() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    let index = mvm_core::config::held_cores_index_at(&home);
+    let mkfifo = |path: &std::path::Path| {
+        let _ = std::fs::remove_file(path);
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    mkfifo(&index);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "2-3"
+    );
+    std::fs::remove_file(&index).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &index).unwrap();
+    assert_eq!(
+        placement::admitted_cores(&home, None).unwrap().to_string(),
+        "2-3"
+    );
+
+    let child = "fifo-child-01";
+    let dir = mvm_core::config::vm_state_dir_at(&home, child);
+    mvm_core::config::create_private_dir(&dir).unwrap();
+    std::fs::write(dir.join("fc.pid"), std::process::id().to_string()).unwrap();
+    mkfifo(&dir.join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE));
+    assert_eq!(
+        strays(&host, &placed(2, &[2, 3])),
+        [format!("{child} (its plan cannot be read)")]
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

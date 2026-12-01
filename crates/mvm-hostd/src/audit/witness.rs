@@ -132,27 +132,51 @@ impl WitnessSink for FileWitnessSink {
                 .create(parent)
                 .context("creating the configured witness file's directory")?;
         }
-        // Never follow a link, never block on a FIFO, and write only to a
-        // regular file: a pipe nobody reads would hang the caller forever.
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.path)
-                .context("opening the configured witness file")?
-        };
-        anyhow::ensure!(
-            file.metadata()?.file_type().is_file(),
-            "the configured witness file is not a regular file"
-        );
+        let mut file = open_regular(
+            &self.path,
+            std::fs::OpenOptions::new().create(true).append(true),
+        )
+        .context("opening the configured witness file")?;
         file.write_all(&buf)
             .context("writing to the configured witness file")?;
         file.sync_data()
             .context("syncing the configured witness file")?;
         Ok(())
     }
+}
+
+/// Open `path` with `options`, never following a link and never blocking on
+/// a FIFO, and only if it is a regular file: a pipe nobody writes, or a link
+/// to a device, would otherwise hang or flood the caller.
+///
+/// # Errors
+///
+/// The open fails, or `path` is not a regular file.
+pub(crate) fn open_regular(
+    path: &Path,
+    options: &mut std::fs::OpenOptions,
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.file_type().is_file(), "not a regular file");
+    Ok(file)
+}
+
+/// Read at most `cap` bytes of a regular file, through [`open_regular`].
+///
+/// # Errors
+///
+/// As [`open_regular`], or the file is larger than `cap`.
+pub(crate) fn read_regular(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    open_regular(path, std::fs::OpenOptions::new().read(true))?
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= cap, "larger than {cap} bytes");
+    Ok(bytes)
 }
 
 /// POST roots to a URL.

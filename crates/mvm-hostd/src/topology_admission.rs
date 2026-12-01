@@ -279,7 +279,8 @@ fn load_host_signer(dir: Option<&Path>) -> Result<crate::audit::host_keypair::Ho
 /// A [`TopologyRefused`] for every refusal, audited. If the refusal's audit
 /// write fails too, the refusal still stands and the error says both. If the
 /// admitted entry cannot be written, the new record is withdrawn and the
-/// admission fails: no generation is admitted without its entry.
+/// admission fails: no generation is admitted without its entry, unless the
+/// process dies between the two writes.
 pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<TopologyAdmission> {
     refuse_unnamed_tenant(request.tenant)?;
     let mut known = None;
@@ -436,6 +437,8 @@ fn decide(
     })?;
     let record_path = record::persist(&home, tenant, &new).map_err(|e| {
         crate::state_cells::release(&reserved);
+        // A first generation that failed leaves no empty tenant directory.
+        let _ = std::fs::remove_dir(record::tenant_dir(&home, tenant));
         refused(
             RefusalStage::Record,
             "the record cannot be written",
@@ -716,24 +719,29 @@ fn is_builder(home: &Path, name: &str) -> bool {
 fn is_idle_standby(home: &Path, name: &str, pid: i32) -> bool {
     let reservation = mvm_core::config::vm_state_dir_at(home, name)
         .join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE);
-    let reserved_by = std::fs::read_to_string(reservation).ok();
+    let reserved_by = crate::audit::witness::read_regular(&reservation, 256)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
     let id = reserved_by.as_deref().unwrap_or(name);
     // The reservation is read from disk: it must name one path component.
     if crate::audit::prune_pins::validate_tenant(id).is_err() {
         return false;
     }
-    std::fs::read(mvm_core::config::pool_standby_dir_at(home, id).join("standby.json"))
-        .ok()
-        .and_then(|bytes| {
-            serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
-        })
-        .is_some_and(|record| {
-            record.id == id
-                && i64::from(record.pid) == i64::from(pid)
-                && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
-                && (reserved_by.is_none()
-                    || record.preloaded_child_vm_name.as_deref() == Some(name))
-        })
+    crate::audit::witness::read_regular(
+        &mvm_core::config::pool_standby_dir_at(home, id)
+            .join(mvm_runtime::standby_pool::HANDLE_FILE),
+        64 * 1024,
+    )
+    .ok()
+    .and_then(|bytes| {
+        serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
+    })
+    .is_some_and(|record| {
+        record.id == id
+            && i64::from(record.pid) == i64::from(pid)
+            && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
+            && (reserved_by.is_none() || record.preloaded_child_vm_name.as_deref() == Some(name))
+    })
 }
 
 /// Whether `plan` is bound to `previous` and would be admitted, unchanged but

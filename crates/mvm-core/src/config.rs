@@ -777,17 +777,21 @@ pub fn host_agent_signer_helper_socket(tenant: &str) -> std::path::PathBuf {
 /// surfaces as an error rather than silently writing entitled processes' state to
 /// `/tmp`.
 pub fn mvm_pool_dir() -> std::io::Result<std::path::PathBuf> {
-    Ok(mvm_home_strict()?.join("pool"))
+    Ok(pool_dir_at(mvm_home_strict()?))
+}
+
+fn pool_dir_at(mvm_home: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    mvm_home.as_ref().join("pool")
 }
 
 /// `<mvm_home>/pool/<id>/` for a single standby.
 pub fn pool_standby_dir(id: &str) -> std::io::Result<std::path::PathBuf> {
-    Ok(mvm_pool_dir()?.join(id))
+    Ok(pool_standby_dir_at(mvm_home_strict()?, id))
 }
 
 /// [`pool_standby_dir`] under an explicit `mvm_home`.
 pub fn pool_standby_dir_at(mvm_home: impl AsRef<std::path::Path>, id: &str) -> std::path::PathBuf {
-    mvm_home.as_ref().join("pool").join(id)
+    pool_dir_at(mvm_home).join(id)
 }
 
 /// Filename of libkrun's per-port vsock listener socket: `vsock-<port>.sock`.

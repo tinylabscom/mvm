@@ -3684,8 +3684,21 @@ fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
         );
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
-        // The CLI transient's caller records its own failure.
-        if !cli_transient {
+        // The CLI transient's caller records its own failure, and what it
+        // records is the fixed reason, carried by the error's own type.
+        if cli_transient {
+            assert!(
+                matches!(
+                    error.downcast_ref::<CliStartFailure>(),
+                    Some(CliStartFailure::Contained { .. })
+                ),
+                "{error:#}"
+            );
+            assert_eq!(
+                super::containment_recheck::audited_reason(&error),
+                super::containment_recheck::CONTAINMENT_REASON
+            );
+        } else {
             assert!(chain.contains("plan.failed"), "{chain}");
             // The chain gets the fixed reason, never the error chain.
             assert!(!chain.contains("no longer admit"), "{chain}");

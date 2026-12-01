@@ -14,7 +14,8 @@ use mvm_core::vm_backend::{StandbyCompat, StandbyHandle, StandbyState};
 use crate::vm::instance_snapshot::MachineLifecycleLock;
 
 /// Filename of the per-standby metadata JSON inside its dir.
-const HANDLE_FILE: &str = "standby.json";
+/// The standby record inside its pool directory.
+pub const HANDLE_FILE: &str = "standby.json";
 
 /// Marker in a preloaded child's state dir naming the standby that owns it.
 /// A cold launch refuses a name whose state carries it.

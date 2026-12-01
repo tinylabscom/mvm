@@ -24,6 +24,11 @@ pub struct AuditedReason(pub &'static str);
 /// one, else its whole chain.
 #[must_use]
 pub fn audited_reason(err: &anyhow::Error) -> String {
+    if let Some(super::start::CliStartFailure::Contained { reason, .. }) =
+        err.downcast_ref::<super::start::CliStartFailure>()
+    {
+        return (*reason).to_string();
+    }
     err.downcast_ref::<AuditedReason>()
         .map_or_else(|| format!("{err:#}"), |reason| reason.0.to_string())
 }
