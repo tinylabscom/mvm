@@ -152,9 +152,9 @@ $gitTests = @(
     'index_stat_cache_does_not_change_the_identity',
     'index_performance_flags_do_not_hide_working_edits',
     'conflict_stages_are_preserved',
-    'ignores_include_nested_negations_and_administrative_files_never_contribute',
+    'ignores_narrow_only_what_staging_prunes_and_administrative_files_never_contribute',
     'active_external_transforms_are_refused_without_execution',
-    'built_in_text_and_ident_normalization_is_in_process',
+    'text_and_ident_attributes_never_hide_a_staged_edit',
     'linked_worktree_uses_its_own_head_and_index',
     'uninitialized_gitlink_differs_from_malformed_initialized_submodule',
     'unsafe_paths_are_refused',
@@ -168,6 +168,7 @@ $gitTests = @(
     'nonexistent_optional_home_and_xdg_config_are_absent_not_native_fallbacks',
     'relative_rule_resources_are_worktree_rooted_from_outside_cwd',
     'nested_fixture_index_uses_git_separators',
+    'an_executable_head_entry_is_clean_only_with_the_exec_bit',
     'prefix_rule_resources_are_expanded_without_include_prefix_semantics'
 ) | ForEach-Object { "image_source::git::tests::$_" }
 
@@ -219,9 +220,9 @@ try {
     Test-Inventory $pair 'pair' $pairTests '' $requiredPairTests
     Test-Inventory $core 'core-v1-refusal' $coreTests $coreTests[0]
     Test-Inventory $core 'application-local-reader-refusal' $applicationTests $applicationTests[0]
-    if ($gitTests.Count -ne 25 -or $requiredEmitterTests.Count -ne 2 -or
+    if ($gitTests.Count -ne 26 -or $requiredEmitterTests.Count -ne 2 -or
         $requiredPairTests.Count -ne 4 -or $applicationTests.Count -ne 1 -or
-        $results.Count -ne 33) {
+        $results.Count -ne 34) {
         throw 'The required runtime witness count changed.'
     }
     $receipt.complete = $true

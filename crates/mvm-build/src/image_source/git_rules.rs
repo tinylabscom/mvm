@@ -1041,7 +1041,7 @@ fn unvalidated_path(bytes: &[u8]) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod include_tests {
     use super::*;
-    use crate::image_source::{WorktreeState, probe_identity, repository_fixture as fixture};
+    use crate::image_source::{probe_identity, repository_fixture as fixture};
     use mvm_core::util::test_env::TestEnv;
 
     fn isolated(env: &mut TestEnv, home: &Path) {
@@ -1386,6 +1386,13 @@ mod include_tests {
         }
     }
 
+    fn autocrlf(root: &Path) -> Option<bool> {
+        Rules::open(root, &[])
+            .unwrap()
+            .boolean("core.autocrlf")
+            .unwrap()
+    }
+
     #[test]
     fn current_home_include_uses_declared_home_not_cached_value() {
         // gix has no process-global HOME cache; changing HOME always takes
@@ -1405,20 +1412,13 @@ mod include_tests {
         std::fs::write(b.join("rules.config"), b"[core]\nautocrlf=true\n").unwrap();
         let baseline = std::fs::read(root.join(".git/config")).unwrap();
         append(&root, "\n[include]\npath=~/rules.config\n");
-        std::fs::write(root.join("a"), b"base\r\n").unwrap();
-        assert!(probe_identity(&root).unwrap().worktree.is_dirty());
+        assert_eq!(autocrlf(&root), Some(false));
         env.set("HOME", &b);
         env.set("GIT_CONFIG_GLOBAL", b.join("empty-global"));
         // gix sees the current HOME immediately — no stale cache.
-        assert_eq!(
-            probe_identity(&root).unwrap().worktree,
-            WorktreeState::Clean
-        );
+        assert_eq!(autocrlf(&root), Some(true));
         std::fs::remove_dir_all(&a).unwrap();
-        assert_eq!(
-            probe_identity(&root).unwrap().worktree,
-            WorktreeState::Clean
-        );
+        assert_eq!(autocrlf(&root), Some(true));
 
         // The current HOME also controls gitdir:~/, not just include paths.
         // A later false value must be overridden only by a matching condition.
@@ -1427,20 +1427,14 @@ mod include_tests {
             &root,
             "\n[core]\nautocrlf=false\n[includeIf \"gitdir:~/repo/\"]\npath=~/rules.config\n",
         );
-        assert_eq!(
-            probe_identity(&root).unwrap().worktree,
-            WorktreeState::Clean
-        );
+        assert_eq!(autocrlf(&root), Some(true));
         env.set("HOME", &a);
-        assert!(probe_identity(&root).unwrap().worktree.is_dirty());
+        assert_eq!(autocrlf(&root), Some(false));
         env.remove("HOME");
         env.remove("USERPROFILE");
         assert!(probe_identity(&root).unwrap_err().contains("HOME"));
         env.set("USERPROFILE", &b);
-        assert_eq!(
-            probe_identity(&root).unwrap().worktree,
-            WorktreeState::Clean
-        );
+        assert_eq!(autocrlf(&root), Some(true));
     }
 
     #[test]

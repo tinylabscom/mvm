@@ -785,6 +785,19 @@ fn a_key_digest_is_domain_separated() {
         fx.cache.entry_dir(&key),
         fx.cache.root().join("v1").join(key.digest().as_str())
     );
+    // An entry keyed before a clean identity meant "staged bytes equal HEAD"
+    // must not be found for the same key.
+    let laxer = Sha256Hex::from_bytes(
+        &[
+            b"mvm local-dev image cache key v1\n".as_slice(),
+            &serde_json::to_vec(&key).unwrap(),
+        ]
+        .concat(),
+    );
+    assert_ne!(
+        fx.cache.entry_dir(&key),
+        fx.cache.root().join("v1").join(laxer.as_str())
+    );
 }
 
 #[test]
