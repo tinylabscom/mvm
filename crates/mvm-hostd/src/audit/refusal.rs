@@ -100,51 +100,50 @@ pub const REFUSAL_AUDIT_INTERVAL: std::time::Duration = std::time::Duration::fro
 pub const MAX_TRACKED_REFUSAL_KINDS: usize = 8;
 
 /// One kind of refusal: the event, the variant, and for a cell the operation
-/// and the cell. `None` is the kind every untracked refusal folds into.
-type Kind = Option<(LifecycleEvent, &'static str, Option<String>, Option<String>)>;
+/// and the cell.
+type Kind = (LifecycleEvent, &'static str, Option<String>, Option<String>);
 
 struct Recorded {
     at: UtcTimestamp,
     suppressed: u64,
 }
 
-/// Records refusals for one registered VM through `inner`, at a bounded rate.
-pub struct ThrottledRefusals {
-    inner: Arc<dyn RefusalAudit>,
+/// Decides which of a stream of keyed records to write: the first of each
+/// key at once, then at most one per [`REFUSAL_AUDIT_INTERVAL`], carrying how
+/// many were left out in between. Past [`MAX_TRACKED_REFUSAL_KINDS`] keys,
+/// every new key folds into one shared key, so a caller choosing keys cannot
+/// grow the map.
+pub struct RecordThrottle<K> {
     clock: Arc<dyn Clock>,
-    kinds: Mutex<HashMap<Kind, Recorded>>,
+    kinds: Mutex<HashMap<Option<K>, Recorded>>,
 }
 
-impl ThrottledRefusals {
+/// Permission to write one record, from [`RecordThrottle::admit`].
+pub struct Admitted<K> {
+    key: Option<K>,
+    at: UtcTimestamp,
+    /// How many records of this key were left out since the last written one.
+    pub suppressed: u64,
+}
+
+impl<K: Eq + std::hash::Hash> RecordThrottle<K> {
     #[must_use]
-    pub fn new(inner: Arc<dyn RefusalAudit>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
-            inner,
             clock,
             kinds: Mutex::new(HashMap::new()),
         }
     }
-}
 
-impl RefusalAudit for ThrottledRefusals {
-    fn record_refusal(
-        &self,
-        tenant: &TenantId,
-        event: LifecycleEvent,
-        kind: &'static str,
-        mut labels: LifecycleLabels,
-    ) -> Result<()> {
+    /// `Some` when a record of `key` should be written now; `None` when it is
+    /// counted and left out.
+    pub fn admit(&self, key: K) -> Option<Admitted<K>> {
         let now = self.clock.now();
         let mut kinds = self
             .kinds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = Some((
-            event,
-            kind,
-            labels.get(&LifecycleLabel::Operation).cloned(),
-            labels.get(&LifecycleLabel::Cell).cloned(),
-        ));
+        let key = Some(key);
         let key = if kinds.contains_key(&key) || kinds.len() < MAX_TRACKED_REFUSAL_KINDS {
             key
         } else {
@@ -158,28 +157,71 @@ impl RefusalAudit for ThrottledRefusals {
                     .is_some_and(|since| since < REFUSAL_AUDIT_INTERVAL) =>
             {
                 seen.suppressed += 1;
-                return Ok(());
+                return None;
             }
             Some(seen) => seen.suppressed,
             None => 0,
         };
-        if suppressed > 0 {
-            labels.insert(LifecycleLabel::Suppressed, suppressed.to_string());
-        }
-        drop(kinds);
-        // Only a written entry restarts the interval; a failed one is tried
-        // again by the next refusal of its kind.
-        self.inner.record_refusal(tenant, event, kind, labels)?;
+        Some(Admitted {
+            key,
+            at: now,
+            suppressed,
+        })
+    }
+
+    /// Restart the interval for a record that was written. A record that
+    /// failed is not reported, so the next one of its kind is tried again.
+    pub fn written(&self, admitted: Admitted<K>) {
         self.kinds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
-                key,
+                admitted.key,
                 Recorded {
-                    at: now,
+                    at: admitted.at,
                     suppressed: 0,
                 },
             );
+    }
+}
+
+/// Records refusals for one registered VM through `inner`, at a bounded rate.
+pub struct ThrottledRefusals {
+    inner: Arc<dyn RefusalAudit>,
+    throttle: RecordThrottle<Kind>,
+}
+
+impl ThrottledRefusals {
+    #[must_use]
+    pub fn new(inner: Arc<dyn RefusalAudit>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            inner,
+            throttle: RecordThrottle::new(clock),
+        }
+    }
+}
+
+impl RefusalAudit for ThrottledRefusals {
+    fn record_refusal(
+        &self,
+        tenant: &TenantId,
+        event: LifecycleEvent,
+        kind: &'static str,
+        mut labels: LifecycleLabels,
+    ) -> Result<()> {
+        let Some(admitted) = self.throttle.admit((
+            event,
+            kind,
+            labels.get(&LifecycleLabel::Operation).cloned(),
+            labels.get(&LifecycleLabel::Cell).cloned(),
+        )) else {
+            return Ok(());
+        };
+        if admitted.suppressed > 0 {
+            labels.insert(LifecycleLabel::Suppressed, admitted.suppressed.to_string());
+        }
+        self.inner.record_refusal(tenant, event, kind, labels)?;
+        self.throttle.written(admitted);
         Ok(())
     }
 }

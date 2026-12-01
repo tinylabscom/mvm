@@ -501,11 +501,11 @@ impl HostAgentDaemon {
         };
         let tenant = self.tenant_id.clone();
         let workload_id = r.workload_id.clone().unwrap_or_else(|| r.vm_id.clone());
-        let mut registry = Registry::new(Arc::new(ChainCapabilityAudit::new(
+        let mut registry = Registry::new(ChainCapabilityAudit::new(
             audit_client.clone(),
             workload_id.clone(),
             tenant.clone(),
-        )));
+        ));
         registry.bind_epoch_gate(epoch_gate);
         registry
             .admit_capabilities(r.capability_bindings.clone())
@@ -551,6 +551,9 @@ impl HostAgentDaemon {
                     .context("register host.audit typed capability")?;
             }
         }
+        registry
+            .seal_audit()
+            .context("record the capability registration")?;
         let registry = Arc::new(registry);
 
         let mfb = self.max_frame_bytes;
@@ -1503,6 +1506,12 @@ mod tests {
         };
         assert_eq!(emits(&chain_a), 1);
         assert_eq!(emits(&chain_b), 0, "vm-a socket must not write vm-b chain");
+        assert!(
+            chain_entries(&chain_b)
+                .iter()
+                .all(|entry| entry["workload_id"] == "wl-vm-b"),
+            "every entry on vm-b's chain is vm-b's"
+        );
 
         helper_task.abort();
     }
@@ -1724,14 +1733,19 @@ mod tests {
         assert_eq!(
             capability_events,
             [
-                "capability.admitted",
-                "capability.registered",
-                "capability.registered",
+                "capability.registration",
                 "capability.invoked",
                 "capability.completed",
                 "capability.refused",
             ]
         );
+        // One call's entries share its invocation id as correlation id.
+        let call_ok: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["correlation_id"] == "call-ok")
+            .map(|entry| entry["fields"]["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(call_ok, ["capability.invoked", "capability.completed"]);
         for entry in entries.iter().filter(|entry| entry["category"] == "host") {
             let text = entry.to_string();
             assert!(!text.contains("argument-value"), "{text}");

@@ -1,0 +1,276 @@
+//! Where a registry's typed capability events are recorded, and how often a
+//! guest can make it record them.
+//!
+//! Every event lands as a digest-only `host` entry on the workload chain,
+//! written through the signer the broker already uses. A registry's
+//! admissions and registrations are written together as one
+//! `capability.registration` entry, so a launch pays one fsync for them.
+//! Each admitted call writes `capability.invoked` before its handler runs and
+//! `capability.completed` before its output is returned. Refusals, failures,
+//! timeouts and cancellations go through a [`RecordThrottle`], and every
+//! typed call first takes a token from a per-registration budget, so a guest
+//! cannot turn the chain into an fsync loop.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use mvm_contract::protocol::agent_capability::{
+    CapabilityAuditEvent, CapabilityFailureCode, CapabilityId,
+};
+use mvm_core::util::time::Clock;
+
+use crate::audit::audit_client::{AuditClient, BLOCKING_APPEND_DEADLINE, block_on_bounded};
+use crate::audit::refusal::RecordThrottle;
+use crate::rate_limit::TokenBucket;
+
+/// Typed calls one registration may make per second, with a one-second burst.
+///
+/// Each admitted call writes at least two fsynced chain entries, so this is
+/// the same budget `host.audit.v1` gives a workload's own chain writes.
+pub const CAPABILITY_CALLS_PER_SEC: u32 =
+    mvm_contract::protocol::host_audit::BROKER_AUDIT_TOKENS_PER_SEC;
+
+/// One entry a sink writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityAuditEntry {
+    /// One call's event. `suppressed` counts events of the same kind that the
+    /// throttle left out since the last one written.
+    Event {
+        event: CapabilityAuditEvent,
+        suppressed: u64,
+    },
+    /// Every admission and registration of one registry, written once.
+    Registration(Vec<CapabilityAuditEvent>),
+}
+
+/// Host-owned sink for digest-only capability evidence.
+pub trait CapabilityAuditSink: Send + Sync + 'static {
+    /// Durably record `entry`. It carries no payload or handler error text.
+    ///
+    /// # Errors
+    ///
+    /// The entry was not durably recorded.
+    fn record<'a>(
+        &'a self,
+        entry: &'a CapabilityAuditEntry,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+}
+
+/// Records capability entries on the workload chain, through the signer the
+/// broker already writes that chain with.
+///
+/// The signer fsyncs every append before it answers, which meets every
+/// handler's declared `AuditDurability`. Each append is bounded by
+/// [`BLOCKING_APPEND_DEADLINE`].
+pub struct ChainCapabilityAudit {
+    client: Option<AuditClient>,
+    workload_id: String,
+    tenant_id: String,
+}
+
+impl ChainCapabilityAudit {
+    /// `client` is `None` when the registration names no signer: every entry
+    /// then fails, so nothing is admitted or invoked that could not be audited.
+    pub fn new(
+        client: Option<AuditClient>,
+        workload_id: impl Into<String>,
+        tenant_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            workload_id: workload_id.into(),
+            tenant_id: tenant_id.into(),
+        }
+    }
+
+    async fn append(&self, entry: &CapabilityAuditEntry) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use mvm_core::protocol::audit_signer::{AppendEntryRequest, AppendEntryResponse};
+
+        let client = self
+            .client
+            .as_ref()
+            .context("no audit signer is configured for this workload")?;
+        let (fields, name, correlation_id) = entry_fields(entry)?;
+        let ts = mvm_core::util::time::utc_now_rfc3339();
+        let request = AppendEntryRequest::AppendEntry {
+            request_id: format!("{name}-{ts}"),
+            category: super::daemon::HOST_AUDIT_CATEGORY.into(),
+            ts,
+            workload_id: self.workload_id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            // The broker's per-call context uses the workload id as session.
+            session_id: self.workload_id.clone(),
+            correlation_id,
+            fields,
+        };
+        let response = tokio::time::timeout(BLOCKING_APPEND_DEADLINE, client.append(&request))
+            .await
+            .context("the audit signer did not answer in time")?
+            .context("appending through the audit signer")?;
+        match response {
+            AppendEntryResponse::Ok { .. } => Ok(()),
+            other => anyhow::bail!("the audit signer did not append {name}: {other:?}"),
+        }
+    }
+}
+
+impl CapabilityAuditSink for ChainCapabilityAudit {
+    fn record<'a>(
+        &'a self,
+        entry: &'a CapabilityAuditEntry,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(self.append(entry))
+    }
+}
+
+/// The chain fields of `entry`, its event name, and its correlation id: the
+/// invocation id when it has one, so one call's entries share it.
+fn entry_fields(
+    entry: &CapabilityAuditEntry,
+) -> anyhow::Result<(serde_json::Value, String, String)> {
+    use anyhow::Context;
+    match entry {
+        CapabilityAuditEntry::Event { event, suppressed } => {
+            let mut fields =
+                serde_json::to_value(event).context("encoding the capability event")?;
+            let name = format!(
+                "capability.{}",
+                fields["kind"].as_str().context("capability event kind")?
+            );
+            fields["event"] = name.clone().into();
+            if *suppressed > 0 {
+                fields["suppressed"] = (*suppressed).into();
+            }
+            let correlation = fields["invocation_id"]
+                .as_str()
+                .map_or_else(|| name.clone(), str::to_string);
+            Ok((fields, name, correlation))
+        }
+        CapabilityAuditEntry::Registration(events) => {
+            let name = "capability.registration".to_string();
+            let fields = serde_json::json!({ "event": name, "events": events });
+            Ok((fields, name.clone(), name))
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) struct NoopCapabilityAuditSink;
+
+#[cfg(any(test, feature = "test-support"))]
+impl CapabilityAuditSink for NoopCapabilityAuditSink {
+    fn record<'a>(
+        &'a self,
+        _entry: &'a CapabilityAuditEntry,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// What the throttle tells apart: the capability, the event kind, the code.
+type ThrottleKey = (CapabilityId, &'static str, Option<CapabilityFailureCode>);
+
+/// One registry's sink, with the staged registration entry, the throttle for
+/// refusal-like events and the per-registration call budget.
+pub(super) struct CapabilityAudit {
+    sink: Arc<dyn CapabilityAuditSink>,
+    staged: Vec<CapabilityAuditEvent>,
+    throttle: RecordThrottle<ThrottleKey>,
+    budget: std::sync::Mutex<TokenBucket>,
+}
+
+impl CapabilityAudit {
+    pub(super) fn new(sink: Arc<dyn CapabilityAuditSink>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            sink,
+            staged: Vec::new(),
+            throttle: RecordThrottle::new(clock),
+            budget: std::sync::Mutex::new(TokenBucket::new(CAPABILITY_CALLS_PER_SEC)),
+        }
+    }
+
+    /// Hold an admission or registration for the registration entry.
+    pub(super) fn stage(&mut self, event: CapabilityAuditEvent) {
+        self.staged.push(event);
+    }
+
+    /// Whether every admission and registration is on the chain.
+    pub(super) fn is_sealed(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    /// Write the staged admissions and registrations as one entry. A
+    /// registry with none writes nothing.
+    pub(super) fn seal(&mut self) -> anyhow::Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let entry = CapabilityAuditEntry::Registration(self.staged.clone());
+        let sink = &self.sink;
+        block_on_bounded(|| sink.record(&entry))?;
+        self.staged.clear();
+        Ok(())
+    }
+
+    /// Take one call from the registration's budget.
+    pub(super) fn take_call(&self) -> bool {
+        self.budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_take()
+    }
+
+    /// Record an event the call cannot proceed without.
+    pub(super) async fn record_call(&self, event: CapabilityAuditEvent) -> anyhow::Result<()> {
+        let result = self
+            .sink
+            .record(&CapabilityAuditEntry::Event {
+                event,
+                suppressed: 0,
+            })
+            .await;
+        if let Err(error) = &result {
+            tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
+        }
+        result
+    }
+
+    /// Record the event of a call that is already refused or failed, at the
+    /// throttle's rate. The guest is refused whether or not it is written.
+    pub(super) async fn record_outcome(&self, event: CapabilityAuditEvent) {
+        let Some(admitted) = self.throttle.admit(throttle_key(&event)) else {
+            return;
+        };
+        let entry = CapabilityAuditEntry::Event {
+            event,
+            suppressed: admitted.suppressed,
+        };
+        match self.sink.record(&entry).await {
+            Ok(()) => self.throttle.written(admitted),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
+            }
+        }
+    }
+}
+
+fn throttle_key(event: &CapabilityAuditEvent) -> ThrottleKey {
+    match event {
+        CapabilityAuditEvent::Refused {
+            capability, code, ..
+        } => (capability.clone(), "refused", Some(*code)),
+        CapabilityAuditEvent::Failed {
+            capability, code, ..
+        } => (capability.clone(), "failed", Some(*code)),
+        CapabilityAuditEvent::TimedOut { capability, .. } => {
+            (capability.clone(), "timed_out", None)
+        }
+        CapabilityAuditEvent::Canceled { capability, .. } => (capability.clone(), "canceled", None),
+        CapabilityAuditEvent::Registered { capability, .. }
+        | CapabilityAuditEvent::Admitted { capability, .. }
+        | CapabilityAuditEvent::Invoked { capability, .. }
+        | CapabilityAuditEvent::Completed { capability, .. } => (capability.clone(), "call", None),
+    }
+}

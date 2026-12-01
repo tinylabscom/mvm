@@ -85,11 +85,11 @@ fn main() -> Result<()> {
     runtime.block_on(async move {
         let listener = UnixListener::bind(&cfg.uds_path)
             .with_context(|| format!("mvm-broker UDS bind failed on {}", cfg.uds_path.display()))?;
-        let mut registry = Registry::new(Arc::new(ChainCapabilityAudit::new(
+        let mut registry = Registry::new(ChainCapabilityAudit::new(
             cfg.audit_signer_uds_path.clone().map(AuditClient::new),
             cfg.workload_id.clone(),
             cfg.tenant_id.clone(),
-        )));
+        ));
         registry.bind_epoch_gate(BrokerEpochGate::from_registration(
             cfg.workload.as_deref(),
             cfg.execution_epoch,
@@ -114,6 +114,9 @@ fn main() -> Result<()> {
             registry.bind_actor_endpoint(std::path::PathBuf::from(&proxy.endpoint))?;
         }
         register_handlers(&mut registry, &cfg)?;
+        registry
+            .seal_audit()
+            .context("record the capability registration")?;
         let registry = Arc::new(registry);
         info!(
             uds_path = %cfg.uds_path.display(),

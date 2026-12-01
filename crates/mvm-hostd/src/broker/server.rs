@@ -681,6 +681,7 @@ mod tests {
         registry
             .admit_capabilities([binding.clone()])
             .expect("admit typed binding");
+        registry.seal_audit().expect("seal");
         let registry = Arc::new(registry);
         let server_task = tokio::spawn({
             let registry = registry.clone();

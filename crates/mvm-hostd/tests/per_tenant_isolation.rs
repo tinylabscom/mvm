@@ -257,6 +257,13 @@ async fn per_tenant_daemon_paths_are_isolated() {
     verify_workload_chain(&b.chain, &verifying_key).expect("B chain verifies");
     let b_entries = workload_chain::workload_audit_count(&b.chain);
     assert_eq!(b_entries, 0, "B chain must not receive A's emit");
+    let b_workload = format!("wl-{}", b.vm);
+    assert!(
+        workload_chain::entries(&b.chain)
+            .iter()
+            .all(|entry| entry["workload_id"] == b_workload.as_str()),
+        "every entry on B's chain is B's"
+    );
 
     deregister_vm(&a.control_socket, &a.key_bytes, &a.vm).expect("deregister tenant-a vm");
     deregister_vm(&b.control_socket, &b.key_bytes, &b.vm).expect("deregister tenant-b vm");

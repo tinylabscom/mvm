@@ -275,9 +275,7 @@ fn mvm_broker_records_typed_capability_events_on_the_chain() {
     assert_eq!(
         events,
         [
-            "capability.admitted",
-            "capability.registered",
-            "capability.registered",
+            "capability.registration",
             "capability.invoked",
             "capability.completed",
             "capability.refused",

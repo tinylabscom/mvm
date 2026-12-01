@@ -22,6 +22,7 @@
 //!   FD via [`server::serve_on_listener`])
 
 pub use crate::audit::audit_client;
+pub mod capability_audit;
 pub mod config;
 pub mod controller_proxy;
 pub mod daemon;

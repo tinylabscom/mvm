@@ -988,6 +988,7 @@ mod tests {
         registry
             .register_capability(as_handler, descriptor)
             .expect("register proxy capability");
+        registry.seal_audit().expect("seal");
 
         let request = request("proxy-k1", "proxy-n1", "undeclared.synthetic.destination");
         let payload = serde_json::to_value(&request).expect("encode probe");
