@@ -1449,8 +1449,8 @@ fn a_signed_verb_grant_and_a_signed_topology_never_verify_as_each_other() {
 /// A refused witness value is never echoed: it may carry credentials.
 #[test]
 fn a_refused_witness_value_is_never_echoed() {
-    let sink = crate::audit::witness::sink_for("relative/SECRETVALUE").unwrap();
-    let refusal = check_witness(Some(&*sink)).unwrap_err();
+    assert!(crate::audit::witness::WitnessTarget::parse("relative/SECRETVALUE").is_err());
+    let refusal = check_witness(Some(&crate::audit::witness::InvalidWitnessSink)).unwrap_err();
     assert!(!refusal.to_string().contains("SECRETVALUE"), "{refusal}");
 }
 

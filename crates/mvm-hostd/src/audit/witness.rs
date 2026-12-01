@@ -91,6 +91,10 @@ impl FileWitnessSink {
 
 impl WitnessSink for FileWitnessSink {
     fn name(&self) -> String {
+        "the configured witness file".to_string()
+    }
+
+    fn mark_key(&self) -> String {
         format!("file:{}", self.path.display())
     }
 
@@ -120,9 +124,8 @@ impl WitnessSink for FileWitnessSink {
             buf.push(b'\n');
         }
         if let Some(parent) = self.path.parent() {
-            mvm_core::config::create_private_dir(parent).with_context(|| {
-                format!("creating witness directory {} privately", parent.display())
-            })?;
+            mvm_core::config::create_private_dir(parent)
+                .context("creating the configured witness file's directory privately")?;
         }
         // Never follow a link, never block on a FIFO, and write only to a
         // regular file: a pipe nobody reads would hang the caller forever.
@@ -133,17 +136,16 @@ impl WitnessSink for FileWitnessSink {
                 .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&self.path)
-                .with_context(|| format!("opening witness file {}", self.path.display()))?
+                .context("opening the configured witness file")?
         };
         anyhow::ensure!(
             file.metadata()?.file_type().is_file(),
-            "witness {} is not a regular file",
-            self.path.display()
+            "the configured witness file is not a regular file"
         );
         file.write_all(&buf)
-            .with_context(|| format!("writing to witness file {}", self.path.display()))?;
+            .context("writing to the configured witness file")?;
         file.sync_data()
-            .with_context(|| format!("syncing witness file {}", self.path.display()))?;
+            .context("syncing the configured witness file")?;
         Ok(())
     }
 }
@@ -173,6 +175,14 @@ impl HttpWitnessSink {
     pub fn new(url: impl AsRef<str>) -> Self {
         Self {
             url: mvm_http::Url::parse(url.as_ref()).ok(),
+            timeout: HTTP_WITNESS_TIMEOUT,
+        }
+    }
+
+    /// Witness by POSTing to an already parsed `url`.
+    pub fn from_url(url: mvm_http::Url) -> Self {
+        Self {
+            url: Some(url),
             timeout: HTTP_WITNESS_TIMEOUT,
         }
     }
@@ -293,12 +303,12 @@ impl WitnessSource for FileWitnessSink {
     fn recorded(&self, tenant: &str) -> Result<Vec<SignedAuditRoot>> {
         // A configured witness file that is missing or unreadable is not an
         // empty history: reading it as one would report a clean comparison.
-        let content = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("reading witness file {}", self.path.display()))?;
+        let content =
+            std::fs::read_to_string(&self.path).context("reading the configured witness file")?;
         let mut out = Vec::new();
         for line in content.lines().filter(|l| !l.is_empty()) {
-            let root: SignedAuditRoot = serde_json::from_str(line)
-                .with_context(|| format!("decoding a root from {}", self.path.display()))?;
+            let root: SignedAuditRoot =
+                serde_json::from_str(line).context("decoding the configured witness file")?;
             if root.tenant == tenant {
                 out.push(root);
             }
@@ -467,52 +477,124 @@ pub fn flush_to_sink(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> 
     Ok(pending.len())
 }
 
+/// A configured witness value, parsed once. Nothing past this type sees the
+/// raw string, which may carry credentials.
+#[derive(Debug, Clone)]
+pub enum WitnessTarget {
+    Http(mvm_http::Url),
+    File(PathBuf),
+}
+
+/// A configured value that names no usable witness. Shown as a constant,
+/// never as the value.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("<invalid witness sink>")]
+pub struct InvalidSink;
+
+impl WitnessTarget {
+    /// Read a configured value as the URL standard reads it (leading and
+    /// trailing C0 controls and spaces stripped, tab, CR and LF removed
+    /// anywhere): a value with an http(s) scheme is an HTTP witness, a value
+    /// with any other scheme is invalid, and anything else must be an
+    /// absolute path outside /dev. `None` for an empty value.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSink`], which never carries the value.
+    pub fn parse(raw: &str) -> Result<Option<Self>, InvalidSink> {
+        let value: String = raw
+            .trim_matches(|c: char| c <= ' ')
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let scheme = value.split_once(':').map(|(head, _)| head).filter(|head| {
+            let mut chars = head.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        match scheme.map(str::to_ascii_lowercase).as_deref() {
+            Some("http" | "https") => mvm_http::Url::parse(&value)
+                .ok()
+                .filter(|url| url.host_str().is_some())
+                .map(|url| Some(Self::Http(url)))
+                .ok_or(InvalidSink),
+            Some(_) => Err(InvalidSink),
+            None => {
+                let path = PathBuf::from(value);
+                if path.is_absolute() && !path.starts_with("/dev") {
+                    Ok(Some(Self::File(path)))
+                } else {
+                    Err(InvalidSink)
+                }
+            }
+        }
+    }
+
+    fn sink(self) -> Box<dyn WitnessSink> {
+        match self {
+            Self::Http(url) => Box::new(HttpWitnessSink::from_url(url)),
+            Self::File(path) => Box::new(FileWitnessSink::new(path)),
+        }
+    }
+}
+
+/// The sink for a configured value that names none: it keeps nothing, so
+/// admission refuses it and a flush sends nothing.
+pub struct InvalidWitnessSink;
+
+impl WitnessSink for InvalidWitnessSink {
+    fn name(&self) -> String {
+        InvalidSink.to_string()
+    }
+    fn keeps_roots(&self) -> bool {
+        false
+    }
+    fn witness(&self, _roots: &[SignedAuditRoot]) -> Result<()> {
+        Err(InvalidSink.into())
+    }
+}
+
 /// Resolve the configured sink, if any.
 ///
-/// `MVM_AUDIT_WITNESS` selects it: a `http://` or `https://` value is an HTTP
-/// sink, anything else is a filesystem path. Unset means no witnessing, which
-/// is the default: a witness the operator did not choose would be a network
-/// call they did not ask for.
+/// `MVM_AUDIT_WITNESS` selects it, through [`WitnessTarget::parse`]. Unset or
+/// empty means no witnessing, which is the default: a witness the operator did
+/// not choose would be a network call they did not ask for.
 pub fn configured_sink() -> Option<Box<dyn WitnessSink>> {
-    sink_for(&std::env::var("MVM_AUDIT_WITNESS").ok()?)
-}
-
-/// Whether a configured value names an HTTP witness: the client's own URL
-/// parser reads an http(s) scheme, or the value starts with `http:` or
-/// `https:` in any case. One answer for every reader of the value, so an
-/// http-looking value that does not parse is an invalid HTTP sink, never a
-/// file named by it.
-fn is_http_value(value: &str) -> bool {
-    let lower = value.get(..6).unwrap_or(value).to_ascii_lowercase();
-    lower.starts_with("http:")
-        || lower.starts_with("https:")
-        || mvm_http::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-}
-
-/// The sink a configured value names. An empty value names none.
-pub(crate) fn sink_for(value: &str) -> Option<Box<dyn WitnessSink>> {
-    if value.trim().is_empty() {
-        None
-    } else if is_http_value(value) {
-        Some(Box::new(HttpWitnessSink::new(value)))
-    } else {
-        Some(Box::new(FileWitnessSink::new(value)))
+    match WitnessTarget::parse(&std::env::var("MVM_AUDIT_WITNESS").ok()?) {
+        Ok(target) => target.map(WitnessTarget::sink),
+        Err(InvalidSink) => Some(Box::new(InvalidWitnessSink)),
     }
 }
 
 /// The configured witness as something readable, if it is readable at all.
 ///
-/// `None` covers two different situations on purpose, and a caller must not
-/// conflate them: no witness is configured, or the configured one ships roots
-/// but cannot be read back (HTTP). Neither is an error; both mean "no
-/// comparison is possible from here".
-#[must_use]
-pub fn configured_source() -> Option<Box<dyn WitnessSource>> {
-    let value = std::env::var("MVM_AUDIT_WITNESS").ok()?;
-    if value.trim().is_empty() || is_http_value(&value) {
-        return None;
+/// `Ok(None)` covers two situations, and a caller must not conflate them: no
+/// witness is configured, or the configured one ships roots but cannot be
+/// read back (HTTP). Neither means "clean"; both mean "no comparison is
+/// possible from here".
+///
+/// # Errors
+///
+/// The configured value names no usable witness file. The value is never
+/// opened or shown.
+pub fn configured_source() -> Result<Option<Box<dyn WitnessSource>>, InvalidSink> {
+    let Ok(raw) = std::env::var("MVM_AUDIT_WITNESS") else {
+        return Ok(None);
+    };
+    match WitnessTarget::parse(&raw)? {
+        None | Some(WitnessTarget::Http(_)) => Ok(None),
+        Some(WitnessTarget::File(path)) => {
+            let sink = FileWitnessSink::new(path);
+            if sink.keeps_roots() {
+                Ok(Some(Box::new(sink)))
+            } else {
+                Err(InvalidSink)
+            }
+        }
     }
-    Some(Box::new(FileWitnessSink::new(value)))
 }
 
 /// Flush to the configured sink, reporting failure as a warning.
@@ -902,29 +984,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A configured value is classified by the client's own URL parser, in
-    /// any case, so a URL never falls through to a file sink whose name would
-    /// echo it.
-    #[test]
-    fn a_configured_url_in_any_case_is_an_http_sink_whose_name_hides_its_secrets() {
-        for (raw, secrets) in [
-            (
-                " HTTPS://user:SECRETA@127.0.0.1:1/x?t=SECRETB",
-                &["SECRETA", "SECRETB"][..],
-            ),
-            ("Http://SECRETC@127.0.0.1:1/", &["SECRETC"]),
-            ("http:/\\/SECRETL@127.0.0.1:1/", &["SECRETL"]),
-        ] {
-            let sink = sink_for(raw).expect("a sink");
-            assert!(sink.keeps_roots(), "{raw:?} is an http(s) URL");
-            for secret in secrets {
-                assert!(!sink.name().contains(secret), "{raw:?}: {}", sink.name());
-            }
-        }
-        assert!(!sink_for("relative/path").expect("a sink").keeps_roots());
-        assert!(sink_for("  ").is_none());
-    }
-
     /// A missing witness file is an error, never an empty, clean history.
     #[test]
     fn a_missing_witness_file_is_an_error_not_an_empty_history() {
@@ -933,33 +992,60 @@ pub(crate) mod tests {
         assert!(sink.recorded("local").is_err());
     }
 
-    /// An http-looking value that does not parse is an invalid HTTP sink:
-    /// refused, never a file named by it, and never echoed.
+    /// Hostile configured values: each is classified as the URL standard
+    /// reads it, an invalid one opens nothing, and no secret reaches a name,
+    /// an error, or the file system.
     #[test]
-    fn an_unparseable_http_value_is_an_invalid_http_sink_not_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw = format!(
-            "https://user:SECRETPW@[bad/{}?token=SECRETTOK",
-            dir.path().display()
-        );
-        for value in [
-            raw.as_str(),
-            "HTTP://user:SECRETPW@[bad",
-            "http:bad\u{7}SECRETPW",
-        ] {
-            let sink = sink_for(value).expect("a sink");
-            assert!(!sink.keeps_roots(), "{value:?}");
-            assert!(
-                !sink.name().contains("SECRET"),
-                "{value:?}: {}",
-                sink.name()
-            );
-            assert!(sink.witness(&[root(1)]).is_err());
+    fn a_configured_value_is_parsed_once_and_never_shown() {
+        enum Want {
+            Http,
+            File,
+            Invalid,
         }
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "no file was created"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let abs = dir.path().join("roots.jsonl").display().to_string();
+        let cases: Vec<(String, Want)> = vec![
+            (
+                "\thttps://user:SECRETPW@127.0.0.1:1/x?token=SECRETTOK".into(),
+                Want::Http,
+            ),
+            (" https://SECRETA@127.0.0.1:1/".into(), Want::Http),
+            ("ht\ttps://SECRETB@127.0.0.1:1/".into(), Want::Http),
+            ("https:\n//SECRETC@127.0.0.1:1/".into(), Want::Http),
+            ("HtTpS://SECRETD@127.0.0.1:1/".into(), Want::Http),
+            ("\u{1}https://SECRETE@127.0.0.1:1/".into(), Want::Http),
+            (
+                "https://user:SECRETPW@[bad?token=SECRETTOK".into(),
+                Want::Invalid,
+            ),
+            ("é/SECRETF".into(), Want::Invalid),
+            ("ééé:SECRETG".into(), Want::Invalid),
+            ("file:///SECRETH".into(), Want::Invalid),
+            ("javascript:SECRETI".into(), Want::Invalid),
+            ("relative/SECRETJ".into(), Want::Invalid),
+            ("/dev/null".into(), Want::Invalid),
+            (abs, Want::File),
+        ];
+        for (raw, want) in cases {
+            let parsed = WitnessTarget::parse(&raw);
+            let sink: Box<dyn WitnessSink> = match (&parsed, want) {
+                (Ok(Some(WitnessTarget::Http(_))), Want::Http)
+                | (Ok(Some(WitnessTarget::File(_))), Want::File) => parsed.unwrap().unwrap().sink(),
+                (Err(InvalidSink), Want::Invalid) => Box::new(InvalidWitnessSink),
+                (other, _) => panic!("{raw:?} classified as {other:?}"),
+            };
+            let error = sink
+                .witness(&[root(1)])
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            for text in [sink.name(), error] {
+                assert!(!text.contains("SECRET"), "{raw:?}: {text}");
+            }
+        }
+        assert_eq!(InvalidSink.to_string(), "<invalid witness sink>");
+        assert!(WitnessTarget::parse("  ").unwrap().is_none());
+        // Only the valid file case may have written anything.
+        assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 1);
     }
 }

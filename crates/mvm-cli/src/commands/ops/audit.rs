@@ -1311,7 +1311,16 @@ fn report_append_only(dir: &std::path::Path, tenant: &str, vk: &ed25519_dalek::V
         Err(e) => ui::error(&format!("append-only check failed: {e:#}")),
     }
 
-    let Some(source) = mvm_client::audit::chain::witness::configured_source() else {
+    let source = match mvm_client::audit::chain::witness::configured_source() {
+        Ok(source) => source,
+        Err(invalid) => {
+            ui::error(&format!(
+                "MVM_AUDIT_WITNESS is {invalid}: no witness comparison is possible"
+            ));
+            return;
+        }
+    };
+    let Some(source) = source else {
         // Said out loud rather than passed over in silence: without an
         // off-host witness the roots above were all signed by this host and
         // stored beside the log they attest, which is no evidence against
