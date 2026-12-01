@@ -169,6 +169,24 @@ fn cache_prune_recovers_what_a_crash_left_in_the_idle_pool() {
 /// prompt (here a run with no terminal and no `--yes`) removes nothing, warm
 /// standbys and idle processes included, and a standby is not listed as a VM
 /// with no definition.
+/// With no machine definition left to remove, `rm --all` still waits for
+/// confirmation before it drains: without `--yes` on a non-TTY it aborts and
+/// every standby and idle-pool entry stays.
+#[test]
+fn rm_all_with_no_spec_drains_nothing_unconfirmed() {
+    let home = Home::seeded();
+
+    let out = home.run(&["machine", "rm", "--all"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("aborted"), "stdout: {stdout}");
+    assert_eq!(home.standbys(), ["standby-claimed", "standby-idle"]);
+    assert_eq!(
+        Home::names(&home.idle_pool()),
+        ["claimed-idle-crashed-aabbccdd", "idle-abandoned"]
+    );
+}
+
 #[test]
 fn rm_all_that_is_not_confirmed_drains_nothing() {
     let home = Home::seeded();

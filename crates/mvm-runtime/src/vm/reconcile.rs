@@ -390,17 +390,23 @@ pub fn served_by_an_unnamed_vmm(state_dir: &Path) -> bool {
 /// teardown. Removing the dir by hand is the last resort.
 pub fn unnamed_vmm_advice(state_dir: &Path) -> String {
     let socket = state_dir.join("fc.socket");
+    let firecracker = match mvm_vmm::fc::idle_pool::claim_origin_for(&socket) {
+        Some(origin) => format!(
+            "its --api-sock is {}, the idle-pool socket this VM was claimed from",
+            origin.display()
+        ),
+        None => format!("its --api-sock is {}", socket.display()),
+    };
     format!(
         "{dir} kept: something still answers on {socket} that its fc.pid does not name. \
-         Find the process listening there with `ss -xlp | grep {socket}` or `lsof {socket}`; a \
-         Firecracker also shows it as --api-sock in `ps -o pid,args -C firecracker` (an \
-         idle-pool socket under {pool} if the VM came from the idle pool). Stop that process. \
-         Once it has exited, run the same mvmctl command again: it completes the teardown. \
-         Remove {dir} by hand only as a last resort, and never while the process runs: that \
-         skips deregistering the name, releasing volume leases and sealing the session",
+         Find the process listening there with `ss -xlp | grep {socket}` or `lsof {socket}`; \
+         if it is a Firecracker, `ps -o pid,args -C firecracker` shows it ({firecracker}). \
+         Stop that process. Once it has exited, run the same mvmctl command again: it \
+         completes the teardown. Remove {dir} by hand only as a last resort, and never while \
+         the process runs: that skips deregistering the name, releasing volume leases and \
+         sealing the session",
         dir = state_dir.display(),
         socket = socket.display(),
-        pool = mvm_core::config::fc_idle_pool_dir().display(),
     )
 }
 

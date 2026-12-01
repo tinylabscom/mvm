@@ -43,6 +43,9 @@ fn stop_one(client: &LocalBackend, runtime: &tokio::runtime::Runtime, name: &str
     // away with it; if the stop fails the milestone stays at `Stopping`, which
     // is the right signal for "stop attempted, did not complete — retry or
     // investigate".
+    client
+        .ensure_stoppable(&MachineId(name.to_string()))
+        .map_err(|error| anyhow::anyhow!(error))?;
     record_vm_readiness(name, InstanceReadiness::Stopping);
     let result = runtime
         .block_on(client.stop_machine(&MachineId(name.to_string())))
@@ -63,6 +66,9 @@ pub(in crate::commands) fn stop_without_guest(name: &str) -> Result<()> {
         .enable_all()
         .build()
         .context("build runtime for stopping a machine")?;
+    client
+        .ensure_stoppable(&MachineId(name.to_string()))
+        .map_err(|error| anyhow::anyhow!(error))?;
     record_vm_readiness(name, InstanceReadiness::Stopping);
     let result = runtime
         .block_on(client.stop_machine_without_guest(&MachineId(name.to_string())))
@@ -100,10 +106,11 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
         .into_iter()
         .filter(|m| !kept.contains(&m.name))
     {
-        record_vm_readiness(&m.name, InstanceReadiness::Stopping);
-        let stopped = runtime
-            .block_on(client.stop_machine(&m.id))
-            .map_err(|error| anyhow::anyhow!(error));
+        let stopped = client.ensure_stoppable(&m.id).and_then(|()| {
+            record_vm_readiness(&m.name, InstanceReadiness::Stopping);
+            runtime.block_on(client.stop_machine(&m.id))
+        });
+        let stopped = stopped.map_err(|error| anyhow::anyhow!(error));
         if let Err(error) = stopped {
             // Keep the drain's report: it names what to do about a kept standby.
             last_err = Some(match last_err.take() {
@@ -121,14 +128,16 @@ fn stop_all(client: &LocalBackend, runtime: &tokio::runtime::Runtime) -> Result<
     last_err.map_or(Ok(()), Err)
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(feature = "test-support")]
     use super::*;
 
     /// `stop --all` over a preloaded child whose `fc.pid` is gone while
     /// something still answers on its socket: the drain keeps and reports it,
     /// and the per-VM loop leaves it too, so its dir, socket and memory image
     /// survive and the command fails.
+    #[cfg(feature = "test-support")]
     #[test]
     fn stop_all_leaves_a_child_the_drain_kept_and_fails() {
         let tmp = tempfile::tempdir().unwrap();

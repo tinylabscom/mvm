@@ -315,6 +315,15 @@ impl std::fmt::Display for DrainReport {
 
 impl std::error::Error for DrainReport {}
 
+/// Whether [`drain`] would find anything: an unclaimed standby or an entry in
+/// the Firecracker idle pool.
+#[must_use]
+pub fn has_anything_to_drain() -> bool {
+    !unclaimed_standby_vms().is_empty()
+        || std::fs::read_dir(mvm_core::config::fc_idle_pool_dir())
+            .is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// The VM names unclaimed standbys hold, parents and preloaded children: what
 /// [`drain`] would release. Empty when the pool cannot be read.
 #[must_use]

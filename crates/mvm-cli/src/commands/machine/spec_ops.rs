@@ -196,10 +196,11 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     {
         anyhow::bail!(msg);
     }
-    if targets.is_empty() && undefined.is_empty() {
-        if args.all {
-            drain_standbys();
-        }
+    let nothing_to_remove = targets.is_empty() && undefined.is_empty();
+    // The drain kills processes and removes state, so it waits for the same
+    // confirmation as a removal, even when no definition is left to remove.
+    let drains = args.all && mvm_client::standby::has_anything_to_drain();
+    if nothing_to_remove && !drains {
         if json {
             println!("[]");
         } else {
@@ -209,7 +210,9 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
     }
     if !args.yes {
         use std::io::IsTerminal as _;
-        let prompt = if !undefined.is_empty() {
+        let prompt = if nothing_to_remove {
+            "Stop and remove every unclaimed standby and idle Firecracker process?".to_string()
+        } else if !undefined.is_empty() {
             format!(
                 "Remove {} machine(s) and stop {} VM(s) with no definition ({})?",
                 targets.len(),
@@ -231,8 +234,16 @@ pub(super) fn remove_machine(args: MachineRemoveArgs) -> Result<()> {
             return Ok(());
         }
     }
-    if args.all {
+    if drains {
         drain_standbys();
+    }
+    if nothing_to_remove {
+        if json {
+            println!("[]");
+        } else {
+            println!("no machines");
+        }
+        return Ok(());
     }
     // Only reached with `--force`: there is no definition to remove, so the
     // VMM is stopped and that is all.
