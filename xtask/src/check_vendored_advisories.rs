@@ -141,6 +141,14 @@ fn advisories(db: &Path, name: &str, version: &semver::Version) -> Result<Vec<St
                     .context("non-string version requirement")?
                     .parse()
                     .with_context(|| format!("{}: unreadable requirement", path.display()))?;
+                if let Some(c) = req.comparators.iter().find(|c| ambiguous(c)) {
+                    bail!(
+                        "{}: requirement `{c}` leaves out a minor or patch number; the \
+                         semver crate and cargo-audit read that differently, so the gate \
+                         refuses it rather than guess",
+                        path.display()
+                    );
+                }
                 safe |= req.matches(version);
             }
         }
@@ -155,10 +163,20 @@ fn advisories(db: &Path, name: &str, version: &semver::Version) -> Result<Vec<St
     Ok(hits)
 }
 
-/// The newest advisory `date` in `db`. Not the git HEAD commit date: after a
-/// clone that commit sits in a packfile, which cannot be read without a git
-/// subprocess or a new dependency.
-fn newest_advisory(db: &Path) -> Result<Day> {
+/// A comparator missing its minor or patch number whose meaning differs
+/// between `semver` (a range: `<= 0.87` is below 0.88.0) and cargo-audit (the
+/// gap filled with 0: up to 0.87.0). `^`, `~`, `>=` and `<` agree.
+fn ambiguous(c: &semver::Comparator) -> bool {
+    use semver::Op;
+    (c.minor.is_none() || c.patch.is_none())
+        && !matches!(c.op, Op::Caret | Op::Tilde | Op::GreaterEq | Op::Less)
+}
+
+/// The newest advisory `date` in `db` not after `latest`; a future date would
+/// hide a stale database. Not the git HEAD commit date: after a clone that
+/// commit sits in a packfile, which cannot be read without a git subprocess or
+/// a new dependency.
+fn newest_advisory(db: &Path, latest: Day) -> Result<Day> {
     let date = regex::Regex::new(r#"(?m)^date = "(\d{4})-(\d{2})-(\d{2})""#).expect("static");
     let crates = db.join("crates");
     let mut newest = None;
@@ -173,7 +191,8 @@ fn newest_advisory(db: &Path) -> Result<Day> {
             let text = std::fs::read_to_string(file?.path())?;
             if let Some(c) = date.captures(&text) {
                 let part = |i: usize| c[i].parse::<u32>().unwrap_or(0);
-                newest = newest.max(Day::new(i64::from(part(1)), part(2), part(3)));
+                let day = Day::new(i64::from(part(1)), part(2), part(3));
+                newest = newest.max(day.filter(|d| *d <= latest));
             }
         }
     }
@@ -210,22 +229,24 @@ fn fetch_index(name: &str) -> Result<String> {
     let client = mvm_http::blocking::Client::builder()
         .user_agent("mvm-xtask")
         .timeout(std::time::Duration::from_secs(30))
+        // gix's entry is about 0.8 MiB today; this leaves room to grow.
+        .max_response_bytes(4 << 20)
         .build()?;
     let url = format!("https://index.crates.io/{}", index_path(name));
     Ok(client.get(&url).send()?.error_for_status()?.text()?)
 }
 
-/// Every problem with `crates` against `db`. `cutoff` is the oldest
-/// acceptable newest-advisory date.
+/// Every problem with `crates` against `db`. `dates` bounds the newest
+/// advisory date: older means a stale database, later is ignored.
 fn findings(
     db: &Path,
     crates: &[Crate],
     ignore: &[String],
-    cutoff: Day,
+    dates: std::ops::RangeInclusive<Day>,
     index: impl Fn(&str) -> Result<String>,
 ) -> Result<Vec<String>> {
-    let newest = newest_advisory(db)?;
-    if newest < cutoff {
+    let newest = newest_advisory(db, *dates.end())?;
+    if newest < *dates.start() {
         bail!(
             "check-vendored-advisories: the newest advisory in {} is dated {}-{:02}-{:02}, \
              more than {MAX_DB_AGE_DAYS} days ago: the database stopped updating. Run \
@@ -273,22 +294,32 @@ fn findings(
     Ok(bad)
 }
 
+/// `$CARGO_HOME/advisory-db`, else `~/.cargo/advisory-db`: where cargo-audit
+/// keeps it. An empty variable counts as unset, as cargo-audit treats it.
+fn advisory_db(
+    cargo_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    cargo_home
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        })
+        .map(|h| h.join("advisory-db"))
+        .context("neither CARGO_HOME nor HOME is set")
+}
+
 pub(crate) fn run(workspace: &Path) -> Result<()> {
     let crates = vendored(workspace)?;
     let ignore = ignored(&std::fs::read_to_string(workspace.join("deny.toml"))?)?;
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
-        .context("neither CARGO_HOME nor HOME is set")?;
+    let db = advisory_db(std::env::var_os("CARGO_HOME"), std::env::var_os("HOME"))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let cutoff = Day::from_unix_secs(now.as_secs().saturating_sub(MAX_DB_AGE_DAYS * 86_400));
-    let bad = findings(
-        &home.join("advisory-db"),
-        &crates,
-        &ignore,
-        cutoff,
-        fetch_index,
-    )?;
+    let secs = |days: u64| days * 86_400;
+    let dates = Day::from_unix_secs(now.as_secs().saturating_sub(secs(MAX_DB_AGE_DAYS)))
+        ..=Day::from_unix_secs(now.as_secs() + secs(1));
+    let bad = findings(&db, &crates, &ignore, dates, fetch_index)?;
     if !bad.is_empty() {
         bail!(
             "check-vendored-advisories: fix or replace the copy under {VENDOR_DIR}/; do not \
@@ -356,8 +387,9 @@ mod tests {
         assert_eq!(ignored(deny).unwrap(), ["RUSTSEC-1", "RUSTSEC-2"]);
     }
 
-    fn cutoff() -> Day {
-        Day::new(2026, 11, 1).unwrap()
+    /// Acceptable newest-advisory dates: the last 30 days, through tomorrow.
+    fn cutoff() -> std::ops::RangeInclusive<Day> {
+        Day::new(2026, 11, 1).unwrap()..=Day::new(2026, 12, 2).unwrap()
     }
 
     /// An advisory file in `db` for `krate`.
@@ -408,6 +440,61 @@ mod tests {
         let ignore = ["RUSTSEC-2099-0001".to_string()];
         let found = findings(db.path(), &one("gix", "0.87.1"), &ignore, cutoff(), listed).unwrap();
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_partial_requirement_the_tools_read_differently_is_refused() {
+        for req in ["<= 0.87", "= 0.87", "> 0.86", "0.87.*"] {
+            let db = db();
+            let versions = format!("[versions]\nunaffected = [\"{req}\"]\n");
+            advisory(
+                db.path(),
+                "gix",
+                "RUSTSEC-2099-0006",
+                "2026-11-01",
+                &versions,
+            );
+            let err = findings(db.path(), &one("gix", "0.87.1"), &[], cutoff(), listed);
+            let err = format!("{:#}", err.unwrap_err());
+            assert!(err.contains("RUSTSEC-2099-0006"), "{req}: {err}");
+        }
+        for req in ["^0.87", "~0.87", ">= 0.88", "< 0.87"] {
+            let db = db();
+            let versions = format!("[versions]\npatched = [\"{req}\"]\n");
+            advisory(
+                db.path(),
+                "gix",
+                "RUSTSEC-2099-0007",
+                "2026-11-01",
+                &versions,
+            );
+            assert!(
+                findings(db.path(), &one("gix", "0.87.1"), &[], cutoff(), listed).is_ok(),
+                "{req}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_advisory_fails_the_gate() {
+        let db = db();
+        let dir = db.path().join("crates/alpha");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("RUSTSEC-2099-0008.md"),
+            "```toml\n[advisory\n```\n",
+        )
+        .unwrap();
+        assert!(findings(db.path(), &one("alpha", "1.0.0"), &[], cutoff(), listed).is_err());
+    }
+
+    #[test]
+    fn an_empty_cargo_home_is_treated_as_unset() {
+        let db = advisory_db(Some("".into()), Some("/h".into())).unwrap();
+        assert_eq!(db, Path::new("/h/.cargo/advisory-db"));
+        let db = advisory_db(Some("/c".into()), Some("/h".into())).unwrap();
+        assert_eq!(db, Path::new("/c/advisory-db"));
+        assert!(advisory_db(Some("".into()), Some("".into())).is_err());
     }
 
     #[test]
@@ -473,8 +560,11 @@ mod tests {
         advisory(stale.path(), "time", "RUSTSEC-2020-0071", "2026-10-31", "");
         let err = findings(stale.path(), &[], &[], cutoff(), listed).unwrap_err();
         assert!(format!("{err:#}").contains("stopped updating"), "{err:#}");
-        let earlier = Day::new(2026, 10, 31).unwrap();
+        let earlier = Day::new(2026, 10, 31).unwrap()..=Day::new(2026, 12, 2).unwrap();
         assert!(findings(stale.path(), &[], &[], earlier, listed).is_ok());
+        // One future-dated advisory does not make a stale database look fresh.
+        advisory(stale.path(), "other", "RUSTSEC-2099-0005", "2099-01-01", "");
+        assert!(findings(stale.path(), &[], &[], cutoff(), listed).is_err());
 
         let no_canary = tempfile::tempdir().unwrap();
         advisory(

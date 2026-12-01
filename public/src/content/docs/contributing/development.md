@@ -889,18 +889,23 @@ Two rules keep that split honest:
   `supply-chain.yml` when a pull request changes dependencies. Both tools
   skip crates Cargo builds from a local path, so the `cargo-audit` jobs also
   run `xtask check-vendored-advisories`. It reads the crates vendored under
-  `third_party/` from the root `[patch.crates-io]` table, matches each
-  version against the advisory database that job has just fetched (with the
-  `deny.toml` ignore list), and asks the crates.io index whether that version
-  is yanked. It fails on any match or yank, and it fails whenever it cannot
-  decide: when `third_party/` holds a crate the patch table does not name,
-  when a version has a pre-release or build-metadata part, when the index
-  lookup fails (so a crate that is not on crates.io can never pass), when the
-  newest advisory in the database is more than 30 days old, or when the
-  known advisory it uses as a check (RUSTSEC-2020-0071 against `time 0.1.43`)
-  stops matching. Moving the
-  cheap claim lanes onto pull requests would add runner cost but little
-  wall-clock time; that trade is a maintainer's decision and is not taken.
+  `third_party/` from the root `[patch.crates-io]` table. It matches each
+  version against the advisory database that job has just fetched, with the
+  `deny.toml` ignore list. It asks the crates.io index whether that version
+  is yanked. It fails on any match or yank. It also fails whenever it cannot
+  decide:
+  - `third_party/` holds a crate the patch table does not name;
+  - a version has a pre-release or build-metadata part;
+  - an advisory uses a version requirement the gate and cargo-audit read
+    differently;
+  - the index lookup fails, so a crate that is not on crates.io never passes;
+  - the newest advisory in the database is more than 30 days old;
+  - the known advisory it uses as a check (RUSTSEC-2020-0071 against
+    `time 0.1.43`) stops matching.
+
+  Moving the cheap claim lanes onto pull requests would add runner cost but
+  little wall-clock time; that trade is a maintainer's decision and is not
+  taken.
 
 The `main merge queue` ruleset allows 40 minutes for checks (longer than the
 expected 25-minute worst case). The watchdog never retries a CI run with a
