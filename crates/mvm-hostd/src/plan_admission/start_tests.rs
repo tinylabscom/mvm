@@ -3679,7 +3679,7 @@ fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
             start_after_containment(&name, Containment::TopologyAdmitted, cli_transient);
         let error = result.expect_err("an unbound launch under a topology must not succeed");
         assert!(
-            format!("{error:#}").contains("topology admitted for this tenant no longer admits"),
+            format!("{error:#}").contains("topologies admitted on this host no longer admit"),
             "{error:#}"
         );
         assert_eq!(mock.count(), 0, "the started VM was stopped");

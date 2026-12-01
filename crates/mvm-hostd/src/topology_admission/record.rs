@@ -51,6 +51,32 @@ pub(super) fn record_path(home: &Path, tenant: &str, generation: u64) -> PathBuf
 
 /// Serialize admissions across tenants. Admission is rare, and one lock keeps
 /// a refusal from creating anything under the tenant's own directory.
+/// [`lock`], waiting at most `wait` for an admission in progress to finish.
+/// The holder is another process with no event to wait on, so this retries on
+/// a short backoff; admission holds the lock only while it decides, never
+/// across a network call.
+///
+/// # Errors
+///
+/// The lock is still held after `wait`, or cannot be taken.
+pub(crate) fn lock_within(home: &Path, wait: std::time::Duration) -> Result<atomic_io::FileLock> {
+    let dir = mvm_core::config::topologies_dir_at(home);
+    let deadline = std::time::Instant::now() + wait;
+    let mut backoff = std::time::Duration::from_millis(2);
+    loop {
+        if let Some(lock) = atomic_io::FileLock::try_acquire(&dir.join("admission"))? {
+            return Ok(lock);
+        }
+        let now = std::time::Instant::now();
+        anyhow::ensure!(
+            now < deadline,
+            "a topology admission held the topology record for longer than {wait:?}"
+        );
+        std::thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
 pub(super) fn lock(home: &Path) -> Result<atomic_io::FileLock> {
     let dir = mvm_core::config::topologies_dir_at(home);
     mvm_core::config::create_private_dir(&dir)

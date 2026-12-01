@@ -1057,17 +1057,41 @@ fn placement_sees_a_machine_started_after_the_callers_probe() {
 /// workload given a builder-like name still has a plan, and is checked.
 #[test]
 fn a_running_builder_vm_does_not_block_admission() {
-    let host = Host::new();
-    running(
-        &host,
-        &mvm_core::naming::persistent_builder_vm_name(mvm_core::naming::BuilderVmSlot::Hvf, "demo"),
-    );
-    admitted(host.admit(&host.sign(&topology(1))).unwrap());
-    // Each host holds the process-wide environment lock.
-    drop(host);
-
+    let builder =
+        mvm_core::naming::persistent_builder_vm_name(mvm_core::naming::BuilderVmSlot::Hvf, "demo");
+    let unreadable = format!("{builder} (its plan cannot be read)");
+    {
+        let host = Host::new();
+        let dir = running(&host, &builder);
+        // Without the marker only the builder launch path writes, a name proves nothing.
+        assert_eq!(
+            strays(&host, &topology(1)),
+            std::slice::from_ref(&unreadable)
+        );
+        mvm_core::naming::mark_builder_state_dir(&dir).unwrap();
+        admitted(host.admit(&host.sign(&topology(1))).unwrap());
+    }
+    {
+        // A marked dir that a placement owner record claims is no builder.
+        let host = Host::new();
+        let dir = running(&host, &builder);
+        mvm_core::naming::mark_builder_state_dir(&dir).unwrap();
+        placement::record_owner(
+            &dir,
+            &PlacementOwner {
+                tenant: TenantId(TENANT.to_string()),
+                workload: WorkloadId("worker".to_string()),
+                exclusive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(strays(&host, &topology(1)), [unreadable]);
+    }
+    // A workload given a builder-like name has a plan, and is checked.
     let host = Host::new();
     let impostor = mvm_core::naming::builder_shell_vm_name("impostor");
+    let dir = running(&host, &impostor);
+    mvm_core::naming::mark_builder_state_dir(&dir).unwrap();
     running_plan(&host, &impostor, &plan_for(TENANT, "stray"));
     assert_eq!(strays(&host, &topology(1)), [impostor]);
 }
@@ -1150,4 +1174,142 @@ fn a_signed_plan_and_a_signed_topology_never_verify_as_each_other() {
     assert!(mvm_core::plan::verify_plan(&as_plan, &refs).is_err());
     // The plan itself still verifies, so the refusal above is about shape.
     assert!(mvm_core::plan::verify_plan(&signed_plan, &refs).is_ok());
+}
+
+/// A sink that reports whether the admission lock was free when it was called.
+struct LockProbeSink {
+    lock_path: PathBuf,
+    witness: FileWitnessSink,
+    lock_was_free: std::sync::Mutex<Option<bool>>,
+}
+
+impl crate::audit::witness::WitnessSink for LockProbeSink {
+    fn name(&self) -> String {
+        self.witness.name()
+    }
+    fn witness(&self, roots: &[mvm_contract::merkle::SignedAuditRoot]) -> Result<()> {
+        let free = mvm_core::atomic_io::FileLock::try_acquire(&self.lock_path)?.is_some();
+        *self.lock_was_free.lock().unwrap() = Some(free);
+        self.witness.witness(roots)
+    }
+}
+
+fn admit_to(host: &Host, sink: &dyn crate::audit::witness::WitnessSink) -> AdmittedTopology {
+    let keys = host.keys();
+    admitted(
+        admit_topology(&TopologyAdmissionRequest {
+            tenant: &TenantId(TENANT.to_string()),
+            signed: &host.sign(&topology(1)),
+            backend: BackendKind::Firecracker,
+            measured_failover: None,
+            host_cpus: &no_scope_cpuset(),
+            clock: &FixedClock(
+                t0().checked_add(std::time::Duration::from_secs(86_400))
+                    .unwrap(),
+            ),
+            host_signer_keys_dir: Some(&keys),
+            emitter: &host.emitter,
+            witness: Some(sink),
+        })
+        .expect("admitted"),
+    )
+}
+
+/// The witness is contacted after the admission lock is released, so a slow
+/// witness never holds back the launches whose recheck takes that lock.
+#[test]
+fn the_witness_is_contacted_with_the_admission_lock_released() {
+    let host = Host::new();
+    let sink = LockProbeSink {
+        lock_path: mvm_core::config::topologies_dir_at(host.home.path()).join("admission"),
+        witness: FileWitnessSink::new(host.witness_path()),
+        lock_was_free: std::sync::Mutex::new(None),
+    };
+    assert_eq!(admit_to(&host, &sink).witness, WitnessDelivery::Sent);
+    assert_eq!(*sink.lock_was_free.lock().unwrap(), Some(true));
+}
+
+/// A witness that never answers costs one bounded POST, and its URL's
+/// credentials and query reach neither the outcome nor the sink's name.
+#[test]
+fn a_stalled_witness_times_out_and_its_url_secrets_stay_out_of_the_outcome() {
+    let host = Host::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sink = crate::audit::witness::HttpWitnessSink::new(format!(
+        "http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN"
+    ))
+    .with_timeout(std::time::Duration::from_millis(300));
+    assert!(!sink.name().contains("hunter2") && !sink.name().contains("SECRETTOKEN"));
+    let started = std::time::Instant::now();
+    let delivery = admit_to(&host, &sink).witness;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "bounded"
+    );
+    let WitnessDelivery::Failed(reason) = delivery else {
+        panic!("a witness that never answers did not take the root: {delivery:?}");
+    };
+    assert!(
+        !reason.contains("hunter2") && !reason.contains("SECRETTOKEN"),
+        "{reason}"
+    );
+    assert!(
+        !host
+            .entries()
+            .iter()
+            .any(|e| e.to_string().contains("SECRETTOKEN"))
+    );
+    drop(listener);
+}
+
+/// A flush that sends nothing is not a delivery.
+#[test]
+fn a_witness_mark_already_past_the_root_is_not_reported_as_sent() {
+    let host = Host::new();
+    let sink = FileWitnessSink::new(host.witness_path());
+    let mark = crate::audit::witness::mark_path(&host.home.path().join("audit"), TENANT, &sink);
+    std::fs::write(&mark, u64::MAX.to_string()).unwrap();
+    assert!(matches!(
+        admit_to(&host, &sink).witness,
+        WitnessDelivery::Failed(_)
+    ));
+}
+
+/// The post-start recheck refuses an unbound launch once its tenant has a
+/// topology, waits only a bounded time for the lock, and stops a launch whose
+/// cores another tenant's topology now holds exclusively.
+#[test]
+fn the_post_start_recheck_sees_topologies_admitted_after_the_launch() {
+    let host = Host::with_cpus("0-7");
+    let home = host.home.path().to_path_buf();
+    let wait = std::time::Duration::from_millis(100);
+    let ours = plan_for(TENANT, "worker");
+    let theirs = plan_for("globex", "launch");
+    recheck_admission(&home, &ours, None, wait).expect("no topology yet");
+
+    admitted(host.admit_for(TENANT, &placed(1, &[2, 3])).unwrap());
+    let err = recheck_admission(&home, &ours, None, wait).unwrap_err();
+    assert!(
+        err.downcast_ref::<mvm_contract::plan::topology::TopologyBindingRefusal>()
+            .is_some(),
+        "{err:#}"
+    );
+
+    // Another tenant's unconfined launch, or one on the held cores, is refused;
+    // one confined to the free cores is not.
+    assert!(recheck_admission(&home, &theirs, None, wait).is_err());
+    let held = mvm_contract::protocol::cpu_set::CpuSet::parse("2-5").unwrap();
+    assert!(recheck_admission(&home, &theirs, Some(&held), wait).is_err());
+    let free = mvm_contract::protocol::cpu_set::CpuSet::parse("4-7").unwrap();
+    recheck_admission(&home, &theirs, Some(&free), wait).expect("confined to free cores");
+
+    let _held_by_an_admission = record::lock(&home).unwrap();
+    let started = std::time::Instant::now();
+    let err = recheck_admission(&home, &theirs, Some(&free), wait).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("held the topology record"),
+        "{err:#}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }

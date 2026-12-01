@@ -680,7 +680,10 @@ pub fn claim_cli_transient(
     admitted.dispatched = true;
     mvm_core::launch_trace::lap("warm_claim.claim_assembly");
     match backend.claim_standby_owned_via_runner(ctx, handle, &claim) {
-        Ok(owned) => match super::containment_recheck::still_admitted(admitted.plan()) {
+        Ok(owned) => match super::containment_recheck::still_admitted(
+            admitted.plan(),
+            admitted.allowed_cpus(),
+        ) {
             Ok(()) => {
                 mvm_core::launch_trace::lap("warm_claim.containment_recheck");
                 Ok(WarmClaimDispatch::Claimed(owned))
@@ -982,7 +985,9 @@ fn start_admitted_with_finalization(
     };
     match start {
         Ok(vm_id) => {
-            if let Err(err) = super::containment_recheck::still_admitted(admitted.plan()) {
+            if let Err(err) =
+                super::containment_recheck::still_admitted(admitted.plan(), admitted.allowed_cpus())
+            {
                 let emitter = params.emitter.filter(|_| !(cli_transient || fork));
                 let undo =
                     super::containment_recheck::undo(backend, &vm_id, &admitted, emitter, err);

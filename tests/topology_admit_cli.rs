@@ -69,16 +69,22 @@ impl Home {
     }
 
     fn admit_file(&self, file: &Path, witness: bool) -> Output {
+        let witness = witness.then(|| self.witness().display().to_string());
+        self.admit_with(file, witness.as_deref(), &[])
+    }
+
+    fn admit_with(&self, file: &Path, witness: Option<&str>, extra: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mvmctl"));
         command
             .args(["topology", "admit"])
+            .args(extra)
             .arg(file)
             .env("MVM_HOME", self.path())
             .env("HOME", self.path())
             .env_remove("MVM_TENANT")
             .env_remove("MVM_AUDIT_WITNESS");
-        if witness {
-            command.env("MVM_AUDIT_WITNESS", self.witness());
+        if let Some(witness) = witness {
+            command.env("MVM_AUDIT_WITNESS", witness);
         }
         command.output().expect("run mvmctl")
     }
@@ -366,5 +372,32 @@ fn every_refusal_is_audited_with_its_stage() {
             "{stage}: {}",
             stderr(&output)
         );
+    }
+}
+
+/// A witness that cannot be reached is reported in both outputs, and neither
+/// output nor the chain carries the URL's credentials or query.
+#[test]
+fn an_unreachable_witness_is_reported_without_its_url_secrets() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://user:hunter2@127.0.0.1:{port}/roots?token=SECRETTOKEN");
+    for (generation, extra) in [(1, &[][..]), (2, &["--json"][..])] {
+        let home = Home::new();
+        let file = home.write(&topology(generation));
+        let output = home.admit_with(&file, Some(&url), extra);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if extra.is_empty() {
+            assert!(stdout.contains("witness NOT delivered"), "{stdout}");
+        } else {
+            assert!(stdout.contains(r#""witness": "failed""#), "{stdout}");
+        }
+        let everything = format!("{stdout}{}{:?}", stderr(&output), home.entries());
+        assert!(!everything.contains("hunter2"), "{everything}");
+        assert!(!everything.contains("SECRETTOKEN"), "{everything}");
     }
 }

@@ -104,7 +104,9 @@ before and boot, with the same image, size, placement and isolation, a unit
 the new generation still declares. A first admission therefore refuses every
 running machine of the tenant. A running machine of any tenant whose plan
 cannot be read counts against admission, unless its placement owner record
-names another tenant or it is a builder VM (which never has a plan); so does a
+names another tenant or it is a builder VM: a builder-reserved name, no plan,
+no owner record, and the marker only the builder launch path writes (plan
+admission refuses a workload under a builder-reserved name); so does a
 machine list that cannot be read at all, and a machine whose owner record
 names another unit than its plan. There is no override and no withdrawal:
 once admitted, a tenant stays under the profile, and a change is a new
@@ -119,8 +121,12 @@ A launch that races a first admission is closed by the post-start recheck.
 Plan admission reads the admitted topology without the admission lock, so a
 launch can be admitted unbound just before a topology. After the VM starts,
 the launch's existing recheck (cold start, warm claim and fork restore) takes
-the admission lock, reads the admitted topology again and refuses a plan it
-does not bind, which stops the VM and records `plan.failed`. Either that
+the admission lock, waiting at most five seconds and refusing if it cannot,
+reads the admitted topologies again, and refuses a plan its tenant's topology
+does not bind, or a launch that may use cores any topology now holds
+exclusively (unconfined, or confined to cores that overlap). The refusal stops
+the VM and records `plan.failed`. Admission releases the lock before it
+contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
 recheck sees the new record, or the admission, which reads the running
 machines under the same lock afterwards, sees the VM. This holds where the
 VM's live marker is on disk before the start returns: Firecracker writes

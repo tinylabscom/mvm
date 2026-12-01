@@ -897,3 +897,21 @@ fn with_an_admitted_topology_an_unreadable_machine_list_refuses_the_launch() {
         );
     }
 }
+
+/// A workload is never admitted under a name reserved for builder VMs, so a
+/// builder-named machine is a builder.
+#[test]
+fn a_workload_under_a_builder_name_is_refused_at_admission() {
+    for name in [
+        mvm_core::naming::persistent_builder_vm_name(mvm_core::naming::BuilderVmSlot::Hvf, "x"),
+        mvm_core::naming::builder_shell_vm_name("x"),
+    ] {
+        let host = Host::new();
+        let plan = synthesize_plan(&fixture_input(&name)).expect("synthesizes");
+        let err = host.admit(&plan).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("reserved for builder VMs"),
+            "{err:#}"
+        );
+    }
+}

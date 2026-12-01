@@ -52,7 +52,14 @@ use mvm_contract::merkle::SignedAuditRoot;
 /// fail in ways a file cannot.
 pub trait WitnessSink {
     /// How this sink appears in logs. Short and stable — operators grep it.
+    /// Never carries credentials: a URL is shown as its scheme and host.
     fn name(&self) -> String;
+
+    /// What the per-sink mark is keyed on: distinct for distinct sinks. The
+    /// name, unless the name is redacted.
+    fn mark_key(&self) -> String {
+        self.name()
+    }
 
     /// Record `roots`, oldest first. Must be all-or-nothing from the caller's
     /// point of view: a partial success that reported `Ok` would advance the
@@ -124,17 +131,45 @@ impl WitnessSink for FileWitnessSink {
 #[derive(Debug, Clone)]
 pub struct HttpWitnessSink {
     url: String,
+    timeout: std::time::Duration,
 }
+
+/// The longest one POST to a witness may take, connect to last byte.
+const HTTP_WITNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl HttpWitnessSink {
     /// Witness by POSTing newline-delimited JSON to `url`.
     pub fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+        Self {
+            url: url.into(),
+            timeout: HTTP_WITNESS_TIMEOUT,
+        }
+    }
+
+    /// Bound each POST to `timeout`, connect to last byte.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The URL's scheme and host, without credentials, path or query.
+    fn redacted(&self) -> String {
+        let (scheme, rest) = self.url.split_once("://").unwrap_or(("", &self.url));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        format!("{scheme}://{host}")
     }
 }
 
 impl WitnessSink for HttpWitnessSink {
     fn name(&self) -> String {
+        format!("http:{}", self.redacted())
+    }
+
+    fn mark_key(&self) -> String {
         format!("http:{}", self.url)
     }
 
@@ -149,14 +184,15 @@ impl WitnessSink for HttpWitnessSink {
         }
         let response = mvm_http::blocking::Client::new()
             .post(&self.url)
+            .timeout(self.timeout)
             .body(body)
             .send()
-            .with_context(|| format!("posting audit roots to {}", self.url))?;
+            .with_context(|| format!("posting audit roots to {}", self.redacted()))?;
         let status = response.status();
         if !status.is_success() {
             anyhow::bail!(
                 "witness at {} rejected the roots with status {}",
-                self.url,
+                self.redacted(),
                 status.as_u16()
             );
         }
@@ -298,12 +334,12 @@ pub fn detect_divergence(
 
 /// Path of the per-sink high-water mark: the tree size of the newest root
 /// this sink has acknowledged for this tenant.
-fn mark_path(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> PathBuf {
+pub(crate) fn mark_path(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) -> PathBuf {
     // The sink name can contain a URL or an absolute path, neither of which
     // is a filename. Address the mark by a digest of the name so two sinks
     // never share one and no name can escape the directory.
     use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(sink.name().as_bytes()));
+    let digest = hex::encode(Sha256::digest(sink.mark_key().as_bytes()));
     audit_dir.join(format!("{tenant}.witness-{}.mark", &digest[..16]))
 }
 

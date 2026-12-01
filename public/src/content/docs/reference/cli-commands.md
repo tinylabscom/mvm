@@ -3258,9 +3258,12 @@ Admission requires an audit witness: `MVM_AUDIT_WITNESS` set to an
 `http(s)` URL or an absolute path to a file outside `/dev`. Otherwise it is
 refused at stage `witness`. A file on the host's own disk passes the check
 and witnesses nothing against this host. After an admission a root covering
-`topology.admitted` is published and sent to the witness once; the command
+`topology.admitted` is published and sent to the witness once, after the
+admission lock is released, within ten seconds for an HTTP witness; the
+command
 prints whether it arrived (`witness sent`, or `witness NOT delivered` with
-the reason; `--json` reports `witness` as `sent`, `failed` or `not_sent`).
+the reason, which names an HTTP witness by its scheme and host only; `--json`
+reports `witness` as `sent`, `failed` or `not_sent`).
 A failed send does not undo the admission: the root stays queued for the
 next flush.
 
@@ -3278,7 +3281,10 @@ unit bound to the last admitted generation and still declared, with the
 same image, size, placement and isolation, by the new one; the machines are
 listed. A first admission therefore refuses every running machine of the
 tenant. A running machine of any tenant whose plan cannot be read counts
-too, except the builder VMs.
+too, except a builder VM (a builder-reserved name, no plan, and the marker
+only the builder launch path writes; no workload is admitted under such a
+name). A launch admitted just before a topology is stopped by its post-start
+recheck if the topology does not bind it, or holds cores it may use.
 
 While any tenant on the host holds cores exclusively, every launch on a
 backend other than Firecracker (libkrun, QEMU) is refused, for every tenant,

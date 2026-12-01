@@ -161,6 +161,8 @@ impl HvfPersistentHostVm {
         let state_dir = vm_state_dir(&vm_name);
         std::fs::create_dir_all(&state_dir)
             .with_context(|| format!("creating builder state dir {}", state_dir.display()))?;
+        mvm_core::naming::mark_builder_state_dir(&state_dir)
+            .with_context(|| format!("marking builder state dir {}", state_dir.display()))?;
 
         let job_dir = builder_vm_cache_dir().join("jobs").join(session_id);
         stage_persistent_job_dir(&job_dir)

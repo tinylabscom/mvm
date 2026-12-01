@@ -13,22 +13,30 @@ use mvm_core::plan::ExecutionPlan;
 /// Fail closed unless the workload is still admitted at the plan's epoch and
 /// the plan is still bound as the tenant's admitted topology requires. Any
 /// failure, including an unreadable ledger or topology record, refuses.
-pub(crate) fn still_admitted(plan: &ExecutionPlan) -> Result<()> {
+pub(crate) fn still_admitted(
+    plan: &ExecutionPlan,
+    allowed_cpus: Option<&mvm_contract::protocol::cpu_set::CpuSet>,
+) -> Result<()> {
     let home = super::host_gates::mvm_home_path();
     super::host_gates::load_gate_and_admit(plan, &home)
         .map(|_| ())
         .context("the workload ledger no longer admits this launch")?;
-    crate::topology_admission::recheck_binding(&home, plan)
-        .context("the topology admitted for this tenant no longer admits this launch")
+    crate::topology_admission::recheck_admission(
+        &home,
+        plan,
+        allowed_cpus,
+        crate::topology_admission::RECHECK_LOCK_WAIT,
+    )
+    .context("the topologies admitted on this host no longer admit this launch")
 }
 
 /// A restored fork is live; stop it if contained, retaining custody on uncertain stop.
 pub(super) fn recheck_live_fork(
-    plan: &ExecutionPlan,
+    admitted: &super::AdmittedPlan,
     child_name: &str,
     stop_child: &dyn Fn(&str) -> Result<()>,
 ) -> Result<()> {
-    if let Err(error) = still_admitted(plan) {
+    if let Err(error) = still_admitted(admitted.plan(), admitted.allowed_cpus()) {
         return Err(match stop_child(child_name) {
             Ok(()) => error,
             Err(stop) => mvm_runtime::checkpoint::ForkStopUncertain {

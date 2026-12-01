@@ -314,11 +314,7 @@ impl RetainedVmFullFork {
             )?;
             // The child is live after restore. Share the original fork path's
             // containment/uncertain-stop boundary before handing it to the caller.
-            super::containment_recheck::recheck_live_fork(
-                self.admitted.plan(),
-                &child_name,
-                stop_child,
-            )?;
+            super::containment_recheck::recheck_live_fork(&self.admitted, &child_name, stop_child)?;
             record_child_charge(&self.admitted, &child_name, stop_child)?;
             Ok(meta)
         })();

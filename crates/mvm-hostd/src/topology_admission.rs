@@ -287,19 +287,21 @@ pub fn admit_topology(request: &TopologyAdmissionRequest<'_>) -> Result<Topology
                     {
                         tracing::warn!("removing cells the new generation dropped: {e:#}");
                     }
-                    let witness = witness_admission(request);
-                    Ok(TopologyAdmission::Admitted(AdmittedTopology {
-                        witness,
-                        ..admitted
-                    }))
+                    Ok(admitted)
                 }
                 Err(audit) => {
                     crate::state_cells::release(&reserved);
                     Err(withdraw(&admitted.record_path, audit))
                 }
             };
+            // Released before the witness is contacted: a slow witness must not
+            // hold back launches, whose post-start recheck takes this lock.
             drop(lock);
-            result
+            let admitted = result?;
+            Ok(TopologyAdmission::Admitted(AdmittedTopology {
+                witness: witness_admission(request),
+                ..admitted
+            }))
         }
         Err(refusal) => Err(audit_refusal(request, known.as_ref(), refusal)),
     }
@@ -548,25 +550,55 @@ fn live_under_lock(
     })
 }
 
-/// Re-read the topology admitted for `plan`'s tenant, under the record lock,
-/// once the launch's live marker is on disk, and refuse a plan it does not
-/// bind. Closes the window between plan admission and the first admission of
-/// a topology: either this read sees the new record, or that admission, which
-/// probes under the same lock, sees this machine.
+/// How long a launch's post-start recheck waits for an admission in progress.
+pub(crate) const RECHECK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Re-read the admitted topologies, under the record lock, once a launch's
+/// live marker is on disk, and refuse a launch they no longer admit: a plan
+/// unbound (or bound to an older generation) while its tenant has a topology,
+/// or a launch that may use cores some topology now holds exclusively, which
+/// `allowed` (the cores it was confined to, `None` for unconfined) says.
+/// Either this read sees an admission's record, or that admission, which
+/// probes the running machines under the same lock afterwards, sees this one.
 ///
 /// # Errors
 ///
-/// The plan is unbound while a topology is admitted for its tenant, or bound
-/// to one that is not the latest; or the record cannot be read.
-pub(crate) fn recheck_binding(home: &Path, plan: &mvm_core::plan::ExecutionPlan) -> Result<()> {
+/// As above; or the lock is not free within `wait`; or a record cannot be read.
+pub(crate) fn recheck_admission(
+    home: &Path,
+    plan: &mvm_core::plan::ExecutionPlan,
+    allowed: Option<&mvm_contract::protocol::cpu_set::CpuSet>,
+    wait: std::time::Duration,
+) -> Result<()> {
     // No topology store yet: no admission has taken the lock, and any later
     // one probes after this machine's marker exists.
     if !mvm_core::config::topologies_dir_at(home).exists() {
         return Ok(());
     }
-    let _lock = record::lock(home)?;
-    let admitted = last_admitted_topology(home, &plan.tenant, None)?;
-    check_topology_binding(plan, admitted.as_ref())?;
+    let _lock = record::lock_within(home, wait)?;
+    let own = last_admitted_topology(home, &plan.tenant, None)?;
+    let unit = check_topology_binding(plan, own.as_ref())?;
+    use mvm_contract::plan::topology::CorePlacement;
+    use mvm_contract::protocol::cpu_set::CpuSet;
+    // The launch's own exclusive cores are its to use.
+    let own_cores = match unit.map(|unit| &unit.placement) {
+        Some(CorePlacement::Exclusive(cores)) => CpuSet::from_cores(cores),
+        Some(CorePlacement::Floating) | None => CpuSet::default(),
+    };
+    let held = placement::admitted_topologies(home, None)?
+        .iter()
+        .fold(CpuSet::default(), |held, (_, topology)| {
+            held.union(&placement::exclusive_cores(topology))
+        })
+        .difference(&own_cores);
+    let collides = match allowed {
+        None => !held.is_empty(),
+        Some(cores) => !cores.intersection(&held).is_empty(),
+    };
+    anyhow::ensure!(
+        !collides,
+        "cores {held} are now held exclusively on this host, and this launch may use them"
+    );
     Ok(())
 }
 
@@ -598,8 +630,9 @@ fn check_running_units(
                 Ok(plan) if still_admitted(&plan, previous, topology) => None,
                 Ok(_) => Some(machine.name.clone()),
                 Err(_) if owner.is_some_and(|owner| owner.tenant != *tenant) => None,
-                // A builder VM never has a plan; one that does is checked above.
-                Err(_) if mvm_core::naming::is_builder_owned_vm_name(&machine.name) => None,
+                // A builder VM: no plan at all, no owner, and the marker only the
+                // builder launch path writes. A name alone proves nothing.
+                Err(_) if owner.is_none() && is_builder(home, &machine.name, &plan_path) => None,
                 Err(_) => Some(format!("{} (its plan cannot be read)", machine.name)),
             }
         })
@@ -612,6 +645,13 @@ fn check_running_units(
         "machines are running that this topology would not admit",
         format_args!("stop them first: {}", stray.join(", ")),
     ))
+}
+
+fn is_builder(home: &Path, name: &str, plan_path: &Path) -> bool {
+    let dir = mvm_core::config::vm_state_dir_at(home, name);
+    mvm_core::naming::is_builder_owned_vm_name(name)
+        && dir.join(mvm_core::naming::BUILDER_STATE_MARKER).is_file()
+        && matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `plan` is bound to `previous` and would be admitted, unchanged but
@@ -760,17 +800,26 @@ fn audit_admitted(
 }
 
 /// Publish a root covering the admission and send it to the witness once.
+/// Sent only when that root went out: a flush that sends nothing (an
+/// unreadable history, or a mark already past the root) is not a delivery.
+/// The reason names the sink only by its redacted name, never the error text,
+/// which can carry the URL.
 fn witness_admission(request: &TopologyAdmissionRequest<'_>) -> WitnessDelivery {
     let tenant = &request.tenant.0;
-    if let Err(e) = request.emitter.publish_root(tenant) {
-        return WitnessDelivery::Failed(format!("publishing the root: {e:#}"));
-    }
     let Some(sink) = request.witness else {
         return WitnessDelivery::NotSent;
     };
+    if let Err(e) = request.emitter.publish_root(tenant) {
+        tracing::warn!(error = %format!("{e:#}"), "publishing the admission's audit root");
+        return WitnessDelivery::Failed("the admission's audit root could not be published".into());
+    }
     match crate::audit::witness::flush_to_sink(request.emitter.audit_dir(), tenant, sink) {
-        Ok(_) => WitnessDelivery::Sent,
-        Err(e) => WitnessDelivery::Failed(format!("{e:#}")),
+        Ok(sent) if sent > 0 => WitnessDelivery::Sent,
+        Ok(_) => WitnessDelivery::Failed(format!(
+            "nothing was sent to {}: the root history is unreadable or its mark is past this root",
+            sink.name()
+        )),
+        Err(_) => WitnessDelivery::Failed(format!("{} did not accept the root", sink.name())),
     }
 }
 
