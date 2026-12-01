@@ -1807,24 +1807,42 @@ mod tests {
     /// `entry`'s API socket the way a pool process's does.
     #[cfg(target_os = "linux")]
     fn fake_firecracker(bin_dir: &Path, entry: &Path) -> std::process::Child {
+        named_firecracker(
+            bin_dir,
+            &["firecracker", "--api-sock"],
+            &entry.join(API_SOCKET),
+        )
+    }
+
+    /// A shell copied under the name `firecracker`, looping, with `args` and
+    /// then `socket` as its arguments after `-c`.
+    #[cfg(target_os = "linux")]
+    fn named_firecracker(bin_dir: &Path, args: &[&str], socket: &Path) -> std::process::Child {
         let _env = mvm_core::util::test_env::TestEnv::new();
         let binary = bin_dir.join("firecracker");
         if !binary.exists() {
             std::fs::copy("/bin/sh", &binary).expect("copy a shell");
         }
-        std::process::Command::new(&binary)
-            .args([
-                "-c",
-                "while :; do sleep 1; done",
-                "firecracker",
-                "--api-sock",
-            ])
-            .arg(entry.join(API_SOCKET))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a stand-in Firecracker")
+        // A fork elsewhere in this test process can still hold the copy's
+        // write descriptor for a moment, so exec answers ETXTBSY until it ends.
+        for _ in 0..100 {
+            match std::process::Command::new(&binary)
+                .args(["-c", "while :; do sleep 1; done"])
+                .args(args)
+                .arg(socket)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => return child,
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("spawn a stand-in Firecracker: {error}"),
+            }
+        }
+        panic!("spawn a stand-in Firecracker: the copied shell stayed busy")
     }
 
     /// Draining retires a healthy idle process: its confirmed Firecracker
@@ -1934,18 +1952,11 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let dir = entry(root.path(), "idle-decoy", Some(512));
-        let fake = bin.path().join("firecracker");
-        std::fs::copy("/bin/sh", &fake).unwrap();
-        let mut decoy = Reaped(vec![
-            std::process::Command::new(&fake)
-                .args(["-c", "while :; do sleep 1; done", "decoy"])
-                .arg(dir.join(API_SOCKET))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        ]);
+        let mut decoy = Reaped(vec![named_firecracker(
+            bin.path(),
+            &["decoy"],
+            &dir.join(API_SOCKET),
+        )]);
         std::thread::sleep(Duration::from_millis(100));
 
         let named = serves_entry(decoy.0[0].id(), &dir.join(API_SOCKET));
