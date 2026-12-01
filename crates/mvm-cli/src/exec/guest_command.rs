@@ -6,7 +6,6 @@
 //! transient run, independent of the launch-resolution machinery.
 
 use anyhow::{Context as _, Result};
-use mvm_client::entrypoint::SessionAdmit;
 use mvm_core::vm_backend::SnapshotCapability;
 use mvm_vmm::host::shell::shell_quote;
 
@@ -181,7 +180,7 @@ pub fn template_acceleration(
 
 /// Captured stdout/stderr/exit-code from a one-shot exec.
 ///
-/// `run_captured` returns this instead of streaming guest output to the
+/// A capturing run returns this instead of streaming guest output to the
 /// CLI's terminal, so a caller can inspect the run's output as data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecOutput {
@@ -191,36 +190,12 @@ pub struct ExecOutput {
     pub phase_timing: Option<crate::commands::vm::phase_timing::RunPhaseTimingReport>,
 }
 
-/// Run the request and capture stdout/stderr instead of streaming.
-///
-/// Same orchestration as [`run`]: boot a transient microVM, dispatch
-/// the command via the guest agent's `Exec` over vsock, tear down.
-/// The only difference is what happens with the guest's stdout/stderr
-/// — captured into the returned [`ExecOutput`] instead of inherited
-/// to the parent process's terminal.
-///
-/// Used where a caller needs the output as data; the CLI's interactive
-/// `mvmctl exec` keeps using [`run`] (streaming) so human ergonomics
-/// don't regress. `posture`, when supplied, receives the resolved boot
-/// posture so the command layer can chain-audit it (`plan.boot_posture`).
-pub fn run_captured(
-    req: ExecRequest,
-    admit: Option<&SessionAdmit<'_>>,
-    posture: Option<&PostureSink>,
-) -> Result<ExecOutput> {
-    run_captured_started(
-        req,
-        admit.map(super::LaunchAdmit::Session),
-        None,
-        posture,
-        std::time::Instant::now(),
-    )
-}
-
+/// Run the admitted request and capture stdout/stderr instead of streaming
+/// them, so the caller gets the guest's output as data.
 pub(crate) fn run_captured_started(
     req: ExecRequest,
-    admit: Option<super::LaunchAdmit<'_>>,
-    audit_owner: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admit: &super::CliColdAdmit<'_>,
+    audit_owner: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     posture: Option<&PostureSink>,
     startup_started: std::time::Instant,
 ) -> Result<ExecOutput> {
@@ -239,31 +214,17 @@ pub(crate) fn run_captured_started(
     })
 }
 
-/// Run the request: boot, run, tear down.
+/// Run the admitted request: boot, run, tear down.
 ///
 /// Returns the guest command's exit code. On orchestrator failure (boot,
 /// agent unreachable, vsock error), returns an error; the VM is torn down
 /// best-effort before returning. `posture`, when supplied, receives the
 /// resolved boot posture so the command layer can chain-audit it
 /// (`plan.boot_posture`).
-pub fn run(
-    req: ExecRequest,
-    admit: Option<&SessionAdmit<'_>>,
-    posture: Option<&PostureSink>,
-) -> Result<i32> {
-    run_started(
-        req,
-        admit.map(super::LaunchAdmit::Session),
-        None,
-        posture,
-        std::time::Instant::now(),
-    )
-}
-
 pub(crate) fn run_started(
     req: ExecRequest,
-    admit: Option<super::LaunchAdmit<'_>>,
-    audit_owner: Option<&std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>>,
+    admit: &super::CliColdAdmit<'_>,
+    audit_owner: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     posture: Option<&PostureSink>,
     startup_started: std::time::Instant,
 ) -> Result<i32> {

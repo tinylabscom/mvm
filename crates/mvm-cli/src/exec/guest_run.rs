@@ -27,7 +27,7 @@ pub(super) fn run_wasm_module(
 /// Send the wrapped command to the guest agent and either stream
 /// stdout/stderr (default) or capture them (when `capture=true`).
 ///
-/// `capture=true` is used by [`run_captured`] to return the output as
+/// `capture=true` is used by [`run_captured_started`] to return the output as
 /// data; the streaming path keeps the existing `mvmctl exec` ergonomics.
 pub(super) fn run_in_guest(
     vm_name: &str,

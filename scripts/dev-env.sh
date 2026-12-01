@@ -66,6 +66,13 @@ _mvm_dev_env_claim CARGO_HOME "${dev_state_root}/cargo"
 unset -f _mvm_dev_env_claim
 unset _mvm_name _mvm_want _mvm_have
 
+# Agent and worktree builds commonly run concurrently on one host. Cargo's
+# CPU-count default lets every build schedule the whole machine, multiplying
+# rustc memory pressure until macOS spends most of its time compressing memory
+# instead of compiling. Agents source this file, so the cap lives here; a
+# plain `just build` uses every CPU, and an explicit CARGO_BUILD_JOBS wins.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+
 # Blind-retry guard. mvm_run <cmd...> runs the command; on failure it records a
 # non-reversible argv fingerprint in .mvm-test/last-failed-cmd, and the next
 # mvm_run of the identical argv is refused until the marker is cleared (by a

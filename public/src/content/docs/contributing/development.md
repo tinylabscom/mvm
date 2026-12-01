@@ -346,6 +346,11 @@ just run -- machine run --image alpine -- uname -a
 just build release
 ```
 
+A plain `just build` runs one compiler job per CPU (cargo's default). To cap
+it, set `CARGO_BUILD_JOBS`, for example `CARGO_BUILD_JOBS=4 just build`.
+`source scripts/dev-env.sh` sets the cap to two unless you already set it, so
+agents sharing a host stay at two.
+
 CI publishes signed host-helper bundles for each `main` commit in the prerelease
 `source-builds-` followed by its full 40-character commit SHA. A clean checkout
 downloads that exact bundle during bootstrap. Only an archive HTTP 404 triggers
