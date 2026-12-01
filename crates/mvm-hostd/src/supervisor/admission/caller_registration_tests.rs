@@ -895,7 +895,10 @@ fn actual_early_boot_input_failure_is_spent_before_status_or_capture_setup() {
         if missing_kernel {
             cfg.kernel = kernel.with_file_name("missing-kernel-input");
         } else {
-            cfg.initramfs.as_mut().unwrap().path = kernel.with_file_name("missing-initramfs-input");
+            cfg.initramfs = Some(mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked {
+                path: kernel.with_file_name("missing-initramfs-input"),
+                sha256: "0".repeat(64),
+            });
         }
         let Err(error) = prepare_startup(&cfg) else {
             panic!("missing input must refuse startup")
@@ -1350,9 +1353,9 @@ fn private_initramfs(
     }
     std::fs::write(&path, bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-    mvm_vmm::host::hvf_supervisor::HvfInitramfs {
+    mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked {
         path,
-        sha256: Some(mvm_core::plan::bundle::sha256_hex(bytes)),
+        sha256: mvm_core::plan::bundle::sha256_hex(bytes),
     }
 }
 
@@ -1367,8 +1370,11 @@ fn checked_startup_returns_the_initramfs_bytes_it_verified() {
 
     assert_eq!(loaded, b"verified initramfs");
     assert_eq!(
-        Some(mvm_core::plan::bundle::sha256_hex(&loaded)),
-        initramfs.sha256
+        initramfs,
+        mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked {
+            path: initramfs.path().to_path_buf(),
+            sha256: mvm_core::plan::bundle::sha256_hex(&loaded),
+        }
     );
 }
 
@@ -1380,10 +1386,10 @@ fn checked_startup_refuses_a_swapped_linked_open_or_oversize_initramfs() {
         (
             "swapped after the digest was taken",
             |initramfs| {
-                std::fs::set_permissions(&initramfs.path, std::fs::Permissions::from_mode(0o600))
+                std::fs::set_permissions(initramfs.path(), std::fs::Permissions::from_mode(0o600))
                     .unwrap();
-                std::fs::write(&initramfs.path, b"swapped initramfs").unwrap();
-                std::fs::set_permissions(&initramfs.path, std::fs::Permissions::from_mode(0o400))
+                std::fs::write(initramfs.path(), b"swapped initramfs").unwrap();
+                std::fs::set_permissions(initramfs.path(), std::fs::Permissions::from_mode(0o400))
                     .unwrap();
             },
             "differs from its verified runtime declaration",
@@ -1391,16 +1397,16 @@ fn checked_startup_refuses_a_swapped_linked_open_or_oversize_initramfs() {
         (
             "a symlink",
             |initramfs| {
-                let target = initramfs.path.with_extension("target");
-                std::fs::rename(&initramfs.path, &target).unwrap();
-                std::os::unix::fs::symlink(&target, &initramfs.path).unwrap();
+                let target = initramfs.path().with_extension("target");
+                std::fs::rename(initramfs.path(), &target).unwrap();
+                std::os::unix::fs::symlink(&target, initramfs.path()).unwrap();
             },
             "opening initramfs",
         ),
         (
             "group- and world-readable",
             |initramfs| {
-                std::fs::set_permissions(&initramfs.path, std::fs::Permissions::from_mode(0o644))
+                std::fs::set_permissions(initramfs.path(), std::fs::Permissions::from_mode(0o644))
                     .unwrap();
             },
             "not a private read-only regular file",
@@ -1408,15 +1414,15 @@ fn checked_startup_refuses_a_swapped_linked_open_or_oversize_initramfs() {
         (
             "larger than the bound",
             |initramfs| {
-                std::fs::set_permissions(&initramfs.path, std::fs::Permissions::from_mode(0o600))
+                std::fs::set_permissions(initramfs.path(), std::fs::Permissions::from_mode(0o600))
                     .unwrap();
                 std::fs::OpenOptions::new()
                     .write(true)
-                    .open(&initramfs.path)
+                    .open(initramfs.path())
                     .unwrap()
                     .set_len(INITRAMFS_LIMIT + 1)
                     .unwrap();
-                std::fs::set_permissions(&initramfs.path, std::fs::Permissions::from_mode(0o400))
+                std::fs::set_permissions(initramfs.path(), std::fs::Permissions::from_mode(0o400))
                     .unwrap();
             },
             "exceeds",
@@ -1433,25 +1439,34 @@ fn checked_startup_refuses_a_swapped_linked_open_or_oversize_initramfs() {
     }
 }
 
-/// A bare initramfs path no longer parses, and a checked startup whose
-/// initramfs has no verified digest is refused before its registration is spent.
+/// Checked startup refuses the legacy bare-path initramfs, which carries no
+/// verified digest, before its registration is spent; a wrong digest is
+/// refused when the bytes are read.
 #[test]
 fn checked_startup_refuses_an_initramfs_without_its_digest() {
     let (_env, _home) = isolate();
     let admitted = admit_fixture("initramfs-digest", 1);
     let registration = registration_fixture(&admitted, "initramfs-digest", 1);
     let mut cfg = startup_config(&admitted, &registration);
+    let checked = cfg.initramfs.clone().unwrap();
     let mut bare = serde_json::to_value(&cfg).unwrap();
-    bare["initramfs"] = serde_json::json!("/bare/initramfs.cpio.gz");
-    assert!(
-        serde_json::from_value::<mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig>(bare).is_err()
-    );
+    bare["initramfs"] = serde_json::json!(checked.path());
+    let bare: mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig =
+        serde_json::from_value(bare).unwrap();
 
-    cfg.initramfs.as_mut().unwrap().sha256 = None;
-    let error = format!("{:#}", prepare_startup(&cfg).err().expect("refused"));
+    let error = format!("{:#}", prepare_startup(&bare).err().expect("refused"));
 
     assert!(error.contains("verified runtime digest"), "{error}");
-    cfg.initramfs.as_mut().unwrap().sha256 = Some("0".repeat(64));
+    assert!(
+        !config::vm_state_dir("initramfs-digest")
+            .join("caller-registration.used")
+            .exists(),
+        "refused before the registration is spent"
+    );
+    cfg.initramfs = Some(mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked {
+        path: checked.path().to_path_buf(),
+        sha256: "0".repeat(64),
+    });
     assert!(
         prepare_startup(&cfg).is_err(),
         "a mismatched digest is refused"

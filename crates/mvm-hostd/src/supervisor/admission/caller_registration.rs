@@ -741,9 +741,10 @@ pub fn prepare_startup(
         "caller registration currently requires a cold workload launch"
     );
     anyhow::ensure!(
-        cfg.initramfs
-            .as_ref()
-            .is_some_and(|initramfs| initramfs.sha256.is_some()),
+        matches!(
+            cfg.initramfs,
+            Some(mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked { .. })
+        ),
         "checked startup requires an initramfs with its verified runtime digest"
     );
     mvm_core::naming::validate_vm_name(&cfg.vm_name)?;
@@ -787,14 +788,17 @@ const INITRAMFS_LIMIT: u64 = 1024 * 1024 * 1024;
 fn read_initramfs(initramfs: &mvm_vmm::host::hvf_supervisor::HvfInitramfs) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let Some(expected) = &initramfs.sha256 else {
-        return std::fs::read(&initramfs.path).context("read initramfs");
+    let (path, expected) = match initramfs {
+        mvm_vmm::host::hvf_supervisor::HvfInitramfs::Path(path) => {
+            return std::fs::read(path).context("read initramfs");
+        }
+        mvm_vmm::host::hvf_supervisor::HvfInitramfs::Checked { path, sha256 } => (path, sha256),
     };
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&initramfs.path)
-        .with_context(|| format!("opening initramfs {}", initramfs.path.display()))?;
+        .open(path)
+        .with_context(|| format!("opening initramfs {}", path.display()))?;
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file()

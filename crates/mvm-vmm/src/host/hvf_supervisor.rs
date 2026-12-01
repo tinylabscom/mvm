@@ -60,14 +60,24 @@ fn inspect_bootarg_environment(
     Ok(())
 }
 
-/// The initramfs a supervisor loads. A bare path does not parse.
+/// The initramfs a supervisor loads. A legacy launch sends the bare path, as
+/// it always has; checked startup refuses that form before its registration is
+/// spent and requires the path with its verified digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HvfInitramfs {
-    pub path: PathBuf,
-    /// The digest the verified runtime declares for these bytes. Checked
-    /// startup refuses an initramfs without one; legacy launches carry none.
-    pub sha256: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum HvfInitramfs {
+    /// A legacy launch: the path alone, with no digest to check.
+    Path(PathBuf),
+    /// Checked startup: the path and the digest the verified runtime declares.
+    Checked { path: PathBuf, sha256: String },
+}
+
+impl HvfInitramfs {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Path(path) | Self::Checked { path, .. } => path,
+        }
+    }
 }
 
 /// Descriptor locators only, never authenticated facts or launch authority.
@@ -782,9 +792,9 @@ mod tests {
             cmdline: Some("console=ttyAMA0 root=/dev/vda ro init=/sbin/mvm-host-vm-init".into()),
             memory_mib: 8192,
             vcpus: 1,
-            initramfs: Some(HvfInitramfs {
+            initramfs: Some(HvfInitramfs::Checked {
                 path: "/k/initrd.cpio".into(),
-                sha256: Some("cd".repeat(32)),
+                sha256: "cd".repeat(32),
             }),
             disks: vec![
                 HvfDisk {

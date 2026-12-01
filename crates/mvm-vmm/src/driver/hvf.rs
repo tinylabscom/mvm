@@ -348,7 +348,7 @@ fn relay_supervisor_config_with_handoff(
         initramfs: spec
             .initramfs
             .clone()
-            .map(|path| crate::host::hvf_supervisor::HvfInitramfs { path, sha256: None }),
+            .map(crate::host::hvf_supervisor::HvfInitramfs::Path),
         disks,
         vsock: true,
         trusted_builder_egress: spec.trusted_builder,
@@ -2270,10 +2270,9 @@ mod tests {
         assert_eq!(cfg.kernel, PathBuf::from("/img/Image"));
         assert_eq!(
             cfg.initramfs,
-            Some(crate::host::hvf_supervisor::HvfInitramfs {
-                path: PathBuf::from("/img/initrd.cpio"),
-                sha256: None,
-            }),
+            Some(crate::host::hvf_supervisor::HvfInitramfs::Path(
+                PathBuf::from("/img/initrd.cpio")
+            )),
             "a legacy launch carries no digest"
         );
         assert_eq!(

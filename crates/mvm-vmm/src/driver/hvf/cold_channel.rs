@@ -37,15 +37,19 @@ impl BootInputFiles<'_> {
                 cfg.kernel_fd.is_some() && cfg.caller_registration.is_some(),
                 "frozen images require the original kernel and caller registration"
             );
-            let initramfs = cfg
+            let path = cfg
                 .initramfs
-                .as_mut()
-                .context("a checked boot needs its initramfs")?;
-            initramfs.sha256 = Some(
-                self.initramfs_sha256
+                .as_ref()
+                .context("a checked boot needs its initramfs")?
+                .path()
+                .to_path_buf();
+            cfg.initramfs = Some(crate::host::hvf_supervisor::HvfInitramfs::Checked {
+                path,
+                sha256: self
+                    .initramfs_sha256
                     .context("a checked boot needs its initramfs's verified digest")?
                     .to_owned(),
-            );
+            });
             let claims = cfg.boot_image_claims().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 claims.root_hash() == images.root_hash(),
