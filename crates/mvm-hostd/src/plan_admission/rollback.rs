@@ -18,7 +18,8 @@ pub(super) struct UndoLaunch<'a> {
     pub(super) emitter: Option<&'a crate::audit::emitter::AuditEmitter>,
     /// Wire label of the stage that refused, for the terminal audit entry.
     pub(super) stage: &'static str,
-    /// Human-readable clause naming what went wrong, for the stop-failure log.
+    /// The fixed reason the launch was undone: audited as the failure's
+    /// message, and named in the stop-failure log.
     pub(super) reason: &'static str,
     pub(super) err: anyhow::Error,
 }
@@ -62,12 +63,40 @@ pub struct UndoLaunchFailure {
     #[source]
     primary: anyhow::Error,
     stop: anyhow::Error,
+    /// The fixed reason the launch was undone, audited in place of the chain.
+    reason: Option<&'static str>,
 }
 
 impl UndoLaunchFailure {
     /// Classify an already-attempted compensating stop as uncertain custody.
     pub(crate) fn unconfirmed(primary: anyhow::Error, stop: anyhow::Error) -> Self {
-        Self { primary, stop }
+        Self {
+            primary,
+            stop,
+            reason: None,
+        }
+    }
+
+    /// [`Self::unconfirmed`] for a launch undone for a fixed `reason`.
+    pub(crate) fn undone(
+        primary: anyhow::Error,
+        stop: anyhow::Error,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            primary,
+            stop,
+            reason: Some(reason),
+        }
+    }
+
+    /// The fixed reason the launch was undone for, when it has one.
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+
+    pub(super) fn primary(&self) -> &anyhow::Error {
+        &self.primary
     }
 }
 
@@ -86,26 +115,21 @@ pub(super) fn undo_launch_with(
     if let Err(stop_err) = &stopped {
         tracing::warn!(
             error = %stop_err,
-            "stopping a VM whose {reason} failed; it may still be running",
+            "stopping a VM failed after {reason}; it may still be running",
             reason = undo.reason,
         );
     }
     if (audit_policy == FailureAuditPolicy::LegacyImmediate || stopped.is_ok())
         && let Some(emitter) = undo.emitter
-        && let Err(e) = emitter.emit_failed(
-            undo.admitted.plan(),
-            undo.stage,
-            &format!("{err:#}", err = undo.err),
-        )
+        // The chain gets the fixed reason; the error, which can carry host
+        // paths and io text, goes to the caller only.
+        && let Err(e) = emitter.emit_failed(undo.admitted.plan(), undo.stage, undo.reason)
     {
         tracing::warn!(error = %e, "audit emit_failed failed (non-fatal)");
     }
     match stopped {
         Ok(()) => undo.err,
-        Err(stop) => anyhow::Error::new(UndoLaunchFailure {
-            primary: undo.err,
-            stop,
-        }),
+        Err(stop) => anyhow::Error::new(UndoLaunchFailure::undone(undo.err, stop, undo.reason)),
     }
 }
 
@@ -231,7 +255,7 @@ pub(super) fn apply_admitted_grants_with_rollback(
                 admitted,
                 emitter,
                 stage: "grants",
-                reason: "grants could not be applied",
+                reason: "the admitted grants could not be applied",
                 err,
             },
             rollback,
@@ -332,7 +356,7 @@ fn record_charge_with_rollback(
                 admitted,
                 emitter,
                 stage: "host-budget",
-                reason: "its admitted charge could not be recorded",
+                reason: "the admitted charge could not be recorded",
                 err,
             },
             rollback,

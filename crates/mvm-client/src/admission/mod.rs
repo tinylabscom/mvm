@@ -433,7 +433,7 @@ impl AuditContinuation {
                 &self.plan.workload.0,
                 mvm_hostd::audit::unsealed::UnsealedReason::StopFailed,
             )
-            .error(format!("{error:#}")),
+            .error(mvm_hostd::plan_admission::audited_reason(error).to_string()),
         );
     }
 

@@ -176,7 +176,7 @@ pub(super) fn verify_runtime_at_dispatch(
                 && let Err(audit_error) = emitter.emit_failed(
                     admitted.plan(),
                     "registry-pack-runtime",
-                    &format!("{error:#}"),
+                    super::containment_recheck::audited_reason(error),
                 )
             {
                 tracing::warn!(error = %audit_error, "audit emit_failed failed (non-fatal)");

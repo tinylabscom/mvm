@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn host_boot_refusal_keeps_the_cli_failure_class_and_message() {
+    fn host_boot_refusal_keeps_the_cli_failure_class_and_audits_a_fixed_reason() {
         let mut legacy_labels: Option<(serde_json::Value, serde_json::Value)> = None;
         for hostd in [false, true] {
             let mut env = mvm_core::util::test_env::TestEnv::new();
@@ -467,10 +467,9 @@ mod tests {
                 failed["entry"]["labels"]["error_message"].clone(),
             );
             assert_eq!(labels.0, "launch");
-            assert_eq!(
-                labels.1,
-                "starting transient microVM: mock: VM 'vm-boot-failure' already running"
-            );
+            // The chain gets a fixed reason; the error text reaches the operator.
+            assert_eq!(labels.1, mvm_hostd::plan_admission::LAUNCH_FAILED);
+            assert!(!chain.contains("already running"), "{chain}");
             if let Some(legacy) = &legacy_labels {
                 assert_eq!(
                     &labels, legacy,
@@ -517,8 +516,9 @@ mod tests {
         assert_eq!(failed["entry"]["labels"]["error_class"], "launch");
         assert_eq!(
             failed["entry"]["labels"]["error_message"],
-            "starting transient microVM: admission gate refused (admitted-shares): share differs from the admitted plan"
+            mvm_hostd::plan_admission::LAUNCH_FAILED
         );
+        assert!(!chain.contains("share differs"), "{chain}");
     }
 
     #[test]

@@ -42,6 +42,15 @@ gap = "Per-binary stderr JSON subscriber without env filtering; no shared host c
 required_witness = "Host-local collection receives broker diagnostics with authoritative correlation labels."
 
 [[subscriber_init]]
+file = "crates/mvm-hostd/src/bin/mvm-actor-controller.rs"
+anchor = "tracing_subscriber::fmt()"
+scope = "global"
+role = "host"
+owner = "Independent host actor controller"
+gap = "Diagnostics, failed child launches and failed actor operations among them, go to the local <vm_state_dir>/actor-controller.log only; no certified bounded host collection path."
+required_witness = "Host collector receives controller startup, launch and cleanup failures and exit correlated to the workflow after CLI detach; slow sinks cannot stall lifecycle."
+
+[[subscriber_init]]
 file = "crates/mvm-hostd/src/bin/mvm-mailbox.rs"
 anchor = "tracing_subscriber::fmt()"
 scope = "global"

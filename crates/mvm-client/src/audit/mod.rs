@@ -467,3 +467,12 @@ fn event_matches(request: &AuditReadRequest, event: &VerifiedAuditEvent) -> bool
 
 #[cfg(test)]
 mod tests;
+
+/// The fixed text an audit entry outside a plan's chain records for `error`:
+/// a launch failure as its fixed reason or the launch constant. `None` for any other
+/// error, which the caller records as a constant of its own: never the
+/// error's text, which reaches the operator instead.
+#[must_use]
+pub fn fixed_failure_reason(error: &anyhow::Error) -> Option<String> {
+    mvm_hostd::plan_admission::launch_failure_reason(error).map(str::to_string)
+}

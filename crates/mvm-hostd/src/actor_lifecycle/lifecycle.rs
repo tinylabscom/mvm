@@ -217,7 +217,11 @@ impl ActorLifecycle {
                     idempotency_key,
                 } => self.release(handle, idempotency_key, parent_owner),
             }
-            .unwrap_or_else(|_| refused(ActorRefusalCode::Unavailable))
+            .unwrap_or_else(|error| {
+                // The guest gets a refusal code; the operator gets the cause.
+                tracing::warn!(error = %format!("{error:#}"), "actor operation failed");
+                refused(ActorRefusalCode::Unavailable)
+            })
         };
         ActorResponse {
             version: ActorProtocolVersion::V1,
@@ -439,6 +443,13 @@ impl ActorLifecycle {
         match attempted {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
+                // Audited only as a fixed reason; the cause goes to the
+                // operator's log.
+                tracing::warn!(
+                    child = %child_name,
+                    error = %format!("{error:#}"),
+                    "actor child launch failed"
+                );
                 if !has_owner {
                     self.failed_starts.insert(child_name, error);
                 }
@@ -1593,6 +1604,35 @@ mod tests {
         assert_eq!(mailboxes.derives.load(Ordering::SeqCst), 0);
         assert!(engine.owners.is_empty());
         assert!(engine.failed_starts.is_empty());
+        let _proof = parent.stop_and_reap().unwrap();
+    }
+
+    /// A child whose launch fails is audited with a fixed reason; the cause
+    /// reaches the operator's log, since the detached controller has no
+    /// terminal.
+    #[test]
+    fn a_failed_child_launch_logs_its_cause_for_the_operator() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let (mut engine, mut parent, mailboxes, request, _) = interrupted_fixture(home.path());
+        mailboxes.fail_derive.store(true, Ordering::SeqCst);
+        let (outcome, logged) = crate::test_fixtures::capturing_warnings(|| {
+            engine.handle(request.clone(), &parent).outcome
+        });
+        assert!(matches!(outcome, ActorOutcome::Unknown { .. }));
+        assert!(
+            logged.contains("injected failure after real mailbox preparation"),
+            "{logged}"
+        );
+        // The audit chains hold fixed text only, never the cause.
+        let audit = home.path().join("audit");
+        for entry in std::fs::read_dir(&audit).into_iter().flatten().flatten() {
+            let chain = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(!chain.contains("injected failure"), "{chain}");
+        }
+        mailboxes.fail_derive.store(false, Ordering::SeqCst);
+        engine.shutdown_all().unwrap();
         let _proof = parent.stop_and_reap().unwrap();
     }
 
