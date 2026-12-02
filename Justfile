@@ -646,9 +646,11 @@ release *ARGS:
 #   helpers [MINUTES]  reap leaked host-side helper subprocesses older than
 #       MINUTES (default 30); the backstop for the in-binary parent-death
 #       watchdog. DRY_RUN=1 previews.
+#   worktrees [apply]  preview or remove clean, unlocked, branch-backed
+#       worktrees with no process using them. Removal is preview-only by default.
 
 # Clean build artifacts, caches and dev state, or: payload, helpers
-clean WHAT="" MINUTES="30":
+clean WHAT="" ARG="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "$1" in
@@ -683,10 +685,11 @@ clean WHAT="" MINUTES="30":
         done < <(find "$root" -type d -name host-vm-target 2>/dev/null)
         echo "embed-refresh: cleared $found nested target dir(s)"
         ;;
-      helpers) ./scripts/reap-helper-orphans.sh "$2" ;;
+      helpers) ./scripts/reap-helper-orphans.sh "${2:-30}" ;;
+      worktrees) bash ./scripts/prune-worktrees.sh "$2" ;;
       *)
         echo "unknown clean target: $1" >&2
-        echo "usage: just clean [payload|helpers [MINUTES]]" >&2
+        echo "usage: just clean [payload|helpers [MINUTES]|worktrees [apply]]" >&2
         exit 1
         ;;
     esac
