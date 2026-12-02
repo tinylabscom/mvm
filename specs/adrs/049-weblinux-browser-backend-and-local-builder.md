@@ -5,16 +5,17 @@ Validation: none
 
 **Status: Accepted**  
 **Date: 2026-08-15**  
-**Supersedes:** ADR-024 only where it rejects emulating Linux in WebAssembly and
-where it limits browser execution to a throwaway/direct-WASI demo. ADR-024
+**Supersedes:** decision record 024 (ADR-007 §"Decision record 024") only where
+it rejects emulating Linux in WebAssembly and where it limits browser execution
+to a throwaway/direct-WASI demo. Decision record 024
 continues to govern the direct-WASI tier and its claim-free security posture.  
 **Amends:** the single-host boundary (now ADR-058 decision 5) only where it forbids an `mvm` deployment verb. `mvm` may
 contain one open-source `mvmd` deployment client, but it still does not become a
 tenant scheduler, provider registry, or fleet control plane.  
 **Complements:** ADR-007 (`VmBackend`), ADR-014 (signed/audited execution
-plans; `mvmd` is the only production launch authority), ADR-024 (WASI/browser
-claim boundary), and ADR-003 (one flow-aware workload networking
-path).  
+plans; `mvmd` is the only production launch authority),
+ADR-007 §"Decision record 024" (WASI/browser claim boundary), and ADR-003 (one
+flow-aware workload networking path).  
 **Implementation plan:** specs/plans/338-weblinux-browser-backend-builder-workbench-and-mvmd-deploy.md (retired; recover from tag specs-archive-2026-11-02)
 
 ## Context
@@ -457,5 +458,6 @@ unrelated backends and make the browser engine part of the production ABI.
   workbench and is not silently chosen by native builder auto-detection.
 - Existing `.mvmpkg` readers remain supported while the workload/runtime-pack
   split is introduced through a versioned schema.
-- ADR-024 should be updated in the implementation change to remove its stale
+- Decision record 024 (ADR-007 §"Decision record 024") should be updated in
+  the implementation change to remove its stale
   “nothing has landed” text and reference this ADR for browser Linux.
