@@ -5,7 +5,7 @@ Validation: `just test scoped mvm-core host_interface --lib`
 
 This is the bounded A1 contract for [#5120](https://github.com/tinylabscom/mvm/issues/5120)
 and [#5097](https://github.com/tinylabscom/mvm/issues/5097). It adopts the
-local-recovery direction of ADR-063 in unmerged PR #5676, not that PR's
+local-recovery direction of ADR-062 §"Decision record 063" in unmerged PR #5676, not that PR's
 repository adoption or any runtime/security claim. ADR-001 and ADR-057
 remain authoritative. No production caller enables automatic recovery.
 
