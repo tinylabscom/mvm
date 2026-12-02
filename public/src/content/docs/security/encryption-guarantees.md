@@ -28,7 +28,7 @@ socket in a deployed configuration. Teardown **attempts** to overwrite, flush,
 and unlink the secret; [cleanup errors are logged](https://github.com/tinylabscom/mvm/blob/main/crates/mvm-vmm/src/host/vm_helpers.rs),
 not proof of erasure. Filesystem snapshots and copy-on-write media may retain
 old blocks; this is **not** a verified physical wipe. A compromised live host
-can still read plaintext. [Durable encrypted admission and deduplication](https://github.com/tinylabscom/mvm/issues/4630)
+can still read plaintext. [Durable encrypted admission and deduplication](https://github.com/tinylabscom/mvm/issues/4622)
 are separate work, and the [mailbox ADR](https://github.com/tinylabscom/mvm/blob/main/specs/adrs/057-mailbox-semantics-and-threat-model.md)
 describes a target contract rather than proof that durable delivery ships.
 

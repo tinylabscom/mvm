@@ -22,7 +22,7 @@ supervision, cryptographic agility) and the
 [host interface contract](../contracts/host-interface-distributed-execution.md).
 **Complements:** ADR-001, ADR-014, ADR-061 §"Decision record 022", ADR-004, ADR-023 §"Decision record 003",
 ADR-057 and decision record 059 (below).
-**Related issues:** #5097 (host interface), #5544 (workload actors), #5292
+**Related issues:** #5097 (host interface), #5544 (workload actors), #4622
 (shared mailbox scheduler), #5510 (density), #5676 (disconnected host
 authority, open), tinylabscom/mvmd#256 and tinylabscom/mvmd#260.
 **Tracked in:** #5686. Nothing here may be described as shipped, and no

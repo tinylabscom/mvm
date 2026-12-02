@@ -4,9 +4,7 @@ Backing: preview
 Validation: none
 
 Source-reviewed at `62603aeffe78be79728ef347204872ae0344fb79`.
-Related issues: [#4622](https://github.com/tinylabscom/mvm/issues/4622),
-[#4629](https://github.com/tinylabscom/mvm/issues/4629), and
-[#5126](https://github.com/tinylabscom/mvm/issues/5126).
+Related issue: [#4622](https://github.com/tinylabscom/mvm/issues/4622).
 This is a design attachment, not an implemented capability or issue-status ledger.
 The audit-substrate ownership prerequisite under ADR-061 is separate.
 
@@ -128,7 +126,7 @@ same ID conflicts. A second application reply and a late reply cannot satisfy a
 later call. Correlation and an opaque request handle are not authorization.
 
 For the first slice, preserve current epoch fencing. Cross-replacement
-conversation continuity remains a separately reviewed #5126/ADR-062 §4.2 concern;
+conversation continuity remains a separately reviewed #4622/ADR-062 §4.2 concern;
 do not weaken stale-epoch rejection to keep a conversation alive.
 
 ### 4. Recoverable per-message audit
