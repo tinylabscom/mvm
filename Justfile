@@ -111,10 +111,14 @@ build WHAT="" *ARGS:
 #   ebpf               the host-side eBPF object for vsock egress telemetry.
 #       Needs nightly Rust and `cargo install bpf-linker`.
 #   toolchain          ordinary builds use the pinned stable compiler.
+#   fuzz-locks         the excluded fuzz crates' own lockfiles still resolve
+#       with --locked. A manifest change to any workspace crate they depend
+#       on silently stales them and only CI's Invariant lane noticed; run
+#       this before pushing a manifest change.
 #
 # `linux` and `gated` need `just setup toolchain`.
 
-# Type-check the workspace, or: gated, linux, embedded, ebpf, toolchain
+# Type-check the workspace, or: gated, linux, embedded, ebpf, toolchain, fuzz-locks
 check WHAT="" TARGET="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -136,9 +140,24 @@ check WHAT="" TARGET="":
         PATH="${HOME}/.cargo/bin:${PATH}" cargo +nightly build --release --target bpfel-unknown-none -Z build-std=core
         ;;
       toolchain) ./scripts/check-cargo-toolchain.sh ;;
+      fuzz-locks)
+        # The same glob CI's Invariant lane checks, so there is one list.
+        fail=0
+        for manifest in crates/*/fuzz*/Cargo.toml crates/deps/*/fuzz*/Cargo.toml; do
+          [ -f "$manifest" ] || continue
+          ./scripts/cargo.sh metadata --locked --manifest-path "$manifest" \
+            --format-version 1 >/dev/null || {
+            echo "stale lockfile: $manifest" >&2
+            echo "  refresh: ./scripts/cargo.sh metadata --manifest-path $manifest >/dev/null" >&2
+            fail=1
+          }
+        done
+        [ "$fail" -eq 0 ] && echo "fuzz lockfiles resolve with --locked"
+        exit "$fail"
+        ;;
       *)
         echo "unknown check: $1" >&2
-        echo "usage: just check [gated|linux|embedded|ebpf|toolchain] [TARGET]" >&2
+        echo "usage: just check [gated|linux|embedded|ebpf|toolchain|fuzz-locks] [TARGET]" >&2
         exit 1
         ;;
     esac

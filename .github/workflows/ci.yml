@@ -474,6 +474,12 @@ jobs:
       - name: Clippy (BDD conformance target)
         run: ./scripts/cargo.sh clippy -p mvm-conformance --tests --features bdd -- -D warnings
 
+      # One blanket drift gate in place of a bespoke check per artifact: no
+      # step in this job may leave a tracked file modified. Catches codegen
+      # and formatting drift nobody wrote a specific gate for.
+      - name: Working tree unchanged
+        run: git diff --exit-code
+
   # The fast-gate half of feature coverage. A feature-gated compile break is
   # the commonest deterministic failure, and the feature *test* lanes below
   # run after the merge, so this lane makes every pull request type-check
