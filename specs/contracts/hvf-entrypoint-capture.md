@@ -42,7 +42,7 @@ legacy plaintext fallback.
 
 Original execution custody stays with the in-process HVF launch path; the
 separate cold entrypoint owner and its recovery contracts were removed
-([ADR-022](../adrs/022-target-architecture.md#cold-hvf-invocation-owner-removed-direction)).
+([ADR-061 §"Decision record 022"](../adrs/061-crate-layout-by-where-code-runs.md#cold-hvf-invocation-owner-removed-direction)).
 Nothing here adds a recovery or start/dispatch verb.
 
 ## Recommended integration
