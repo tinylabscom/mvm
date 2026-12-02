@@ -1312,11 +1312,44 @@ mod tests {
         // Another test may have emptied the process-wide PATH; taking the env lock keeps
         // this spawn out of that window.
         let _env = mvm_core::util::test_env::TestEnv::new();
-        std::process::Command::new("setsid")
+        let child = std::process::Command::new("setsid")
             .args(["sh", "-c", "sleep 30", "mvm-fc-idle-reaper"])
             .arg(entry)
             .spawn()
-            .expect("spawn a stand-in process")
+            .expect("spawn a stand-in process");
+        wait_until_exec(&child, entry);
+        child
+    }
+
+    /// Wait until `child` runs its own program: its command line names `arg`.
+    /// `spawn` can return while `/proc/<pid>/cmdline` still shows this test
+    /// process's command line, or nothing mid-exec; a check that reads it then
+    /// takes the child for a stranger, as a recycled pid would be.
+    #[cfg(target_os = "linux")]
+    fn wait_until_exec(child: &std::process::Child, arg: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !cmdline_names(child.id(), arg) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pid {} never named {} on its command line: {}",
+                child.id(),
+                arg.display(),
+                proc_state(child.id())
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What `/proc` says about `pid`, for a failure message.
+    #[cfg(target_os = "linux")]
+    fn proc_state(pid: u32) -> String {
+        format!(
+            "stat={:?} cmdline={:?}",
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).ok(),
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
+        )
     }
 
     /// The reaper outlives the launch that starts it, so it must not keep a
@@ -1363,16 +1396,20 @@ mod tests {
         }
     }
 
+    /// Assert that `child` exits and is collected within a generous bound:
+    /// the suite runs thousands of tests in parallel on a loaded runner.
     #[cfg(target_os = "linux")]
-    fn wait_gone(child: &mut std::process::Child) -> bool {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if !alive(child) {
-                return true;
-            }
+    fn assert_gone(child: &mut std::process::Child, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while alive(child) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: pid {} still runs after 30 s: {}",
+                child.id(),
+                proc_state(child.id())
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        false
     }
 
     #[cfg(target_os = "linux")]
@@ -1434,7 +1471,7 @@ mod tests {
 
         std::fs::write(&file, real.render()).unwrap();
         stop_reaper(&claimed, &entry);
-        assert!(wait_gone(&mut child), "the confirmed reaper is stopped");
+        assert_gone(&mut child, "the confirmed reaper is stopped");
     }
 
     /// Destroying a claim never signals a process its identity record does not
@@ -1820,7 +1857,9 @@ mod tests {
     fn named_firecracker(bin_dir: &Path, args: &[&str], socket: &Path) -> std::process::Child {
         let mut argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
         argv.push(socket.as_os_str());
-        super::super::stand_in::spawn(bin_dir, "while :; do sleep 1; done", &argv)
+        let child = super::super::stand_in::spawn(bin_dir, "while :; do sleep 1; done", &argv);
+        wait_until_exec(&child, socket);
+        child
     }
 
     /// Draining retires a healthy idle process: its confirmed Firecracker
@@ -1842,11 +1881,8 @@ mod tests {
 
         drain_in(root.path(), |_| {});
 
-        assert!(
-            wait_gone(&mut procs.0[0]),
-            "the idle Firecracker is stopped"
-        );
-        assert!(wait_gone(&mut procs.0[1]), "its reaper is stopped");
+        assert_gone(&mut procs.0[0], "the idle Firecracker is stopped");
+        assert_gone(&mut procs.0[1], "its reaper is stopped");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
@@ -1880,10 +1916,7 @@ mod tests {
 
         drain_in(root.path(), |_| {});
 
-        assert!(
-            wait_gone(&mut procs.0[1]),
-            "the recorded process is stopped"
-        );
+        assert_gone(&mut procs.0[1], "the recorded process is stopped");
         assert!(
             alive(&mut procs.0[0]),
             "another start time is never signalled"
@@ -1935,7 +1968,6 @@ mod tests {
             &["decoy"],
             &dir.join(API_SOCKET),
         )]);
-        std::thread::sleep(Duration::from_millis(100));
 
         let named = serves_entry(decoy.0[0].id(), &dir.join(API_SOCKET));
 
@@ -1957,7 +1989,7 @@ mod tests {
 
         recover_in(root.path());
 
-        assert!(wait_gone(&mut procs.0[0]), "the reaper is stopped");
+        assert_gone(&mut procs.0[0], "the reaper is stopped");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
