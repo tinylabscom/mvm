@@ -420,7 +420,7 @@ not paraphrase this row without them.
    (`fn:a_charge_record_lost_to_a_host_crash_never_counts_more_than_one_that_survived`).
    A same-identity checkpoint restore takes neither, so a restored machine is
    counted only through whatever its earlier run left in place, which a host
-   crash may have lost (issue #6046).
+   crash may have lost (issue #6167).
 
    A charge too large to add saturates. It reads as the whole host, which the
    headroom check then refuses. An idle standby carries no record or plan, so
@@ -447,9 +447,9 @@ not paraphrase this row without them.
    nothing retires that phase, so it overcounts after the machine dies and
    blocks the name under a budget. That holds for every launch kind, and
    fs_quick forks reach the same state on every launch because they never
-   record their charge (#6015). Only `vm_full` forks settle a failed launch:
+   record their charge (#6167). Only `vm_full` forks settle a failed launch:
    a cold transient that fails after spending its hold also leaves it
-   `Dispatching` (#6015). And on Firecracker, a scope or socket wait
+   `Dispatching` (#6167). And on Firecracker, a scope or socket wait
    that times out while the detached launcher is still pending can later exec
    an idle Firecracker that carried no marker when the hold was released, so
    it is not counted; before this change the fork's hold was dropped in that
@@ -498,7 +498,7 @@ not paraphrase this row without them.
      rootfs-inject helper VM, spawn without a scope.
    - **Wasm has no VMM process to scope** and reports both dimensions as
      `declared`; its store limits are not reported here.
-7. **A claimed standby's process is never stopped by expiry. (OPEN, #6033.)**
+7. **A claimed standby's process is never stopped by expiry. (OPEN, #6167.)**
    Expiry drops a `Claimed` standby record without signalling its process,
    because after a handoff that process is the claimed VM. On the HVF
    resident handoff, a launcher that dies after reserving a parent and before
