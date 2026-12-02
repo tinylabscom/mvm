@@ -95,15 +95,19 @@ qemu-system-x86_64 \
   -daemonize -pidfile "$work/qemu.pid"
 qemu_pid="$(cat "$work/qemu.pid")"
 
+# IdentitiesOnly keeps the operator's agent keys out of the handshake: the
+# guest accepts exactly one key, and a chatty agent trips MaxAuthTries.
 ssh_opts=(
   -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null
   -o ConnectTimeout=10
   -o LogLevel=ERROR
+  -o IdentitiesOnly=yes
   -i "$ssh_key"
-  -p "$ssh_port"
 )
-guest() { ssh "${ssh_opts[@]}" ec2-user@127.0.0.1 "$@"; }
+# ssh takes the port as -p; scp takes it as -P.
+scp_opts=(-P "$ssh_port" "${ssh_opts[@]}")
+guest() { ssh "${ssh_opts[@]}" -p "$ssh_port" ec2-user@127.0.0.1 "$@"; }
 
 # The guest's sshd is externally owned state with no event this host can
 # arm; reconcile at a bounded cadence with a hard deadline, and keep the
@@ -151,7 +155,7 @@ bash scripts/measure-fips-cast.sh
 GUEST
 
 echo ">> collecting the guest evidence"
-scp "${ssh_opts[@]}" \
+scp "${scp_opts[@]}" \
   'ec2-user@127.0.0.1:~/results/fips-cast-*' "$results/"
 guest 'sudo poweroff' || true
 # The guest powers itself off; give qemu a bounded window to exit before the
