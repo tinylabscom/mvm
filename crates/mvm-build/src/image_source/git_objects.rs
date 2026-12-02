@@ -22,6 +22,10 @@ pub(super) type Id = [u8; 20];
 const MAX_OBJECT: u64 = 256 << 20;
 /// Git's own `pack.depth` ceiling.
 const MAX_DELTA_CHAIN: usize = 4095;
+/// Bytes all deltas of one object may produce together: sixteen full-size
+/// objects, so a deep chain of large deltas refuses instead of copying for
+/// minutes. Git does not deltify files over 512 MiB (`core.bigFileThreshold`).
+const MAX_DELTA_WORK: u64 = 16 * MAX_OBJECT;
 /// Git's symbolic-ref depth limit.
 const MAX_SYMREF: usize = 5;
 const MAX_PEEL: usize = 16;
@@ -202,6 +206,10 @@ impl Repository {
                 for entry in entries {
                     let path = entry.map_err(message)?.path();
                     if path.extension().is_some_and(|e| e == "idx") {
+                        // `pack-<64 hex>.idx` names a SHA-256 repository's pack.
+                        if path.file_stem().is_some_and(|stem| stem.len() == 69) {
+                            return Err("only SHA-1 repositories are read".to_owned());
+                        }
                         packs.push(Pack::open(&path)?);
                     }
                 }
@@ -367,6 +375,7 @@ impl Repository {
                 }
             }
         };
+        let mut work = 0u64;
         for &(pack, offset) in chain.iter().rev() {
             let mut reader = self.packs[pack].reader(offset)?;
             let size = match self.packs[pack].header(&mut reader, offset)? {
@@ -374,6 +383,13 @@ impl Repository {
                 Entry::Base(..) => return Err("pack entry changed while it was read".to_owned()),
             };
             body = apply_delta(&body, &inflate_entry(&mut reader, size)?)?;
+            work += body.len() as u64;
+            if work > MAX_DELTA_WORK {
+                return Err(format!(
+                    "delta chain of {} does too much work",
+                    hex::encode(id)
+                ));
+            }
         }
         verify(kind, &body, &id)?;
         Ok((kind, body))

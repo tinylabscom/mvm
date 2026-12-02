@@ -412,6 +412,15 @@ fn unsupported_repository_features_refuse() {
         );
     }
     let root = corpus_repo("packed");
+    let sha256_index = format!("objects/pack/pack-{}.idx", "ab".repeat(32));
+    std::fs::write(root.path().join(".git").join(sha256_index), b"").unwrap();
+    assert!(
+        Repository::open(root.path())
+            .err()
+            .unwrap()
+            .contains("only SHA-1")
+    );
+    let root = corpus_repo("packed");
     let packed_refs = root.path().join(".git/packed-refs");
     let mut refs = std::fs::read_to_string(&packed_refs).unwrap();
     refs.push_str(&format!(
@@ -671,4 +680,33 @@ fn a_sha1_collision_attack_refuses() {
         hex::encode(checked_sha1(Sha1::new_with_prefix(b"hello world")).unwrap()),
         "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
     );
+}
+
+#[test]
+fn a_delta_chain_that_does_too_much_work_refuses() {
+    const SIZE: usize = 2 << 20;
+    let base: &'static [u8] = Box::leak(vec![0u8; SIZE].into_boxed_slice());
+    // Copy the whole 2 MiB base, 64 KiB per instruction.
+    let mut copy = vec![0x80, 0x80, 0x80, 0x01, 0x80, 0x80, 0x80, 0x01];
+    for chunk in 0..(SIZE >> 16) as u8 {
+        copy.extend([0x80 | 0x04, chunk]);
+    }
+    // 2,049 links of 2 MiB is over the 4 GiB bound, under the chain bound.
+    let links = 2049;
+    let mut specs = vec![Spec::Blob(base)];
+    specs.extend((0..links).map(|_| Spec::Ofs(1, copy.clone())));
+    let ids = (0..=links)
+        .map(|i| {
+            let mut id = [0xdd; 20];
+            id[16..].copy_from_slice(&u32::try_from(i).unwrap().to_be_bytes());
+            id
+        })
+        .collect::<Vec<_>>();
+    let root = empty_repo();
+    write_pack(root.path(), &specs, &ids);
+    let error = Repository::open(root.path())
+        .unwrap()
+        .read(ids[links])
+        .unwrap_err();
+    assert!(error.contains("too much work"), "{error}");
 }

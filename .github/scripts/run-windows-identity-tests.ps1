@@ -175,7 +175,8 @@ $readerTests = @(
     'malformed_trees_refuse',
     'deep_or_long_tree_paths_refuse',
     'mutated_repositories_and_objects_refuse_without_panicking',
-    'a_sha1_collision_attack_refuses'
+    'a_sha1_collision_attack_refuses',
+    'a_delta_chain_that_does_too_much_work_refuses'
 ) | ForEach-Object { "image_source::git::git_objects::tests::$_" }
 
 $emitterTests = @(
@@ -223,9 +224,9 @@ try {
     Test-Inventory $pair 'pair' $pairTests '' $requiredPairTests
     Test-Inventory $core 'core-v1-refusal' $coreTests $coreTests[0]
     Test-Inventory $core 'application-local-reader-refusal' $applicationTests $applicationTests[0]
-    if ($gitTests.Count -ne 11 -or $readerTests.Count -ne 17 -or $requiredEmitterTests.Count -ne 2 -or
+    if ($gitTests.Count -ne 11 -or $readerTests.Count -ne 18 -or $requiredEmitterTests.Count -ne 2 -or
         $requiredPairTests.Count -ne 2 -or $applicationTests.Count -ne 1 -or
-        $results.Count -ne 34) {
+        $results.Count -ne 35) {
         throw 'The required runtime witness count changed.'
     }
     $receipt.complete = $true

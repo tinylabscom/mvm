@@ -53,7 +53,7 @@ fn complete_emitter_inventory_keeps_new_known_cases_without_expanding_required_c
             + required.len()
             + array_entries("requiredPairTests").len()
             + array_entries("coreTests").len(),
-        33
+        34
     );
 }
 
@@ -69,7 +69,7 @@ fn inventory_enforcement_still_compares_exact_known_sets_and_executes_required_s
     assert!(HELPER.contains("if ($Expected -cnotcontains $name)"));
     assert!(HELPER.contains("'--exact', '--test-threads=1', '--nocapture'"));
     assert!(HELPER.contains(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;"));
-    assert!(HELPER.contains("$results.Count -ne 34"));
+    assert!(HELPER.contains("$results.Count -ne 35"));
 }
 
 #[test]
@@ -99,6 +99,6 @@ fn application_reader_refusal_is_an_additive_required_source_bound_witness() {
         + array_entries("requiredEmitterTests").len()
         + array_entries("requiredPairTests").len()
         + array_entries("coreTests").len();
-    assert_eq!(original_required, 33);
-    assert_eq!(original_required + application.len(), 34);
+    assert_eq!(original_required, 34);
+    assert_eq!(original_required + application.len(), 35);
 }
