@@ -18,7 +18,7 @@ touches:
 ## Decided
 - specs/prd.md is the tight PRD: security top line, pillars with snippets and stated limits, status tags (Shipped/Preview/Planned), a Not-promised list. Owner chose provable security as the headline and claims-plus-limits tone.
 - Speed bars map onto the existing budgets in public/src/content/docs/reference/performance.md: cold under 300 ms to guest, warm claim p99 50 ms.
-- Policy precedence source of truth is public/src/content/docs/guides/policy-and-profiles.md (merge rules table); pack trust is ADR-055.
+- Policy precedence source of truth is public/src/content/docs/guides/policy-and-profiles.md (merge rules table); pack trust is ADR-054 §"Decision record 055".
 
 ## Tried and ruled out
 - Old PRD promises with no witness: PII stripping (detect-only), taint tracking (not built), S3 volumes (spec type only), builder-VM shell (builder is headless), WASM as core goal (claim-free tier), Docker tier (retired).
