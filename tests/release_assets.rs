@@ -159,11 +159,11 @@ fn the_release_does_not_sign_image_manifests_nothing_produces() {
 /// way keeps the test honest, and re-introducing an overlapping catch-all
 /// without deduplicating fails it.
 ///
-/// Nor may a re-run upload an asset the release already carries. That same
-/// partial publish used to leave a release a second `gh release create` refuses
-/// with "release already exists". A re-run now takes the guarded resume, which
-/// uploads only the missing assets, and only to a staged release of this tag
-/// at this commit. `--clobber` would let a re-run replace bytes a user may
+/// Nor may a re-run upload an asset the release already carries. A job killed
+/// part-way through `gh release create` leaves a draft, and a re-run whose
+/// release is already published fails on "release already exists". A re-run
+/// now takes the guarded resume, which uploads only the missing assets, and
+/// only to a staged prerelease of this tag at this commit. `--clobber` would let a re-run replace bytes a user may
 /// already have downloaded, so it appears nowhere. The guard's behaviour is
 /// exercised by `nix/packaging/release/resume-release-upload.test.sh`.
 #[test]
@@ -258,7 +258,7 @@ fn the_release_never_uploads_one_asset_twice() {
         .expect("the resume script exists");
     for guard in [
         r#""$(field .author.login)" = "github-actions[bot]""#,
-        r#"[ "$(field .isDraft)" != true ] && [ "$(field .isPrerelease)" != true ]"#,
+        r#"[ "$(field .isPrerelease)" = true ] \"#,
         r#"[ "$tagged" = "$commit" ]"#,
         r#"[ "${digest_of[$name]}" != "$want" ] || continue"#,
         "this run did not produce it",

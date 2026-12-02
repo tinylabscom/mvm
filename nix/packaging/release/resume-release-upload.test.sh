@@ -24,10 +24,15 @@ case "$1 $2" in
     for f in "$@"; do
       name="$(basename "$f")"; name="${name//\~/.}"
       digest="sha256:$(shasum -a 256 "$f" | cut -d' ' -f1)"
-      jq --arg n "$name" --arg d "$digest" '.assets += [{name: $n, digest: $d}]' \
+      jq --arg n "$name" --arg d "$digest" '.assets += [{name: $n, digest: $d, state: "uploaded"}]' \
         "$FAKE/release.json" > "$FAKE/next.json"
       mv "$FAKE/next.json" "$FAKE/release.json"
-    done ;;
+    done
+    # A case may change the release between the upload and the re-check.
+    if [ -f "$FAKE/after-upload.jq" ]; then
+      jq -f "$FAKE/after-upload.jq" "$FAKE/release.json" > "$FAKE/next.json"
+      mv "$FAKE/next.json" "$FAKE/release.json"
+    fi ;;
   "release download") cp "$FAKE/remote/$7" "$9/" ;; # download <tag> --repo <r> --pattern <n> --dir <d>
   "release edit") ;;
   *) echo "unexpected gh call: $*" >&2; exit 2 ;;
@@ -59,7 +64,7 @@ setup() {
     file="$FAKE/assets/$name"
     [ -f "$file" ] || file="$FAKE/assets/mvmctl_1.0.0~rc.1-1_amd64.deb"
     digest="$(digest "$file")"
-    assets="$(jq --arg n "$name" --arg d "$digest" '. + [{name: $n, digest: $d}]' <<<"$assets")"
+    assets="$(jq --arg n "$name" --arg d "$digest" '. + [{name: $n, digest: $d, state: "uploaded"}]' <<<"$assets")"
   done
   jq -n --argjson a "$assets" \
     '{tagName: "v1.0.0", name: "v1.0.0", author: {login: "github-actions[bot]"},
@@ -96,7 +101,7 @@ if run && ! grep -q "release upload\|release edit" "$FAKE/log"; then
 else fail "a complete prerelease is left as it is"; fi
 
 setup '{isDraft: false, isPrerelease: false}' mvmctl-x86_64.tar.gz
-expect_refused "a promoted full release is refused" "never modified"
+expect_refused "a promoted full release is refused" "not a prerelease"
 
 setup '{author: {login: "someone"}}' mvmctl-x86_64.tar.gz
 expect_refused "a release someone else created is refused" "not by this workflow"
@@ -113,9 +118,40 @@ set_digest mvmctl-x86_64.tar.gz sha256:0000
 expect_refused "an existing asset with a different digest is refused" "refusing to replace"
 
 setup '{}' mvmctl-x86_64.tar.gz
-jq '.assets += [{name: "extra.sh", digest: "sha256:00"}]' "$FAKE/release.json" > "$FAKE/next.json"
+jq '.assets += [{name: "extra.sh", digest: "sha256:00", state: "uploaded"}]' "$FAKE/release.json" > "$FAKE/next.json"
 mv "$FAKE/next.json" "$FAKE/release.json"
 expect_refused "an asset this run did not produce is refused" "did not produce"
+
+# Only promote-release makes a full release, so a draft that is not a
+# prerelease would be published as one; release.yml never stages such a draft.
+setup '{isPrerelease: false}' mvmctl-x86_64.tar.gz
+expect_refused "a draft that is not a prerelease is refused" "not a prerelease"
+
+# An upload an interrupted run left behind has no digest to compare; the
+# operator is told the exact command that clears it.
+setup '{}' mvmctl-x86_64.tar.gz
+jq '(.assets[0] | .digest, .state) |= null | .assets[0].state = "starter"' \
+  "$FAKE/release.json" > "$FAKE/next.json"
+mv "$FAKE/next.json" "$FAKE/release.json"
+expect_refused "a partial upload is refused with the command that clears it" \
+  "gh release delete-asset v1.0.0 mvmctl-x86_64.tar.gz --repo o/r --yes"
+
+# The release is read again after the upload and checked in full before it is
+# published: metadata and every asset.
+publish_refused_after_upload() {
+  echo "$2" > "$FAKE/after-upload.jq"
+  if run; then fail "$1 (accepted)"
+  elif ! grep -q "release upload" "$FAKE/log"; then fail "$1 (refused before the upload)"
+  elif grep -q "release edit" "$FAKE/log"; then fail "$1 (published)"
+  elif ! grep -q "$3" "$FAKE/out"; then fail "$1 (wrong reason)"
+  else pass "$1"; fi
+}
+setup '{}' mvmctl-x86_64.tar.gz
+publish_refused_after_upload "a release taken over during the upload is not published" \
+  '.author.login = "mallory" | .isPrerelease = false' "not by this workflow"
+setup '{}' mvmctl-x86_64.tar.gz
+publish_refused_after_upload "an asset swapped during the upload is not published" \
+  '(.assets[] | select(.name == "mvmctl-x86_64.tar.gz") | .digest) = "sha256:0000"' "refusing to replace"
 
 # A bundle differs on every signing; a different one is kept only if it
 # verifies this run's blob under the release identity.

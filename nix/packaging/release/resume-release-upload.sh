@@ -5,10 +5,11 @@
 # Usage: resume-release-upload.sh <tag> <commit> <asset>...
 # Needs GITHUB_REPOSITORY, an authenticated gh, jq and cosign.
 #
-# Refuses, writing nothing, unless the release is a draft or prerelease that
-# github-actions[bot] created under the tag's own title and the tag resolves to
-# <commit>, the commit this run built. A full release, which only
-# promote-release makes, is never modified.
+# Refuses, writing nothing, unless the release is a prerelease (a draft or
+# not) that github-actions[bot] created under the tag's own title and the tag
+# resolves to <commit>, the commit this run built. A full release, which only
+# promote-release makes, is never modified. All of it is checked again after
+# the upload, before a draft is published.
 #
 # Nothing on the release is replaced. An asset already there must have the
 # digest of this run's file. A signature bundle differs on every signing, so an
@@ -35,17 +36,7 @@ for path in "$@"; do
   path_of[$name]="$path"
 done
 
-release="$(gh release view "$tag" --repo "$repo" --json tagName,name,author,isDraft,isPrerelease,assets)"
 field() { jq -r "$1" <<<"$release"; }
-[ "$(field .tagName)" = "$tag" ] || die "release $(field .tagName) is not ${tag}"
-[ "$(field .name)" = "$tag" ] || die "release ${tag} is titled $(field .name), not ${tag}"
-[ "$(field .author.login)" = "github-actions[bot]" ] \
-  || die "release ${tag} was created by $(field .author.login), not by this workflow"
-if [ "$(field .isDraft)" != true ] && [ "$(field .isPrerelease)" != true ]; then
-  die "release ${tag} is a full release; a published release is never modified"
-fi
-tagged="$(gh api "repos/${repo}/commits/refs/tags/${tag}" | jq -r .sha)"
-[ "$tagged" = "$commit" ] || die "tag ${tag} points at ${tagged}, not the commit this run built (${commit})"
 
 # True when the release's copy of bundle $1 verifies this run's blob $2.
 earlier_signing_verifies() {
@@ -59,16 +50,31 @@ earlier_signing_verifies() {
   return "$rc"
 }
 
-# Sets `missing` to this run's assets the release lacks; dies on any other
-# difference between the two.
+# Reads the release again and checks all of it: who made it, that it is still
+# a staged prerelease of this tag at the built commit, and its assets. Sets
+# `release` to what it read and `missing` to this run's assets the release
+# lacks; dies on any other difference.
 reconcile() {
   local -A digest_of=()
-  local listing name digest path want
-  listing="$(gh release view "$tag" --repo "$repo" --json assets \
-    | jq -r '.assets[] | [.name, (.digest // "")] | @tsv')"
-  while IFS=$'\t' read -r name digest; do
+  local listing name digest state path want tagged
+  release="$(gh release view "$tag" --repo "$repo" --json name,author,isDraft,isPrerelease,assets)"
+  [ "$(field .name)" = "$tag" ] || die "release ${tag} is titled $(field .name), not ${tag}"
+  [ "$(field .author.login)" = "github-actions[bot]" ] \
+    || die "release ${tag} was created by $(field .author.login), not by this workflow"
+  # release.yml stages every tag as a prerelease; only promote-release makes a
+  # full one, and publishing a draft that is not a prerelease would make it.
+  [ "$(field .isPrerelease)" = true ] \
+    || die "release ${tag} is not a prerelease; only promote-release makes a full release"
+  tagged="$(gh api "repos/${repo}/commits/refs/tags/${tag}" | jq -r .sha)"
+  [ "$tagged" = "$commit" ] || die "tag ${tag} points at ${tagged}, not the commit this run built (${commit})"
+
+  listing="$(field '.assets[] | [.name, (.digest // ""), (.state // "")] | @tsv')"
+  while IFS=$'\t' read -r name digest state; do
     [ -n "$name" ] || continue
     [ -n "${path_of[$name]+x}" ] || die "${name} is on release ${tag} but this run did not produce it"
+    if [ "$state" != uploaded ] || [ -z "$digest" ]; then
+      die "${name} on release ${tag} is an incomplete upload (state ${state:-none}, no digest), most likely from a cancelled run. It cannot be compared with this run's file, so it is not replaced automatically. Delete it, then re-run this job: gh release delete-asset ${tag} ${name} --repo ${repo} --yes"
+    fi
     digest_of[$name]="$digest"
   done <<<"$listing"
   missing=()
@@ -84,7 +90,7 @@ reconcile() {
       echo "kept ${name}: an earlier signing of the same blob under ${identity}"
       continue
     fi
-    die "${name} on release ${tag} has digest ${digest_of[$name]:-none}, this run's file ${want}; refusing to replace it"
+    die "${name} on release ${tag} has digest ${digest_of[$name]}, this run's file ${want}; refusing to replace it"
   done
 }
 
@@ -92,14 +98,17 @@ reconcile
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "uploading ${#missing[@]} missing asset(s) to ${tag}"
   gh release upload "$tag" --repo "$repo" "${missing[@]}"
-  reconcile
-  [ "${#missing[@]}" -eq 0 ] || die "release ${tag} still lacks: ${missing[*]}"
 else
   echo "release ${tag} already carries every asset this run built"
 fi
+# Everything is read and checked again right before the publish, so a change
+# made to the release while this ran is refused rather than published.
+reconcile
+[ "${#missing[@]}" -eq 0 ] || die "release ${tag} still lacks: ${missing[*]}"
 
-# `gh release create` uploads to a draft and publishes it last, so a create
-# that stopped part-way leaves a draft. It stays a prerelease.
+# A create killed part-way through its uploads leaves a draft (`gh release
+# create` uploads to a draft and publishes it last). The check above
+# guarantees it is a prerelease, so publishing it does not make it latest.
 if [ "$(field .isDraft)" = true ]; then
   gh release edit "$tag" --repo "$repo" --draft=false
 fi
