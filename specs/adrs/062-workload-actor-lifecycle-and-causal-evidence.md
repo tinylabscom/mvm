@@ -10,7 +10,7 @@ slice (#5672) is on main but in no release tag, and no witness qualifies it.
 **Absorbs:** the workload actor model (decision record 051, 2026-08-25), now
 section 0, and the proposed rebuild outbox (record 060), now section 4.2. Both
 were Proposed and stay Proposed here.
-**Complements:** ADR-001, ADR-014, ADR-004, ADR-035, ADR-045, ADR-057 and
+**Complements:** ADR-001, ADR-014, ADR-004, ADR-035, ADR-057 and
 ADR-110.
 **Related issues:** #5097 (distributed host interface), #5292 (shared mailbox
 daemon and its key-custody decision D1), #5510 (density), #5121 and the
@@ -62,8 +62,9 @@ Read the model through [identity](#1-identity-workload-epoch-recipe),
 [state classes](#2-state-classes), [residency](#3-residency-is-a-condition-not-a-lifecycle-state),
 [continuation](#41-explicit-continuation-across-incarnations),
 [evidence](#5-evidence-and-tracing) and [custody](#6-storage-and-encryption).
-ADR-057 remains the mailbox authority, not ADR-046's superseded messaging
-contract. No new actor framework, public invocation schema or SDK API is
+ADR-057 remains the mailbox authority, not the superseded messaging
+contract of decision record 046 (a retired proposal: see specs/README.md
+§"Retired proposals"). No new actor framework, public invocation schema or SDK API is
 defined here.
 
 Every incarnation uses the existing signed-plan admission and isolation path.
@@ -114,8 +115,7 @@ Four invariants:
 
 **One vocabulary.** Mailbox addresses, message IDs, envelopes, correlation,
 causation, acknowledgements and delivery outcomes have exactly one definition,
-in `mvm_contract::protocol::mailbox`. ADR-045 defines no message types of its
-own. `ActorHandle` is not a second address: it pairs a redacted lifecycle token
+in `mvm_contract::protocol::mailbox`. `ActorHandle` is not a second address: it pairs a redacted lifecycle token
 with the child's `MailboxAddress`, and never carries a VM name, node address,
 CID, socket path or file descriptor.
 
@@ -489,12 +489,13 @@ mailbox-key authority from handling related records.
 
 **Private context.** #5126 starts with a minimal encrypted task/workload space,
 not a boot-scoped memory image or an agent-only API. It carries attributable
-untrusted data, not authority, following proposed [ADR-047](047-agent-memory-plane.md#3-memory-carries-facts-it-never-carries-authority).
+untrusted data, not authority, following decision record 047, section 3 (a retired proposal: see
+specs/README.md §"Retired proposals").
 Future sharing needs explicit content capabilities and administrative RBAC;
 fleet membership grants no ambient access, and read/write rights do not grant
 policy administration. A plaintext-blind store cannot provide plaintext
 server search or semantic scans. Context revision, provenance and retention
-must be reconciled with ADR-047 rather than silently replacing its rules.
+must be reconciled with decision record 047 rather than silently replacing its rules.
 Mailboxes remain usable without a shared context pool.
 
 **Local durability.** Continuation survives guest replacement only with its
