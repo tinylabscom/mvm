@@ -9,7 +9,6 @@ use mvm_core::atomic_io;
 use mvm_core::audit_sink::{AuditContext, AuditHealth, AuditSink};
 use mvm_core::private_fs::{OpenOptionsModeExt as _, PRIVATE_FILE_MODE};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::audit_recorder::{EventCategory, Recorder};
 
@@ -100,7 +99,7 @@ impl BoundRecorder {
     /// Returns an error if the binding cannot be serialized.
     pub fn health_path(audit_dir: &Path, context: &AuditContext) -> io::Result<PathBuf> {
         let bytes = serde_json::to_vec(&Binding::from_context(context))?;
-        let digest = hex::encode(Sha256::digest(bytes));
+        let digest = hex::encode(mvm_contract::crypto::sha256(&bytes));
         let name = match context {
             AuditContext::Workload { .. } => format!("flow-health-{digest}.json"),
             // Builders have no execution epoch. Keep each endpoint lifetime's

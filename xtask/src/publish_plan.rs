@@ -713,9 +713,9 @@ mod tests {
     }
 
     /// The checked-in manifests satisfy the gate, and crates.io gets the
-    /// public contract crate. Every other
-    /// workspace crate is internal; widening this set is a decision made here
-    /// as well as in the manifests.
+    /// public contract crate plus the crypto-backend crate its `host-crypto`
+    /// feature depends on. Every other workspace crate is internal; widening
+    /// this set is a decision made here as well as in the manifests.
     #[test]
     fn the_real_workspace_publishes_only_the_public_crates() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -723,7 +723,7 @@ mod tests {
             .expect("xtask has a parent");
         run_check(root).expect("the workspace passes check-publish-readiness");
         let plan = plan(&load(root).expect("load")).expect("plan");
-        assert_eq!(plan.publish, ["mvm-contract"]);
+        assert_eq!(plan.publish, ["mvm-crypto", "mvm-contract"]);
         assert!(plan.withheld.is_empty(), "{:?}", plan.withheld);
     }
 }

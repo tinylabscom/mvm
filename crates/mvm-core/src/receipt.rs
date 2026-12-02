@@ -30,10 +30,10 @@
 use crate::did_key::DidKey;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use mvm_crypto::backend::{HashBackend as _, Selected, SigningBackend as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Wire-stable receipt types.
@@ -231,6 +231,10 @@ pub enum ReceiptError {
     /// Signing or verification failed.
     #[error("signature error: {0}")]
     Signature(#[from] ed25519_dalek::SignatureError),
+    /// The crypto backend refused or failed an operation (a validated
+    /// module in its error state, or a signature it rejected).
+    #[error("crypto backend: {0}")]
+    Backend(String),
     /// The `signed_by` field did not match the signature's public key.
     #[error("signed_by did:key does not match the signature key")]
     SignerMismatch,
@@ -260,7 +264,8 @@ impl ExecutionReceipt {
         let mut canonical_self = self.clone();
         canonical_self.receipt_id.clear();
         let canonical = canonical_json(&canonical_self)?;
-        let digest = Sha256::digest(&canonical);
+        let digest =
+            Selected::sha256(&canonical).map_err(|err| ReceiptError::Backend(err.to_string()))?;
         Ok(format!("{}{}", Self::ID_PREFIX, hex::encode(digest)))
     }
 
@@ -288,12 +293,13 @@ impl SignedExecutionReceipt {
         payload.verify_id()?;
         let did = DidKey::from_verifying_key(signing_key.verifying_key());
         let canonical = canonical_json(&payload)?;
-        let signature = signing_key.sign(&canonical);
+        let signature = Selected::ed25519_sign(&signing_key.to_bytes(), &canonical)
+            .map_err(|err| ReceiptError::Backend(err.to_string()))?;
         Ok(Self {
             payload,
             signed_by: did.to_did_key(),
             signed_at: signed_at.into(),
-            signature: BASE64_STANDARD.encode(signature.to_bytes()),
+            signature: BASE64_STANDARD.encode(signature),
         })
     }
 
@@ -313,7 +319,8 @@ impl SignedExecutionReceipt {
             .decode(&self.signature)
             .map_err(|e| ReceiptError::InvalidValueSpace(format!("base64: {e}")))?;
         let sig = ed25519_dalek::Signature::from_slice(&sig_bytes)?;
-        vk.verify(&canonical, &sig)?;
+        Selected::ed25519_verify(&vk.to_bytes(), &canonical, &sig.to_bytes())
+            .map_err(|err| ReceiptError::Backend(err.to_string()))?;
         if *vk != self.resolve_signer()? {
             return Err(ReceiptError::SignerMismatch);
         }

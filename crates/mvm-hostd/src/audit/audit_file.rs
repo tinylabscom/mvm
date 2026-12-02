@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::signer::{AuditError, AuditSigner, PlanAuditEntry, SignedEnvelope};
@@ -581,8 +581,10 @@ impl FileAuditSigner {
         prev_hash: [u8; 32],
         sync: SyncPolicy,
     ) -> Result<[u8; 32], AuditError> {
-        let envelope = seal(entry.clone(), prev_hash, &self.signing_key)
-            .map_err(|e| AuditError::Io(e.to_string()))?;
+        let envelope = seal(entry.clone(), prev_hash, &self.signing_key).map_err(|e| match e {
+            mvm_contract::verify::SealError::Serialize(err) => AuditError::Io(err.to_string()),
+            mvm_contract::verify::SealError::Sign(reason) => AuditError::Seal(reason),
+        })?;
         let line = serde_json::to_string(&envelope).map_err(|e| AuditError::Io(e.to_string()))?;
         let new_hash = hash_line(line.as_bytes());
 
@@ -1272,7 +1274,6 @@ fn verify_line(
                 line: idx,
                 reason: "signature must be 64 bytes".to_string(),
             })?;
-    let signature = Signature::from_bytes(&sig_arr);
     let mut to_verify = signed_bytes_for(&envelope, idx).map_err(|e| match e {
         mvm_contract::verify::AuditVerifyError::Malformed { reason, .. } => {
             VerifyError::Malformed { line: idx, reason }
@@ -1292,9 +1293,9 @@ fn verify_line(
         },
     })?;
     to_verify.extend_from_slice(prev_hash);
-    verifying_key
-        .verify(&to_verify, &signature)
-        .map_err(|_| VerifyError::SignatureInvalid { line: idx })?;
+    if !mvm_contract::crypto::ed25519_verify(&verifying_key.to_bytes(), &to_verify, &sig_arr) {
+        return Err(VerifyError::SignatureInvalid { line: idx });
+    }
     entries.push(envelope.entry);
     Ok(hash_line(line.as_bytes()))
 }

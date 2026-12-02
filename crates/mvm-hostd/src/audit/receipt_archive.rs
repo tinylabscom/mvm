@@ -34,7 +34,6 @@ use mvm_core::receipt_archive::{
     ArchiveScope, Completeness, EVIDENCE_MANIFEST_SCHEMA_VERSION, EvidenceManifest, LeafCitation,
     SignedEvidenceManifest, TranscriptCitation,
 };
-use sha2::{Digest, Sha256};
 
 use crate::audit::audit_file::verify_audit_chain_entries;
 use crate::audit::receipt_export::{CitedEntry, ExportedEvidence, export_evidence};
@@ -453,7 +452,10 @@ fn digest_map(members: &[(String, Vec<u8>)]) -> BTreeMap<String, String> {
         .map(|(name, bytes)| {
             (
                 name.clone(),
-                format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
+                format!(
+                    "sha256:{}",
+                    hex::encode(mvm_contract::crypto::sha256(bytes))
+                ),
             )
         })
         .collect()

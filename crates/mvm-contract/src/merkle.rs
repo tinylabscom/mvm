@@ -100,9 +100,8 @@ use alloc::vec::Vec;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use core::fmt;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// RFC 6962 leaf-node domain-separation prefix.
 const LEAF_PREFIX: u8 = 0x00;
@@ -324,20 +323,20 @@ impl fmt::Display for MerkleError {
 impl core::error::Error for MerkleError {}
 
 /// RFC 6962 leaf hash: `SHA-256(0x00 || line)`.
+///
+/// # Panics
+/// Under `host-crypto`, panics if the crypto backend refuses the operation
+/// (a validated module in its error state); never otherwise.
 pub fn leaf_hash(line: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([LEAF_PREFIX]);
-    hasher.update(line);
-    hasher.finalize().into()
+    crate::crypto::sha256_parts(&[&[LEAF_PREFIX], line])
 }
 
 /// RFC 6962 interior hash: `SHA-256(0x01 || left || right)`.
+///
+/// # Panics
+/// Same condition as [`leaf_hash`].
 pub fn interior_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([INTERIOR_PREFIX]);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
+    crate::crypto::sha256_parts(&[&[INTERIOR_PREFIX], left, right])
 }
 
 /// Reduce one level of the tree to the next: pair nodes left-to-right,
@@ -844,15 +843,17 @@ pub fn verify_signed_root(root: &SignedAuditRoot, vk: &VerifyingKey) -> Result<(
         .as_slice()
         .try_into()
         .map_err(|_| MerkleError::SignatureDecode(String::from("signature must be 64 bytes")))?;
-    let signature = Signature::from_bytes(&sig_arr);
     let payload = root_signing_bytes(
         &root.tenant,
         root.tree_size,
         &root.root_hash,
         &root.timestamp,
     )?;
-    vk.verify(&payload, &signature)
-        .map_err(|_| MerkleError::SignatureInvalid)
+    if crate::crypto::ed25519_verify(&recorded, &payload, &sig_arr) {
+        Ok(())
+    } else {
+        Err(MerkleError::SignatureInvalid)
+    }
 }
 
 /// Why [`verify_membership`] refused.
@@ -997,7 +998,10 @@ mod tests {
     fn empty_tree_root_is_sha256_of_empty() {
         let empty: [&str; 0] = [];
         let root = merkle_root(&empty);
-        let want: [u8; 32] = Sha256::digest(b"").into();
+        let want: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(b"").into()
+        };
         assert_eq!(root, want);
         // And equals the shared no-prefix hash of no bytes.
         assert_eq!(root, hash_line(&[]));

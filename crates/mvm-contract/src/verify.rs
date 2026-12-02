@@ -37,9 +37,8 @@ use alloc::vec::Vec;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use core::fmt;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// A chain-signed audit entry.
 ///
@@ -359,13 +358,12 @@ pub fn verify_audit_entries_bytes(
                     line: idx,
                     reason: "signature must be 64 bytes".to_string(),
                 })?;
-        let signature = Signature::from_bytes(&sig_arr);
 
         let mut to_verify = signed_bytes_for(&envelope, idx)?;
         to_verify.extend_from_slice(&prev_hash);
-        verifying_key
-            .verify(&to_verify, &signature)
-            .map_err(|_| AuditVerifyError::SignatureInvalid { line: idx })?;
+        if !crate::crypto::ed25519_verify(&verifying_key.to_bytes(), &to_verify, &sig_arr) {
+            return Err(AuditVerifyError::SignatureInvalid { line: idx });
+        }
 
         prev_hash = hash_line(line.as_bytes());
         entries.push((idx, envelope.entry));
@@ -383,10 +381,48 @@ pub fn verify_audit_entries_bytes(
 /// definition of what the chain *is*: the two would agree until one was
 /// edited, and the symptom would be a log that stopped verifying rather
 /// than a failing build. Every producer and consumer calls this one.
+///
+/// # Panics
+/// Under `host-crypto`, panics if the crypto backend refuses the operation
+/// (a validated module in its error state, where stopping is the required
+/// behavior); never otherwise.
 pub fn hash_line(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
+    crate::crypto::sha256(bytes)
+}
+
+/// Why [`seal`] failed.
+#[derive(Debug)]
+pub enum SealError {
+    /// The entry could not be serialized to its canonical bytes.
+    Serialize(serde_json::Error),
+    /// The crypto backend refused the signing operation (only constructible
+    /// under `host-crypto`, where a validated module in its error state
+    /// refuses to sign).
+    Sign(String),
+}
+
+impl fmt::Display for SealError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(err) => write!(f, "entry serialize: {err}"),
+            Self::Sign(reason) => write!(f, "entry sign: {reason}"),
+        }
+    }
+}
+
+impl core::error::Error for SealError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Serialize(err) => Some(err),
+            Self::Sign(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for SealError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Serialize(err)
+    }
 }
 
 /// Sign `entry` into a chain link that follows `prev_hash`.
@@ -394,21 +430,25 @@ pub fn hash_line(bytes: &[u8]) -> [u8; 32] {
 /// Serializes `entry`, base64-encodes the bytes into `canonical`, signs
 /// `entry_bytes || prev_hash`, and returns the complete envelope. This is the
 /// pure half of the writer that both `mvm-hostd` and the browser demo share.
+///
+/// # Errors
+/// The entry fails to serialize, or the crypto backend refuses to sign.
 pub fn seal<T: Serialize>(
     entry: T,
     prev_hash: [u8; 32],
     signing_key: &SigningKey,
-) -> Result<SignedEnvelope<T>, serde_json::Error> {
+) -> Result<SignedEnvelope<T>, SealError> {
     let entry_bytes = serde_json::to_vec(&entry)?;
     let canonical = URL_SAFE_NO_PAD.encode(&entry_bytes);
     let mut to_sign = entry_bytes;
     to_sign.extend_from_slice(&prev_hash);
-    let signature = signing_key.sign(&to_sign);
+    let signature =
+        crate::crypto::ed25519_sign(&signing_key.to_bytes(), &to_sign).map_err(SealError::Sign)?;
     Ok(SignedEnvelope {
         entry,
         canonical: Some(canonical),
         prev_hash: URL_SAFE_NO_PAD.encode(prev_hash),
-        signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        signature: URL_SAFE_NO_PAD.encode(signature),
     })
 }
 

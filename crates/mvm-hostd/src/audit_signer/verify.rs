@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use mvm_core::security::SIG_ALG_ED25519;
 use thiserror::Error;
 
@@ -140,10 +140,13 @@ pub fn verify_workload_chain_entries(
                     line: idx,
                     reason: format!("signature length {} != 64", sig_bytes.len()),
                 })?;
-        let signature = Signature::from_bytes(&sig_arr);
-        verifying_key
-            .verify(&canonical_bytes, &signature)
-            .map_err(|_| WorkloadVerifyError::SignatureInvalid { line: idx })?;
+        if !mvm_contract::crypto::ed25519_verify(
+            &verifying_key.to_bytes(),
+            &canonical_bytes,
+            &sig_arr,
+        ) {
+            return Err(WorkloadVerifyError::SignatureInvalid { line: idx });
+        }
 
         prev_hash = on_disk.entry_hash;
         entries.push(entry);

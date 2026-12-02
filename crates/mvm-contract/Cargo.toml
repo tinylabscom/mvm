@@ -29,6 +29,11 @@ ipnet = { version = "2", default-features = false }
 # schemars-free. Mirrors `mvm-core`/`mvm-agentd`'s `schema` feature.
 schemars = { version = "0.8", default-features = false, features = ["derive"], optional = true }
 anyhow = { workspace = true, optional = true }
+# Only under the `host-crypto` feature: routes the audit-chain hashing and
+# Ed25519 operations through the mvm-crypto backend funnel (std, so it drops
+# `no_std` the same way `schema`/`volume` do). Off by default keeps the
+# wasm32 browser-verifier build on the direct no_std crates above.
+mvm-crypto = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 tokio = { workspace = true, features = ["fs", "io-util"], optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -56,6 +61,15 @@ local = ["volume", "dep:tokio"]
 # JSON Schema. Off by default: the schema is a build-time codegen
 # input, never linked into the wasm-clean verifier build.
 schema = ["protocol", "dep:schemars"]
+# Host builds route the audit-chain crypto (chain hash, envelope seal,
+# signature verification) through the mvm-crypto backend funnel so a FIPS
+# build reaches the validated module. The default build's software backend
+# computes the same SHA-256/Ed25519 bytes as the direct crates, so this is
+# behavior-preserving outside the FIPS profile.
+host-crypto = ["dep:mvm-crypto"]
+# The FIPS profile: the funnel's validated-module backend. Implies
+# `host-crypto`; refused off-Linux by mvm-crypto itself.
+fips = ["host-crypto", "mvm-crypto/fips"]
 
 [lints]
 workspace = true
