@@ -14,7 +14,7 @@ contain one open-source `mvmd` deployment client, but it still does not become a
 tenant scheduler, provider registry, or fleet control plane.  
 **Complements:** ADR-007 (`VmBackend`), ADR-014 (signed/audited execution
 plans; `mvmd` is the only production launch authority),
-ADR-007 §"Decision record 024" (WASI/browser claim boundary), and ADR-003 (one
+ADR-007 §"Decision record 024" (WASI/browser claim boundary), and ADR-023 §"Decision record 003" (one
 flow-aware workload networking path).  
 **Implementation plan:** specs/plans/338-weblinux-browser-backend-builder-workbench-and-mvmd-deploy.md (retired; recover from tag specs-archive-2026-11-02)
 
@@ -268,7 +268,7 @@ unclean-shutdown recovery.
 The user must be able to export source and artifacts. OPFS is useful local
 persistence but not the only copy of valuable source code.
 
-### 10. Browser networking follows ADR-003's one policy path
+### 10. Browser networking follows decision record 003's one policy path (ADR-023)
 
 `WebLinux` does not reintroduce a raw-packet policy bypass.
 
