@@ -79,7 +79,7 @@ Tracking work:
 ### `network-policy` — Preview
 
 Egress is deny-by-default and enforced at one seam
-([ADR-003](https://github.com/tinylabscom/mvm/blob/main/specs/adrs/003-hypervisor-egress-policy.md)):
+([ADR-023 §"Decision record 003"](https://github.com/tinylabscom/mvm/blob/main/specs/adrs/023-secrets-subsystem-egress-substitution.md)):
 the per-VM host-side network endpoint, whose `EgressGate` is the sole
 decision point for numbered claim 10. Three pieces this row once
 listed as missing are live. Host-allowlist DNS pins are resolved once

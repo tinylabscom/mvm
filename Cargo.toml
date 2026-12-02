@@ -171,7 +171,7 @@ ed25519-dalek = "3"
 hmac = "0.13"
 rand = "0.10"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-# Plan 129 Stage 2 (ADR-003): mint the per-VM name-constrained egress CA /
+# Plan 129 Stage 2 (ADR-023 §"Decision record 003"): mint the per-VM name-constrained egress CA /
 # intermediate / leaf certs for transparent https substitution. 0.13+ for the
 # `nameConstraints` API. `ring` crypto backend (no cmake/C-toolchain like the
 # aws-lc-rs default). Sync (no tokio) so it lives behind mvm-core's `egress-ca`
@@ -231,12 +231,12 @@ mio = { version = "1", features = ["os-poll", "os-ext"] }
 
 # Seccomp BPF compilation (W2.4 — per-service syscall filtering inside
 # guests, applied via the `mvm-seccomp-apply` shim before execve into
-# the service binary). Plan 113 / ADR-003 also uses this for the
+# the service binary). Plan 113 / ADR-023 §"Decision record 003" also uses this for the
 # `mvm-jailer-lite` A2 confinement helper that wraps the Firecracker
 # bridge sidecar.
 seccompiler = "0.5"
 
-# Landlock (Linux kernel LSM) ruleset binding. Plan 113 / ADR-003 —
+# Landlock (Linux kernel LSM) ruleset binding. Plan 113 / ADR-023 §"Decision record 003" —
 # `mvm-jailer-lite` uses this to constrain the per-VM Firecracker
 # bridge to a small read/write-path set before entering the packet
 # loop. Linux-only at runtime; the `mvm-jailer-lite` Cargo.toml gates
