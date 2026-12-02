@@ -19,7 +19,7 @@ fn commit(home: &std::path::Path, change: &WorkloadChange) {
 #[test]
 fn a_current_workload_is_still_admitted() {
     let (_env, _home) = host_with_ceiling(Default::default());
-    still_admitted(&plan("recheck-current")).unwrap();
+    still_admitted(&plan("recheck-current"), None).unwrap();
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn a_quarantined_workload_is_refused() {
             workload: p.workload.0.clone(),
         },
     );
-    let err = still_admitted(&p).unwrap_err();
+    let err = still_admitted(&p, None).unwrap_err();
     // Audited as the fixed reason, however much context is added above it.
     let err = err.context("backend start after signed-plan admission");
     assert_eq!(
@@ -53,7 +53,7 @@ fn a_stale_epoch_is_refused() {
             from_epoch: ExecutionEpoch::new(p.execution_epoch).unwrap(),
         },
     );
-    assert!(still_admitted(&p).is_err());
+    assert!(still_admitted(&p, None).is_err());
 }
 
 /// Every failure type on the launch, recheck, fork, warm-claim and

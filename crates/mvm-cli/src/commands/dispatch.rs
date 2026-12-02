@@ -55,6 +55,7 @@ impl TopLevelCommand for Commands {
             Commands::Dev(a) => build::group::run(cli, a, cfg),
             Commands::Deploy(a) => deploy::run(cli, a, cfg),
             Commands::Deployments(a) => deployments::run(cli, a, cfg),
+            Commands::Topology(a) => topology::run(cli, a, cfg),
             Commands::Kernel(a) => build::kernel::run(cli, a, cfg),
             Commands::Generate(a) => generate::run(cli, a, cfg),
             Commands::Template(a) => template::run(cli, a, cfg),

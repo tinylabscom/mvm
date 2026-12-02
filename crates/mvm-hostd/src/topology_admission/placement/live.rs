@@ -5,9 +5,10 @@
 //! set its scope was born confined to, or every online core when it was not
 //! confined. Which unit it runs is the owner record written when its placement
 //! read back as admitted, bound to the pid of the process that boot started.
-//! A machine without a record belongs to no unit. A record that is malformed or
-//! names another pid cannot be trusted at all, so the machine reads as
-//! unconfined with no owner: it may run on every online core.
+//! A machine without a record belongs to no unit. A record that names another
+//! pid was left by an earlier boot, so the machine reads as unconfined with no
+//! owner: it may run on every online core. A record that cannot be read or
+//! decoded makes the whole listing fail: what that machine holds is unknown.
 
 use std::path::Path;
 
@@ -33,7 +34,7 @@ enum OwnerReading {
     Absent,
     /// A record written by this boot.
     Owner(PlacementOwner),
-    /// A record that is malformed or belongs to another boot.
+    /// A record that belongs to another boot.
     Untrusted,
 }
 
@@ -56,31 +57,167 @@ pub struct LiveMachine {
     pub cpus: Option<CpuSet>,
     /// The unit it runs, when its placement was recorded.
     pub owner: Option<PlacementOwner>,
+    /// Why it runs no tenant's workload, when it runs none.
+    pub runs_no_workload: Option<NoWorkload>,
+}
+
+/// A running machine that runs no tenant's workload, by evidence only the
+/// path that started it writes; a name alone proves nothing. Each has no
+/// owner record and no plan file. Every check that looks at running machines
+/// reads this one classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoWorkload {
+    /// A builder VM: a builder-reserved name and the marker only the builder
+    /// launch path writes. It executes builds, so it may use any core.
+    Builder,
+    /// An idle warm standby, by the pool's own record at this process: a
+    /// parent under its standby id, or a Firecracker preloaded child, whose
+    /// reservation names the standby whose record names it back. It is paused
+    /// before the pool records it and executes nothing until claimed, and a
+    /// launch placed on host cores never claims it.
+    IdleStandby,
+    /// A second dir for the process of a machine with a plan (a warm parent
+    /// after its claim): that machine's own entry is what is judged.
+    SameProcessAsPlanned,
+}
+
+impl NoWorkload {
+    /// Whether the machine may run code on a core: a builder does, a paused
+    /// standby does not, and a second dir of a planned machine's process is
+    /// judged through that machine.
+    #[must_use]
+    pub fn executes(self) -> bool {
+        matches!(self, Self::Builder)
+    }
 }
 
 /// Every machine running under `home`. A host with no machines dir has none.
-pub(super) fn live_machines(home: &Path) -> Vec<LiveMachine> {
-    let Ok(entries) = std::fs::read_dir(mvm_core::config::vms_dir_at(home)) else {
-        return Vec::new();
+///
+/// # Errors
+///
+/// The machines dir or one of its entries cannot be read, or a running
+/// machine's dir has a name that is not UTF-8: nothing then shows which
+/// machines run.
+pub(in crate::topology_admission) fn live_machines(home: &Path) -> Result<Vec<LiveMachine>> {
+    let vms = mvm_core::config::vms_dir_at(home);
+    let entries = match std::fs::read_dir(&vms) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", vms.display())),
     };
-    let mut live: Vec<LiveMachine> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|dir| mvm_vmm::host::process_liveness::state_dir_has_live_process(dir))
-        .filter_map(|dir| machine_at(&dir))
-        .collect();
+    let mut live = Vec::new();
+    for entry in entries {
+        let dir = entry
+            .with_context(|| format!("listing {}", vms.display()))?
+            .path();
+        if mvm_vmm::host::process_liveness::state_dir_has_live_process(&dir) {
+            live.push(machine_at(&dir)?);
+        }
+    }
     live.sort_by(|a, b| a.name.cmp(&b.name));
-    live
+    classify(home, &mut live);
+    Ok(live)
 }
 
-fn machine_at(dir: &Path) -> Option<LiveMachine> {
-    let name = dir.file_name()?.to_str()?.to_string();
-    let (cpus, owner) = match read_owner(dir, live_pid(dir)) {
+/// Set [`LiveMachine::runs_no_workload`] on every machine in `live`.
+fn classify(home: &Path, live: &mut [LiveMachine]) {
+    let plan_path = |name: &str| {
+        mvm_core::config::vm_state_dir_at(home, name)
+            .join(crate::audit::plan_persist::PLAN_FILENAME)
+    };
+    let pid_of = |name: &str| live_pid(&mvm_core::config::vm_state_dir_at(home, name));
+    // The processes some machine with a readable plan runs.
+    let planned: std::collections::BTreeSet<i32> = live
+        .iter()
+        .filter(|machine| {
+            crate::audit::plan_persist::read_plan_at(&plan_path(&machine.name)).is_ok()
+        })
+        .filter_map(|machine| pid_of(&machine.name))
+        .collect();
+    for machine in live.iter_mut() {
+        if machine.owner.is_some() || !plan_absent(&plan_path(&machine.name)) {
+            continue;
+        }
+        machine.runs_no_workload = if is_builder(home, &machine.name) {
+            Some(NoWorkload::Builder)
+        } else {
+            match pid_of(&machine.name) {
+                Some(pid) if planned.contains(&pid) => Some(NoWorkload::SameProcessAsPlanned),
+                Some(pid) if is_idle_standby(home, &machine.name, pid) => {
+                    Some(NoWorkload::IdleStandby)
+                }
+                _ => None,
+            }
+        };
+    }
+}
+
+fn plan_absent(plan_path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(plan_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn is_builder(home: &Path, name: &str) -> bool {
+    mvm_core::naming::is_builder_owned_vm_name(name)
+        && mvm_core::config::vm_state_dir_at(home, name)
+            .join(mvm_core::naming::BUILDER_STATE_MARKER)
+            .is_file()
+}
+
+/// An idle warm standby, by the pool's own record, at this process and not
+/// claimed (a claimed standby becomes a workload with a plan). A standby
+/// parent runs under its standby id. A Firecracker preloaded child runs under
+/// a random name; its reservation file names the standby whose record names
+/// it back.
+fn is_idle_standby(home: &Path, name: &str, pid: i32) -> bool {
+    let reservation = mvm_core::config::vm_state_dir_at(home, name)
+        .join(mvm_runtime::standby_pool::PRELOADED_CHILD_RESERVATION_FILE);
+    let reserved_by = crate::audit::witness::read_regular(&reservation, 256)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let id = reserved_by.as_deref().unwrap_or(name);
+    // The reservation is read from disk: it must name one path component.
+    if crate::audit::prune_pins::validate_tenant(id).is_err() {
+        return false;
+    }
+    crate::audit::witness::read_regular(
+        &mvm_core::config::pool_standby_dir_at(home, id)
+            .join(mvm_runtime::standby_pool::HANDLE_FILE),
+        64 * 1024,
+    )
+    .ok()
+    .and_then(|bytes| {
+        serde_json::from_slice::<mvm_contract::protocol::vm_backend::StandbyHandle>(&bytes).ok()
+    })
+    .is_some_and(|record| {
+        record.id == id
+            && i64::from(record.pid) == i64::from(pid)
+            && record.state == mvm_contract::protocol::vm_backend::StandbyState::Idle
+            && (reserved_by.is_none() || record.preloaded_child_vm_name.as_deref() == Some(name))
+    })
+}
+
+fn machine_at(dir: &Path) -> Result<LiveMachine> {
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| {
+            format!(
+                "running machine dir {} is not named in UTF-8",
+                dir.display()
+            )
+        })?
+        .to_string();
+    let (cpus, owner) = match read_owner(dir, live_pid(dir))? {
         OwnerReading::Absent => (mvm_core::spawn_scope::recorded_cpus(dir), None),
         OwnerReading::Owner(owner) => (mvm_core::spawn_scope::recorded_cpus(dir), Some(owner)),
         OwnerReading::Untrusted => (None, None),
     };
-    Some(LiveMachine { name, cpus, owner })
+    Ok(LiveMachine {
+        name,
+        cpus,
+        owner,
+        runs_no_workload: None,
+    })
 }
 
 /// The pid the state dir's live marker names, if any.
@@ -89,16 +226,20 @@ fn live_pid(dir: &Path) -> Option<i32> {
     read_pid_file(&live_process_pid_file(dir)?)
 }
 
-fn read_owner(dir: &Path, live_pid: Option<i32>) -> OwnerReading {
-    let bytes = match std::fs::read(dir.join(OWNER_FILE)) {
+fn read_owner(dir: &Path, live_pid: Option<i32>) -> Result<OwnerReading> {
+    let path = dir.join(OWNER_FILE);
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return OwnerReading::Absent,
-        Err(_) => return OwnerReading::Untrusted,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OwnerReading::Absent),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    match serde_json::from_slice::<OwnerRecord>(&bytes) {
-        Ok(record) if Some(record.pid) == live_pid => OwnerReading::Owner(record.owner),
-        _ => OwnerReading::Untrusted,
-    }
+    let record = serde_json::from_slice::<OwnerRecord>(&bytes)
+        .with_context(|| format!("decoding the placement owner record {}", path.display()))?;
+    Ok(if Some(record.pid) == live_pid {
+        OwnerReading::Owner(record.owner)
+    } else {
+        OwnerReading::Untrusted
+    })
 }
 
 /// Record which unit the machine in `state_dir` runs, bound to the pid its
@@ -154,11 +295,12 @@ mod tests {
         std::fs::write(running.join("spawn-scope-cpus"), "2-3").unwrap();
 
         assert_eq!(
-            live_machines(home.path()),
+            live_machines(home.path()).unwrap(),
             vec![LiveMachine {
                 name: "running".into(),
                 cpus: Some(CpuSet::parse("2-3").unwrap()),
                 owner: Some(owner()),
+                runs_no_workload: None,
             }]
         );
     }
@@ -166,7 +308,7 @@ mod tests {
     #[test]
     fn a_host_without_machines_has_none_running() {
         let home = tempfile::tempdir().unwrap();
-        assert!(live_machines(home.path()).is_empty());
+        assert!(live_machines(home.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -185,30 +327,30 @@ mod tests {
         };
         std::fs::write(dir.join(OWNER_FILE), serde_json::to_vec(&stale).unwrap()).unwrap();
         std::fs::write(dir.join("spawn-scope-cpus"), "2-3").unwrap();
-        assert_eq!(read_owner(&dir, live_pid(&dir)), OwnerReading::Untrusted);
         assert_eq!(
-            live_machines(home.path()),
+            read_owner(&dir, live_pid(&dir)).unwrap(),
+            OwnerReading::Untrusted
+        );
+        assert_eq!(
+            live_machines(home.path()).unwrap(),
             vec![LiveMachine {
                 name: "reused".into(),
                 cpus: None,
                 owner: None,
+                runs_no_workload: None,
             }]
         );
     }
 
     #[test]
-    fn a_malformed_record_on_a_running_machine_reads_as_unconfined() {
+    fn a_malformed_record_on_a_running_machine_fails_the_listing() {
         let home = tempfile::tempdir().unwrap();
         let dir = running_dir(home.path(), "garbled");
         std::fs::write(dir.join(OWNER_FILE), "not json").unwrap();
-        std::fs::write(dir.join("spawn-scope-cpus"), "2-3").unwrap();
-        assert_eq!(
-            live_machines(home.path()),
-            vec![LiveMachine {
-                name: "garbled".into(),
-                cpus: None,
-                owner: None,
-            }]
+        let err = live_machines(home.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("placement owner record"),
+            "{err:#}"
         );
     }
 
@@ -228,7 +370,10 @@ mod tests {
             &dir,
             &mvm_core::spawn_scope::SpawnBounds::for_guest_memory(256),
         );
-        assert_eq!(read_owner(&dir, live_pid(&dir)), OwnerReading::Absent);
-        assert_eq!(live_machines(home.path())[0].owner, None);
+        assert_eq!(
+            read_owner(&dir, live_pid(&dir)).unwrap(),
+            OwnerReading::Absent
+        );
+        assert_eq!(live_machines(home.path()).unwrap()[0].owner, None);
     }
 }

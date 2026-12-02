@@ -6,9 +6,9 @@ Feature: A unit keeps a state cell on the host, and a replaced epoch is fenced
   whether an epoch may act all come from the host, never from the call.
 
   The witness boots real Firecracker microVMs. The fixture speaks the broker
-  framing itself, since no guest library exports the cell service, and the
-  test admits the topology and advances the ledger through the host's own
-  functions, since no command does either.
+  framing itself, since no guest library exports the cell service. The
+  topology is admitted with `mvmctl topology admit`; the test advances the
+  ledger through the host's own functions, since no command does that.
 
   @live @firecracker @cell_live
   Scenario: a writer's value reaches a reader and the writer is fenced once replaced

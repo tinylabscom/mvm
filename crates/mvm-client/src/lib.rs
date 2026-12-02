@@ -125,6 +125,7 @@ pub mod stream_tracing;
 pub mod telemetry;
 pub mod telemetry_summary;
 pub mod template;
+pub mod topology;
 pub mod transcript;
 pub mod ui;
 pub mod volume;

@@ -6,7 +6,7 @@ Validation: none — this is a proposed design; no code implements it and no tes
 **Status:** Proposed  
 **Date:** 2026-08-13  
 **Related:** ADR-001, ADR-014 (including `mvmd` production authority), ADR-020, ADR-022,
-ADR-023, ADR-035, ADR-003, ADR-063,
+ADR-023, ADR-035, ADR-023 §"Decision record 003", ADR-063,
 ADR-047 (the agent memory plane); Plan 296,
 Plan 298, Plan 308, and Plan 329.  
 **Depends on:** ADR-057 for mailboxes and ADR-046 for the remaining proposed
@@ -533,7 +533,7 @@ admitted host-side only:
 An upstream server that adds, renames, or redefines a tool mid-session
 therefore cannot widen a running guest's surface. A guest-side client speaking
 outward would reintroduce an unaudited egress path and a mutable namespace,
-which the vsock-only posture of ADR-001 claim 10 and ADR-003 exists to
+which the vsock-only posture of ADR-001 claim 10 and ADR-023 §"Decision record 003" exists to
 prevent.
 
 What this does **not** restrict is a tool server running entirely inside the

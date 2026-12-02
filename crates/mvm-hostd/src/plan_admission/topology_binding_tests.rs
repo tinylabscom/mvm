@@ -76,6 +76,9 @@ impl Host {
             clock: &SystemClock,
             host_signer_keys_dir: Some(&keys),
             emitter: &emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
         .expect("the topology is admitted");
     }
@@ -618,11 +621,9 @@ fn a_plan_that_cannot_be_confined_is_refused_while_cores_are_held_and_keeps_its_
     assert_eq!(refused_entries(&host, &plan.tenant.0), 1);
 
     // Once nothing holds a core, the same plan is admitted: its nonce was
-    // never spent by the refusal.
-    std::fs::remove_dir_all(
-        mvm_core::config::topologies_dir_at(host.home.path()).join(&holder.tenant.0),
-    )
-    .unwrap();
+    // never spent by the refusal. No admission is ever withdrawn, so the
+    // records go by hand, with the held-cores index derived from them.
+    std::fs::remove_dir_all(mvm_core::config::topologies_dir_at(host.home.path())).unwrap();
     host.admit(&plan).expect("the nonce was never spent");
 }
 
@@ -831,4 +832,158 @@ fn a_unit_without_a_liveness_period_still_launches_on_firecracker() {
         mvm_core::vm_backend::BackendKind::Firecracker,
     )
     .expect("no period, nothing to own");
+}
+
+fn corrupt_owner(home: &Path) {
+    let dir = mvm_core::config::vm_state_dir_at(home, "garbled");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+    std::fs::write(
+        dir.join(mvm_core::spawn_scope::PLACEMENT_OWNER_FILE),
+        "not json",
+    )
+    .unwrap();
+}
+
+/// A file where the machines dir goes: unlistable whoever runs the test.
+fn machines_dir_is_a_file(home: &Path) {
+    std::fs::write(mvm_core::config::vms_dir_at(home), b"not a directory").unwrap();
+}
+
+const BREAKAGES: [fn(&Path); 2] = [corrupt_owner, machines_dir_is_a_file];
+
+/// On a host that never admitted a topology nothing holds a core, so an
+/// unreadable machine entry does not refuse launches there.
+#[test]
+fn without_an_admitted_topology_an_unreadable_machine_list_refuses_nothing() {
+    for break_listing in BREAKAGES {
+        let host = Host::new();
+        break_listing(host.home.path());
+        host.admit(&plan())
+            .expect("admitted as on a host outside the profile");
+    }
+}
+
+/// A topology that holds no core exclusively (every profile on macOS) gives
+/// placement nothing to read either.
+#[test]
+fn with_no_core_held_an_unreadable_machine_list_refuses_nothing() {
+    for break_listing in BREAKAGES {
+        let host = Host::new();
+        let plan = plan();
+        let mut other = topology_for(&plan, 1);
+        other.tenant = TenantId("other-tenant".to_string());
+        host.admit_topology(&other);
+        break_listing(host.home.path());
+        host.admit(&plan).expect("admitted: nothing is held");
+    }
+}
+
+/// Once a topology holds cores, a launch is refused, audited at core placement
+/// with a fixed reason, while which machines run cannot be read.
+#[test]
+fn with_an_admitted_topology_an_unreadable_machine_list_refuses_the_launch() {
+    for break_listing in BREAKAGES {
+        let host = Host::new();
+        let plan = plan();
+        host.admit_topology_on(&holding_core_zero(&plan), true);
+        break_listing(host.home.path());
+
+        let err = host.admit(&plan).expect_err("refused");
+        assert!(
+            err.downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
+                .is_some(),
+            "{err:#}"
+        );
+        let entry = host.last_entry(&plan.tenant.0);
+        assert_eq!(entry["labels"]["stage"], CORE_PLACEMENT_STAGE);
+        let reason = entry["labels"]["reason"].as_str().unwrap();
+        assert!(
+            reason.ends_with("which machines run on this host, and what they hold, cannot be read"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains(host.home.path().to_str().unwrap()),
+            "{reason}"
+        );
+    }
+}
+
+/// A workload is never admitted under a name reserved for builder VMs, so a
+/// builder-named machine is a builder.
+#[test]
+fn a_workload_under_a_builder_name_is_refused_at_admission() {
+    for name in [
+        mvm_core::naming::persistent_builder_vm_name(mvm_core::naming::BuilderVmSlot::Hvf, "x"),
+        mvm_core::naming::builder_shell_vm_name("x"),
+    ] {
+        let host = Host::new();
+        let plan = synthesize_plan(&fixture_input(&name)).expect("synthesizes");
+        let err = host.admit(&plan).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("reserved for builder VMs"),
+            "{err:#}"
+        );
+    }
+}
+
+/// A binding refusal is audited as its fixed headline: a record that does not
+/// verify names its path and the verification error to the caller only.
+#[test]
+fn a_binding_refusal_audits_its_headline_not_the_record_error() {
+    let host = Host::new();
+    let plan = plan();
+    host.admit_topology_on(&topology_for(&plan, 1), false);
+    let record = mvm_core::config::topologies_dir_at(host.home.path())
+        .join(&plan.tenant.0)
+        .join("generation-00000000000000000001.json");
+    std::fs::write(&record, b"{\"not\": \"a record\"}").unwrap();
+    let err = host.admit(&plan).expect_err("an unreadable record refuses");
+    assert!(format!("{err:#}").contains("generation-"), "{err:#}");
+    let entry = host.last_entry(&plan.tenant.0);
+    assert_eq!(entry["event"], "plan.admission_refused");
+    assert_eq!(
+        entry["labels"]["reason"],
+        "plan refused: it does not match the admitted topology"
+    );
+}
+
+/// A refusal whose own audit write fails is left for its caller to record,
+/// and the caller's fallback record holds only the fixed headline; the
+/// detail reaches the operator.
+#[test]
+fn a_refusal_whose_audit_write_fails_falls_back_to_the_fixed_headline() {
+    let host = Host::new();
+    let plan = plan();
+    // Keys that cannot be loaded: the check's own write fails.
+    let broken_keys = host.home.path().join("not-a-keys-dir");
+    std::fs::write(&broken_keys, b"").unwrap();
+    let err = super::topology_binding::audit_refusal(
+        host.home.path(),
+        &plan,
+        Some(&broken_keys),
+        super::topology_binding::AuditedRefusal::TOPOLOGY_BINDING,
+        anyhow::anyhow!("reading /secret/topologies/acme/record failed"),
+    );
+    assert!(
+        err.downcast_ref::<super::topology_binding::TopologyRefusalAudited>()
+            .is_none(),
+        "left for the caller"
+    );
+    assert!(format!("{err:#}").contains("/secret/"), "{err:#}");
+    let fixed = super::containment_recheck::audited_reason(&err);
+    assert_eq!(
+        fixed,
+        "plan refused: it does not match the admitted topology"
+    );
+    let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+        crate::audit::host_keypair::load_or_init_at(&host.keys())
+            .unwrap()
+            .signing,
+        &host.home.path().join("audit"),
+    )
+    .unwrap();
+    emitter.emit_refused(&plan, "fallback", fixed).unwrap();
+    let entry = host.last_entry(&plan.tenant.0);
+    assert_eq!(entry["labels"]["reason"], fixed);
 }

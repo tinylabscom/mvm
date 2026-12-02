@@ -374,6 +374,8 @@ impl BootTransport {
         let state_dir = vm_state_dir(name);
         std::fs::create_dir_all(&state_dir)
             .with_context(|| format!("create builder state dir {}", state_dir.display()))?;
+        mvm_core::naming::mark_builder_state_dir(&state_dir)
+            .with_context(|| format!("marking builder state dir {}", state_dir.display()))?;
 
         let identity =
             mvm_vmm::host::flowmux_identity::FlowMuxIdentityMaterial::mint_from_host_signer(name)?;
