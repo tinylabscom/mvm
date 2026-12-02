@@ -71,6 +71,8 @@ This records what is true on `origin/main`; it changes no decision below.
   `-p mvm-backends`.
 - `mvm-policy`, added after this decision, into `mvm_core::policy::authored`
   behind `host-state` (#6012).
+- The raw HVF substrate from `mvm-runtime/src/backends/hvf` into `mvm_vmm::hvf`
+  behind `hvf` (#6160).
 
 **Folds rejected.** No rule 1 exception was granted.
 
@@ -86,7 +88,7 @@ This records what is true on `origin/main`; it changes no decision below.
   `crates/mvm-compiler/tests/dependency_boundary.rs` test is the boundary.
 
 **What remains.** Order step 2 (the protocol still lives in
-`mvm-agentd/src/vsock`), the HVF substrate and the `host` move of step 3, step
+`mvm-agentd/src/vsock`), the `host` move of step 3, step
 6 (directory regrouping) and step 7. The regroup has not started; it changes
 paths that `mvmd`'s `mvmd-mvm` crate path-depends on (`mvm-client`,
 `mvm-contract`, `mvm-core`, `mvm-hostd`), so it waits for matching `mvmd`
@@ -332,9 +334,9 @@ Runtime re-exports may bridge an extraction, but must not duplicate ownership.
 | `DiskImage` re-export | Existing low VMM device type; its alias in the HVF facade follows `hvf` | Do not move its definition into raw HVF or make the underlying device type require the HVF feature. |
 | Private `sys` FFI/assembly | Keep existing `target_os = "macos"` framework externs, `all(target_os = "macos", target_arch = "aarch64")` assembly and `not(target_os = "macos")` unsupported stubs | No new OS support, no new calls on unsupported hosts, and no connection to the empty `hvf-live-validation` marker. |
 
-Source anchors are the [raw exports](../../crates/mvm-runtime/src/backends/hvf/mod.rs#L6-L36),
-[framework declarations](../../crates/mvm-runtime/src/backends/hvf/sys.rs#L163-L165)
-and [unsupported stubs](../../crates/mvm-runtime/src/backends/hvf/sys.rs#L250-L267).
+Source anchors are the [raw exports](../../crates/mvm-vmm/src/hvf/mod.rs#L6-L36),
+[framework declarations](../../crates/mvm-vmm/src/hvf/sys.rs#L163-L165)
+and [unsupported stubs](../../crates/mvm-vmm/src/hvf/sys.rs#L250-L267).
 Runtime's dependency selects the feature even when its own defaults are off,
 so existing runtime users do not silently lose those exports. This specifies
 source availability on existing consumers; it does not claim that the whole
@@ -963,8 +965,8 @@ The current architectural crates:
 | `mvm-contract` | The dependency-light leaf, serving two roles the rest of the workspace builds on. **(1) The `no_std` + `alloc`, `forbid(unsafe_code)` verification core**: the chain-signed audit-log verifier, the RFC 6962 Merkle module, the canonical Workload IR, and the wire/policy DTOs. Verify-only, so it needs no RNG, and it builds for `wasm32-unknown-unknown`, executes its suite under `wasm32-wasip1`, and compiles for `riscv32imac-unknown-none-elf` — a true bare-metal `*-none-*` target with no operating system — which is what lets the trust surface reach a microcontroller-class device that verifies a signed result without executing the workload. Note the riscv32 leg is a *compile* oracle, not an executing one. **(2) The external storage seam**: validated relative paths, portable entry/error types, the object-safe async `VolumeBackend` trait, its reusable conformance fixture, and a feature-gated canonical host-directory implementation — behind the `volume`/`local` features, which drop the crate to `std`. The default closure deliberately carries no async runtime, VMM, signing, guest-agent, or cloud-provider graph, so a fleet orchestrator can implement the mvm-owned contract without linking the host runtime. `mvm-core` and `mvm-runtime` re-export these exact items; downstream backend crates may depend on the leaf directly. No layer defines a mirror. |
 | `mvm-core` | Foundation types: IDs, config, protocol, signing, routing. Absorbs the execution-plan types, policy (including session security policy), and the crypto substrate (attestation, keystore, secret store, snapshot crypto). Runtime-free by default — `tokio` is gated behind the opt-in `hostd-transport` and `manifest-verify` features, and a workspace lint asserts the default dependency tree carries no async runtime. |
 | `mvm-sdk` | The authoring SDK: the runtime/record-mode SDK (`runtime.rs`), the builder, addon and pack surfaces, the schema emitters, and the language SDKs under `sdks/`. The canonical Workload IR is in `mvm-contract` (`ir/`) and the decorator (`decorator/`, parses source statically via AST — never runs user code on the host) is in `mvm-compiler`. |
-| `mvm-runtime` | Runtime orchestration: shell execution, VM lifecycle, UI, templates, backend selection and dispatch. It consumes `mvm-vmm`'s backend-neutral contracts and its Firecracker/libkrun/QEMU/Mock mechanics, and retains the raw HVF substrate under `backends/hvf` (decision 2 of this ADR moves it to `mvm-vmm`; not yet done). Its `storage::volume` module re-exports the mvm-owned volume contract and local implementation from `mvm-contract`; object-store construction and encrypted remote implementations live outside this repo, in the fleet orchestrator that consumes the leaf seam. Folds together the former `mvm`, `mvm-backend`, and `mvm-storage` crates. |
-| `mvm-vmm` | Backend-neutral VMM contracts and the in-house virtio device model: `VmmDriver`, device specifications, guest memory, virtqueues, and vsock egress bridging. `mvm-runtime` re-exports this seam. It also holds the host VMM mechanics behind those contracts: the Firecracker, HVF, libkrun and QEMU drivers behind their own features, and the Mock driver. Backend selection and lifecycle orchestration remain in `mvm-runtime`. |
+| `mvm-runtime` | Runtime orchestration: shell execution, VM lifecycle, UI, templates, backend selection and dispatch. It consumes `mvm-vmm`'s backend-neutral contracts and its Firecracker/libkrun/QEMU/Mock mechanics. Its `storage::volume` module re-exports the mvm-owned volume contract and local implementation from `mvm-contract`; object-store construction and encrypted remote implementations live outside this repo, in the fleet orchestrator that consumes the leaf seam. Folds together the former `mvm`, `mvm-backend`, and `mvm-storage` crates. |
+| `mvm-vmm` | Backend-neutral VMM contracts and the in-house virtio device model: `VmmDriver`, device specifications, guest memory, virtqueues, and vsock egress bridging. `mvm-runtime` re-exports this seam. It also holds the host VMM mechanics behind those contracts: the Firecracker, HVF, libkrun and QEMU drivers behind their own features (the raw HVF substrate under `hvf` with its driver), and the Mock driver. Backend selection and lifecycle orchestration remain in `mvm-runtime`. |
 | `mvm-build` | The Nix builder pipeline, the artifact cache and runtime-piece assembly. The builder-VM binaries are in `mvm-builder-guest`. |
 | `mvm-builder-guest` | The builder-VM binaries (`mvm-host-vm-init`, `mvm-builderd`, `stage0-init`) and the modules they share with the host that boots them, cross-compiled to static musl and embedded in `mvmctl`. |
 | `mvm-agentd` | The vsock protocol, console, in-guest integrations, and guest agent; the in-guest function-workload runner; small in-guest helper binaries (loopback DNS resolution, a loopback-TCP-to-vsock bridge) baked into the runtime overlay. Folds together the former `mvm-guest` and `mvm-guest-helpers` crates. |

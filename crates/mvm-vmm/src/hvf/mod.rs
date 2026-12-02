@@ -1,7 +1,7 @@
 //! HVF (`Hypervisor.framework`) backend for macOS / Apple Silicon.
 //!
-//! The raw substrate modules remain here; the `VmmDriver` implementation has
-//! moved to `mvm-vmm` and is re-exported below.
+//! The raw substrate modules live here; the `VmmDriver` implementation is
+//! `crate::driver::hvf` and is re-exported below.
 
 mod boot_smoke;
 mod console_smoke;
@@ -18,9 +18,9 @@ mod stop_wake;
 mod sys;
 mod vcpu;
 
-pub use mvm_vmm::driver::hvf::HvfDriver;
-pub use mvm_vmm::driver::hvf_bootargs::{default_bootargs, workload_bootargs};
-pub use mvm_vmm::vmm::virtio::DiskImage;
+pub use crate::driver::hvf::HvfDriver;
+pub use crate::driver::hvf_bootargs::{default_bootargs, workload_bootargs};
+pub use crate::vmm::virtio::DiskImage;
 
 pub use boot_smoke::{BootFault, BootProof, HvfError, MAGIC, boot_smoke, probe_available};
 pub use console_smoke::{ConsoleProof, console_smoke};
@@ -30,7 +30,7 @@ pub use kernel_boot::{
     boot_kernel_until,
 };
 
-/// Compatibility alias for examples/tests that still reach `backends::hvf::driver::HvfDriver`.
+/// Compatibility alias for examples/tests that still reach `hvf::driver::HvfDriver`.
 pub mod driver {
     pub use super::HvfDriver;
 }

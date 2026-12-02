@@ -34,7 +34,7 @@ delete resources belonging to another process or stale generation.
 
 | Area | Representative modules |
 |---|---|
-| Backend lifecycle | `backend`, `backends`, `driver`, `selection` |
+| Backend lifecycle | `backend`, `driver`, `selection` |
 | Machine state | `machine`, `lineage`, `catalog` |
 | Boot artifacts | `artifacts`, `image`, `base`, `sdk_sidecar` |
 | Build execution | `builder_runner`, `build_env` |

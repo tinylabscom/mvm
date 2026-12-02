@@ -44,6 +44,7 @@ Vsock modules provide the common guest transport and the egress bridge.
 | `vsock_egress_bridge` | Guest traffic mediation over vsock |
 | `post_restore` | State repair and validation after restore |
 | `driver::{fc, hvf, libkrun, qemu}`, `fc` | Concrete drivers and Firecracker host mechanics, one feature each |
+| `hvf` | Raw `Hypervisor.framework` substrate the HVF driver boots on (`hvf` feature) |
 | `mock` | Hypervisor-free `VmmDriver` test double |
 | `run_sidecars` | Clearing a run's leftover sidecars before the next boot |
 

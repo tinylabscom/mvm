@@ -1,7 +1,7 @@
 //! One attempt to publish a paused machine's snapshot.
 //!
 //! Every failure is a `String` for the host, not an error for the run loop:
-//! see `mvm_vmm::host::snapshot_publish` for why a refusal must not end the
+//! see `crate::host::snapshot_publish` for why a refusal must not end the
 //! machine.
 
 use std::path::Path;
@@ -19,7 +19,7 @@ pub(super) struct SnapshotAttempt<'a> {
     pub devices: &'a [&'a dyn SnapshotDeviceState],
     /// Every CPU beyond the boot CPU, already parked, in CPU order.
     pub secondary_states: Vec<HvfVcpuState>,
-    pub runtime_observer: Option<&'a mvm_vmm::runtime_artifacts::Observer>,
+    pub runtime_observer: Option<&'a crate::runtime_artifacts::Observer>,
     pub guest_ram: &'a GuestRam,
     pub request: &'a Path,
     pub ram: &'a Path,
@@ -34,7 +34,7 @@ impl SnapshotAttempt<'_> {
     /// signal that both files are complete, so neither may be visible
     /// half-written.
     pub(crate) fn publish(self) -> Result<(), String> {
-        use mvm_vmm::host::snapshot_publish::{consume_request, output_for, read_request};
+        use crate::host::snapshot_publish::{consume_request, output_for, read_request};
         // Outputs carry the request's identity, so finishing a request its caller
         // abandoned writes files only that caller's sweep will look at.
         let (body, nonce) = read_request(self.request)?;

@@ -40,6 +40,10 @@ use super::stop_wake::{RunOver, wake_until_done};
 use super::sys::*;
 use super::vcpu::{esr_ec, next_pc};
 use super::{BootFault, default_bootargs};
+use crate::host::process_usage;
+use crate::quota::{
+    QuotaConfig, QuotaPolicy, SummedClock, ThreadCpuClock, ThreadCpuHandle, VcpuQuota,
+};
 use crate::vmm::device::Pl011;
 use crate::vmm::device_state::SnapshotDeviceState;
 use crate::vmm::fdt;
@@ -51,10 +55,6 @@ use crate::vmm::virtio_rng::VirtioRng;
 use crate::vmm::vsock::VirtioVsock;
 use mvm_core::usage_capture::{Mechanism, Metric, UsageCapture};
 use mvm_core::vcpu_quota::VcpuQuotaRecord;
-use mvm_vmm::host::process_usage;
-use mvm_vmm::quota::{
-    QuotaConfig, QuotaPolicy, SummedClock, ThreadCpuClock, ThreadCpuHandle, VcpuQuota,
-};
 
 /// Guest RAM base (2 GiB, per the aarch64 Linux boot convention). The GIC +
 /// PL011 sit below RAM so their accesses fault out as MMIO.
@@ -278,7 +278,7 @@ pub struct KernelBootResult {
     pub shutdown_timing: Option<KernelShutdownTiming>,
     /// What the teardown scrub did to the guest RAM mapping. Present when the
     /// run ended in an orderly teardown; a killed supervisor leaves none.
-    pub ram_scrub: Option<mvm_vmm::host::hvf_supervisor::HvfRamScrubRecord>,
+    pub ram_scrub: Option<crate::host::hvf_supervisor::HvfRamScrubRecord>,
     /// What the machine consumed, measured from inside the run.
     ///
     /// The vCPU CPU time can only be read while the vCPU threads are alive, so
@@ -396,7 +396,7 @@ impl<'a> KernelBootUntilParamsBuilder<'a> {
     /// Select literal transport text, not an authentication or admission proof.
     /// Unlike the dev path this never applies defaults or environment overrides.
     pub fn literal_bootargs(mut self, args: &str) -> std::io::Result<Self> {
-        mvm_vmm::host::hvf_supervisor::refuse_bootarg_overrides()?;
+        crate::host::hvf_supervisor::refuse_bootarg_overrides()?;
         self.literal_bootargs = Some(args.to_owned());
         Ok(self)
     }
@@ -778,7 +778,7 @@ struct RunInputs {
     builder_control_sockets: Vec<(u32, PathBuf)>,
     /// Host console log the PL011 mirrors guest output into as it arrives.
     console_log: Option<PathBuf>,
-    runtime_observer: Option<mvm_vmm::runtime_artifacts::Observer>,
+    runtime_observer: Option<crate::runtime_artifacts::Observer>,
     console_sink: Option<Box<dyn std::io::Write + Send>>,
     pause_state: Option<PathBuf>,
     snapshot_request: Option<PathBuf>,
@@ -791,8 +791,8 @@ struct RunInputs {
     handoff_socket: Option<PathBuf>,
     handoff_root: Option<PathBuf>,
     handoff_verify_key: Option<String>,
-    handoff_accepted: Option<mvm_vmm::hvf_handoff::HandoffAcceptedSender>,
-    capture_control: Option<mvm_vmm::hvf_handoff::CaptureControlSender>,
+    handoff_accepted: Option<crate::hvf_handoff::HandoffAcceptedSender>,
+    capture_control: Option<crate::hvf_handoff::CaptureControlSender>,
     /// CPU share to enforce via the in-process vCPU quota scheduler.
     cpu_millicores: Option<u32>,
     /// Where to write the measured quota record on exit.
@@ -885,7 +885,7 @@ struct MachineShared<'a> {
     stop: &'static AtomicBool,
     /// The supervisor's pause request.
     paused: &'static AtomicBool,
-    handoff_fence: Option<&'a mvm_vmm::hvf_handoff::HandoffFence>,
+    handoff_fence: Option<&'a crate::hvf_handoff::HandoffFence>,
     /// Set by whichever vCPU leaves its run loop first. Every other CPU reads
     /// it as a stop, which is what turns one CPU taking `PSCI SYSTEM_OFF` into
     /// the whole machine ending rather than the rest spinning on in a guest
@@ -1045,7 +1045,7 @@ struct PrimaryRun<'a> {
     /// writing it would have them racing to create and remove the same path.
     pause_ack: Arc<AtomicBool>,
     pause_state: Option<PathBuf>,
-    runtime_observer: Option<mvm_vmm::runtime_artifacts::Observer>,
+    runtime_observer: Option<crate::runtime_artifacts::Observer>,
     snapshot: SnapshotPaths,
     /// CPUs this machine has. A snapshot frame holds one vCPU's registers, so a
     /// request that arrives on a machine with more is refused rather than
@@ -1166,7 +1166,7 @@ fn run_primary<B: run::DeviceBus>(
                     frame: frame_path,
                 }
                 .publish();
-                mvm_vmm::host::snapshot_publish::settle_attempt(
+                crate::host::snapshot_publish::settle_attempt(
                     request_path,
                     &mut last_refusal,
                     outcome,
@@ -1658,7 +1658,7 @@ unsafe fn run(
         super::host_channels::install_console_sink(&mut uart, console_log.as_deref(), console_sink);
         let handoff_fence = capture_control
             .as_ref()
-            .map(|_| Arc::new(mvm_vmm::hvf_handoff::HandoffFence::new(vcpus as usize)));
+            .map(|_| Arc::new(crate::hvf_handoff::HandoffFence::new(vcpus as usize)));
         let (uart_control, uart_requests) = std::sync::mpsc::sync_channel(1);
         if capture_control.is_some() {
             uart.handoffs_from(uart_requests);
@@ -1787,10 +1787,7 @@ unsafe fn run(
                 handoff_verify_key.as_deref(),
                 stop,
             ) {
-                mvm_vmm::agent_debug::line(
-                    "handoff",
-                    format_args!("control setup failed: {error}"),
-                );
+                crate::agent_debug::line("handoff", format_args!("control setup failed: {error}"));
                 return Err(HvfError::SnapshotState("handoff control setup failed"));
             }
             if let Some(sender) = handoff_accepted {
@@ -2316,7 +2313,7 @@ mod tests {
     fn the_booted_tree_describes_exactly_the_cpus_the_vmm_creates() {
         for requested in [0u32, 1, 2, 4, 8] {
             let vcpus = super::effective_vcpus(requested);
-            let dtb = mvm_vmm::vmm::fdt::build_dtb(
+            let dtb = crate::vmm::fdt::build_dtb(
                 "console=ttyAMA0",
                 0x8000_0000,
                 0x2000_0000,
@@ -2684,7 +2681,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir
             .path()
-            .join(mvm_vmm::host::hvf_supervisor::RESTORE_READY_FILE);
+            .join(crate::host::hvf_supervisor::RESTORE_READY_FILE);
         std::fs::write(&marker, b"stale").unwrap();
         publish_ready_marker(&marker).unwrap();
         assert_eq!(std::fs::read(&marker).unwrap(), b"ready\n");

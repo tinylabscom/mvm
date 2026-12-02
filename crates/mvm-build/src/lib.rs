@@ -125,7 +125,7 @@ pub mod guest_elf;
 #[cfg(unix)]
 pub mod guest_libc;
 /// Config contract for the `mvm-hvf-supervisor` per-VM host process (raw HVF
-/// macOS backend, raw HVF backend). Shared by `mvm_runtime::backends::hvf` (writer) + the bin.
+/// macOS backend, raw HVF backend). Shared by `mvm_vmm::driver::hvf` (writer) + the bin.
 /// Universal initramfs build + cache resolution.
 #[cfg(unix)]
 pub mod initramfs;

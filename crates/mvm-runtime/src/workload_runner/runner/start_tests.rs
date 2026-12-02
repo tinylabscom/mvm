@@ -2,12 +2,12 @@
 #![cfg(test)]
 
 use super::{test_support::*, *};
-use crate::backends::hvf::HvfDriver;
 use crate::driver::MockDriver;
 use mvm_agentd::vsock::{BROKER_PORT, EGRESS_PORT, GUEST_AGENT_PORT};
 use mvm_core::plan::{Nonce, SecretBinding, SecretSource, VerbGrant, VerbId};
 use mvm_core::protocol::vm_backend::VerbGrantEnvelope;
 use mvm_core::util::test_env::TestEnv;
+use mvm_vmm::hvf::HvfDriver;
 
 /// A guard that did register — the only inner variant a test can build
 /// without a live daemon, and its Drop is a no-op.

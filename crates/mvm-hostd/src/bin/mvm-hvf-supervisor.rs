@@ -1,8 +1,8 @@
 //! `mvm-hvf-supervisor` — one process per raw-HVF guest.
 //!
 //! Reads an [`mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig`] JSON document on
-//! stdin (written by `mvm_runtime::backends::hvf`), self-signs the `hypervisor`
-//! entitlement, boots the guest via `mvm_runtime::backends::hvf::boot_kernel` (which drives
+//! stdin (written by `mvm_vmm::hvf`), self-signs the `hypervisor`
+//! entitlement, boots the guest via `mvm_vmm::hvf::boot_kernel` (which drives
 //! the unified `vmm::run` loop), captures its console to the configured log, and
 //! writes/removes a PID file so the backend can confirm launch and stop/status
 //! the VM. macOS / Apple-silicon only; a stub elsewhere so the workspace links.
@@ -649,17 +649,14 @@ extern "C" fn on_resume_signal(_: libc::c_int) {
 fn restore_image_from(
     cfg: &mvm_vmm::host::hvf_supervisor::HvfSupervisorConfig,
     files: Option<[std::fs::File; 2]>,
-) -> anyhow::Result<Option<mvm_runtime::backends::hvf::snapshot::RestoreImage>> {
+) -> anyhow::Result<Option<mvm_vmm::hvf::snapshot::RestoreImage>> {
     use anyhow::Context;
     if cfg.restore_descriptors()?.is_none() {
         anyhow::ensure!(files.is_none(), "unexpected owned restore files");
         return Ok(None);
     }
     let [ram, frame] = files.context("restore files were not adopted at startup")?;
-    Ok(Some(mvm_runtime::backends::hvf::snapshot::RestoreImage {
-        ram,
-        frame,
-    }))
+    Ok(Some(mvm_vmm::hvf::snapshot::RestoreImage { ram, frame }))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -885,26 +882,26 @@ fn run() -> anyhow::Result<()> {
         );
         let held = checked.or(data);
         let img = if let Some(file) = held {
-            mvm_runtime::backends::hvf::DiskImage::readonly_file(file)?
+            mvm_vmm::hvf::DiskImage::readonly_file(file)?
         } else if d.read_only {
-            mvm_runtime::backends::hvf::DiskImage::open(&d.path, true)
+            mvm_vmm::hvf::DiskImage::open(&d.path, true)
                 .with_context(|| format!("open read-only disk {}", d.path.display()))?
         } else if d.ephemeral {
             let bytes = std::fs::read(&d.path)
                 .with_context(|| format!("read ephemeral disk {}", d.path.display()))?;
-            mvm_runtime::backends::hvf::DiskImage::mem(bytes)
+            mvm_vmm::hvf::DiskImage::mem(bytes)
         } else if cfg.writable_disk_fds.is_empty()
             && (cfg.exclusive_image_lock.is_some() || cfg.trusted_builder_egress)
         {
             // The persistent builder's pre-existing supervisor-owned sidecar
             // protocol is separate from user-volume descriptor custody.
-            mvm_runtime::backends::hvf::DiskImage::open(&d.path, false)
+            mvm_vmm::hvf::DiskImage::open(&d.path, false)
                 .with_context(|| format!("open read-write disk {}", d.path.display()))?
         } else {
             let backing = writable_files.take_disk(index)?.context(
                 "persistent writable disk has no inherited original backing; refusing path fallback",
             )?;
-            mvm_runtime::backends::hvf::DiskImage::writable_file(backing)
+            mvm_vmm::hvf::DiskImage::writable_file(backing)
                 .with_context(|| format!("adopt read-write disk {}", d.path.display()))?
         };
         if let Some(artifact) =
@@ -1104,20 +1101,16 @@ fn run() -> anyhow::Result<()> {
     drop(diagnostics);
     mvm_core::launch_trace::lap("capture_setup_and_pid_publish");
     let kernel_boot = match held_kernel.as_ref() {
-        Some(kernel) => mvm_runtime::backends::hvf::KernelBootUntilParams::builder_descriptor(
-            kernel,
-            &cfg.kernel,
-            timeout,
-        ),
-        None => {
-            mvm_runtime::backends::hvf::KernelBootUntilParams::builder_file(&cfg.kernel, timeout)
+        Some(kernel) => {
+            mvm_vmm::hvf::KernelBootUntilParams::builder_descriptor(kernel, &cfg.kernel, timeout)
         }
+        None => mvm_vmm::hvf::KernelBootUntilParams::builder_file(&cfg.kernel, timeout),
     };
     let kernel_boot = match &checked_images {
         Some(images) => kernel_boot.literal_bootargs(images.cmdline())?,
         None => kernel_boot,
     };
-    let result = mvm_runtime::backends::hvf::boot_kernel_until(
+    let result = mvm_vmm::hvf::boot_kernel_until(
         kernel_boot
             .initramfs(initramfs.as_deref())
             .disks(disks)
@@ -1126,7 +1119,7 @@ fn run() -> anyhow::Result<()> {
             .paused(&PAUSED)
             .cpu_millicores(cfg.cpu_millicores)
             .quota_record(cfg.quota_record.clone())
-            .channels(mvm_runtime::backends::hvf::HostChannels {
+            .channels(mvm_vmm::hvf::HostChannels {
                 agent_socket: cfg.agent_socket.clone(),
                 substitution_socket: cfg.substitution_socket.clone(),
                 egress_relay: cfg.egress_relay_socket.clone(),
