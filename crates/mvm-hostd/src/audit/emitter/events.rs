@@ -104,9 +104,11 @@ pub mod agent_prompt_audit {
         /// Fingerprint `prompt`, naming the artifact it was recorded under.
         #[must_use]
         pub fn of(prompt: &[u8], replay_input_digest: &str) -> Self {
-            use sha2::Digest as _;
             Self {
-                sha256: format!("sha256:{}", hex::encode(sha2::Sha256::digest(prompt))),
+                sha256: format!(
+                    "sha256:{}",
+                    hex::encode(mvm_contract::crypto::sha256(prompt))
+                ),
                 bytes: prompt.len(),
                 replay_input_digest: replay_input_digest.to_string(),
             }

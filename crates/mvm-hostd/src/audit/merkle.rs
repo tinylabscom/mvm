@@ -517,7 +517,7 @@ pub fn sign_root_in(
     signing_key: &ed25519_dalek::SigningKey,
 ) -> Result<mvm_contract::merkle::SignedAuditRoot> {
     use base64::Engine as _;
-    use ed25519_dalek::Signer as _;
+    use mvm_crypto::backend::{Selected, SigningBackend as _};
 
     let vk = signing_key.verifying_key();
     let (root, tree_size) = build_root_in(audit_dir, tenant, &vk)?;
@@ -526,13 +526,14 @@ pub fn sign_root_in(
     let payload =
         mvm_contract::merkle::root_signing_bytes(tenant, tree_size, &root_hash, &timestamp)
             .map_err(|e| anyhow::anyhow!("serializing Merkle root signing payload: {e}"))?;
-    let signature = signing_key.sign(&payload);
+    let signature = Selected::ed25519_sign(&signing_key.to_bytes(), &payload)
+        .map_err(|err| anyhow::anyhow!("signing Merkle root: {err}"))?;
     Ok(mvm_contract::merkle::SignedAuditRoot {
         tenant: tenant.to_string(),
         tree_size,
         root_hash,
         timestamp,
-        signature: base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+        signature: base64::engine::general_purpose::STANDARD.encode(signature),
         signer_pubkey: hex::encode(vk.to_bytes()),
     })
 }

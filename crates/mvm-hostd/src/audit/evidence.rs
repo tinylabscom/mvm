@@ -6,7 +6,6 @@
 //! emitter works".
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
 
 use crate::audit::signer::PlanAuditEntry;
 
@@ -41,13 +40,14 @@ pub struct EmittedEvidence {
 /// what makes a citation to an audit entry resolvable rather than decorative.
 pub fn audit_entry_digest_hex(entry: &PlanAuditEntry) -> Result<String> {
     let bytes = serde_json::to_vec(entry).context("serializing audit entry for its digest")?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    Ok(hex::encode(mvm_contract::crypto::sha256(&bytes)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mvm_core::plan::TenantId;
+    use sha2::{Digest, Sha256};
 
     fn entry(event: &str) -> PlanAuditEntry {
         PlanAuditEntry {

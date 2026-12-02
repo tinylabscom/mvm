@@ -10,13 +10,13 @@ and claim witnesses belong to the dependent mailbox issues.
 **Tracks:** [#4622](https://github.com/tinylabscom/mvm/issues/4622) and
 [#4627](https://github.com/tinylabscom/mvm/issues/4627)
 **Implemented by:** #4628, #4629, #4630, #4631, #4632, #4633, and #4635
-**Supersedes:** ADR-046 for mailbox identity, envelope ownership, delivery,
-durability, storage, host-blindness, and the `mvmd` boundary. ADR-046 remains a
-proposed design for its non-mailbox lanes and their migration.
+**Supersedes:** decision record 046 (the secure message fabric) for mailbox identity, envelope ownership, delivery,
+durability, storage, host-blindness, and the `mvmd` boundary. Decision record 046 was a
+proposal, retired on 2026-12-01 with its non-mailbox lanes unimplemented: see specs/README.md §"Retired proposals".
 **Reconciles:** ADR-062 §0. The workload actor model remains, but its inbox uses
 the contract and identities defined here.
-**Complements:** ADR-001, ADR-014, ADR-020, ADR-023, ADR-023 §"Decision record 003", ADR-045,
-ADR-047, and ADR-056.
+**Complements:** ADR-001, ADR-014, ADR-020, ADR-023, ADR-023 §"Decision record 003", and
+ADR-056.
 
 Acceptance of this architecture is not an implementation or security-claim
 promotion. Until its dependent witnesses pass, no release may advertise a
@@ -33,10 +33,11 @@ NIC, stdin, telemetry, FlowMux, or a fleet coordinator into a second protocol.
 Earlier proposed ADRs established useful constraints but assigned mailbox
 authority too broadly:
 
-- ADR-046 combined mailboxes with streams, telemetry, input, system events,
+- Decision record 046 combined mailboxes with streams, telemetry, input, system events,
   SQLite shards, and `mvmd` committed-command groups.
-- The original workload actor model (now ADR-062 §0) selected ADR-046's
-  `mvm_contract::fabric` vocabulary and one `ExclusiveInbox` per workload.
+- The original workload actor model (now ADR-062 §0) selected decision record
+  046's fabric vocabulary (a proposed `mvm_contract` module that was never
+  written) and one `ExclusiveInbox` per workload.
 - Prototype mailbox DTOs and crypto live in `mvmd`, even though standalone
   `mvm` must work without `mvmd`.
 
@@ -215,9 +216,13 @@ Version 1 has three application message kinds:
   the declared admission level;
 - `reply` names the original correlation ID and the exact reply capability.
 
+<!-- absent:begin -->
+
 Version 1 has no lossy `best_effort_cast`. Adding one requires a distinct kind,
 API name, receipt, and bounds; it may never be an overload behavior for
 ordinary `cast`.
+
+<!-- absent:end -->
 
 Timeout and cancellation are observations, not rollback:
 
@@ -263,16 +268,16 @@ epoch, and ordering scope. Gaps block only that scope until the missing
 sequence arrives, expires, or receives a terminal disposition. There is no
 order across senders, mailboxes, or epochs and no global total order.
 
-`accepted_local_durable` is a distinct version-two destination receipt: the
-encrypted envelope, deduplication identity, and required delivery state are
-fsynced outside the source VM's lifetime before signing. Its locally fsynced
-chain head permits ordinary process-crash recovery but does not detect a whole
-host rollback or survive destruction of all host storage. It is available to
-standalone MVM without a fleet service or hardware dependency. The existing
-version-one `accepted_durable` remains reserved for independently witnessed
-rollback protection; an old receipt must never be relabeled as local durability,
-and version-one readers reject the new outcome. Neither receipt implies that an
-application processed or ACKed the message.
+`DeliveryOutcome::AcceptedLocalDurable` is a distinct version-two destination
+receipt: the encrypted envelope, deduplication identity, and required delivery
+state are fsynced outside the source VM's lifetime before signing. Its locally
+fsynced chain head permits ordinary process-crash recovery but does not detect
+a whole host rollback or survive destruction of all host storage. It is
+available to standalone MVM without a fleet service or hardware dependency. The
+existing version-one `DeliveryOutcome::AcceptedDurable` remains reserved for
+independently witnessed rollback protection; an old receipt must never be
+relabeled as local durability, and version-one readers reject the new outcome.
+Neither receipt implies that an application processed or ACKed the message.
 
 An exact same-ID, same-ciphertext retry of locally accepted history returns the
 original signed version-two local receipt, including its original observation
@@ -291,11 +296,12 @@ unverifiable replies keep the operation pending or yield a typed terminal
 refusal. An already-dispatched envelope is not rewritten for a replacement
 epoch, and this rule does not authorize transfer of an accepted message.
 
-`accepted_ephemeral` means the message is owned by the named live mailbox
-epoch. If that epoch terminates, the signed epoch-terminal observation closes
-the volatile queue; senders that need recovery use stable IDs and retry into a
-newly authorized epoch. A partitioned observer may remain uncertain until
-reconciliation; the protocol does not invent a terminal fact it cannot observe.
+`DeliveryOutcome::AcceptedEphemeral` means the message is owned by the named
+live mailbox epoch. If that epoch terminates, the signed epoch-terminal
+observation closes the volatile queue; senders that need recovery use stable
+IDs and retry into a newly authorized epoch. A partitioned observer may remain
+uncertain until reconciliation; the protocol does not invent a terminal fact it
+cannot observe.
 
 ### 7. Durability, retry, poison messages, and dead letters
 
@@ -365,7 +371,7 @@ and ordering scope. The host-blind router does not evaluate these selectors.
 
 The receiver maintains bounded indexes and a policy-capped candidate window.
 One receive operation examines at most 256 candidates and returns a typed
-`scan_bound_reached` result rather than scanning the whole mailbox. Aging gives
+scan_bound_reached result rather than scanning the whole mailbox. Aging gives
 older eligible messages priority within a selector, and each selector has a
 bounded consecutive-match budget so a hot pattern cannot starve other ready
 messages. Unsupported selectors are refused; arbitrary predicates and payload
@@ -390,7 +396,7 @@ observation_uncertain
 ```
 
 Only the first three are terminal for the named epoch. A timeout, partition,
-or transport failure produces `observation_uncertain`, never a fabricated
+or transport failure produces observation_uncertain, never a fabricated
 death claim. Delayed events for an older epoch cannot affect a current owner.
 
 A link is two accepted monitor leases plus a declared propagation policy; it
@@ -787,7 +793,7 @@ D7 blocks nothing; it is settled.
 
 ## Alternatives rejected
 
-### Keep ADR-046's conversation-shard protocol as the mailbox authority
+### Keep decision record 046's conversation-shard protocol as the mailbox authority
 
 Rejected. It makes local delivery vocabulary depend on data groups and
 committed positions owned by optional fleet consensus. Mailbox identity and

@@ -22,7 +22,6 @@ use mvm_contract::assurance::{
     AssuranceId, EvidenceRef, HostObservation, MvmBinding, SessionGrant, Sha256Digest, TrialVerdict,
 };
 use mvm_core::plan::ExecutionPlan;
-use sha2::{Digest, Sha256};
 
 use super::emitter::AuditEmitter;
 use super::evidence::{EmittedEvidence, EvidenceReceipt, audit_entry_digest_hex};
@@ -88,7 +87,7 @@ pub fn resolve_audit_ref(chain_path: &Path, reference: &EvidenceRef) -> Result<O
             )
             .context("re-serializing an audit entry")?,
         };
-        if hex::encode(Sha256::digest(&bytes)) == want {
+        if hex::encode(mvm_contract::crypto::sha256(&bytes)) == want {
             return Ok(Some(line.to_string()));
         }
     }

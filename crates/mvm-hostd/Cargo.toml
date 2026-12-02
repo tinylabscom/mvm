@@ -113,8 +113,13 @@ mvm-http.workspace = true
 # The Workload IR (`SecretRef`, `AuthType`, `HealthCheck`, `host_matches`,
 # …) the keyholder + supervisor + healthcheck modules resolve against,
 # plus the audit-chain verifier. Direct dep on the no_std foundation
-# crate the IR lives in.
-mvm-contract.workspace = true
+# crate the IR lives in. `host-crypto` routes its audit-chain hashing and
+# Ed25519 operations through the mvm-crypto backend funnel (byte-identical
+# in default builds; the validated module under `fips`).
+mvm-contract = { workspace = true, features = ["host-crypto"] }
+# The crypto-backend funnel the audit chain's digests and signatures go
+# through directly (chain links, transparency roots, receipt digests).
+mvm-crypto.workspace = true
 # `mvm-runtime` provides the `VmBackend` implementations dispatched from
 # `AnyBackend`.
 mvm-runtime.workspace = true
@@ -219,10 +224,10 @@ manifest-verify = ["mvm-core/manifest-verify"]
 # Enable the host-side eBPF/procfs egress telemetry probe in the supervisor.
 # Off by default so the Aya dependency tree does not inflate mvmctl's closure.
 ebpf-telemetry = ["dep:aya"]
-# FIPS 140-3 profile crypto seam (forwards to mvm-crypto via mvm-core;
-# Linux-only). Mutually exclusive with `ebpf-telemetry` — enforced by a
-# compile_error in lib.rs.
-fips = ["mvm-core/fips"]
+# FIPS 140-3 profile crypto seam (forwards to mvm-crypto via mvm-core and
+# to mvm-contract's funnel routing; Linux-only). Mutually exclusive with
+# `ebpf-telemetry` — enforced by a compile_error in lib.rs.
+fips = ["mvm-core/fips", "mvm-contract/fips"]
 # Enable the wasm-container backend in the depended-on runtime crate, so the
 # data-governance witness (tests/wasm_egress_witness.rs) can drive a real
 # WasmBackend through this crate's real SubstitutionService/audit chain. Test-only

@@ -14,11 +14,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use mvm_core::protocol::audit_signer::AuditSignerErrorCode;
 use mvm_core::security::SIG_ALG_ED25519;
+use mvm_crypto::backend::{Selected, SigningBackend as _};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::audit_signer::canonical::CanonicalEntry;
 
@@ -169,10 +169,11 @@ impl Chain {
         // entry_hash = SHA256(prev_hash || canonical_bytes).
         let entry_hash = compute_entry_hash(&entry.prev_hash, &canonical_bytes);
         // Sign the canonical bytes.
-        let sig = self.signing_key.sign(&canonical_bytes);
+        let sig = Selected::ed25519_sign(&self.signing_key.to_bytes(), &canonical_bytes)
+            .map_err(|_| AuditSignerErrorCode::InternalError)?;
         let on_disk = OnDiskEntry {
             canonical: base64_encode(&canonical_bytes),
-            sig: base64_encode(&sig.to_bytes()),
+            sig: base64_encode(&sig),
             sig_alg: SIG_ALG_ED25519,
             entry_hash: entry_hash.clone(),
         };
@@ -287,10 +288,10 @@ fn read_secondary_head(secondary_head_path: &Path) -> Result<Option<String>> {
 /// canonical bytes. Shared by the writer ([`Chain::append`]) and the
 /// verifier (`super::verify`) so the two computations can't drift.
 pub(crate) fn compute_entry_hash(prev_hash: &str, canonical_bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(prev_hash.as_bytes());
-    hasher.update(canonical_bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(mvm_contract::crypto::sha256_parts(&[
+        prev_hash.as_bytes(),
+        canonical_bytes,
+    ]))
 }
 
 // hex + base64 — kept tiny so we don't pull in extra workspace deps.
