@@ -874,7 +874,7 @@ with `MVM_HOME`; `rm -rf ~/.mvm` removes every trace):
 | `ci-main.yml` | Push to main, manual dispatch | The slow lanes (feature suites, BDD, aarch64, release-profile and musl witnesses, eBPF, Linux coverage, Nix evaluation, boot ceiling), gated by `Test (main)`; a pull request and the merge queue never list them |
 | `release.yml` | Tags matching `v*` | Builds 3 platform binaries (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), creates GitHub Release |
 | `publish-crates.yml` | Manual dispatch with a tag (dry run by default); pull requests that change the publish machinery run the dry run | Publishes the public crate (`mvm-contract`) to crates.io; every other crate is `publish = false` |
-| `workers.yml` | Website change merged to main, release, version tag, or manual dispatch | Deploys docs to Cloudflare Workers Static Assets |
+| `workers.yml` | Website change merged to main, dispatch from `release.yml` after promotion, or manual dispatch | Deploys docs to Cloudflare Workers Static Assets |
 
 Two rules keep that split honest:
 

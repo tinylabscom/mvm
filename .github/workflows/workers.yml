@@ -1,12 +1,9 @@
 name: Deploy site to Cloudflare Workers
 
-# Deploy after website source lands on main. Published releases and manual
-# dispatch remain supported so release publishing and operator retries keep the
-# same deployment path. Product tag pushes are dispatched by release.yml only
-# after the release assets exist.
+# Deploy after website source lands on main. release.yml dispatches this
+# workflow after promotion (GITHUB_TOKEN release events start no workflow), and
+# operators retry by manual dispatch.
 on:
-  release:
-    types: [published]
   push:
     branches:
       - main
