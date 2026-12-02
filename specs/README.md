@@ -48,3 +48,24 @@ Extract enduring decisions into ADRs and user-facing guidance into the public
 documentation. The plans, notes and ledgers that used to live here were removed
 in the 2026-11 cleanup; the last commit that carried them is tagged
 `specs-archive-2026-11-02`.
+
+## Retired proposals
+
+On 2026-12-01 three Proposed decision records were deleted. Nothing
+implemented them, and design discussion belongs in issues.
+
+- 045, "Capability-secure intelligent workflow controllers": workflow
+  controller workloads holding delegated lifecycle authority over exact
+  workload templates, with AI choosing only among compiled actions and tool
+  calls dispatched through the broker.
+- 046, "The secure message fabric is the local workload communication data
+  plane": one closed set of message lanes (mailbox, functional stream,
+  telemetry, input, system) to replace the stream plane's transport. ADR-057
+  had already taken over its mailbox part.
+- 047, "The agent memory plane": per-task agent memory as a plan-bound broker
+  service that records facts, never authority.
+
+The full text is in git history:
+`git show a16d9a57b2c4b0089208ed0343910bd86511af8e:specs/adrs/045-capability-secure-intelligent-workflow-controllers.md`,
+and the same commit holds `specs/adrs/046-secure-message-fabric.md` and
+`specs/adrs/047-agent-memory-plane.md`.
