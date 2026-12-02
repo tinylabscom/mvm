@@ -1188,11 +1188,23 @@ mod tests {
         // The policy gates arrive through the driver, so the lane pins the
         // driver and `check_all`'s own tests pin the table's contents.
         // Asserting a particular gate's step here again would just be the
-        // sixty-step list in another file.
-        assert!(lint_policy.contains("cargo run -p xtask -- check-all"));
-        assert!(lint_policy.contains("bash scripts/cargo-target-dir-guard.test.sh"));
-        assert!(lint_policy.contains("bash scripts/dev-run-guard.test.sh"));
+        // sixty-step list in another file. The lane's diff-independent steps
+        // are the Justfile's `lint invariant`, so that is where they are pinned.
+        assert!(lint_policy.contains("run: just lint invariant"));
         assert!(lint_policy.contains("Policy gates (check-abi-layout) (single-network-path)"));
+        let justfile =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Justfile"))
+                .expect("Justfile must be readable");
+        for step in [
+            "cargo run -p xtask -- check-all",
+            "bash scripts/cargo-target-dir-guard.test.sh",
+            "bash scripts/dev-run-guard.test.sh",
+        ] {
+            assert!(
+                justfile.contains(step),
+                "`just lint invariant` must run {step}"
+            );
+        }
         assert!(
             crate::check_all::GATES
                 .iter()

@@ -28,9 +28,9 @@ name: Installer compat
 # public container registries, so a red run can be an outage rather than a
 # regression, and a merge must not wait on either. The pure logic that decides
 # each verdict is gated on every pull request instead, by
-# scripts/installer-compat/installer-compat.test.sh in ci.yml. A scheduled
-# failure opens a tracking issue (the `report` job), since nobody is watching a
-# cron run.
+# scripts/installer-compat/installer-compat.test.sh in ci.yml's
+# `just lint invariant`. A scheduled failure opens a tracking issue (the
+# `report` job), since nobody is watching a cron run.
 #
 # Hosted macOS runners cannot boot a guest, so the macOS lanes stop at install,
 # --version, doctor and uninstall. Booting is the documented-surface e2e lane's
