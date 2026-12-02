@@ -1981,7 +1981,7 @@ and the missing walk, not Sigstore. The published `v0.28.0-rc.2`, `rc.4` and
   surface the boundary-language decision above governs.
 - `specs/adrs/023-secrets-subsystem-egress-substitution.md` — the
   substitution mechanism behind claim 13 and preview claim 16.
-- `specs/adrs/024-wasm-sandbox-backend.md` — the `wasm-sandbox` backend's
-  own decision record.
+- `specs/adrs/007-vmbackend-single-trait.md` §"Decision record 024" — the
+  `wasm-sandbox` backend's own decision record.
 - `CLAUDE.md` §"Security model" — a one-line-per-claim index pointing at
   this ADR; the ledger above stays authoritative.
