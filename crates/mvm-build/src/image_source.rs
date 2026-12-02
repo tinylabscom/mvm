@@ -49,10 +49,10 @@ pub mod repository_fixture;
 #[cfg(unix)]
 pub use build::build_target_for_pair;
 pub use build::{
-    EMIT_MANIFEST_SCRIPT, EmitRequest, HOST_BINARIES_SCRIPT, LocalImageBuildError, OutputFile,
-    OutputFormat, PairBuild, PairBuildHooks, TargetContract, build_host_binaries,
-    build_target_for_pair_with, contract_for, emit_argv, emit_local_manifest, render_build_script,
-    stage_contract_files, stage_overlay_contract_files, stage_work_tree,
+    EmitRequest, HOST_BINARIES_SCRIPT, LocalImageBuildError, OutputFile, OutputFormat, PairBuild,
+    PairBuildHooks, TargetContract, build_host_binaries, build_target_for_pair_with, contract_for,
+    emit_local_manifest, render_build_script, stage_contract_files, stage_overlay_contract_files,
+    stage_work_tree,
 };
 #[cfg(unix)]
 pub(crate) use cache::verify_local_cache_entry_record;

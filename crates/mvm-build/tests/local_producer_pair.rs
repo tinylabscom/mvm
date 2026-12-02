@@ -215,7 +215,6 @@ fn in_process_producer_and_strict_consumer_preserve_schema3_contract() {
                 let out = temp.path().join(format!("{dirty}-{arch}-{profile}"));
                 emit_local_manifest(&EmitRequest {
                     images_root: &images,
-                    legacy_mvm_root: None,
                     arch,
                     builder_cache_contract: CACHE_CONTRACT,
                     built: &built,

@@ -6,8 +6,9 @@
 //! detached HEAD, annotated tags, loose objects, pack index v2 and pack v2/v3
 //! with OFS and REF deltas, and shallow clones (parents are never read).
 //! Refused: alternates, replace refs, reftable, SHA-256 object IDs, pack index
-//! v1, and anything over the size, chain and depth bounds below.
-use std::collections::BTreeMap;
+//! v1, and anything over the size, chain and depth bounds below. Every file is
+//! opened through [`open_regular`]: no final symlink, no FIFO, bounded size.
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,16 @@ const MAX_DELTA_CHAIN: usize = 4095;
 const MAX_SYMREF: usize = 5;
 const MAX_PEEL: usize = 16;
 const MAX_TREE_PATHS: usize = 1 << 22;
+/// Longest tree path. A path this long cannot exist in a working tree, and it
+/// bounds the nesting depth to 2048, under Git's `core.maxTreeDepth` of 4096.
+const MAX_PATH: usize = 4096;
+/// All tree path bytes of one walk. mvm's own tree is about 300 KB of paths;
+/// this bounds the walk's memory with three orders of magnitude to spare.
+const MAX_PATH_BYTES: usize = 256 << 20;
+/// HEAD, refs, `packed-refs`, `commondir` and gitdir pointers.
+const MAX_ADMIN_FILE: u64 = 64 << 20;
+/// A pack index: 1 GiB is about 38 million objects.
+const MAX_INDEX_FILE: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -67,12 +78,41 @@ fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+/// Open `path` for reading only if it is a regular file of at most `max`
+/// bytes. On Unix a final symlink is refused and a FIFO never blocks.
+pub(super) fn open_regular(path: &Path, max: u64) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(std::io::Error::other(format!("over the {max}-byte limit")));
+    }
+    Ok(file)
+}
+
+/// The whole of a bounded regular file, or `None` when it does not exist.
+fn read_optional(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = match open_regular(path, max) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.len() as u64 > max {
+        return Err(failed(std::io::Error::other("grew while it was read")));
+    }
+    Ok(Some(bytes))
 }
 
 /// One line of a Git administrative file, without its line ending.
@@ -115,7 +155,8 @@ impl Repository {
         let git_dir = if meta.is_dir() {
             dot_git
         } else if meta.is_file() {
-            let pointer = line(&std::fs::read(&dot_git).map_err(message)?, &dot_git)?;
+            let pointer = read_optional(&dot_git, MAX_ADMIN_FILE)?.unwrap_or_default();
+            let pointer = line(&pointer, &dot_git)?;
             let target = pointer
                 .strip_prefix("gitdir:")
                 .ok_or_else(|| format!("{} is not a gitdir pointer", dot_git.display()))?;
@@ -126,7 +167,7 @@ impl Repository {
                 dot_git.display()
             ));
         };
-        let common = match read_optional(&git_dir.join("commondir"))? {
+        let common = match read_optional(&git_dir.join("commondir"), MAX_ADMIN_FILE)? {
             Some(bytes) => git_dir.join(line(&bytes, &git_dir.join("commondir"))?),
             None => git_dir.clone(),
         };
@@ -141,7 +182,7 @@ impl Repository {
                 return Err(format!("unsupported repository feature: {what}"));
             }
         }
-        let packed_refs = match read_optional(&common.join("packed-refs"))? {
+        let packed_refs = match read_optional(&common.join("packed-refs"), MAX_ADMIN_FILE)? {
             Some(bytes) => String::from_utf8(bytes).map_err(|_| "packed-refs is not UTF-8")?,
             None => String::new(),
         };
@@ -204,7 +245,7 @@ impl Repository {
             &self.common
         }
         .join(name);
-        if let Some(bytes) = read_optional(&path)? {
+        if let Some(bytes) = read_optional(&path, MAX_ADMIN_FILE)? {
             return line(&bytes, &path).map(Some);
         }
         Ok(self.packed_refs.lines().find_map(|record| {
@@ -233,38 +274,61 @@ impl Repository {
     }
 
     /// Every non-tree entry under `tree`, by slash-joined path: (mode, ID).
+    /// Each distinct tree is read once, however often it is referenced.
     pub(super) fn entries(&self, tree: Id) -> Result<BTreeMap<Vec<u8>, (u32, Id)>, String> {
         let mut out = BTreeMap::new();
+        let mut trees = HashMap::new();
         let mut pending = vec![(Vec::new(), tree)];
+        let mut path_bytes = 0;
         while let Some((prefix, id)) = pending.pop() {
-            let body = match self.read(id)? {
-                (Kind::Tree, body) => body,
-                (kind, _) => return Err(format!("{} is a {}", hex::encode(id), kind.name())),
+            let body: &Vec<u8> = match trees.entry(id) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => match self.read(id)? {
+                    (Kind::Tree, body) => slot.insert(body),
+                    (kind, _) => return Err(format!("{} is a {}", hex::encode(id), kind.name())),
+                },
             };
+            let malformed = || format!("malformed tree {}", hex::encode(id));
+            let mut names = HashSet::new();
             let mut rest = body.as_slice();
             while !rest.is_empty() {
-                let malformed = || format!("malformed tree {}", hex::encode(id));
-                let space = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
                 let nul = rest.iter().position(|b| *b == 0).ok_or_else(malformed)?;
-                let (name, child) = (&rest[space + 1..nul], rest.get(nul + 1..nul + 21));
-                let child: Id = child.ok_or_else(malformed)?.try_into().map_err(message)?;
-                let mode = std::str::from_utf8(&rest[..space])
-                    .ok()
-                    .filter(|m| !m.is_empty() && m.len() <= 6)
-                    .and_then(|m| u32::from_str_radix(m, 8).ok())
+                let space = rest[..nul]
+                    .iter()
+                    .position(|b| *b == b' ')
                     .ok_or_else(malformed)?;
-                if name.is_empty() || name.contains(&b'/') || space > nul {
+                let (mode, name) = (&rest[..space], &rest[space + 1..nul]);
+                let child: Id = rest
+                    .get(nul + 1..nul + 21)
+                    .ok_or_else(malformed)?
+                    .try_into()
+                    .map_err(message)?;
+                // Exactly the modes Git writes; no sign, padding or other bits.
+                let mode = match mode {
+                    b"40000" => 0o40000,
+                    b"100644" => 0o100644,
+                    b"100755" => 0o100755,
+                    b"120000" => 0o120000,
+                    b"160000" => 0o160000,
+                    _ => {
+                        return Err(format!(
+                            "unsupported tree entry mode {:?}",
+                            String::from_utf8_lossy(mode)
+                        ));
+                    }
+                };
+                if name.is_empty() || name.contains(&b'/') || !names.insert(name) {
                     return Err(malformed());
                 }
                 let path = [prefix.as_slice(), name].concat();
-                match mode {
-                    0o40000 => pending.push(([path.as_slice(), b"/"].concat(), child)),
-                    0o100644 | 0o100755 | 0o120000 | 0o160000 => {
-                        if out.insert(path, (mode, child)).is_some() {
-                            return Err(malformed());
-                        }
-                    }
-                    _ => return Err(format!("unsupported tree entry mode {mode:o}")),
+                path_bytes += path.len();
+                if path.len() > MAX_PATH || path_bytes > MAX_PATH_BYTES {
+                    return Err("tree paths are too long or too deep".to_owned());
+                }
+                if mode == 0o40000 {
+                    pending.push(([path.as_slice(), b"/"].concat(), child));
+                } else {
+                    out.insert(path, (mode, child));
                 }
                 if out.len() + pending.len() > MAX_TREE_PATHS {
                     return Err("tree has too many entries".to_owned());
@@ -330,7 +394,8 @@ impl Repository {
             .join("objects")
             .join(&hex_id[..2])
             .join(&hex_id[2..]);
-        let file = File::open(&path).map_err(|e| format!("object {hex_id}: {e}"))?;
+        let file =
+            open_regular(&path, 2 * MAX_OBJECT).map_err(|e| format!("object {hex_id}: {e}"))?;
         let mut reader = BufReader::new(flate2::read::ZlibDecoder::new(file));
         let mut header = Vec::new();
         (&mut reader)
@@ -471,7 +536,8 @@ fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
 
 impl Pack {
     fn open(index_path: &Path) -> Result<Self, String> {
-        let index = std::fs::read(index_path).map_err(message)?;
+        let index = read_optional(index_path, MAX_INDEX_FILE)?
+            .ok_or_else(|| format!("{} disappeared", index_path.display()))?;
         let bad = || format!("unsupported or corrupt pack index {}", index_path.display());
         if index.len() < 8 + 1024 + 40 || index[..8] != [0xff, b't', b'O', b'c', 0, 0, 0, 2] {
             return Err(bad());
@@ -492,7 +558,8 @@ impl Pack {
             return Err(bad());
         }
         let path = index_path.with_extension("pack");
-        let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file =
+            open_regular(&path, u64::MAX).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut header = [0; 12];
         file.read_exact(&mut header).map_err(|_| bad())?;
         let mut trailer = [0; 20];
@@ -545,7 +612,8 @@ impl Pack {
     }
 
     fn reader(&self, offset: u64) -> Result<BufReader<File>, String> {
-        let mut file = File::open(&self.path).map_err(message)?;
+        let mut file = open_regular(&self.path, u64::MAX)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         file.seek(SeekFrom::Start(offset)).map_err(message)?;
         Ok(BufReader::new(file))
     }

@@ -73,7 +73,12 @@ read from loose files and pack index v2 / pack v2-v3 files with OFS and REF
 deltas; every object read is checked against its SHA-1 ID. Shallow clones read
 normally, because parents are never read. Refused: alternate object stores,
 replace refs, reftable, SHA-256 object IDs, pack index v1, a delta chain over
-4095, an object over 256 MiB, unknown tree modes, malformed trees and objects,
+4095, an object over 256 MiB, any tree mode other than exactly `40000`,
+`100644`, `100755`, `120000` or `160000`, a name repeated within one tree, a
+tree path over 4096 bytes (which bounds the depth to 2048) or more than 256 MiB
+of tree paths in one walk, malformed trees and objects, any repository file
+that is a symlink (on Unix), a FIFO or another non-regular file, or over its size bound (64 MiB
+for HEAD, refs and `packed-refs`, 1 GiB for a pack index),
 submodules (gitlinks), and tree paths that are empty, `.`, `..`, `.git` in any
 case, or (on Windows) contain `\` or `:`. A file that is not a regular file,
 link or directory, or that changes length while it is read, refuses.

@@ -147,6 +147,15 @@ fn loose(root: &Path, id: &Id, raw: &[u8]) {
     std::fs::write(path, encoder.finish().unwrap()).unwrap();
 }
 
+/// Store `body` as a loose object under its real ID, so only parsing can refuse it.
+fn loose_object(root: &Path, kind: &str, body: &[u8]) -> Id {
+    let mut raw = format!("{kind} {}\0", body.len()).into_bytes();
+    raw.extend(body);
+    let id: Id = Sha1::digest(&raw).into();
+    loose(root, &id, &raw);
+    id
+}
+
 fn empty_repo() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join(".git/objects")).unwrap();
@@ -434,12 +443,15 @@ fn malformed_trees_refuse() {
             &blob,
         ]
         .concat(),
+        // No space before the NUL, a space later on.
+        [b"40000\0".as_slice(), &[b' '; 20]].concat(),
+        [b"+40000 d\0".as_slice(), &blob].concat(),
+        [b"040000 d\0".as_slice(), &blob].concat(),
+        [b"40000 d\0".as_slice(), &blob, b"40000 d\0", &[1; 20]].concat(),
+        [b"40000 d\0".as_slice(), &blob, b"100644 d\0", &blob].concat(),
     ] {
         let root = empty_repo();
-        let mut raw = format!("tree {}\0", body.len()).into_bytes();
-        raw.extend(&body);
-        let tree: Id = Sha1::digest(&raw).into();
-        loose(root.path(), &tree, &raw);
+        let tree = loose_object(root.path(), "tree", &body);
         assert!(
             Repository::open(root.path())
                 .unwrap()
@@ -460,5 +472,188 @@ fn a_symlinked_dot_git_refuses() {
             .err()
             .unwrap()
             .contains("not a link")
+    );
+}
+
+#[test]
+fn deep_or_long_tree_paths_refuse() {
+    let root = empty_repo();
+    let blob = loose_object(root.path(), "blob", b"");
+    let name = vec![b'n'; 200];
+    let mut tree = loose_object(
+        root.path(),
+        "tree",
+        &[b"100644 f\0".as_slice(), &blob].concat(),
+    );
+    // 21 levels of 200-byte names: a path over 4096 bytes.
+    for _ in 0..21 {
+        tree = loose_object(
+            root.path(),
+            "tree",
+            &[b"40000 ".as_slice(), &name, b"\0", &tree].concat(),
+        );
+    }
+    let error = Repository::open(root.path())
+        .unwrap()
+        .entries(tree)
+        .unwrap_err();
+    assert!(error.contains("too long or too deep"), "{error}");
+}
+
+/// Read everything a repository offers, as the identity does.
+fn exercise(root: &Path) {
+    let Ok(repo) = Repository::open(root) else {
+        return;
+    };
+    let Ok(head) = repo.head() else { return };
+    let Ok(tree) = repo.commit_tree(head) else {
+        return;
+    };
+    if let Ok(entries) = repo.entries(tree) {
+        for (_, id) in entries.values() {
+            let _ = repo.read(*id);
+        }
+    }
+}
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// Deterministic mutation: corrupt, truncate and re-hash repository data and
+/// objects; every outcome must be a refusal or a value, never a panic.
+#[test]
+fn mutated_repositories_and_objects_refuse_without_panicking() {
+    let survives = |what: &str, run: &dyn Fn()| {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_ok(),
+            "{what} panicked"
+        );
+    };
+    for case in ["loose", "packed", "ref-delta", "shallow", "submodule"] {
+        let root = corpus_repo(case);
+        let mut all = Vec::new();
+        files(&root.path().join(".git"), &mut all);
+        for file in all {
+            let original = std::fs::read(&file).unwrap();
+            let len = original.len();
+            let mut variants = Vec::new();
+            for step in 0..24 {
+                let at = step * len / 24;
+                if at < len {
+                    let mut bytes = original.clone();
+                    bytes[at] ^= 0xff;
+                    variants.push(bytes);
+                }
+            }
+            for keep in [0, len / 2, len.saturating_sub(1)] {
+                variants.push(original[..keep].to_vec());
+            }
+            for bytes in variants {
+                std::fs::write(&file, &bytes).unwrap();
+                survives(&format!("{}", file.display()), &|| exercise(root.path()));
+            }
+            std::fs::write(&file, &original).unwrap();
+        }
+    }
+    // Re-hashed objects reach the parsers past the SHA-1 check.
+    let corpus = corpus_repo("packed");
+    let repo = Repository::open(corpus.path()).unwrap();
+    let head = repo.head().unwrap();
+    let tree = repo.commit_tree(head).unwrap();
+    let tag = std::fs::read_to_string(corpus.path().join(".git/packed-refs"))
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_suffix(" refs/tags/v1").map(parse_id))
+        .unwrap()
+        .unwrap();
+    let target = empty_repo();
+    let mut seed = 0x9e37_79b9_u32;
+    for (kind, id) in [("commit", head), ("tree", tree), ("tag", tag)] {
+        let body = repo.read(id).unwrap().1;
+        for at in 0..body.len() {
+            for value in [0u8, b' ', b'/', b'0', 0xff] {
+                let mut mutated = body.clone();
+                mutated[at] = value;
+                for bytes in [&mutated[..], &body[..at]] {
+                    let id = loose_object(target.path(), kind, bytes);
+                    let target = Repository::open(target.path()).unwrap();
+                    survives(kind, &|| {
+                        let _ = target.entries(id);
+                        let _ = target.commit_tree(id);
+                        let _ = target.peel(id);
+                    });
+                }
+            }
+        }
+    }
+    for _ in 0..4000 {
+        let mut delta = Vec::new();
+        for _ in 0..(seed % 24) {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            delta.push((seed >> 16) as u8);
+        }
+        survives("delta", &|| {
+            let _ = apply_delta(b"base bytes", &delta);
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_and_fifos_inside_the_repository_refuse() {
+    let probe = |relative: &str| {
+        let root = corpus_repo("packed");
+        let git = root.path().join(".git");
+        let target = git.join(relative);
+        let outside = root.path().join("outside");
+        std::fs::rename(&target, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        let result = Repository::open(root.path()).and_then(|repo| repo.head());
+        assert!(result.is_err(), "{relative} followed a link");
+    };
+    let root = corpus_repo("packed");
+    let pack = Repository::open(root.path()).unwrap().packs[0].path.clone();
+    let pack_name = pack.file_name().unwrap().to_str().unwrap().to_owned();
+    probe("HEAD");
+    probe("packed-refs");
+    probe(&format!("objects/pack/{pack_name}"));
+    probe(&format!(
+        "objects/pack/{}",
+        pack_name.replace(".pack", ".idx")
+    ));
+    let loose = corpus_repo("loose");
+    let head = std::fs::read_to_string(loose.path().join(".git/refs/heads/main")).unwrap();
+    let object = loose
+        .path()
+        .join(".git/objects")
+        .join(&head[..2])
+        .join(head[2..].trim());
+    let outside = loose.path().join("outside");
+    std::fs::rename(&object, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &object).unwrap();
+    assert!(Repository::open(loose.path()).unwrap().head().is_err());
+    // A FIFO in place of HEAD refuses instead of blocking.
+    let fifo_root = corpus_repo("packed");
+    let fifo = fifo_root.path().join(".git/HEAD");
+    std::fs::remove_file(&fifo).unwrap();
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `path` is a valid NUL-terminated path for the call's duration.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let (send, receive) = std::sync::mpsc::channel();
+    let dir = fifo_root.path().to_path_buf();
+    std::thread::spawn(move || {
+        let _ = send.send(Repository::open(&dir).and_then(|repo| repo.head()).is_err());
+    });
+    assert_eq!(
+        receive.recv_timeout(std::time::Duration::from_secs(30)),
+        Ok(true)
     );
 }

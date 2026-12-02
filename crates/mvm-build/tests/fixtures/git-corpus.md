@@ -26,6 +26,24 @@ an annotated tag `v1` on the last commit.
 
 `detached` and `tag-head` are written by the test from `packed`.
 
+## Regenerating
+
+The generators are tooling only; no test or CI job runs them. With Git 2.56.1
+(the version recorded in `git-corpus.json`), from this directory:
+
+```sh
+./make-git-corpus.sh /tmp/git-corpus /tmp/git-corpus-work
+./git-corpus-expected.py /tmp/git-corpus > git-corpus.json
+for case in loose packed ref-delta shallow alternates submodule; do
+  rm -rf "git-corpus/$case.git" && cp -R "/tmp/git-corpus/$case.git" git-corpus/
+done
+find git-corpus -name '*.rev' -delete
+```
+
+The script is deterministic: a second run reproduces the committed repository
+data byte for byte, and the expected-values script reproduces
+`git-corpus.json` exactly.
+
 Before gix was removed, the same corpus, real-Git checkouts of every case
 (plus edited, untracked, ignored-but-staged, pruned, mode, staged-only,
 deleted and re-linked variants), three mvm commits and three mvm-images

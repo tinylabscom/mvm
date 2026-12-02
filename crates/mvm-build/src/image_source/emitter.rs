@@ -413,7 +413,6 @@ mod tests {
             emit_observed(
                 &EmitRequest {
                     images_root: &self.temp.path().join("images"),
-                    legacy_mvm_root: None,
                     arch: GuestArch::Aarch64,
                     builder_cache_contract: 1,
                     built: &self.temp.path().join("built"),
@@ -608,7 +607,6 @@ mod tests {
         let result = emit_observed(
             &EmitRequest {
                 images_root: &images_root,
-                legacy_mvm_root: None,
                 arch: GuestArch::Aarch64,
                 builder_cache_contract: 1,
                 built: &fixture.temp.path().join("built"),

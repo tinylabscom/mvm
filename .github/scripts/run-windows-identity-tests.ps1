@@ -30,7 +30,7 @@ $receipt = [ordered]@{
     toolchain = '1.100.0'
     compiler_qualification = 'Repository stable pin selected by rust-toolchain.toml.'
     target = 'x86_64-pc-windows-msvc'
-    unsupported = @('Unix raw-filename observations', 'POSIX mode and symlink identity cases', 'symlinked .git refusal')
+    unsupported = @('Unix raw-filename observations', 'POSIX mode and symlink identity cases', 'symlinked .git, link and FIFO refusals')
     commands = $commands
     tests = $results
     complete = $false
@@ -172,7 +172,9 @@ $readerTests = @(
     'an_over_long_ofs_chain_refuses_and_the_longest_allowed_resolves',
     'reference_cycles_bad_names_and_other_object_formats_refuse',
     'unsupported_repository_features_refuse',
-    'malformed_trees_refuse'
+    'malformed_trees_refuse',
+    'deep_or_long_tree_paths_refuse',
+    'mutated_repositories_and_objects_refuse_without_panicking'
 ) | ForEach-Object { "image_source::git::git_objects::tests::$_" }
 
 $emitterTests = @(
@@ -220,9 +222,9 @@ try {
     Test-Inventory $pair 'pair' $pairTests '' $requiredPairTests
     Test-Inventory $core 'core-v1-refusal' $coreTests $coreTests[0]
     Test-Inventory $core 'application-local-reader-refusal' $applicationTests $applicationTests[0]
-    if ($gitTests.Count -ne 11 -or $readerTests.Count -ne 14 -or $requiredEmitterTests.Count -ne 2 -or
+    if ($gitTests.Count -ne 11 -or $readerTests.Count -ne 16 -or $requiredEmitterTests.Count -ne 2 -or
         $requiredPairTests.Count -ne 2 -or $applicationTests.Count -ne 1 -or
-        $results.Count -ne 31) {
+        $results.Count -ne 33) {
         throw 'The required runtime witness count changed.'
     }
     $receipt.complete = $true

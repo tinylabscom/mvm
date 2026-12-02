@@ -196,20 +196,9 @@ fn hash_file(
 ) -> Result<(Observed, bool), String> {
     use std::io::Read;
     let changed = || format!("{} changed while it was observed", path.display());
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", changed()))?;
+    let file =
+        git_objects::open_regular(path, u64::MAX).map_err(|e| format!("{}: {e}", changed()))?;
     let meta = file.metadata().map_err(message)?;
-    if !meta.is_file() {
-        return Err(changed());
-    }
     #[cfg(unix)]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
