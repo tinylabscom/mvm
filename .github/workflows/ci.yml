@@ -575,8 +575,8 @@ jobs:
       # silently disables the lane, which still reads as covered to anyone
       # auditing the file. Runs over every workflow, not just changed ones,
       # because a changed job can break a reference in a file it did not touch.
-      # Placed after shellcheck is installed (actionlint shells out to it) but
-      # before the slow toolchain steps, so a workflow error fails fast.
+      # `just lint invariant` runs it first (it shells out to shellcheck, which
+      # apt-deps installs), so a workflow error fails before any cargo build.
       # Pinned + checksum-verified rather than an installer action: actionlint
       # is a Go binary, so `install-action` has no recipe for it and its
       # cargo-binstall fallback looks for a crate that does not exist.
@@ -594,9 +594,6 @@ jobs:
           sudo install -m 0755 actionlint /usr/local/bin/actionlint
           actionlint --version
 
-      - name: Lint workflow files
-        run: actionlint .github/workflows/*.yml
-
       - name: Set up uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
@@ -611,24 +608,6 @@ jobs:
       - name: No orchestration server outside declared substrate categories
         if: needs.scope.outputs.architecture == 'true'
         run: bash scripts/check-no-orchestration-server.sh
-
-      - name: Orchestration-server gate tests
-        run: bash scripts/check-no-orchestration-server.test.sh
-
-      - name: Cargo target dir guard tests
-        run: bash scripts/cargo-target-dir-guard.test.sh
-
-      - name: Prune targets tests
-        run: bash scripts/prune-targets.test.sh
-
-      - name: Dev-run guard tests
-        run: bash scripts/dev-run-guard.test.sh
-
-      - name: Mission node image workload tests
-        run: bash examples/mission-node/mission-node.test.sh
-
-      - name: Zig bootstrap tests
-        run: python3 scripts/test_install_zigbuild.py
 
       - name: Contributor Zig toolchain PEP 668 tests
         env:
@@ -670,43 +649,22 @@ jobs:
             -o "$RUNNER_TEMP/embed-recipe-test"
           "$RUNNER_TEMP/embed-recipe-test"
 
-      # The nightly security lanes do not run on a PR, so this is the only
-      # place their failure reporting is exercised before it has to work.
-      - name: Security lane verdict tests
-        run: bash scripts/security-lane-verdict.test.sh
-
-      - name: Host-authority symbol gate tests
-        run: bash scripts/check-no-authority.test.sh
-
-      # installer-compat.yml needs published releases and runs weekly and on
-      # installer pull requests, and it is not a required check. What decides
-      # its verdicts — release selection, the archive-derived expectations, the
-      # tolerated refusal, the docs extraction — runs here on every pull
-      # request, against synthetic releases through the real install.sh.
-      - name: Installer compat script tests
-        run: bash scripts/installer-compat/installer-compat.test.sh
-
       - name: Architecture scan not required for this diff
         if: needs.scope.outputs.architecture == 'false'
         run: echo "No architecture-relevant paths changed."
 
-      # One driver, not sixty steps. It runs every gate and reports all
-      # of them: the old shape stopped at the first failure, so a branch
-      # breaking four gates cost four pushes and four full lanes to find
-      # that out. `cargo run -p xtask -- <gate>` still runs any one of
-      # them on its own.
+      - name: Install just
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: just@1.59.0
+
+      # One list for CI and a contributor: the job's steps that do not depend
+      # on this diff or its scope are the Justfile's `lint invariant`, which
+      # runs `cargo run -p xtask -- check-all` (one driver, every policy gate,
+      # all failures reported) beside the script tests, actionlint,
+      # check-declared-backing with its self-test and the crate-README checks.
       - name: Policy gates (check-abi-layout) (single-network-path)
-        run: cargo run -p xtask -- check-all
-
-      - name: Workspace toolchain is pinned
-        run: |
-          ./scripts/check-cargo-toolchain.sh
-          python3 scripts/test_cargo_wrapper.py
-
-      - name: Every Cargo crate has a detailed README
-        run: |
-          bash scripts/test-check-crate-readmes.sh
-          bash scripts/check-crate-readmes.sh
+        run: just lint invariant
 
 
 
@@ -717,13 +675,6 @@ jobs:
 
 
 
-      # Runs its own self-test first: a gate nobody has watched fail is a gate
-      # nobody knows works, and this one is the relief valve for the exclusion
-      # that let fabricated witness names live in specs/ for months.
-      - name: Claim-bearing prose declares what backs it
-        run: |
-          cargo run -p xtask -- check-declared-backing --self-test
-          cargo run -p xtask -- check-declared-backing
 
 
 
@@ -755,11 +706,6 @@ jobs:
       # it. A guest made FlowMux-only while the host still served the old
       # protocol is what killed egress on main with every test green.
 
-      # An image's declared environment is resolved once. The console used to
-      # assemble its own, which is why `machine run --image rust:latest -it`
-      # opened a shell with the image's own toolchain missing from PATH.
-      - name: one workload-env resolver (console and entrypoint agree on the image)
-        run: cargo run -p xtask -- check-single-workload-env
 
       # A wall-clock bound is declared once, as a grant. `exec_secs` is that
       # grant's projection into the plan's older encoding; a second writer is a

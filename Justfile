@@ -253,13 +253,18 @@ test *ARGS:
     esac
 
 
-# `all` is what CI's lint jobs run, including the compiler-pin check.
-# `clippy-bdd` exists because the cucumber target sits behind the `bdd` feature
-# (nextest cannot list a `harness = false` target) and `--all-targets` honors
-# `required-features`, so nothing else compiles it. `supply-chain` is
-# cargo-audit + cargo-deny, the nightly `security.yml` lanes, and is not in `all`.
+# `all` is what CI's lint jobs run, including the compiler-pin check and the
+# process-spawn inventory. `invariant` is CI's `Invariant` job: ci.yml runs
+# `just lint invariant`, so that job's step list lives here and nowhere else;
+# the job keeps only its steps that depend on the pull request's diff or
+# scope. It needs actionlint and shellcheck on PATH. `fix` rewrites the
+# formatting `fmt` checks. `clippy-bdd` exists because the cucumber target
+# sits behind the `bdd` feature (nextest cannot list a `harness = false`
+# target) and `--all-targets` honors `required-features`, so nothing else
+# compiles it. `supply-chain` is cargo-audit + cargo-deny, the nightly
+# `security.yml` lanes, and is not in `all`.
 
-# Lint: all (default), or one of fmt, clippy, clippy-bdd, model, policy, supply-chain
+# Lint: all (default), or one of fmt, fix, clippy, clippy-bdd, model, policy, invariant, supply-chain
 lint SUBSET="all":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -272,12 +277,43 @@ lint SUBSET="all":
       cargo run -p xtask -- check-deferrals
     }
     policy() { cargo run -p xtask -- check-all; }
+    # CI's `Invariant` job beside check-all and the toolchain pin.
+    invariant() {
+      actionlint .github/workflows/*.yml
+      bash scripts/check-no-orchestration-server.test.sh
+      env -u CARGO_TARGET_DIR bash scripts/cargo-target-dir-guard.test.sh
+      bash scripts/prune-targets.test.sh
+      bash scripts/dev-run-guard.test.sh
+      bash examples/mission-node/mission-node.test.sh
+      python3 scripts/test_install_zigbuild.py
+      bash scripts/security-lane-verdict.test.sh
+      bash scripts/check-no-authority.test.sh
+      # Its signature fixtures verify only on Linux, where CI runs it.
+      if [ "$(uname)" = Linux ]; then
+        bash scripts/installer-compat/installer-compat.test.sh
+      else
+        echo "installer-compat tests: Linux only, skipped"
+      fi
+      python3 scripts/test_cargo_wrapper.py
+      bash scripts/test-check-crate-readmes.sh
+      bash scripts/check-crate-readmes.sh
+      # A gate nobody has watched fail is a gate nobody knows works.
+      cargo run -p xtask -- check-declared-backing --self-test
+      cargo run -p xtask -- check-declared-backing
+      cargo run -p xtask -- check-single-workload-env
+    }
     case "$1" in
       fmt) fmt ;;
+      fix) cargo fmt --all ;;
       clippy) clippy ;;
       clippy-bdd) clippy_bdd ;;
       model) model ;;
       policy) policy ;;
+      invariant)
+        invariant
+        policy
+        ./scripts/check-cargo-toolchain.sh
+        ;;
       supply-chain)
         cargo audit
         cargo deny check
@@ -290,24 +326,19 @@ lint SUBSET="all":
         model
         policy
         ./scripts/check-cargo-toolchain.sh
+        cargo fetch --locked
+        python3 scripts/gen-process-spawn-inventory.py --check
+        invariant
         ;;
       *)
         echo "Unknown lint subset: $1" >&2
-        echo "Valid subsets: fmt, clippy, clippy-bdd, model, policy, supply-chain, all" >&2
+        echo "Valid subsets: fmt, fix, clippy, clippy-bdd, model, policy, invariant, supply-chain, all" >&2
         exit 1
         ;;
     esac
 
-# Format all code
-fmt:
-    cargo fmt --all
-
 # Full CI gate: lint + test + doctests + hermetic BDD + model gates.
 ci: lint test (test "doc") (test "bdd")
-
-# Run this checkout's mvmctl with arguments (`cargo run --`)
-run *ARGS:
-    ./scripts/cargo.sh run -- "$@"
 
 
 # Every lane here boots real guests; none is part of `ci`.
@@ -649,7 +680,7 @@ release *ARGS:
 #   worktrees [apply]  preview or remove clean, unlocked, branch-backed
 #       worktrees with no process using them. Removal is preview-only by default.
 
-# Clean build artifacts, caches and dev state, or: payload, helpers
+# Clean build artifacts, caches and dev state, or: payload, helpers, worktrees
 clean WHAT="" ARG="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -782,6 +813,11 @@ mem VERB="" *ARGS:
         ;;
       remember)
         slug="${1:?$usage}"
+        # The slug becomes a path under the notes folder: no `/` or `..`.
+        if ! [[ "$slug" =~ ^[a-z0-9-]+$ ]]; then
+          echo "slug must be lowercase letters, digits and -: $slug" >&2
+          exit 1
+        fi
         path=".agent-memory/notes/$slug.md"
         if [ -e "$path" ]; then echo "note $slug already exists" >&2; exit 1; fi
         printf -- '---\ntitle: \ndate: %s\ntags: []\n---\n\n' "$(date +%F)" > "$path"

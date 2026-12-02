@@ -255,7 +255,7 @@ until the whole ladder is green.
 
 | Rung | Command | What it proves | Cost |
 |------|---------|----------------|------|
-| 1 | `cargo fmt --all` (or `just fmt`) | Formatting matches rustfmt across the workspace | seconds |
+| 1 | `cargo fmt --all` (or `just lint fix`) | Formatting matches rustfmt across the workspace | seconds |
 | 2 | `cargo check -p <crate>` (optional first: `just check toolchain`) | The touched crate compiles (`check toolchain` only validates pinned toolchain/config wiring) | seconds–a minute |
 | 3 | `just test scoped <crate>` (or `cargo test -p <crate> <filter>`) | New/changed behavior passes, including the failure path | a minute |
 | 4 | `just lint clippy` | Zero warnings (`-D warnings`) across the workspace | a few minutes cold |

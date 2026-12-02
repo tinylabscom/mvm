@@ -66,6 +66,27 @@ class JustHelpTests(unittest.TestCase):
                 self.assertIn("no-such-variant", result.stderr)
 
 
+class MemTests(unittest.TestCase):
+    def test_remember_writes_only_a_plain_slug_into_the_notes_folder(self):
+        with tempfile.TemporaryDirectory(prefix="mvm-mem-", dir="/tmp") as directory:
+            home = Path(directory) / "a" / "b"
+            notes = home / ".agent-memory" / "notes"
+            notes.mkdir(parents=True)
+
+            def remember(slug):
+                return just("--justfile", str(ROOT / "Justfile"),
+                            "--working-directory", str(home), "mem", "remember", slug)
+
+            for slug in ["../../escaped", "sub/note", "Upper", "a.b"]:
+                with self.subTest(slug=slug):
+                    self.assertNotEqual(remember(slug).returncode, 0)
+                    written = [p for p in Path(directory).rglob("*") if p.is_file()]
+                    self.assertEqual(written, [])
+            result = remember("a-note-2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((notes / "a-note-2.md").is_file())
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="mvm-release-", dir="/tmp")

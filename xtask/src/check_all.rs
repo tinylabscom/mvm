@@ -482,6 +482,21 @@ mod tests {
         }
     }
 
+    /// The `invariant()` steps of the Justfile's `lint` recipe, which
+    /// ci.yml's lint-policy job runs as `just lint invariant`.
+    fn justfile_invariant_steps() -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let justfile = std::fs::read_to_string(root.join("Justfile")).unwrap();
+        justfile
+            .split_once("\n    invariant() {")
+            .expect("lint invariant steps")
+            .1
+            .split_once("\n    }")
+            .expect("lint invariant steps end")
+            .0
+            .to_owned()
+    }
+
     /// An exclusion that says "runs in workflow X" must be run by one, so
     /// the gate is not left outside both `check-all` and CI.
     #[test]
@@ -490,12 +505,14 @@ mod tests {
             .into_iter()
             .map(|(_, g)| g)
             .collect();
+        let invariant = justfile_invariant_steps();
         for (gate, reason) in NOT_IN_LINT_LANE {
             if matches!(*gate, "check-all" | "check-agent-notes") {
                 continue;
             }
             assert!(
-                referenced.iter().any(|r| r == gate),
+                referenced.iter().any(|r| r == gate)
+                    || invariant.contains(&format!("xtask -- {gate}\n")),
                 "{gate} is excluded from check-all ({reason}) but no workflow runs it"
             );
         }

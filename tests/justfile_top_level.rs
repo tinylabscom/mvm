@@ -167,8 +167,8 @@ fn the_recipes_are_exactly_the_contributor_set_in_one_file() {
     assert_eq!(
         root_recipes().into_iter().collect::<Vec<_>>(),
         [
-            "build", "check", "ci", "clean", "default", "docs", "e2e", "fmt", "lint", "mem",
-            "release", "run", "setup", "test"
+            "build", "check", "ci", "clean", "default", "docs", "e2e", "lint", "mem", "release",
+            "setup", "test"
         ],
         "the justfile surface changed — update this guard and the docs deliberately"
     );

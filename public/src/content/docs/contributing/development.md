@@ -332,15 +332,15 @@ just build
 
 # Prepare published runtime/image artifacts and the signed host helpers built
 # for this exact clean source commit.
-just run -- bootstrap
-just run -- image pull alpine
-just run -- pool warm 1 --image alpine
+cargo run -- bootstrap
+cargo run -- image pull alpine
+cargo run -- pool warm 1 --image alpine
 
 # Run CLI
-just run -- --help
+cargo run -- --help
 
 # Boot a prepared throwaway workload without compiling or downloading.
-just run -- machine run --image alpine -- uname -a
+cargo run -- machine run --image alpine -- uname -a
 
 # Release build (stripped, LTO)
 just build release
@@ -436,10 +436,10 @@ prebuilding it is useful when you want the first interactive run to be warm:
 ```bash
 # Compile the builder kernel once into the cache + persistent nix store.
 # The next build reuses it (substituted, not rebuilt).
-just run -- dev kernel build --which builder
+cargo run -- dev kernel build --which builder
 
 # Or both kernels:
-just run -- dev kernel build --all
+cargo run -- dev kernel build --all
 
 # The same policy applies to the direct kernel recipe:
 MVM_KERNEL_SOURCE=download just build kernel
@@ -450,7 +450,7 @@ VM on a published kernel (once a release has shipped one):
 
 ```bash
 # Build only the rootfs locally; fetch + hash-verify the kernel.
-just run -- --kernel-source download bootstrap
+cargo run -- --kernel-source download bootstrap
 # `auto` downloads if available, else compiles in-image (the default).
 ```
 
@@ -471,13 +471,13 @@ effect? The loop is build → boot-smoke → measure:
 
 ```bash
 # 1. Build the variant you touched (compiles your edited config in Stage 0).
-just run -- dev kernel build --which workload
+cargo run -- dev kernel build --which workload
 
 # 2. Boot-smoke it — a kernel that builds isn't proof it boots. Boot a
 #    throwaway VM and confirm the in-guest agent answers over vsock.
-just run -- machine run --flake examples/sleeper --hypervisor libkrun --name smoke -d
-just run -- machine boot-report smoke   # "control plane  ready" == good
-just run -- machine stop smoke
+cargo run -- machine run --flake examples/sleeper --hypervisor libkrun --name smoke -d
+cargo run -- machine boot-report smoke   # "control plane  ready" == good
+cargo run -- machine stop smoke
 ```
 
 Two sharp edges worth knowing:
@@ -725,8 +725,8 @@ is an analysis aid; the chain-signed audit log remains the record of what ran.
 ## Discovering development commands
 
 Run `just` to list the recipes. There is one per job — `build`, `check`,
-`test`, `lint`, `fmt`, `ci`, `run`, `e2e`, `docs`, `release`, `clean`,
-`setup`, `mem` — and a variant is the recipe's first argument:
+`test`, `lint`, `ci`, `e2e`, `docs`, `release`, `clean`, `setup`, `mem` —
+and a variant is the recipe's first argument:
 `just check gated`, `just test scoped mvm-core`, `just lint clippy`. The
 comment above each recipe in the `Justfile` describes its variants.
 
@@ -737,9 +737,10 @@ they print their variants and do nothing else: `just docs` prints the usage,
 ## Linting and Formatting
 
 ```bash
-just fmt          # Format all code
-just lint clippy  # Lint (zero warnings required)
-just lint         # Both format check + clippy
+just lint fix       # Format all code
+just lint clippy    # Lint (zero warnings required)
+just lint invariant # CI's Invariant job (needs actionlint and shellcheck)
+just lint           # All of the above checks, format check included
 ```
 
 ### Style Rules
@@ -814,29 +815,29 @@ Beyond the standard build/test/lint cycle, mvmctl provides commands for managing
 
 ```bash
 # First-time host setup (installs deps, stages the builder VM image)
-just run -- bootstrap
+cargo run -- bootstrap
 # `init` is a different verb: it scaffolds mvm.toml + flake.nix in a project dir
-just run -- init ./my-app
+cargo run -- init ./my-app
 
 # Bundled image catalog — browse the entries `init --catalog` can scaffold from
-just run -- catalog list            # browse bundled catalog
-just run -- catalog search http     # search by name/tag
-just run -- catalog info minimal    # show one entry
+cargo run -- catalog list            # browse bundled catalog
+cargo run -- catalog search http     # search by name/tag
+cargo run -- catalog info minimal    # show one entry
 # (`mvmctl image` is a different namespace: pull/ls/inspect/rm of cached OCI images.)
 
 # Named dev networks
-just run -- network create isolated # create a named network
-just run -- network list            # list all networks
-just run -- machine run --flake .  # attach VM to a network
+cargo run -- network create isolated # create a named network
+cargo run -- network list            # list all networks
+cargo run -- machine run --flake .  # attach VM to a network
 
 # Interactive console (PTY-over-vsock, no SSH) — `console` lives under `machine`
-just run -- machine console myvm            # interactive shell
-just run -- machine console myvm --command "uname -a"  # one-shot exec
+cargo run -- machine console myvm            # interactive shell
+cargo run -- machine console myvm --command "uname -a"  # one-shot exec
 
 # Cache and diagnostics
-just run -- cache info              # show cache dir and disk usage
-just run -- cache prune             # clean stale temp files
-just run -- doctor                  # dependency checks + security posture
+cargo run -- cache info              # show cache dir and disk usage
+cargo run -- cache prune             # clean stale temp files
+cargo run -- doctor                  # dependency checks + security posture
 # There is no `security` verb — plan 40 folded it into `doctor`.
 ```
 
@@ -922,15 +923,17 @@ does not replace published release assets or a permanent evidence archive.
 ### Reproducing a CI lane locally
 
 `just ci` runs `just lint` (fmt, clippy, clippy with `bdd`, the model gates,
-`xtask check-all`, the toolchain pin), the nextest suite, doctests and the
-hermetic BDD run. `xtask check-all` is the same driver the `lint-policy` job
-runs; it is the gate list, and a unit test in `xtask/src/check_all.rs` fails
-when a workflow runs a gate `xtask` does not dispatch, or when a gate is left
+`xtask check-all`, the toolchain pin, the process-spawn inventory and
+`just lint invariant`), the nextest suite, doctests and the hermetic BDD run.
+The `lint-policy` job runs `just lint invariant`, so its step list is the
+Justfile's; only its diff- and scope-dependent steps stay in `ci.yml`.
+`xtask check-all` is the policy gate list, and a unit test in
+`xtask/src/check_all.rs` fails when a workflow runs a gate `xtask` does not dispatch, or when a gate is left
 out of `check-all` without a recorded reason.
 
 | Coverage | Owning job | Local command |
 |----------|------------|---------------|
-| Policy gates | `ci.yml` `lint-policy` | `just lint policy` |
+| Policy gates | `ci.yml` `lint-policy` | `just lint invariant` (`just lint policy` for `check-all` alone) |
 | Gates outside `check-all` | `ci.yml` (`check-declared-backing`), `ci-main.yml` (`check-nextest-groups`), `release.yml` (`check-binary-size`), `claim-witness-freshness.yml`, `e2e-docs.yml` (`check-release-evidence`) | `cargo run -p xtask -- <gate>` |
 | aarch64 tests | `ci-main.yml` `test-workspace-aarch64` (native runner) | `cargo nextest run --workspace --all-targets` on an aarch64 Linux host |
 | wasm32 / no_std `mvm-contract` | `ci-main.yml` `test-linux`, via `scripts/ci-linux-coverage.sh` | `just check embedded` for the riscv32 build; the wasm32 build and wasmtime test steps are in the script |
