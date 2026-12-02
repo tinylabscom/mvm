@@ -36,9 +36,10 @@ use crate::image_source::local_set::open_mvm_checkout;
 
 /// Prefixed to the serialized key before hashing, so a key digest cannot equal
 /// the digest of anything else the cache root holds, whatever its bytes.
-/// v2: a clean checkout identity now means the staged bytes equal HEAD, so an
-/// entry keyed by an older, laxer "clean" is never reused.
-const KEY_DOMAIN: &[u8] = b"mvm local-dev image cache key v2\n";
+/// v3: checkout identity version 3 (a clean identity covers exactly the
+/// staged files and HEAD's tree), so an entry keyed by an older "clean" is
+/// never reused.
+const KEY_DOMAIN: &[u8] = b"mvm local-dev image cache key v3\n";
 
 /// The toolchain file every mvm checkout pins its compiler with.
 const RUST_TOOLCHAIN_FILE: &str = "rust-toolchain.toml";

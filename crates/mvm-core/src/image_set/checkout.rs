@@ -16,16 +16,15 @@ use crate::packs::Sha256Hex;
 /// Whether a checkout's files match its commit.
 ///
 /// On the wire: `{"state": "clean"}` or
-/// `{"state": "dirty", "fingerprint_version": 2, "fingerprint": "<sha256>"}`.
-/// Legacy clean identities remain readable. Legacy dirty identities cannot be
-/// verified using the new algorithm and require rebuilding the local set.
+/// `{"state": "dirty", "fingerprint_version": 3, "fingerprint": "<sha256>"}`.
+/// Legacy clean identities remain readable. Dirty identities of any other
+/// version cannot be verified and require rebuilding the local set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawWorktreeState", into = "RawWorktreeState")]
 pub enum WorktreeState {
     Clean,
-    /// Differs from its commit. The version-2 fingerprint covers HEAD, the
-    /// staged entries (including conflicts), tracked working files and
-    /// non-ignored untracked files using a language-neutral binary encoding.
+    /// Differs from its commit. The version-3 fingerprint covers HEAD and the
+    /// mode and bytes of every staged file and every path in HEAD's tree.
     Dirty {
         fingerprint: Sha256Hex,
     },
@@ -91,11 +90,11 @@ impl TryFrom<RawWorktreeState> for WorktreeState {
         match (raw.state, raw.fingerprint, raw.fingerprint_version) {
             (StateName::Clean, None, None) => Ok(Self::Clean),
             (StateName::Clean, _, _) => Err("a clean worktree has no fingerprint or version"),
-            (StateName::Dirty, Some(fingerprint), Some(2)) => Ok(Self::Dirty { fingerprint }),
+            (StateName::Dirty, Some(fingerprint), Some(3)) => Ok(Self::Dirty { fingerprint }),
             (StateName::Dirty, _, None) => Err(
                 "legacy dirty checkout identity cannot be verified; rebuild the local image set",
             ),
-            (StateName::Dirty, _, Some(2)) => Err("a dirty worktree needs its fingerprint"),
+            (StateName::Dirty, _, Some(3)) => Err("a dirty worktree needs its fingerprint"),
             (StateName::Dirty, _, Some(_)) => {
                 Err("unsupported dirty checkout fingerprint version; rebuild the local image set")
             }
@@ -114,7 +113,7 @@ impl From<WorktreeState> for RawWorktreeState {
             WorktreeState::Dirty { fingerprint } => Self {
                 state: StateName::Dirty,
                 fingerprint: Some(fingerprint),
-                fingerprint_version: Some(2),
+                fingerprint_version: Some(3),
             },
         }
     }

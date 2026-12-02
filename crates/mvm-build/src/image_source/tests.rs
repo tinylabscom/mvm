@@ -512,15 +512,14 @@ fn the_compiled_from_checkout_yields_a_probeable_identity() {
     assert_eq!(opened.commit, probed.commit);
 }
 
-/// The fingerprint is a wire format shared with the image repository's
-/// manifest emitter, which computes it in Python. Both pin this value for the
-/// same tree: one tracked edit, one untracked file, one untracked link.
+/// The version 3 fingerprint of a fixed tree (one tracked edit, one untracked
+/// file, one untracked link), computed independently with Python's `hashlib`.
 #[cfg(unix)]
 #[test]
 fn the_dirty_fingerprint_matches_the_emitters_for_a_fixed_tree() {
     let _env = TestEnv::new();
     const EMITTER_FINGERPRINT: &str =
-        "62287e21e3b30dc2978c2e7e05f65e9770e6a641048161493425b0799c734bae";
+        "0483a46a509bf28bc6db480e20ae20209ca7478c73672e2476e1946efb155c91";
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("r");
     write(&dir.join("a.txt"), "tracked\n");

@@ -16,7 +16,7 @@ sha2.workspace = true
 # with these features. Matching them lets cargo build one copy of each for
 # both; any difference compiles syn a second time, and `xtask check-single-syn`
 # fails. quote and proc-macro2 are listed only for that.
-syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 proc-macro2 = "1"
 quote = "1"
 mvm-core = { workspace = true, features = ["host-state"] }

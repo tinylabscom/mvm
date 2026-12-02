@@ -229,7 +229,7 @@ fn fetch_index(name: &str) -> Result<String> {
     let client = mvm_http::blocking::Client::builder()
         .user_agent("mvm-xtask")
         .timeout(std::time::Duration::from_secs(30))
-        // gix's entry is about 0.8 MiB today; this leaves room to grow.
+        // Large crates' entries approach 1 MiB; this leaves room to grow.
         .max_response_bytes(4 << 20)
         .build()?;
     let url = format!("https://index.crates.io/{}", index_path(name));
@@ -606,6 +606,6 @@ mod tests {
     fn the_real_tree_vendors_what_the_patch_table_names() {
         let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let crates = vendored(&ws).unwrap();
-        assert!(crates.iter().any(|(n, _)| n == "gix"), "{crates:?}");
+        assert!(crates.iter().any(|(n, _)| n == "notify"), "{crates:?}");
     }
 }

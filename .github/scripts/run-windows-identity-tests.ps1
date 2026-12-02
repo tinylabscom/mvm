@@ -30,7 +30,7 @@ $receipt = [ordered]@{
     toolchain = '1.100.0'
     compiler_qualification = 'Repository stable pin selected by rust-toolchain.toml.'
     target = 'x86_64-pc-windows-msvc'
-    unsupported = @('Unix raw-filename observations', 'POSIX mode and symlink identity cases')
+    unsupported = @('Unix raw-filename observations', 'POSIX mode and symlink identity cases', 'symlinked .git, link and FIFO refusals')
     commands = $commands
     tests = $results
     complete = $false
@@ -55,10 +55,11 @@ function Control-Hashes {
         '.github/workflows/ci.yml', '.github/scripts/run-windows-identity-tests.ps1',
         'crates/mvm-build/Cargo.toml',
         'crates/mvm-build/src/image_source/tests/git_identity.rs',
+        'crates/mvm-build/src/image_source/tests/git_objects.rs',
         'crates/mvm-build/src/image_source/tests/repository.rs',
         'crates/mvm-build/src/image_source/emitter.rs',
         'crates/mvm-build/tests/local_producer_pair.rs',
-        'crates/mvm-build/tests/fixtures/local-producer-v2.json',
+        'crates/mvm-build/tests/fixtures/git-corpus.json',
         'crates/mvm-build/tests/fixtures/local-producer-manifests.json',
         'crates/mvm-core/src/image_set/tests/local.rs',
         'crates/mvm-core/src/registry_pack_store.rs'
@@ -144,33 +145,39 @@ function Test-Inventory {
 }
 
 $gitTests = @(
-    'boolean_settings_are_validated_even_for_clean_repositories',
-    'system_policy_defaults_and_explicit_override_precedence',
-    'proven_windows_attributes_opt_in_is_separate_from_system_config',
-    'neutral_python_reference_vectors_exercise_rust_encoder',
-    'staged_bytes_are_distinct_even_when_working_bytes_return_to_head',
-    'index_stat_cache_does_not_change_the_identity',
-    'index_performance_flags_do_not_hide_working_edits',
-    'conflict_stages_are_preserved',
-    'ignores_narrow_only_what_staging_prunes_and_administrative_files_never_contribute',
-    'active_external_transforms_are_refused_without_execution',
-    'text_and_ident_attributes_never_hide_a_staged_edit',
-    'linked_worktree_uses_its_own_head_and_index',
-    'uninitialized_gitlink_differs_from_malformed_initialized_submodule',
-    'unsafe_paths_are_refused',
-    'sparse_directories_expand_in_process_without_hiding_present_edits',
-    'initialized_submodule_dirty_bytes_are_recursive_inputs_and_cycles_are_bounded',
-    'observation_needs_no_executables_and_ignores_repository_redirects',
-    'split_indexes_hydrate_shared_entries_replacements_and_deletions',
-    'native_config_keeps_context_and_level_precedence_without_mutating_files',
-    'unsupported_config_includes_fail_closed_in_root_and_contributing_sources',
-    'deleted_cached_home_never_overrides_current_declared_rule_paths',
-    'nonexistent_optional_home_and_xdg_config_are_absent_not_native_fallbacks',
-    'relative_rule_resources_are_worktree_rooted_from_outside_cwd',
-    'nested_fixture_index_uses_git_separators',
+    'hand_encoded_v3_vectors_exercise_the_encoder',
+    'a_fresh_checkout_is_clean_at_its_head_and_any_edit_is_dirty',
     'an_executable_head_entry_is_clean_only_with_the_exec_bit',
-    'prefix_rule_resources_are_expanded_without_include_prefix_semantics'
+    'the_index_plays_no_part',
+    'untracked_files_count_exactly_when_staging_copies_them',
+    'tracked_files_under_pruned_names_are_still_compared',
+    'a_case_only_rename_or_a_directory_in_place_of_a_file_is_dirty',
+    'linked_worktree_uses_its_own_head',
+    'submodules_and_unsafe_tree_paths_are_refused',
+    'unsafe_paths_are_refused',
+    'observation_ignores_git_environment_and_config'
 ) | ForEach-Object { "image_source::git::tests::$_" }
+
+$readerTests = @(
+    'the_corpus_reads_exactly_as_git_recorded_it',
+    'a_linked_worktree_reads_its_own_head_and_the_shared_objects',
+    'a_corrupt_pack_entry_refuses',
+    'a_truncated_pack_refuses',
+    'a_corrupt_pack_index_refuses',
+    'a_loose_object_that_fails_its_sha1_refuses',
+    'oversized_and_corrupt_loose_objects_refuse_before_allocating',
+    'synthetic_deltas_resolve_and_are_verified',
+    'malformed_deltas_refuse',
+    'a_ref_delta_loop_refuses',
+    'an_over_long_ofs_chain_refuses_and_the_longest_allowed_resolves',
+    'reference_cycles_bad_names_and_other_object_formats_refuse',
+    'unsupported_repository_features_refuse',
+    'malformed_trees_refuse',
+    'deep_or_long_tree_paths_refuse',
+    'mutated_repositories_and_objects_refuse_without_panicking',
+    'a_sha1_collision_attack_refuses',
+    'a_delta_chain_that_does_too_much_work_refuses'
+) | ForEach-Object { "image_source::git::git_objects::tests::$_" }
 
 $emitterTests = @(
     'supplied_roots_require_exact_bytes_and_mode_without_source_fallback',
@@ -188,15 +195,11 @@ $requiredEmitterTests = @(
 
 $pairTests = @(
     'neutral_reference_refuses_tampering_before_interpreting_data',
-    'raw_name_reference_requires_complete_supported_shape',
-    'shared_portable_repository_observation_matrix',
     'in_process_producer_and_strict_consumer_preserve_schema3_contract',
     'repository::image_source_fixture_preserves_commit_bytes_without_ambient_git'
 )
 $requiredPairTests = @(
-    'shared_portable_repository_observation_matrix',
     'neutral_reference_refuses_tampering_before_interpreting_data',
-    'raw_name_reference_requires_complete_supported_shape',
     'in_process_producer_and_strict_consumer_preserve_schema3_contract'
 )
 $coreTests = @('image_set::tests::local::wire::a_worktree_state_is_tagged_and_closed')
@@ -216,13 +219,14 @@ try {
     $pair = Compile-Test 'mvm-build' @('--test', 'local_producer_pair') 'local_producer_pair' 'pair'
     $core = Compile-Test 'mvm-core' @('--lib') 'mvm_core' 'core'
     Test-Inventory $build 'git-identity' $gitTests 'image_source::git::tests::'
+    Test-Inventory $build 'git-reader' $readerTests 'image_source::git::git_objects::tests::'
     Test-Inventory $build 'emitter' $emitterTests 'image_source::build::emitter::tests::' $requiredEmitterTests
     Test-Inventory $pair 'pair' $pairTests '' $requiredPairTests
     Test-Inventory $core 'core-v1-refusal' $coreTests $coreTests[0]
     Test-Inventory $core 'application-local-reader-refusal' $applicationTests $applicationTests[0]
-    if ($gitTests.Count -ne 26 -or $requiredEmitterTests.Count -ne 2 -or
-        $requiredPairTests.Count -ne 4 -or $applicationTests.Count -ne 1 -or
-        $results.Count -ne 34) {
+    if ($gitTests.Count -ne 11 -or $readerTests.Count -ne 18 -or $requiredEmitterTests.Count -ne 2 -or
+        $requiredPairTests.Count -ne 2 -or $applicationTests.Count -ne 1 -or
+        $results.Count -ne 35) {
         throw 'The required runtime witness count changed.'
     }
     $receipt.complete = $true

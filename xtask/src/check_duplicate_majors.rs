@@ -44,17 +44,10 @@ const ALLOWLIST: &[&str] = &[
     // 0.14. Both majors are dev-only/test paths; criterion has no 0.14-compatible
     // release.
     "itertools",
-    // faster-hex optionally requires defmt ^0.3; 0.3.101 is an upstream
-    // compatibility shim that non-optionally re-exports defmt 1.1 through
-    // defmt10 ^1. This metadata-only duplication is absent from the selected
-    // Linux all-feature closure.
-    "defmt",
-    // Existing wasmparser 0.244 uses hashbrown 0.15's default hasher
-    // (foldhash 0.1.5); required gix-index 0.55 uses hashbrown 0.17's
-    // defaults (foldhash 0.2.0). gix-hashtable and indexmap disable those
-    // defaults. Their incompatible requirements have no feature-only unification.
-    "foldhash",
+    // ring 0.17 uses getrandom 0.2, rand_core 0.9 uses 0.3, the workspace 0.4.
     "getrandom",
+    // wasmparser 0.244, object and aya-obj use hashbrown 0.15, gimli 0.16 and
+    // indexmap 0.17; their requirements have no feature-only unification.
     "hashbrown",
     // nom 8 is pulled only by the cargo-fuzz tooling in the fuzz member crates.
     // nom 7 used to enter behind rcgen's `x509-parser` feature; dropping that
@@ -63,8 +56,8 @@ const ALLOWLIST: &[&str] = &[
     "nom",
     // sigstore-verify 0.15 aligned on RustCrypto 0.11, so most of the old
     // 0.10-vs-0.11 duplicates are gone. block-buffer/const-oid/cpufeatures/
-    // crypto-common/digest still appear because gix pulls in a sha1 crate that
-    // uses the 0.10 digest line.
+    // crypto-common/digest still appear because `sha1-checked` (Git object
+    // IDs in mvm-build) and mvm-macho-sign's `sha1` are on the 0.10 digest line.
     "block-buffer",
     "const-oid",
     "cpufeatures",
