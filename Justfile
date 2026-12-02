@@ -478,14 +478,23 @@ docs WHAT="" *ARGS:
 # version without `-rc` — promotes.
 #
 # Safe to re-run from any point. Each run reads what is already done — the tag
-# on origin, the version on main, the release PR — and continues from there:
+# on origin, the release PRs for `release/vVERSION`, the branch — and continues:
 #
-#   1. tag already on origin       nothing to push; print the follow-ups
-#   2. main already at VERSION     tag origin/main, push the tag
+#   1. tag already on origin       push nothing; report the release.yml run
+#   2. release PR merged           tag its merge commit, push the tag, then 1
 #   3. release PR open             enable auto-merge, wait for it, then 2
-#   4. branch pushed, no PR        open the PR, then 3
-#   5. nothing yet                 bump, changelog, suite, commit, push, then 4
+#   4. branch pushed, no open PR   open a new PR, then 3
+#   5. local release commit        (its push failed) push it, then 4
+#   6. nothing yet                 bump, changelog, suite, commit, push, then 4
 #
+# A PR closed unmerged is never reopened and never blocks: the run carries on
+# as if it did not exist, at 4 if the branch is still on origin (delete the
+# branch first to prepare it afresh), else at 6. The tag is always the merge
+# commit of the release PR, never whatever `main` is at run time, and a local
+# tag on any other commit is refused, not pushed. A prepare that stopped part
+# way is not resumed: the run prints the one-line cleanup and changes nothing.
+#
+# The run exits non-zero when release.yml failed or was cancelled.
 # `--dry-run` reads the same state and prints every remaining step without
 # changing the checkout, origin or GitHub. Needs git-cliff, cargo-nextest and
 # an authenticated `gh` with push access.
@@ -494,17 +503,17 @@ docs WHAT="" *ARGS:
 release *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    DRY="" V=""
+    DRY="" V="" versions=0
     for arg in "$@"; do
       case "$arg" in
         --dry-run) DRY=1 ;;
-        *) V="$arg" ;;
+        *) V="$arg" versions=$((versions + 1)) ;;
       esac
     done
     # V reaches `sed` and a branch name below, so it is held to the two shapes
     # a release has.
-    if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-      echo "usage: just release [--dry-run] VERSION   (0.29.0 or 0.29.0-rc.1, without a v prefix)" >&2
+    if [ "$versions" -ne 1 ] || ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+      echo "usage: just release [--dry-run] VERSION   (exactly one: 0.29.0 or 0.29.0-rc.1, without a v prefix)" >&2
       exit 1
     fi
     BRANCH="release/v$V"
@@ -523,7 +532,6 @@ release *ARGS:
     }
     followups() {
       echo "==> Left to do by hand for v$V:"
-      echo "    gh run watch \$(gh run list --workflow=release.yml --branch v$V --limit 1 --json databaseId --jq '.[0].databaseId')   # the release pipeline"
       if [[ "$V" == *-rc.* ]]; then
         echo "    (a release candidate stays a prerelease: no promotion, no pin PR, no crates.io publish)"
       else
@@ -532,135 +540,181 @@ release *ARGS:
       fi
       echo "    gh workflow run installer-compat.yml   # the installer against the published release"
     }
+    # The release.yml run the tag push started (`gh run rerun` keeps its id),
+    # waited for until it appears, not until it ends.
+    pipeline() {
+      if [ -n "$DRY" ]; then
+        echo "    [dry-run] report the release.yml run for v$V"
+        return
+      fi
+      local found="" id url status conclusion
+      for delay in 0 10 20 30; do
+        sleep "$delay"
+        found="$(gh run list --workflow release.yml --branch "v$V" --event push --limit 1 \
+          --json databaseId,url,status,conclusion --jq '.[] | "\(.databaseId) \(.url) \(.status) \(.conclusion)"')"
+        [ -z "$found" ] || break
+      done
+      [ -n "$found" ] || fail "no release.yml run for the v$V tag push has appeared. Re-run \`just release $V\` to look again; it pushes nothing."
+      read -r id url status conclusion <<<"$found"
+      if [ "$status" != completed ]; then
+        step "release.yml for v$V is $status: $url"
+        echo "    re-run \`just release $V\` to resume: it finds v$V on origin, pushes nothing and reports this run again (or: gh run watch $id)"
+        return
+      fi
+      [ "$conclusion" = success ] || fail "release.yml for v$V ended $conclusion: $url
+        A re-run of \`just release $V\` pushes nothing and reports the newest run again: fix the
+        cause, then: gh run rerun $id --failed (or cut a new version, see releases.md)."
+      step "release.yml for v$V succeeded: $url"
+      followups
+    }
 
     tagged=0
     git ls-remote --exit-code --tags origin "refs/tags/v$V" >/dev/null || tagged=$?
     case "$tagged" in
       0)
         step "v$V is already tagged on origin — nothing to push"
-        followups
+        pipeline
         exit 0
         ;;
       2) ;;
       *) fail "could not read origin's tags" ;;
     esac
 
-    # Captured, not piped into `grep -q`: under pipefail an early-exiting grep
-    # fails the pipeline.
-    main_toml="$(gh api -H 'Accept: application/vnd.github.raw' 'repos/{owner}/{repo}/contents/Cargo.toml?ref=main')"
-    if grep -qxF "version = \"$V\"" <<<"$main_toml"; then
-      step "main is already at $V — the release PR has merged"
+    # One line per PR from the release branch: "STATE NUMBER MERGE-COMMIT".
+    prs="$(gh pr list --head "$BRANCH" --state all --limit 100 --json state,number,mergeCommit \
+      --jq '.[] | "\(.state) \(.number) \(.mergeCommit.oid // "-")"')"
+    merged="$(grep -m1 '^MERGED ' <<<"$prs" || true)"
+    open="$(grep -m1 '^OPEN ' <<<"$prs" || true)"
+    commit=""
+    if [ -n "$merged" ]; then
+      read -r _ n commit <<<"$merged"
+      step "release PR #$n has merged as $commit"
     else
-      pr="$(gh pr list --head "$BRANCH" --state all --limit 1 --json number,state --jq '.[0] | select(.) | "\(.number) \(.state)"')"
-      n="#${pr% *}"
-      case "${pr#* }" in
-        OPEN) step "release PR $n is open" ;;
-        MERGED) fail "release PR $n merged, but main is not at $V — look before going on" ;;
-        CLOSED) fail "release PR $n was closed unmerged — reopen it, or delete $BRANCH on origin and re-run" ;;
-        "")
-          branch_on_origin=0
-          git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null || branch_on_origin=$?
-          if [ "$branch_on_origin" -eq 0 ]; then
-            step "$BRANCH is on origin without a PR"
-          else
-            step "preparing $BRANCH"
-            if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse --abbrev-ref HEAD)" != main ]; then
-              if [ -z "$DRY" ]; then
-                fail "start from a clean checkout of main"
-              fi
-              echo "    [dry-run] a real run refuses here: this checkout is not a clean main"
-            fi
-            if git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
-              fail "a local $BRANCH is left from an interrupted run — inspect it, 'git branch -D $BRANCH', and re-run"
-            fi
-            run git pull --ff-only origin main
-            run ./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
-            run git switch -c "$BRANCH"
-            # The workspace version AND every internal path-dep pin, or the
-            # pins version-mismatch on `cargo update`.
-            run sed -i.bak -E \
-                -e "s/^version = \"[^\"]*\"/version = \"$V\"/" \
-                -e "s/(path = \"[^\"]*\", version = )\"[^\"]*\"/\1\"$V\"/" Cargo.toml
-            run rm Cargo.toml.bak
-            # The installer's checked-in fallback follows the newest *promoted*
-            # release, with the archive hashes its signed manifest carries —
-            # never the version this PR prepares: that tag does not exist yet,
-            # has no hashes, and has not passed the first-run smoke that
-            # promotes it. Left as it is, with a warning, when that release
-            # cannot be authenticated.
-            if run ./scripts/pin-installer-default.sh --newest install.sh nix/prebuilt-release.nix; then
-                run git add install.sh nix/prebuilt-release.nix
-            else
-                echo "WARN: install.sh's offline fallback is unchanged — see the reason above." >&2
-            fi
-            run cargo update -w
-            # The cargo-fuzz crates are separate workspaces with their own
-            # lockfiles, each pinning the internal `mvm-*` crates by version.
-            # Re-resolve each lock so the release PR's locked fuzz checks see
-            # the bumped package versions.
-            for manifest in crates/*/fuzz*/Cargo.toml crates/deps/*/fuzz*/Cargo.toml; do
-                [ -f "$manifest" ] || continue
-                run cargo metadata --manifest-path "$manifest" --format-version 1 >/dev/null
-                run git add "$(dirname "$manifest")/Cargo.lock"
-            done
-            run git-cliff --tag "v$V" --unreleased --prepend CHANGELOG.md
-            if [ -z "$DRY" ] && ! grep -qE "^## \[$V\]" CHANGELOG.md; then
-                fail "git-cliff did not add a '## [$V]' section to CHANGELOG.md — aborting (no changelog for the release)."
-            fi
-            run git add Cargo.toml Cargo.lock CHANGELOG.md
-            # A suite run before the bump cannot witness the tree that is pushed.
-            step "running the workspace suite against the bumped tree"
-            run cargo nextest run --workspace
-            run git commit -m "release: v$V"
-            run git push -u origin "$BRANCH"
-            run git switch main
+      if [ -n "$open" ]; then
+        read -r _ n _ <<<"$open"
+        step "release PR #$n is open"
+      else
+        while read -r _ closed _; do
+          [ -z "$closed" ] || step "release PR #$closed was closed unmerged — left closed, ignored"
+        done <<<"$prs"
+        branch_on_origin=0
+        git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null || branch_on_origin=$?
+        if [ "$branch_on_origin" -eq 0 ]; then
+          step "$BRANCH is on origin without an open PR"
+        elif git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+          # The commit is the prepare's last step, after the suite, so a clean
+          # branch whose tip is it holds a finished prepare whose push failed.
+          if [ "$(git log -1 --format=%s "refs/heads/$BRANCH")" != "release: v$V" ] \
+            || [ -n "$(git status --porcelain)" ]; then
+            fail "a prepare of $BRANCH stopped part way. Discard it, then re-run \`just release $V\`:
+        git switch --discard-changes main && git branch -D $BRANCH && rm -f Cargo.toml.bak"
           fi
-          run gh pr create --base main --head "$BRANCH" --title "release: v$V" \
-              --body "Version bump + git-cliff changelog for v$V. \`just release $V\` merges it through the queue and tags the result."
-          n="the new PR"
-          [ -n "$DRY" ] || n="#$(gh pr view "$BRANCH" --json number --jq .number)"
-          ;;
-        *) fail "unexpected state for $BRANCH: $pr" ;;
-      esac
+          step "pushing the release commit a previous run left on $BRANCH"
+          run git push -u origin "$BRANCH"
+          run git switch main
+        else
+          step "preparing $BRANCH"
+          if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse --abbrev-ref HEAD)" != main ]; then
+            if [ -z "$DRY" ]; then
+              fail "start from a clean checkout of main"
+            fi
+            echo "    [dry-run] a real run refuses here: this checkout is not a clean main"
+          fi
+          run git pull --ff-only origin main
+          run ./scripts/cargo.sh clippy --workspace --all-targets -- -D warnings
+          run git switch -c "$BRANCH"
+          # The workspace version AND every internal path-dep pin, or the
+          # pins version-mismatch on `cargo update`.
+          run sed -i.bak -E \
+              -e "s/^version = \"[^\"]*\"/version = \"$V\"/" \
+              -e "s/(path = \"[^\"]*\", version = )\"[^\"]*\"/\1\"$V\"/" Cargo.toml
+          run rm Cargo.toml.bak
+          # The installer's checked-in fallback follows the newest *promoted*
+          # release, with the archive hashes its signed manifest carries —
+          # never the version this PR prepares: that tag does not exist yet,
+          # has no hashes, and has not passed the first-run smoke that
+          # promotes it. Left as it is, with a warning, when that release
+          # cannot be authenticated.
+          if run ./scripts/pin-installer-default.sh --newest install.sh nix/prebuilt-release.nix; then
+              run git add install.sh nix/prebuilt-release.nix
+          else
+              echo "WARN: install.sh's offline fallback is unchanged — see the reason above." >&2
+          fi
+          run cargo update -w
+          # The cargo-fuzz crates are separate workspaces with their own
+          # lockfiles, each pinning the internal `mvm-*` crates by version.
+          # Re-resolve each lock so the release PR's locked fuzz checks see
+          # the bumped package versions.
+          for manifest in crates/*/fuzz*/Cargo.toml crates/deps/*/fuzz*/Cargo.toml; do
+              [ -f "$manifest" ] || continue
+              run cargo metadata --manifest-path "$manifest" --format-version 1 >/dev/null
+              run git add "$(dirname "$manifest")/Cargo.lock"
+          done
+          run git-cliff --tag "v$V" --unreleased --prepend CHANGELOG.md
+          if [ -z "$DRY" ] && ! grep -qE "^## \[$V\]" CHANGELOG.md; then
+              fail "git-cliff did not add a '## [$V]' section to CHANGELOG.md — aborting (no changelog for the release)."
+          fi
+          run git add Cargo.toml Cargo.lock CHANGELOG.md
+          # A suite run before the bump cannot witness the tree that is pushed.
+          step "running the workspace suite against the bumped tree"
+          run cargo nextest run --workspace
+          run git commit -m "release: v$V"
+          run git push -u origin "$BRANCH"
+          run git switch main
+        fi
+        url="$(run gh pr create --base main --head "$BRANCH" --title "release: v$V" \
+            --body "Version bump + git-cliff changelog for v$V. \`just release $V\` merges it through the queue and tags the result.")"
+        n="${url##*/}"
+        n="${n:-NEW}"
+      fi
 
       # Not fatal: on a re-run the PR may already be auto-merging or queued,
       # and the wait below reports a PR that never merges.
-      run gh pr merge "${n#\#}" --auto --squash \
-        || echo "    auto-merge was not newly enabled on $n — waiting for it anyway"
-      step "waiting for the checks on $n, then for the merge queue"
+      run gh pr merge "$n" --auto --squash \
+        || echo "    auto-merge was not newly enabled on #$n — waiting for it anyway"
+      step "waiting for the checks on #$n, then for the merge queue"
       if [ -n "$DRY" ]; then
-        echo "    [dry-run] gh pr checks ${n#\#} --watch --fail-fast"
-        echo "    [dry-run] poll 'gh pr view ${n#\#} --json state' up to five times over 15 minutes"
+        echo "    [dry-run] gh pr checks $n --watch --fail-fast"
+        echo "    [dry-run] poll 'gh pr view $n --json state,mergeCommit' up to five times over 15 minutes"
       else
-        gh pr checks "${n#\#}" --watch --fail-fast \
-          || fail "the checks on $n are not green (or none has reported yet). Fix the PR if it needs it, then re-run: just release $V"
+        gh pr checks "$n" --watch --fail-fast \
+          || fail "the checks on #$n are not green (or none has reported yet). Fix the PR if it needs it, then re-run: just release $V"
         # The queue merges on its own schedule and tells this shell nothing; a
         # `pull_request.closed` webhook is the event that would replace this
         # poll. Five polls, backing off, then stop and say how to resume.
         state=""
         for delay in 0 60 120 240 480; do
           sleep "$delay"
-          state="$(gh pr view "${n#\#}" --json state --jq .state)"
+          read -r state commit <<<"$(gh pr view "$n" --json state,mergeCommit --jq '"\(.state) \(.mergeCommit.oid // "-")"')"
           [ "$state" != MERGED ] || break
         done
         [ "$state" = MERGED ] \
-          || fail "$n is $state, not merged yet — it may still be in the queue. Re-run when it lands: just release $V"
+          || fail "#$n is $state, not merged yet — it may still be in the queue. Re-run when it lands: just release $V"
       fi
     fi
 
-    step "tagging origin/main as v$V"
+    # The reviewed commit, not whatever main is now: commits that landed after
+    # the merge were not in the changelog or the suite run.
+    step "tagging v$V at ${commit:-the merge commit of the release PR}"
     run git fetch origin main
     if [ -z "$DRY" ]; then
-      # The commit about to be tagged, not the API's answer of a moment ago.
-      tagged_toml="$(git show origin/main:Cargo.toml)"
+      git merge-base --is-ancestor "$commit" origin/main \
+        || fail "release PR #$n's merge commit $commit is not on origin/main — look before going on"
+      tagged_toml="$(git show "$commit:Cargo.toml")"
       grep -qxF "version = \"$V\"" <<<"$tagged_toml" \
-        || fail "origin/main is not at version $V — the release PR has not merged."
+        || fail "release PR #$n's merge commit $commit is not at version $V — look before going on"
+      later="$(git rev-list --count "$commit..origin/main")"
+      [ "$later" = 0 ] || echo "    origin/main is $later commit(s) past it; those are not in v$V"
     fi
-    # A tag left by a run that died before its push is pushed, not re-created.
-    git rev-parse -q --verify "refs/tags/v$V" >/dev/null || run git tag "v$V" origin/main
+    local_tag="$(git rev-parse -q --verify "refs/tags/v$V^{commit}" || true)"
+    if [ -z "$local_tag" ]; then
+      run git tag "v$V" "${commit:-MERGE-COMMIT}"
+    elif [ -n "$commit" ] && [ "$local_tag" != "$commit" ]; then
+      fail "a local tag v$V points at $local_tag, not at the release commit $commit. Inspect it, then: git tag -d v$V && just release $V"
+    fi
     run git push origin "v$V"
     step "pushed tag v$V — the release pipeline will build and publish"
-    followups
+    pipeline
 
 
 # Bare, this removes build artifacts, the regenerable mvm cache and this

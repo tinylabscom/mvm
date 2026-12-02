@@ -278,13 +278,18 @@ just release 0.29.0             # or 0.29.0-rc.1 for a release candidate
 The one recipe runs Clippy, bumps the workspace version, prepends the
 changelog, runs the workspace suite against the bumped tree and opens a
 `release/v<version>` pull request with auto-merge enabled. It waits for the
-checks and the merge queue, then tags `origin/main` and pushes the tag, which
-starts `release.yml` (see
+checks and the merge queue, then tags the release PR's merge commit (never a
+later `main`) and pushes the tag, which starts `release.yml` (see
 [Promotion](#promotion-a-release-reaches-users-only-after-a-fresh-install-boots)).
-It refuses to tag unless `origin/main` carries the version.
+It refuses to tag a merge commit that is not on `origin/main` or not at the
+version, and a local tag on any other commit. It then reports the
+`release.yml` run and exits non-zero if that run failed or was cancelled.
 
 It is safe to re-run from any point: each run reads the tag on origin, the
-version on `main` and the state of the release PR, and continues from there.
+release PRs and the branch, and continues from there. A pull request closed
+unmerged is left closed and ignored: the run opens a new one from the branch,
+or prepares the branch again if it was deleted. A prepare that stopped part way
+is not resumed; the run prints the one-line cleanup and changes nothing.
 Three steps stay manual, and the recipe prints the exact command for each when
 it finishes: merging the `chore/prebuilt-pin-v<version>` PR that
 `promote-release` opens, dispatching `publish-crates.yml` with
