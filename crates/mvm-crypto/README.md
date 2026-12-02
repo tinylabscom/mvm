@@ -3,7 +3,8 @@
 Backing: shipped-source
 Validation: `cargo test -p mvm-crypto`
 
-Internal, unpublished shared cryptographic primitives.
+Shared cryptographic primitives, published so the public `mvm-contract`
+crate can route its `host-crypto` feature through them.
 
 ## Purpose
 
@@ -13,8 +14,12 @@ trait family (AEAD, hash, HMAC, HKDF, Ed25519 signing) with compile-time
 selection: default builds get the `software` backend (pure-Rust crates), and
 the Linux-only opt-in `fips` feature swaps in the `fips` backend (the
 AWS-LC-FIPS validated module) and compiles the software backend out. The
-`aead` module provides the lower-level AES-256-GCM algorithm interface that
-predates the family.
+`fips` backend also holds the process to the module's operating-environment
+requirement: at module initialization it refuses all services in a
+ptrace-traced process (or one whose trace state is unreadable), because
+tracing tools in the OE invalidate the module's validation; the `env`
+module owns that check. The `aead` module provides the lower-level
+AES-256-GCM algorithm interface that predates the family.
 
 AES-GCM's generic encryption loops are instantiated in their caller. Optimizing
 the entire `mvm-core` crate to accelerate those loops makes development builds
