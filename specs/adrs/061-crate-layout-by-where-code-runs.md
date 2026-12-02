@@ -4,6 +4,7 @@ Backing: preview
 Validation: none
 
 **Status: Accepted — 2026-11-15**
+Corrected 2026-12-02 (#4839): facts re-verified against the code.
 
 **Folded in 2026-12-02** (#4839): decision record 022, "Target architecture —
 crate graph, trait seams, process model" (Accepted; it carried no `Backing:`
@@ -77,7 +78,7 @@ This records what is true on `origin/main`; it changes no decision below.
   provenance, `release.yml` copies that licence by path, and both SDK
   packagers pin the crate.
 - `mvm-agentd`, `mvm-builder-guest` and `mvm-host-services` stay separate under
-  decision 8: their closures sit exactly at the hard budgets of 84, 88 and 85
+  decision 8: their closures sit exactly at the hard budgets of 81, 85 and 82
   in `xtask check-closure-budget`.
 - `mvm-http` stays out of core: `check-sdk-transport-free` and
   `check-sdk-cdylib-deps` forbid it by package name.
@@ -95,10 +96,13 @@ changes. Step 5's crate split is dropped (see the amendment above).
 between `96af1bb7ca` (before #5991, #5998 and #6012) and `c8f38c10c6`. Members
 are `workspace_members` from `cargo metadata --format-version 1 --offline
 --no-deps`; packages are `[[package]]` entries in `Cargo.lock`. The `mvmctl`
-default closure is 326 on `x86_64-unknown-linux-gnu` and 321 on
-`aarch64-apple-darwin`, down from 329 and 324, counted as distinct name and
-version from `cargo tree --offline --locked -p mvmctl -e normal,build --prefix
-none --target <t>`, the count `check-closure-budget` enforces.
+default closure was 326 on `x86_64-unknown-linux-gnu` and 321 on
+`aarch64-apple-darwin` at `c8f38c10c6`, down from 329 and 324, counted as
+distinct name and version from `cargo tree --offline --locked -p mvmctl -e
+normal,build --prefix none --target <t>`, the count `check-closure-budget`
+enforces. Re-measured on 2026-12-02 at `14ef8d971e`, after later dependency
+removals: `Cargo.lock` holds 620 packages, and the default closure is 256 and
+251, each at its budget.
 
 The [graph snapshot](../../xtask/data/evidence/adr-061/graph.json) was not
 regenerated: it is a design-time projection at
@@ -226,7 +230,7 @@ passes, written invariants per layer, and small files.
    is a separate pure-move PR. The claim gates stay green at each step.
 
 10. **Extend the existing file-length gate.** `xtask check-file-size` already
-    caps files at 1,500 production lines and pins six oversized files.
+    caps files at 1,500 production lines and pins five oversized files.
     Ratcheting every existing file, including smaller ones, is a tooling
     policy change, not a source move. Reuse that counter, preserve exclusions
     for tests/generated code, and carry ceilings through renames instead of
@@ -403,10 +407,13 @@ each applicable relocation. The [consumer inventory](../../xtask/data/evidence/a
 names the detached manifests and existing validation entrypoints. At the source
 pin, the root exclusion value `"crates/mvm-build/fuzz"` has no directory or
 manifest; remove that reference during the path update, not invent a harness.
+It was removed from the root exclusions on 2026-12-02.
 
 ### VMM host roots
 
-Source: the 42 declarations in `crates/mvm-vmm/src/host/mod.rs`.
+Source: the 42 declarations in `crates/mvm-vmm/src/host/mod.rs` at the source
+pin. On 2026-12-02 it declares 45: `actor_identity`, `file_memo` and
+`retained_spawn` were added later and have no destination in this table.
 
 | Destination | Roots |
 | --- | --- |
@@ -955,22 +962,32 @@ The current architectural crates:
 |---|---|
 | `mvm-contract` | The dependency-light leaf, serving two roles the rest of the workspace builds on. **(1) The `no_std` + `alloc`, `forbid(unsafe_code)` verification core**: the chain-signed audit-log verifier, the RFC 6962 Merkle module, the canonical Workload IR, and the wire/policy DTOs. Verify-only, so it needs no RNG, and it builds for `wasm32-unknown-unknown`, executes its suite under `wasm32-wasip1`, and compiles for `riscv32imac-unknown-none-elf` — a true bare-metal `*-none-*` target with no operating system — which is what lets the trust surface reach a microcontroller-class device that verifies a signed result without executing the workload. Note the riscv32 leg is a *compile* oracle, not an executing one. **(2) The external storage seam**: validated relative paths, portable entry/error types, the object-safe async `VolumeBackend` trait, its reusable conformance fixture, and a feature-gated canonical host-directory implementation — behind the `volume`/`local` features, which drop the crate to `std`. The default closure deliberately carries no async runtime, VMM, signing, guest-agent, or cloud-provider graph, so a fleet orchestrator can implement the mvm-owned contract without linking the host runtime. `mvm-core` and `mvm-runtime` re-export these exact items; downstream backend crates may depend on the leaf directly. No layer defines a mirror. |
 | `mvm-core` | Foundation types: IDs, config, protocol, signing, routing. Absorbs the execution-plan types, policy (including session security policy), and the crypto substrate (attestation, keystore, secret store, snapshot crypto). Runtime-free by default — `tokio` is gated behind the opt-in `hostd-transport` and `manifest-verify` features, and a workspace lint asserts the default dependency tree carries no async runtime. |
-| `mvm-sdk` | The build-time derivation engine: the canonical Workload IR (`ir/`), the decorator SDK (`decorator/`, parses source statically via AST — never runs user code on the host), the runtime/record-mode SDK (`runtime.rs`), and the compile/builder/addon pipeline that lowers every authoring surface to one IR and one builder-VM Nix build. |
-| `mvm-runtime` | Runtime orchestration: shell execution, VM lifecycle, UI, templates, backend selection and dispatch. It consumes `mvm-vmm`'s backend-neutral contracts and its Firecracker/libkrun/QEMU/Mock mechanics, and retains the native HVF implementation under `backends/hvf`. Its `storage::volume` module re-exports the mvm-owned volume contract and local implementation from `mvm-contract`; object-store construction and encrypted remote implementations live outside this repo, in the fleet orchestrator that consumes the leaf seam. Folds together the former `mvm`, `mvm-backend`, and `mvm-storage` crates. |
-| `mvm-vmm` | Backend-neutral VMM contracts and the in-house virtio device model: `VmmDriver`, device specifications, guest memory, virtqueues, and vsock egress bridging. `mvm-runtime` re-exports this seam. It also holds the host VMM mechanics behind those contracts: the Firecracker, libkrun and QEMU drivers behind their own features, and the Mock driver. Backend selection and lifecycle orchestration remain in `mvm-runtime`. |
-| `mvm-build` | The Nix builder pipeline; also hosts the builder-VM-only binaries (the resident builder daemon and its supporting init/egress/patch tools), cross-compiled and embedded into the CLI at build time, inert on non-Linux hosts. |
+| `mvm-sdk` | The authoring SDK: the runtime/record-mode SDK (`runtime.rs`), the builder, addon and pack surfaces, the schema emitters, and the language SDKs under `sdks/`. The canonical Workload IR is in `mvm-contract` (`ir/`) and the decorator (`decorator/`, parses source statically via AST — never runs user code on the host) is in `mvm-compiler`. |
+| `mvm-runtime` | Runtime orchestration: shell execution, VM lifecycle, UI, templates, backend selection and dispatch. It consumes `mvm-vmm`'s backend-neutral contracts and its Firecracker/libkrun/QEMU/Mock mechanics, and retains the raw HVF substrate under `backends/hvf` (decision 2 of this ADR moves it to `mvm-vmm`; not yet done). Its `storage::volume` module re-exports the mvm-owned volume contract and local implementation from `mvm-contract`; object-store construction and encrypted remote implementations live outside this repo, in the fleet orchestrator that consumes the leaf seam. Folds together the former `mvm`, `mvm-backend`, and `mvm-storage` crates. |
+| `mvm-vmm` | Backend-neutral VMM contracts and the in-house virtio device model: `VmmDriver`, device specifications, guest memory, virtqueues, and vsock egress bridging. `mvm-runtime` re-exports this seam. It also holds the host VMM mechanics behind those contracts: the Firecracker, HVF, libkrun and QEMU drivers behind their own features, and the Mock driver. Backend selection and lifecycle orchestration remain in `mvm-runtime`. |
+| `mvm-build` | The Nix builder pipeline, the artifact cache and runtime-piece assembly. The builder-VM binaries are in `mvm-builder-guest`. |
+| `mvm-builder-guest` | The builder-VM binaries (`mvm-host-vm-init`, `mvm-builderd`, `stage0-init`) and the modules they share with the host that boots them, cross-compiled to static musl and embedded in `mvmctl`. |
 | `mvm-agentd` | The vsock protocol, console, in-guest integrations, and guest agent; the in-guest function-workload runner; small in-guest helper binaries (loopback DNS resolution, a loopback-TCP-to-vsock bridge) baked into the runtime overlay. Folds together the former `mvm-guest` and `mvm-guest-helpers` crates. |
 | `mvm-cli` | The Clap CLI, bootstrap, update, doctor, and template commands, plus the private stdio MCP adapter over `MvmClient`. Lifecycle and policy authority belong below these frontend adapters. |
 | `mvm-hostd` | Host-side daemon roles: the broker and its per-tenant successor, the signing-key holders, and the secret-substitution endpoint — each its own `[[bin]]` target so each role is its own process. It also hosts the per-VM libkrun and HVF supervisors absorbed from the former `mvm-vm-host` crate. Firecracker has no supervisor or gateway binary. |
-| `mvm-net` | The `NetworkProvider` trait: provisioning, ingress/egress policy, DNS, and audit as a seam; the TAP/bridge/gateway implementation itself lives in `mvm-runtime`, which owns the in-VM shell it runs from. (Renamed from `mvm-network`.) |
-| `mvm-fs` | OCI image distribution: registry resolution, manifest fetch, digest verification, layer fetch with streaming and size caps; the OCI-to-rootfs materialization pipeline; and a minimal, `#![forbid(unsafe_code)]`, deterministic ext4 image writer for read-only rootfs materialization — no external `mkfs`, no builder VM, no subprocess, zero `mvm-*` dependencies. Folds together the former `mvm-oci` and `mvm-ext4` crates. |
+| `mvm-fs` | OCI image distribution: registry resolution, manifest fetch, digest verification, layer fetch with streaming and size caps; the OCI-to-rootfs materialization pipeline; and a minimal, `#![forbid(unsafe_code)]`, deterministic ext4 image writer for read-only rootfs materialization — no external `mkfs`, no builder VM, no subprocess. Its workspace dependencies are `mvm-contract`, `mvm-core` and `mvm-http`. Folds together the former `mvm-oci` and `mvm-ext4` crates. |
 | `mvm-client` | The stable consumer-facing client trait and its DTOs (defined in `mvm-core` behind a feature flag to avoid a dependency cycle, re-exported here), with an in-process `LocalBackend` and an optional remote `GatewayBackend` behind a feature flag — one trait for every consumer regardless of whether the target is local or remote. |
-| `mvm-http` | Bounded HTTP parsing and rewriting shared by the host-mediated egress paths. |
-| `mvm-observability` | Shared audit, metrics, and tracing contracts used across host processes. |
-| `mvm-capture` | Project-environment capture and normalization into canonical workload inputs. |
+| `mvm-http` | A minimal HTTP/1.1 client over rustls, kept small to keep a general-purpose HTTP stack out of the `mvmctl` closure. |
 | `mvm-host-services` | A C-ABI cdylib veneer over the in-guest host-services broker clients, so each language SDK binding loads one shared object instead of carrying its own Rust FFI surface. The package name intentionally emits `libmvm_host_services` without a rename. |
+| `mvm-crypto` | Shared cryptographic primitives, compiled and optimized independently of the protocol owners; protocol state and key custody stay with the callers. |
+| `mvm-compiler` | Language-neutral compilation stages shared by the workload SDK and pack authoring: source and dependency analysis, the decorator, workload lowering and deterministic build artifacts. It runs no builds, uses no network and signs nothing. |
+| `mvm-setpriv` | The minimal privilege-drop and exec helper for the guest PID 1. |
+| `mvm-hostlib` | The C-ABI host library the language SDKs load in-process; it drives the same `MvmClient` the CLI uses. |
+| `mvm-gpu` | The host GPU endpoint process that answers the guest GPU shims over vsock; the shims are its cdylib examples. |
+| `mvm-macho-sign` | Byte-only ad-hoc Mach-O signing under `crates/deps/`, kept separate for its MPL-2.0 licence and provenance. |
+| `libkrun-sys` | The libkrun C ABI binding under `crates/deps/`. |
 
-Two more workspace members sit outside this architectural count: `xtask`
+`mvm-net` was folded into `mvm_core::net` (#5966) and `mvm-capture` into
+`mvm_cli::capture` (#5991); `mvm-observability` is not a package
+(`mvm_core::observability` is a module).
+
+Three more workspace members sit outside this architectural count: the root
+`mvmctl` package (the facade in section 4), `xtask`
 (workspace tooling and the claim-gate lints) and `mvm-conformance` (a
 dev-only BDD harness that drives the built `mvmctl` binary; never a
 dependency of any shipped crate).
@@ -982,7 +999,9 @@ minimal crate grouped under `crates/deps/`, holding only the binding
 surface plus a thin safe wrapper — never selection, dispatch, or policy.
 No architectural crate links a C library directly; it always goes
 through a `crates/deps/*-sys` crate. Only `crates/deps/libkrun-sys` (the
-libkrun C ABI, consumed by `mvm-vmm`'s `libkrun` feature) exists today. Adding a new
+libkrun C ABI, consumed by `mvm-vmm`'s `libkrun` feature) exists today as a
+`-sys` crate; `crates/deps/` also holds `mvm-macho-sign`, which binds no C
+library. Adding a new
 native dependency is a new `crates/deps/<name>-sys` crate plus a trait
 impl in the consuming crate — nothing else moves.
 
@@ -1041,7 +1060,7 @@ fleet daemon or second lifecycle owner.
 
 `mvmctl`'s root crate is a facade: it re-exports the workspace's library
 crates as `core`, `security` (an alias for the crypto module folded into
-`mvm-core`), `runtime`, `backend`, `build`, and `guest`. `mvm-cli` is a
+`mvm-core`), `runtime`, `backend`, `build`, `guest`, and `hostd`. `mvm-cli` is a
 thin Clap shell over these libraries with no logic of its own. Any
 consumer that wants a stable, backend-agnostic entry point — whether
 in-process or over a remote gateway — uses `mvm-client`'s single trait
@@ -1080,8 +1099,8 @@ entry point per tier.
 
 **Negative.** `mvm-core` dep-purity has to be actively guarded — nothing
 folding into it may quietly reintroduce an async runtime dependency to
-the default build. The Linux-only binaries in `mvm-build` and
-`mvm-hostd` must stay inert, buildable stubs on non-Linux hosts so the
+the default build. The Linux-only binaries in `mvm-builder-guest`
+and `mvm-hostd` must stay inert, buildable stubs on non-Linux hosts so the
 workspace build stays green for every contributor.
 
 **Neutral.** Crate count is a consequence of the role/trait-seam
