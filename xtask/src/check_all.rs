@@ -329,6 +329,10 @@ pub(crate) const NOT_IN_LINT_LANE: &[(&str, &str)] = &[
         "queries upstream over the network; has its own scheduled workflow",
     ),
     (
+        "check-fips-watch",
+        "queries crates.io over the network and exits nonzero on attention events; has its own scheduled workflow",
+    ),
+    (
         "check-nextest-groups",
         "needs cargo-nextest and the compiled suite; runs in CI's merge-queue workspace extras",
     ),
