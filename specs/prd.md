@@ -334,7 +334,7 @@ security contract:
 - Secret destinations, tool detail and shares only narrow.
 - Signed packs cannot mount host directories. Escape hatches are user-only.
 - A pack's grants are bounded by pack, application, invocation, user policy and
-  host constraints (ADR-055).
+  host constraints (ADR-054 §"Decision record 055").
 
 Precedence is one rule set (settled by the owner, 2026-11-02):
 
@@ -396,7 +396,7 @@ Gaps between the requirement and the tree:
 
 A **pack** is an immutable, signed workload distribution: a prepared
 environment, its policy and its declared applications, under a publisher
-namespace with explicit trust (ADR-055). `mvm/` is reserved for packs verified
+namespace with explicit trust (ADR-054 §"Decision record 055"). `mvm/` is reserved for packs verified
 under the MVM release identity and a fresh signed revocation document; absence,
 expiry or rollback fails closed. A signature proves who published and that the
 bytes are intact; it says nothing about safety. Pack-authored secret bindings
