@@ -29,12 +29,6 @@ on:
         required: true
         default: true
         type: boolean
-  workflow_call:
-    inputs:
-      tag:
-        description: "Git tag to dry-run against; empty packages the checked-out tree"
-        type: string
-        default: ""
   pull_request:
     paths:
       - .github/workflows/publish-crates.yml
@@ -48,14 +42,10 @@ concurrency:
   group: publish-crates-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
   cancel-in-progress: false
 
-# Only a direct dispatch with dry_run explicitly false uploads. A reusable
-# workflow sees its caller's event, so `github.event_name` is
-# `workflow_dispatch` whenever a caller was started by hand; and
-# `workflow_call` declares no `dry_run`, so `inputs.dry_run` is null there and
-# `!inputs.dry_run` is true. Guarded on those two alone, the upload job (and
-# the BDD suite before it) starts from a nightly dry run, which passes no
-# secret, and fails its token check. `format` renders null as '' and only a
-# real boolean false as 'false'.
+# Only a dispatch with dry_run explicitly false uploads. A pull request has
+# no `dry_run` input, so `inputs.dry_run` is null there and `!inputs.dry_run`
+# would be true; `format` renders null as '' and only a real boolean false as
+# 'false'.
 jobs:
   bdd:
     if: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false' }}
