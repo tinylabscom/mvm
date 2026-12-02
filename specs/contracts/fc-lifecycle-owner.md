@@ -4,7 +4,7 @@ Status: **Preparatory contract and test model, deferred past the demo by
 maintainer decision on 2026-11-14 and tracked in
 [#5522](https://github.com/tinylabscom/mvm/issues/5522). No process host,
 positive factory, protocol version or native mechanism is enabled.** The process
-model decision (an `ADR-022` amendment or a Firecracker-specific decision, with a
+model decision (an `ADR-061` §"Decision record 022" amendment or a Firecracker-specific decision, with a
 focused review packet) has not been made. This document and
 `crates/mvm-client/tests/fc_owner_contract.rs` are preserved unchanged for when
 the work resumes.
@@ -12,7 +12,7 @@ the work resumes.
 Scope: [PS-06 #3716](https://github.com/tinylabscom/mvm/issues/3716), coordinated
 with [#4414](https://github.com/tinylabscom/mvm/issues/4414) and
 [#4839](https://github.com/tinylabscom/mvm/issues/4839).
-[ADR-022](../adrs/022-target-architecture.md#3-host-process-model--separate-role-binaries-across-three-tiers)
+[ADR-061 §"Decision record 022"](../adrs/061-crate-layout-by-where-code-runs.md#3-host-process-model--separate-role-binaries-across-three-tiers)
 still describes direct Firecracker driving without a separate supervisor.
 Changing that accepted process model requires a recorded FC-specific decision.
 HVF owner approval does not supply it.

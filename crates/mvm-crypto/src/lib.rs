@@ -35,6 +35,11 @@ compile_error!(
 
 pub mod aead;
 pub mod backend;
+// Linux-only: the check reads `/proc/self/status`. Compiled regardless of
+// the `fips` feature so its tests run in ordinary Linux lanes; the FIPS
+// backend is its one production caller.
+#[cfg(target_os = "linux")]
+pub mod env;
 // Target-gated as well as feature-gated so a non-Linux `fips` build fails
 // with exactly the `compile_error!` above, not unresolved-import noise.
 #[cfg(all(feature = "fips", target_os = "linux"))]
