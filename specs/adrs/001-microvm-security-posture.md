@@ -663,17 +663,21 @@ is likewise a requirements-led direction, not a current compliance claim. The
 algorithms, cryptographic modules, deployment configuration and supporting
 evidence would be scoped against a deployment's requirements.
 
-An opt-in `fips` build feature (Linux only) is the first installment of that
-constraint: it routes the host-side audit chain, at-rest sealing, and Ed25519
-signing through an embedded AWS-LC-FIPS validated module, refuses to build
-alongside eBPF telemetry, and refuses cryptographic service in a ptrace-traced
-process. What the feature does not yet carry is the operational profile a
-deployment claim needs: measured startup budgets on the validated operating
-environment, operator procedures, and the published deployment boundary.
-`xtask check-fips-claims` holds this section to that boundary: the disclaimer
-below stands while no deployment page exists, and the day one lands, both
-must carry the same approved claim wording.
-No qualified FIPS deployment is claimed.
+An opt-in `fips` build feature (Linux only) is that constraint made concrete:
+it routes the host-side audit chain, at-rest sealing, and Ed25519 signing
+through an embedded validated module, compiles the non-module implementations
+out of the profile's binaries, refuses to build alongside eBPF telemetry, and
+refuses cryptographic service in a ptrace-traced process. The module's
+power-on self-tests add about 1.3 ms per process start on the validated
+operating environment (raw evidence under
+`xtask/data/evidence/performance/`), so the launch budgets are unchanged by
+the profile. The deployment boundary, the operator obligations the profile
+cannot self-enforce, and the key-custody and disk-encryption layering limits
+are published in the FIPS deployment profile page
+(`public/src/content/docs/security/fips-profile.md`); on that profile mvm
+uses an embedded FIPS 140-3 validated cryptographic module (AWS-LC-FIPS 3.1.0, CMVP certs 5298/5314) operated in approved mode.
+`xtask check-fips-claims` holds this section and that page to the same
+wording, and bans phrasings that would grant mvm a validation of its own.
 
 ### Design principles
 
