@@ -49,7 +49,7 @@ serde_json.workspace = true
 serde_jcs = "0.1"
 # DSSE envelope payloads and signatures are base64 on the wire.
 base64.workspace = true
-sha1.workspace = true
+sha1-checked.workspace = true
 sha2.workspace = true
 # `.mvm` packed artifacts carry an Ed25519
 # manifest signature. We verify (and produce, when the caller

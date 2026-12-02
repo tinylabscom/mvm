@@ -70,7 +70,9 @@ refuses. Git environment variables and configuration are not read.
 HEAD resolves through symbolic refs (at most five), loose refs and
 `packed-refs`, and is peeled through annotated tags to a commit. Objects are
 read from loose files and pack index v2 / pack v2-v3 files with OFS and REF
-deltas; every object read is checked against its SHA-1 ID. Shallow clones read
+deltas; every object read is checked against its SHA-1 ID, computed with
+collision detection (`sha1-checked`, Git's sha1dc algorithm): an object or pack
+index whose hash carries a SHA-1 collision attack is refused. Shallow clones read
 normally, because parents are never read. Refused: alternate object stores,
 replace refs, reftable, SHA-256 object IDs, pack index v1, a delta chain over
 4095, an object over 256 MiB, any tree mode other than exactly `40000`,

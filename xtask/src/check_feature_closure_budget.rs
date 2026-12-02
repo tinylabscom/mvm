@@ -43,8 +43,9 @@ const BUDGET_TARGET: &str = "x86_64-unknown-linux-gnu";
 // aws-lc-fips-sys (the validated AWS-LC-FIPS module binding) plus their
 // build-only toolchain crates (cmake/cc/bindgen family). None of it is in a
 // default closure — the dependency is Linux-target-gated and off by default.
-// 542 -> 484: the checkout identity reads Git objects in-tree; gix is gone.
-const FEATURE_CLOSURE_BUDGET: usize = 484;
+// 542 -> 485: the checkout identity reads Git objects in-tree; gix is gone,
+// and `sha1-checked` keeps Git's collision-detecting SHA-1.
+const FEATURE_CLOSURE_BUDGET: usize = 485;
 
 /// The two gates measure nested sets — everything in the default closure is
 /// reachable with all features on — so a feature budget at or below the default

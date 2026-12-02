@@ -657,3 +657,18 @@ fn links_and_fifos_inside_the_repository_refuse() {
         Ok(true)
     );
 }
+
+/// One block of the SHA-1 chosen-prefix collision from "SHA-1 is a Shambles"
+/// (Leurent and Peyrin, 2020), copied from the sha1-checked crate's tests. A
+/// Git object header in front of it would break the attack's alignment, so it
+/// cannot be stored as an object; the detector is checked directly.
+#[test]
+fn a_sha1_collision_attack_refuses() {
+    let attack = std::fs::read(Path::new(CORPUS).join("sha-mbles-1.bin")).unwrap();
+    let error = checked_sha1(Sha1::new_with_prefix(&attack)).unwrap_err();
+    assert!(error.contains("collision"), "{error}");
+    assert_eq!(
+        hex::encode(checked_sha1(Sha1::new_with_prefix(b"hello world")).unwrap()),
+        "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+    );
+}

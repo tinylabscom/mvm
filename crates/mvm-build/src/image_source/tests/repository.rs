@@ -1,5 +1,5 @@
 //! Deterministic Git fixtures without commands, hooks, templates or an index.
-use sha1::{Digest, Sha1};
+use sha1_checked::{Digest, Sha1};
 use std::io::Write;
 use std::path::Path;
 

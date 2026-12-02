@@ -1,6 +1,7 @@
 //! A read-only Git object reader: HEAD, refs, loose objects and packfiles.
 //!
-//! Every object read is checked against its SHA-1 ID, so a corrupt or
+//! Every object read is checked against its SHA-1 ID (with collision
+//! detection, as Git's sha1dc), so a corrupt, colliding or
 //! substituted object refuses instead of returning wrong bytes. Supported:
 //! linked worktrees (`gitdir`/`commondir`), symbolic, loose and packed refs,
 //! detached HEAD, annotated tags, loose objects, pack index v2 and pack v2/v3
@@ -13,7 +14,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use sha1::{Digest, Sha1};
+use sha1_checked::{Digest, Sha1};
 
 pub(super) type Id = [u8; 20];
 
@@ -431,16 +432,26 @@ fn header_id(body: &[u8], key: &[u8]) -> Result<Id, String> {
         .and_then(parse_id)
 }
 
-/// Git's ID of an object: SHA-1 over its header and body.
-fn object_id(kind: Kind, body: &[u8]) -> Id {
+/// Git's ID of an object: SHA-1 over its header and body, with collision
+/// detection as Git's sha1dc does.
+fn object_id(kind: Kind, body: &[u8]) -> Result<Id, String> {
     let mut hash = Sha1::new();
     hash.update(format!("{} {}\0", kind.name(), body.len()));
     hash.update(body);
-    hash.finalize().into()
+    checked_sha1(hash)
+}
+
+/// The SHA-1 of what `hash` consumed, refused if it carries a collision attack.
+fn checked_sha1(hash: Sha1) -> Result<Id, String> {
+    let result = hash.try_finalize();
+    if result.has_collision() {
+        return Err("SHA-1 collision attack detected; refusing the object".to_owned());
+    }
+    Ok((*result.hash()).into())
 }
 
 fn verify(kind: Kind, body: &[u8], id: &Id) -> Result<(), String> {
-    if object_id(kind, body) == *id {
+    if object_id(kind, body)? == *id {
         Ok(())
     } else {
         Err(format!("object {} fails its SHA-1 check", hex::encode(id)))
@@ -553,7 +564,7 @@ impl Pack {
         let (body, checksum) = index.split_at(index.len() - 20);
         if index.len() < fixed
             || !(index.len() - fixed).is_multiple_of(8)
-            || Sha1::digest(body).as_slice() != checksum
+            || checked_sha1(Sha1::new_with_prefix(body))?.as_slice() != checksum
         {
             return Err(bad());
         }

@@ -51,19 +51,19 @@ const BUDGETS: &[ClosureBudget] = &[
         package: "mvmctl",
         target: "aarch64-apple-darwin",
         features: RELEASE_FEATURES,
-        max: 256,
+        max: 257,
     },
     ClosureBudget {
         package: "mvmctl",
         target: "x86_64-unknown-linux-gnu",
         features: RELEASE_FEATURES,
-        max: 262,
+        max: 263,
     },
     ClosureBudget {
         package: "mvmctl",
         target: "aarch64-unknown-linux-gnu",
         features: RELEASE_FEATURES,
-        max: 261,
+        max: 262,
     },
     ClosureBudget {
         package: "mvm-builder-guest",
@@ -86,11 +86,11 @@ const BUDGETS: &[ClosureBudget] = &[
 ];
 
 /// macOS omits the Linux-only confinement and networking dependencies.
-const MACOS_CLOSURE_BUDGET: usize = 250;
+const MACOS_CLOSURE_BUDGET: usize = 251;
 
 /// Maximum distinct packages in the default Linux closure.
 /// Direct coordinator observation reuses the existing Unix socket dependencies.
-pub(crate) const CLOSURE_BUDGET: usize = 255;
+pub(crate) const CLOSURE_BUDGET: usize = 256;
 
 pub(crate) fn run(workspace: &Path) -> Result<()> {
     for budget in BUDGETS {

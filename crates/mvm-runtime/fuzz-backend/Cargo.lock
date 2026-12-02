@@ -971,7 +971,7 @@ dependencies = [
  "serde",
  "serde_jcs",
  "serde_json",
- "sha1",
+ "sha1-checked",
  "sha2",
  "tar",
  "tempfile",
@@ -1700,6 +1700,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1-checked"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89f599ac0c323ebb1c6082821a54962b839832b03984598375bff3975b804423"
+dependencies = [
+ "digest 0.10.7",
+ "sha1",
 ]
 
 [[package]]

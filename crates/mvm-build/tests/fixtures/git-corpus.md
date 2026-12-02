@@ -26,6 +26,12 @@ an annotated tag `v1` on the last commit.
 
 `detached` and `tag-head` are written by the test from `packed`.
 
+`sha-mbles-1.bin` (640 bytes, SHA-1 `8ac60ba76f1999a1ab70223f225aefdc78d4ddc0`)
+is one message of the chosen-prefix collision from "SHA-1 is a Shambles"
+(Leurent and Peyrin, 2020), copied unchanged from the `sha1-checked` 0.10.0
+crate's test data (MIT OR Apache-2.0). It witnesses that the reader's SHA-1
+refuses a collision attack.
+
 ## Regenerating
 
 The generators are tooling only; no test or CI job runs them. With Git 2.56.1

@@ -56,8 +56,8 @@ const ALLOWLIST: &[&str] = &[
     "nom",
     // sigstore-verify 0.15 aligned on RustCrypto 0.11, so most of the old
     // 0.10-vs-0.11 duplicates are gone. block-buffer/const-oid/cpufeatures/
-    // crypto-common/digest still appear because mvm-build's `sha1` (Git object
-    // IDs) is on the 0.10 digest line.
+    // crypto-common/digest still appear because `sha1-checked` (Git object
+    // IDs in mvm-build) and mvm-macho-sign's `sha1` are on the 0.10 digest line.
     "block-buffer",
     "const-oid",
     "cpufeatures",
