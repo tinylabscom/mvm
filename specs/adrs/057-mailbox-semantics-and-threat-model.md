@@ -369,17 +369,13 @@ Selective receive may match only authenticated inner-header fields declared by
 the receiver API: message kind, sender principal, content type, correlation,
 and ordering scope. The host-blind router does not evaluate these selectors.
 
-<!-- absent:begin -->
-
 The receiver maintains bounded indexes and a policy-capped candidate window.
 One receive operation examines at most 256 candidates and returns a typed
-`scan_bound_reached` result rather than scanning the whole mailbox. Aging gives
+scan_bound_reached result rather than scanning the whole mailbox. Aging gives
 older eligible messages priority within a selector, and each selector has a
 bounded consecutive-match budget so a hot pattern cannot starve other ready
 messages. Unsupported selectors are refused; arbitrary predicates and payload
 search are not protocol features.
-
-<!-- absent:end -->
 
 ### 9. Links, monitors, supervision, and failure observations
 
@@ -399,13 +395,9 @@ transport_unreachable
 observation_uncertain
 ```
 
-<!-- absent:begin -->
-
 Only the first three are terminal for the named epoch. A timeout, partition,
-or transport failure produces `observation_uncertain`, never a fabricated
+or transport failure produces observation_uncertain, never a fabricated
 death claim. Delayed events for an older epoch cannot affect a current owner.
-
-<!-- absent:end -->
 
 A link is two accepted monitor leases plus a declared propagation policy; it
 is not an implicit bidirectional capability. A supervisor acts only on a

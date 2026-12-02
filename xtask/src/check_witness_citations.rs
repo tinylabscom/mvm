@@ -14,8 +14,12 @@
 //! like a Rust test name (`snake_case`, no spaces) or a CI job name
 //! (`kebab-case`) must appear *somewhere* in the sources or workflows. Accepted
 //! ADRs additionally resolve concrete workspace paths and `mvm_*` module
-//! paths. Proposed ADRs are excluded because they are allowed to describe code
-//! that does not exist yet. That is deliberately weaker than "is a witness":
+//! paths. Proposed, Superseded, Deprecated and Rejected ADRs are excluded
+//! because they may describe code that does not exist yet. The file is the
+//! unit: an ADR that is Accepted in part is checked in full, Proposed sections
+//! included, and a name not written yet goes in an absence region. An ADR
+//! whose status cannot be read fails the gate rather than leaving it.
+//! That is deliberately weaker than "is a witness":
 //! it asks only whether the name denotes anything at all.
 //!
 //! Weak is the point. A stricter rule — every cited test must be a declared
@@ -34,7 +38,7 @@
 //! claim beside it. That needs semantics this cannot have. What it catches is
 //! the failure that actually happened twice: a name nobody ever wrote.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -55,7 +59,7 @@ pub(crate) fn run(root: &Path) -> Result<()> {
     let mut errors = Vec::new();
     let mut checked = 0usize;
 
-    for rel in prose_files(root) {
+    for rel in prose_files(root)? {
         let path = root.join(&rel);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -260,53 +264,76 @@ fn rust_tree_contains(path: &Path, token: &str) -> bool {
     })
 }
 
-pub(crate) fn prose_files(root: &Path) -> Vec<String> {
+pub(crate) fn prose_files(root: &Path) -> Result<Vec<String>> {
     let mut files: Vec<String> = PROSE.iter().map(|rel| (*rel).to_string()).collect();
     let adrs = root.join("specs/adrs");
     let Ok(entries) = std::fs::read_dir(&adrs) else {
-        return files;
+        return Ok(files);
     };
-    let mut accepted: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "md") {
-                return None;
-            }
-            let text = std::fs::read_to_string(&path).ok()?;
-            if !is_accepted_adr(&text) {
-                return None;
-            }
-            path.strip_prefix(root)
-                .ok()
-                .map(|rel| rel.to_string_lossy().to_string())
-        })
-        .collect();
-    accepted.sort();
-    files.extend(accepted);
-    files.sort();
-    files.dedup();
-    files
-}
-
-fn is_accepted_adr(text: &str) -> bool {
-    let mut after_status_heading = false;
-    for line in text.lines().take(30) {
-        // Drop markdown emphasis so `**Status:** Accepted` and `**Status**: Accepted` read alike.
-        let line: String = line.chars().filter(|c| !matches!(c, '*' | '_')).collect();
-        let normalized = line.trim();
-        if let Some(status) = normalized.strip_prefix("Status:") {
-            return status.trim_start().starts_with("Accepted");
-        }
-        if normalized.eq_ignore_ascii_case("## Status") {
-            after_status_heading = true;
+    let mut unknown = Vec::new();
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_none_or(|ext| ext != "md") {
             continue;
         }
-        if after_status_heading && !normalized.is_empty() {
-            return normalized.starts_with("Accepted");
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&path).with_context(|| format!("read {rel}"))?;
+        match adr_status(&text) {
+            Some(true) => files.push(rel),
+            Some(false) => {}
+            None => unknown.push(rel),
         }
     }
-    false
+    if !unknown.is_empty() {
+        bail!(
+            "no recognisable Status (Accepted, Proposed, Superseded, Deprecated or Rejected) in \
+             the first 30 lines of: {}. An ADR the gates cannot classify would drop out of them \
+             silently.",
+            unknown.join(", ")
+        );
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// `Some(true)` for an Accepted ADR (in full or in part), `Some(false)` for
+/// another known status, `None` when no status is found in the first 30 lines.
+fn adr_status(text: &str) -> Option<bool> {
+    // The value of a bare `Status` label or heading is on the next non-blank line.
+    let mut label_without_value = false;
+    for line in text.lines().take(30) {
+        let line: String = line.chars().filter(|c| !matches!(c, '*' | '_')).collect();
+        let line = line.trim_start_matches(['#', '-', '>', ' ']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value = if label_without_value {
+            line
+        } else if line.eq_ignore_ascii_case("status") || line.eq_ignore_ascii_case("status:") {
+            label_without_value = true;
+            continue;
+        } else if let Some(value) = line
+            .get(..7)
+            .filter(|label| label.eq_ignore_ascii_case("status:"))
+            .map(|_| &line[7..])
+        {
+            value
+        } else {
+            continue;
+        };
+        let word = value
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .find(|w| !w.is_empty())?;
+        return match word.to_ascii_lowercase().as_str() {
+            "accepted" => Some(true),
+            "proposed" | "superseded" | "deprecated" | "rejected" => Some(false),
+            _ => None,
+        };
+    }
+    None
 }
 
 #[cfg(test)]
@@ -433,8 +460,12 @@ mod tests {
         assert!(run(tmp.path()).is_err());
     }
 
+    fn status_of(status: &str) -> Option<bool> {
+        adr_status(&format!("# Fixture\n\n{status}\n"))
+    }
+
     #[test]
-    fn every_markdown_form_of_an_accepted_status_is_accepted() {
+    fn every_layout_of_an_accepted_status_is_accepted() {
         for status in [
             "Status: Accepted",
             "**Status:** Accepted",
@@ -446,16 +477,19 @@ mod tests {
             "Status: Accepted (amended 2026-11-20)",
             "## Status\n\nAccepted.",
             "## Status\n\n**Accepted**",
+            "- **Status:** Accepted",
+            "## Status: Accepted",
+            "### Status\n\nAccepted",
+            "**Status:**\nAccepted",
+            "## Status\n\n- Accepted",
+            "status: accepted",
         ] {
-            assert!(
-                is_accepted_adr(&format!("# Fixture\n\n{status}\n")),
-                "{status:?} must be Accepted"
-            );
+            assert_eq!(status_of(status), Some(true), "{status:?} must be Accepted");
         }
     }
 
     #[test]
-    fn a_status_other_than_accepted_is_not_accepted() {
+    fn every_layout_of_another_status_is_known_but_not_accepted() {
         for status in [
             "Status: Proposed",
             "**Status:** Proposed",
@@ -464,24 +498,71 @@ mod tests {
             "Status: Rejected",
             "## Status\n\nProposed.",
             "## Status\n\n**Superseded**",
+            "- **Status:** Proposed",
+            "### Status\n\n- Deprecated",
+            "**Status:**\nRejected",
+            "**Status:** Proposed for repository adoption",
         ] {
-            assert!(
-                !is_accepted_adr(&format!("# Fixture\n\n{status}\n")),
-                "{status:?} must not be Accepted"
+            assert_eq!(
+                status_of(status),
+                Some(false),
+                "{status:?} must be known, not Accepted"
             );
         }
     }
 
     #[test]
-    fn the_bold_status_adrs_in_the_tree_are_accepted() {
-        let adrs = crate::workspace_root().join("specs/adrs");
-        for name in [
-            "048-mvm-client-mcp-server.md",
-            "057-mailbox-semantics-and-threat-model.md",
-            "064-critical-systems-profile.md",
+    fn an_unrecognised_status_layout_is_unknown() {
+        for status in [
+            "| Status | Accepted |",
+            "Status \u{2014} Accepted",
+            "## Status\n\nDraft",
+            "No status line at all.",
         ] {
-            let text = std::fs::read_to_string(adrs.join(name)).expect("read ADR");
-            assert!(is_accepted_adr(&text), "{name} must be Accepted");
+            assert_eq!(status_of(status), None, "{status:?} must be unknown");
         }
+    }
+
+    /// A new layout must stop the gate, never drop an ADR out of it silently.
+    #[test]
+    fn an_adr_without_a_recognisable_status_fails_the_gate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("specs/adrs");
+        std::fs::create_dir_all(&dir).expect("create ADR fixture directory");
+        std::fs::write(
+            dir.join("001-fixture.md"),
+            "# Fixture\n\n| Status | Accepted |\n",
+        )
+        .expect("write ADR fixture");
+
+        let err = run(tmp.path()).expect_err("an unclassifiable ADR fails closed");
+        assert!(err.to_string().contains("001-fixture.md"), "{err}");
+    }
+
+    /// Every ADR in the tree classifies, and exactly the Accepted ones are read.
+    #[test]
+    fn every_adr_in_the_tree_has_a_recognisable_status() {
+        let root = crate::workspace_root();
+        let read = prose_files(&root).expect("every ADR has a recognisable status");
+        let (mut accepted, mut other) = (Vec::new(), 0usize);
+        for entry in std::fs::read_dir(root.join("specs/adrs"))
+            .expect("read ADRs")
+            .flatten()
+        {
+            let text = std::fs::read_to_string(entry.path()).expect("read ADR");
+            let rel = format!("specs/adrs/{}", entry.file_name().to_string_lossy());
+            match adr_status(&text) {
+                Some(true) => accepted.push(rel),
+                Some(false) => other += 1,
+                None => panic!("{rel} has no recognisable status"),
+            }
+        }
+        assert!(!accepted.is_empty() && other > 0, "{accepted:?} / {other}");
+        let read_adrs: Vec<&String> = read
+            .iter()
+            .filter(|f| f.starts_with("specs/adrs/"))
+            .collect();
+        accepted.sort();
+        assert_eq!(read_adrs, accepted.iter().collect::<Vec<_>>());
     }
 }

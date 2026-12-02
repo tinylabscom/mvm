@@ -228,7 +228,7 @@ pub(crate) fn run(root: &Path) -> Result<()> {
     let mut region_count = 0usize;
 
     // The same files `check-witness-citations` reads, so a region it skips is always policed here.
-    for rel in crate::check_witness_citations::prose_files(root) {
+    for rel in crate::check_witness_citations::prose_files(root)? {
         let path = root.join(&rel);
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
