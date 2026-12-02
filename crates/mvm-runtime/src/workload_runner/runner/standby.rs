@@ -144,7 +144,11 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
         }
         let boot = mvm_vmm::host::spec_map::with_identity_drive(boot, identity.as_deref());
         warm_claim::record_standby_phase(started, "boot", "spec_ready");
-        let mut handle = launch(&StandbyParentSpawn { spec, boot: &boot })?;
+        let mut handle = launch(&StandbyParentSpawn {
+            spec,
+            boot: &boot,
+            initramfs_sha256: parent_config.initrd_sha256.as_deref(),
+        })?;
         warm_claim::record_standby_phase(started, "boot", "parent_booted");
 
         // The universal initramfs waits in a fail-closed pre-activation state.

@@ -23,6 +23,9 @@ struct FileEntry {
     path: Vec<u8>,
     mode: u32,
     body: Vec<u8>,
+    /// A regular file, and its observed length, whose body is hashed from disk
+    /// in bounded chunks instead of held in `body`.
+    stream: Option<(PathBuf, u64)>,
 }
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -167,7 +170,7 @@ fn observe_repo(
         let file = if entry.mode == 0o160000 {
             submodule(root, entry, active)?
         } else {
-            read_file(root, path)?
+            read_file(root, path, false)?
         };
         if entry.mode == 0o160000 {
             dirty |= file.mode != entry.mode || file.body != [entry.oid.clone(), vec![0]].concat();
@@ -177,51 +180,42 @@ fn observe_repo(
             } else {
                 rules.blob(entry.oid.as_slice().try_into().map_err(message)?)?
             };
-            let normalized = if entry.mode == 0o120000 {
-                file.body.clone()
-            } else {
-                normalize(rules, path, &file, &indexed)?
-            };
+            if entry.mode != 0o120000 {
+                refuse_external_transforms(rules, path)?;
+            }
             // Sparse omissions are intentional. Present content is always read,
             // even when assume-valid/skip-worktree would hide a status change.
+            // Clean means the raw bytes and mode staging copies equal the index:
+            // no attribute or config normalization can hide an edit.
             if file.mode != 0 || entry.flags & 4 == 0 {
-                dirty |= effective_mode(rules, entry.mode, file.mode)? != entry.mode
-                    || normalized != indexed;
+                dirty |= file.mode != entry.mode || file.body != indexed;
             }
         }
         working.push(file);
     }
     let mut untracked = Vec::new();
-    walk_untracked(root, Path::new(""), &distinct, rules, &mut untracked)?;
+    let home = crate::source_copy::active_home();
+    walk_untracked(
+        root,
+        Path::new(""),
+        &distinct,
+        rules,
+        (true, home.as_deref()),
+        &mut untracked,
+    )?;
     untracked.sort_by(|a, b| a.path.cmp(&b.path));
     dirty |= !untracked.is_empty();
     let worktree = if dirty {
         WorktreeState::Dirty {
             fingerprint: Sha256Hex::new(hex::encode(fingerprint(
                 &head, index, &working, &untracked,
-            )))
+            )?))
             .map_err(message)?,
         }
     } else {
         WorktreeState::Clean
     };
     Ok(RepoIdentity { commit, worktree })
-}
-fn effective_mode(rules: &git_rules::Rules, indexed: u32, actual: u32) -> Result<u32, String> {
-    if indexed == 0o120000
-        && matches!(actual, 0o100644 | 0o100755)
-        && !rules.boolean("core.symlinks")?.unwrap_or(true)
-    {
-        return Ok(indexed);
-    }
-    if matches!(indexed, 0o100644 | 0o100755)
-        && matches!(actual, 0o100644 | 0o100755)
-        && !rules.boolean("core.filemode")?.unwrap_or(true)
-    {
-        Ok(indexed)
-    } else {
-        Ok(actual)
-    }
 }
 fn submodule(
     root: &Path,
@@ -231,7 +225,7 @@ fn submodule(
     let path = root.join(bytes_as_path(&entry.path)?);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-            return read_file(root, &entry.path);
+            return read_file(root, &entry.path, false);
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -271,14 +265,18 @@ fn submodule(
         path: entry.path.clone(),
         mode: 0o160000,
         body,
+        stream: None,
     })
 }
-fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
+/// Observe one working path. With `stream`, a regular file's body is left on
+/// disk for `fingerprint` to hash in bounded chunks.
+fn read_file(root: &Path, name: &[u8], stream: bool) -> Result<FileEntry, String> {
     let relative = bytes_as_path(name)?;
     let missing = || FileEntry {
         path: name.to_vec(),
         mode: 0,
         body: Vec::new(),
+        stream: None,
     };
     if let Some(parent) = relative.parent() {
         let mut ancestor = root.to_path_buf();
@@ -293,6 +291,7 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
         }
     }
     let path = root.join(relative);
+    let mut streamed = None;
     let (mode, body) = match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(missing()),
         Err(e) => return Err(message(e)),
@@ -312,10 +311,13 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
             };
             #[cfg(not(unix))]
             let executable = false;
-            (
-                if executable { 0o100755 } else { 0o100644 },
-                std::fs::read(&path).map_err(message)?,
-            )
+            let body = if stream {
+                streamed = Some((path.clone(), meta.len()));
+                Vec::new()
+            } else {
+                std::fs::read(&path).map_err(message)?
+            };
+            (if executable { 0o100755 } else { 0o100644 }, body)
         }
         Ok(meta) if meta.is_dir() => (0o040000, Vec::new()),
         Ok(_) => return Err(format!("unsupported special file {}", path.display())),
@@ -324,6 +326,7 @@ fn read_file(root: &Path, name: &[u8]) -> Result<FileEntry, String> {
         path: name.to_vec(),
         mode,
         body,
+        stream: streamed,
     })
 }
 fn walk_untracked(
@@ -331,6 +334,7 @@ fn walk_untracked(
     relative: &Path,
     index: &BTreeMap<Vec<u8>, &IndexEntry>,
     rules: &git_rules::Rules,
+    (staged, home): (bool, Option<&Path>),
     out: &mut Vec<FileEntry>,
 ) -> Result<(), String> {
     let mut children = std::fs::read_dir(root.join(relative))
@@ -340,11 +344,9 @@ fn walk_untracked(
     children.sort_by_key(|e| e.file_name());
     let ignore_case = rules.boolean("core.ignorecase")?.unwrap_or(false);
     for child in children {
-        if child
-            .file_name()
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(b".git")
-        {
+        // Staging prunes exactly `.git`; another case of it is staged, so it
+        // reaches `read_file`, which refuses the name.
+        if child.file_name() == ".git" {
             continue;
         }
         let path = relative.join(child.file_name());
@@ -360,23 +362,24 @@ fn walk_untracked(
                 prefix == raw.as_slice() || (ignore_case && prefix.eq_ignore_ascii_case(&raw))
             }) && p.get(raw.len()) == Some(&b'/')
         });
-        if !tracked && rules.ignored(&path)? {
+        // Staging copies what Git ignores, so an ignored entry stays out of the
+        // identity only when staging prunes it or one of its ancestors too.
+        let staged =
+            staged && crate::source_copy::is_staged(&root.join(&path), kind.is_dir(), home);
+        if !tracked && rules.ignored(&path)? && !staged {
             continue;
         }
         if kind.is_dir() {
-            walk_untracked(root, &path, index, rules, out)?;
+            walk_untracked(root, &path, index, rules, (staged, home), out)?;
         } else {
-            out.push(read_file(root, &raw)?);
+            out.push(read_file(root, &raw, true)?);
         }
     }
     Ok(())
 }
-fn normalize(
-    rules: &git_rules::Rules,
-    path: &[u8],
-    file: &FileEntry,
-    indexed: &[u8],
-) -> Result<Vec<u8>, String> {
+/// External filters and encodings rewrite bytes outside the process; refuse
+/// rather than compare what Git would store with what staging copies.
+fn refuse_external_transforms(rules: &git_rules::Rules, path: &[u8]) -> Result<(), String> {
     use git_rules::Attribute;
     for name in ["filter", "working-tree-encoding"] {
         if matches!(
@@ -389,108 +392,14 @@ fn normalize(
             ));
         }
     }
-    let text = rules.attribute(path, "text")?;
-    let auto = text == Attribute::Value(b"auto".to_vec());
-    let mut text = match text {
-        Attribute::Set => Some(true),
-        Attribute::Unset => Some(false),
-        Attribute::Value(v) if v == b"input" => Some(true),
-        _ => None,
-    };
-    if text.is_none() && !auto {
-        text = match rules.attribute(path, "crlf")? {
-            Attribute::Set => Some(true),
-            Attribute::Unset => Some(false),
-            Attribute::Value(v) if v == b"input" => Some(true),
-            _ => None,
-        };
-    }
-    let eol = matches!(rules.attribute(path,"eol")?,Attribute::Value(v) if v==b"lf" || v==b"crlf");
-    let ident = matches!(
-        rules.attribute(path, "ident")?,
-        Attribute::Set | Attribute::Value(_)
-    );
-    if !matches!(file.mode, 0o100644 | 0o100755) {
-        return Ok(file.body.clone());
-    }
-    let autocrlf = rules
-        .string("core.autocrlf")?
-        .is_some_and(|v| v.eq_ignore_ascii_case(b"true") || v.eq_ignore_ascii_case(b"input"));
-    let automatic = text.is_none() && (auto || autocrlf);
-    let (binary, _) = text_stats(&file.body);
-    let (indexed_binary, indexed_crlf) = text_stats(indexed);
-    let convert = text == Some(true)
-        || (text.is_none() && eol && !auto)
-        || (automatic && !binary && (indexed_binary || indexed_crlf == 0));
-    let mut body = if convert {
-        file.body
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| (w != b"\r\n").then_some(file.body[i]))
-            .chain(file.body.last().copied())
-            .collect()
-    } else {
-        file.body.clone()
-    };
-    if ident {
-        body = collapse_ident(&body);
-    }
-    Ok(body)
-}
-fn text_stats(body: &[u8]) -> (bool, usize) {
-    let mut printable = 0usize;
-    let mut nonprintable = 0usize;
-    let mut crlf = 0usize;
-    let mut lone_cr = false;
-    let mut null = false;
-    let mut i = 0usize;
-    while i < body.len() {
-        let byte = body[i];
-        i += 1;
-        match byte {
-            13 => {
-                if body.get(i) == Some(&10) {
-                    crlf += 1;
-                    i += 1;
-                } else {
-                    lone_cr = true;
-                }
-            }
-            10 => {}
-            0 => {
-                null = true;
-                nonprintable += 1;
-            }
-            8 | 9 | 27 | 12 => printable += 1,
-            1..=31 | 127 => nonprintable += 1,
-            _ => printable += 1,
-        }
-    }
-    (lone_cr || null || (printable >> 7) < nonprintable, crlf)
-}
-fn collapse_ident(body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < body.len() {
-        if body[i..].starts_with(b"$Id:")
-            && let Some(end) = body[i + 4..].iter().position(|b| *b == b'$' || *b == b'\n')
-            && body[i + 4 + end] == b'$'
-        {
-            out.extend_from_slice(b"$Id$");
-            i += 5 + end;
-            continue;
-        }
-        out.push(body[i]);
-        i += 1;
-    }
-    out
+    Ok(())
 }
 fn fingerprint(
     head: &[u8],
     index: &[IndexEntry],
     working: &[FileEntry],
     untracked: &[FileEntry],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut h = Sha256::new();
     h.update(MAGIC);
     h.update(head);
@@ -509,14 +418,55 @@ fn fingerprint(
         for e in files {
             field(&mut h, &e.path);
             h.update(e.mode.to_le_bytes());
-            field(&mut h, &e.body);
+            match &e.stream {
+                Some((path, length)) => stream_field(&mut h, path, *length)?,
+                None => field(&mut h, &e.body),
+            }
         }
     }
-    h.finalize().to_vec()
+    Ok(h.finalize().to_vec())
 }
 fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
+}
+/// `field` over a file's bytes, read in bounded chunks. The file must still be
+/// the regular file of `length` bytes `read_file` observed; anything else, a
+/// swapped-in link or FIFO included, refuses without blocking.
+fn stream_field(h: &mut Sha256, path: &Path, length: u64) -> Result<(), String> {
+    use std::io::Read;
+    let changed = || format!("{} changed while it was observed", path.display());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", changed()))?;
+    if !file.metadata().map_err(message)?.is_file() {
+        return Err(changed());
+    }
+    h.update(length.to_le_bytes());
+    // One byte past `length` is enough to see that the file grew.
+    let mut reader = file.take(length.saturating_add(1));
+    let mut buffer = vec![0; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).map_err(message)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        h.update(&buffer[..read]);
+    }
+    if total == length {
+        Ok(())
+    } else {
+        Err(changed())
+    }
 }
 #[cfg(unix)]
 fn bytes_as_path(name: &[u8]) -> Result<&Path, String> {

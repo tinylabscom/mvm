@@ -15,8 +15,10 @@ use super::{
 };
 
 pub(super) fn spawn_standby_parent(req: &StandbyParentSpawn<'_>) -> Result<StandbyHandle> {
+    let initramfs_sha256 = checked_initramfs(req)?;
     let handoff = handoff_config(&req.spec.id).context("prepare HVF handoff")?;
-    let vm = boot_with_handoff(req.boot, Some(&handoff), None, None).context("boot HVF standby")?;
+    let vm = boot_with_handoff(req.boot, Some(&handoff), None, None, initramfs_sha256)
+        .context("boot HVF standby")?;
     let state_dir = vm_state_dir(&req.spec.id);
     let recorded = read_pid_file(&state_dir.join(PID_FILE_NAME));
     let pid = recorded_pid_or_stop(vm.as_ref(), recorded, &req.spec.id)?;
@@ -48,6 +50,17 @@ pub(super) fn spawn_standby_parent(req: &StandbyParentSpawn<'_>) -> Result<Stand
         preloaded_child_vm_name: None,
         vsock_egress: req.spec.vsock_egress,
     })
+}
+
+/// Warm claims hand children this parent's boot, so its supervisor reads the
+/// initramfs only against the digest the verified runtime declares.
+fn checked_initramfs<'a>(req: &StandbyParentSpawn<'a>) -> Result<Option<&'a str>> {
+    anyhow::ensure!(
+        req.boot.initramfs.is_none() || req.initramfs_sha256.is_some(),
+        "HVF standby '{}' has an initramfs without its verified runtime digest",
+        req.spec.id
+    );
+    Ok(req.initramfs_sha256)
 }
 
 /// The supervisor pid a freshly booted standby parent must be trackable by,
@@ -239,6 +252,49 @@ mod tests {
             "{error:#}"
         );
         assert!(vm.killed(), "a refused standby must be stopped");
+    }
+
+    #[test]
+    fn a_standby_initramfs_without_its_verified_digest_is_refused_before_boot() {
+        let spec = mvm_core::vm_backend::StandbySpec {
+            id: "standby-test".into(),
+            template_id: None,
+            kernel_path: "/img/kernel".into(),
+            kernel_sha256: "a".repeat(64),
+            vcpus: 1,
+            mem_mib: 256,
+            signing_key_path: String::new(),
+            signer_id: String::new(),
+            binding_nonce: String::new(),
+            control_socket: String::new(),
+            vm_state_dir: String::new(),
+            image_path: None,
+            image_sha256: None,
+            root_strategy: Default::default(),
+            vsock_egress: false,
+        };
+        let boot = super::super::tests::spec_with(
+            crate::driver::spec::KernelImage::Path("/img/kernel".into()),
+            vec![],
+            vec![],
+        );
+        let digest = "cd".repeat(32);
+        let request = |initramfs_sha256| StandbyParentSpawn {
+            spec: &spec,
+            boot: &boot,
+            initramfs_sha256,
+        };
+
+        let error = spawn_standby_parent(&request(None)).expect_err("no digest");
+
+        assert!(
+            format!("{error:#}").contains("without its verified runtime digest"),
+            "{error:#}"
+        );
+        assert_eq!(
+            checked_initramfs(&request(Some(&digest))).unwrap(),
+            Some(digest.as_str())
+        );
     }
 
     #[test]

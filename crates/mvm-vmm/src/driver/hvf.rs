@@ -121,7 +121,7 @@ impl HvfDriver {
         spec: &VmmSpec,
         lock_path: &Path,
     ) -> Result<Box<dyn RunningVm>> {
-        boot_with_handoff(spec, None, Some(lock_path), None)
+        boot_with_handoff(spec, None, Some(lock_path), None, None)
     }
 
     /// Host-only counterpart of the string-only standby trait seam. Launch
@@ -451,6 +451,7 @@ fn boot_with_handoff(
     handoff: Option<&HandoffConfig>,
     exclusive_image_lock: Option<&Path>,
     kernel: Option<&crate::host::restore_image::VerifiedRestoreFile>,
+    initramfs_sha256: Option<&str>,
 ) -> Result<Box<dyn RunningVm>> {
     boot_with_custody(
         spec,
@@ -460,7 +461,7 @@ fn boot_with_handoff(
         BootInputFiles {
             kernel,
             images: None,
-            initramfs_sha256: None,
+            initramfs_sha256,
             writable: None,
             data: None,
         },
@@ -794,7 +795,7 @@ impl VmmDriver for HvfDriver {
             spec.trusted_builder || !spec.has_persistent_writable(),
             "persistent writable HVF disks require prepared descriptor custody"
         );
-        boot_with_handoff(spec, None, None, None)
+        boot_with_handoff(spec, None, None, None, None)
     }
 
     fn boot_verified_kernel(
@@ -806,7 +807,7 @@ impl VmmDriver for HvfDriver {
             spec.trusted_builder || !spec.has_persistent_writable(),
             "persistent writable HVF disks require prepared descriptor custody"
         );
-        boot_with_handoff(spec, None, None, Some(kernel))
+        boot_with_handoff(spec, None, None, Some(kernel), None)
     }
 
     #[cfg(unix)]

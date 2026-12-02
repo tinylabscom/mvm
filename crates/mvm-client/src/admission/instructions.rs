@@ -380,7 +380,7 @@ pub(super) fn record_and_enforce(
                     )
                 })?;
             Err(
-                anyhow::anyhow!(message).context(mvm_hostd::plan_admission::AuditedReason(
+                anyhow::anyhow!(message).context(mvm_hostd::plan_admission::AuditedReason::new(
                     INSTRUCTION_REFUSED,
                 )),
             )

@@ -177,7 +177,7 @@ pub(super) fn audit_refusal(
     match emit(home, plan, host_signer_keys_dir, check.stage, &reason) {
         Ok(()) => refusal.context(TopologyRefusalAudited(check.headline)),
         Err(e) => refusal
-            .context(AuditedReason(check.headline))
+            .context(AuditedReason::new(check.headline))
             .context(format!(
                 "the refusal could not be written to the audit chain: {e:#}"
             )),

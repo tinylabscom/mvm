@@ -390,7 +390,7 @@ mod tests {
         let cases: [Case; 6] = [
             (secret, COMMAND_FAILED),
             (
-                || secret().context(AuditedReason("a fixed reason")),
+                || secret().context(AuditedReason::new("a fixed reason")),
                 "a fixed reason",
             ),
             (

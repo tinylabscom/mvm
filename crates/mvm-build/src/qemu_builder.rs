@@ -146,7 +146,8 @@ const QEMU_STAGE0_OUT_ARTIFACT_NAMES: &[&str] = &[
 
 /// Directories `copy_tree_filtered` drops when staging a `/work` tree for
 /// packing — the heavy build/VCS/state dirs the Nix workspace filter ignores
-/// anyway. Shared with the libkrun Stage 0 path (`libkrun_builder`), which
+/// anyway. Narrower than `source_copy::is_staged`, which the checkout identity
+/// shares: this list only guards packing, and is not an identity input. Shared with the libkrun Stage 0 path (`libkrun_builder`), which
 /// packs `/work` onto an ext4 disk the same way this QEMU path does.
 pub(crate) const WORK_TREE_EXCLUDE_DIRS: &[&str] = &[
     "target",
@@ -526,7 +527,9 @@ mod copy_barrier_tests {
     }
 
     /// The barrier is about location, not name: an `.mvm-verify` that is *not*
-    /// the active `MVM_HOME` is ordinary content and must still be copied.
+    /// the active `MVM_HOME` is ordinary content to this copy. (Inputs staged
+    /// through `source_copy::copy_dir_filtered` never reach it: that shared
+    /// filter already prunes every `.mvm-*` directory.)
     #[test]
     fn a_directory_that_merely_shares_the_name_is_still_copied() {
         let root = tempfile::tempdir().expect("tempdir");

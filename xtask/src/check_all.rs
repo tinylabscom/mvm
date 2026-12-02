@@ -319,6 +319,11 @@ pub(crate) const NOT_IN_LINT_LANE: &[(&str, &str)] = &[
         "runs --self-test alongside itself, so it stays a step of its own",
     ),
     (
+        "check-vendored-advisories",
+        "needs the freshly fetched advisory database and the crates.io index; runs \
+         after cargo-audit in the cargo-audit jobs of security.yml and supply-chain.yml",
+    ),
+    (
         "check-kernel-pin-freshness",
         "queries upstream over the network; has its own scheduled workflow",
     ),

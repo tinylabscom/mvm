@@ -15,15 +15,15 @@ const DENY_FILE: &str = "deny.toml";
 
 /// A calendar day; the derived order is chronological.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Day {
-    year: i64,
-    month: u32,
-    day: u32,
+pub(crate) struct Day {
+    pub(crate) year: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
 }
 
 impl Day {
     /// `None` unless the day exists on the proleptic Gregorian calendar.
-    fn new(year: i64, month: u32, day: u32) -> Option<Self> {
+    pub(crate) fn new(year: i64, month: u32, day: u32) -> Option<Self> {
         let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
         let last = match month {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -38,7 +38,7 @@ impl Day {
     }
 
     /// The UTC day containing `secs` since the Unix epoch.
-    fn from_unix_secs(secs: u64) -> Self {
+    pub(crate) fn from_unix_secs(secs: u64) -> Self {
         // Days-to-civil conversion over 400-year eras.
         let z = i64::try_from(secs / 86_400).expect("a day count fits i64") + 719_468;
         let era = z.div_euclid(146_097);

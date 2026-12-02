@@ -1209,6 +1209,7 @@ fn public_claim_requires_authenticated_vm_full_runtime_observation_before_child_
         "filesystem-only",
         "missing-observation",
         "wrong-initramfs",
+        "unverified-initramfs-bytes",
         "reordered-disks",
         "reforged-metadata",
     ] {
@@ -1227,7 +1228,7 @@ fn public_claim_requires_authenticated_vm_full_runtime_observation_before_child_
                     .content
                     .retain(|blob| blob.name != "runtime-artifacts.json");
             }
-            "wrong-initramfs" | "reordered-disks" => {
+            "wrong-initramfs" | "unverified-initramfs-bytes" | "reordered-disks" => {
                 let path = checkpoints
                     .content_dir(&parent_id)
                     .join("runtime-artifacts.json");
@@ -1236,6 +1237,10 @@ fn public_claim_requires_authenticated_vm_full_runtime_observation_before_child_
                 if failure == "wrong-initramfs" {
                     observed.initramfs.as_mut().unwrap().path =
                         source.path().join("other-initramfs");
+                } else if failure == "unverified-initramfs-bytes" {
+                    // The supervisor measured bytes other than the verified
+                    // generation's at the same path: a parent booted unchecked.
+                    observed.initramfs.as_mut().unwrap().sha256 = "0".repeat(64);
                 } else {
                     observed.disks.reverse();
                 }
@@ -1300,10 +1305,12 @@ fn public_claim_requires_authenticated_vm_full_runtime_observation_before_child_
         } else {
             let message = error.to_string();
             assert!(
-                message.contains(if failure == "filesystem-only" {
-                    "requires a vm_full"
-                } else {
-                    "verify paused runtime"
+                message.contains(match failure {
+                    "filesystem-only" => "requires a vm_full",
+                    "unverified-initramfs-bytes" => {
+                        "paused runtime artifact changed from the authenticated generation"
+                    }
+                    _ => "verify paused runtime",
                 }),
                 "{failure}: {message}"
             );

@@ -999,6 +999,13 @@ pub fn vm_console_log(name: &str) -> std::path::PathBuf {
     vm_state_dir(name).join("console.log")
 }
 
+/// The actor controller's diagnostic log: `<vm_state_dir>/actor-controller.log`.
+/// The controller runs detached with no terminal, so a child's launch error,
+/// which its audit entry records only as a fixed reason, is written here.
+pub fn actor_controller_log(name: &str) -> std::path::PathBuf {
+    vm_state_dir(name).join("actor-controller.log")
+}
+
 /// The VMM's own diagnostic log: `<vm_state_dir>/firecracker.log`.
 ///
 /// Hypervisor-side, not workload-side — the guest's stdout/stderr live in the

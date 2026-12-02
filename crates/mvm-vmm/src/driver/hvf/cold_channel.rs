@@ -32,11 +32,7 @@ impl BootInputFiles<'_> {
                 root_hash: images.file(Role::RootHash).as_raw_fd(),
             }
         });
-        if let Some(images) = self.images {
-            anyhow::ensure!(
-                cfg.kernel_fd.is_some() && cfg.caller_registration.is_some(),
-                "frozen images require the original kernel and caller registration"
-            );
+        if let Some(sha256) = self.initramfs_sha256 {
             let path = cfg
                 .initramfs
                 .as_ref()
@@ -45,11 +41,21 @@ impl BootInputFiles<'_> {
                 .to_path_buf();
             cfg.initramfs = Some(crate::host::hvf_supervisor::HvfInitramfs::Checked {
                 path,
-                sha256: self
-                    .initramfs_sha256
-                    .context("a checked boot needs its initramfs's verified digest")?
-                    .to_owned(),
+                sha256: sha256.to_owned(),
             });
+        }
+        if let Some(images) = self.images {
+            anyhow::ensure!(
+                cfg.kernel_fd.is_some() && cfg.caller_registration.is_some(),
+                "frozen images require the original kernel and caller registration"
+            );
+            anyhow::ensure!(
+                matches!(
+                    cfg.initramfs,
+                    Some(crate::host::hvf_supervisor::HvfInitramfs::Checked { .. })
+                ),
+                "a checked boot needs its initramfs's verified digest"
+            );
             let claims = cfg.boot_image_claims().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 claims.root_hash() == images.root_hash(),
@@ -880,6 +886,41 @@ mod tests {
                 driver.name(),
             );
         }
+    }
+
+    /// A verified digest makes any launch's initramfs the checked form the
+    /// supervisor reads against it, not only a frozen-image boot's.
+    #[test]
+    fn an_initramfs_digest_projects_the_checked_initramfs_without_frozen_images() {
+        let spec = spec_with(KernelImage::Path("/k/Image".into()), vec![], vec![]);
+        let digest = "cd".repeat(32);
+        let project = |initramfs_sha256| {
+            let mut cfg = relay_supervisor_config(&spec, &sample_paths()).unwrap();
+            BootInputFiles {
+                kernel: None,
+                images: None,
+                initramfs_sha256,
+                writable: None,
+                data: None,
+            }
+            .project(&spec, &mut cfg)
+            .map(|()| cfg.initramfs)
+        };
+
+        assert_eq!(
+            project(Some(&digest)).unwrap(),
+            Some(crate::host::hvf_supervisor::HvfInitramfs::Checked {
+                path: "/img/initrd.cpio".into(),
+                sha256: digest.clone(),
+            })
+        );
+        assert_eq!(
+            project(None).unwrap(),
+            Some(crate::host::hvf_supervisor::HvfInitramfs::Path(
+                "/img/initrd.cpio".into()
+            )),
+            "a launch without a digest keeps its legacy form"
+        );
     }
 
     #[test]

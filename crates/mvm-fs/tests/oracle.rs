@@ -1,5 +1,5 @@
 //! Correctness oracle: our writer's output must mount and read back identically
-//! through an independent ext4 reader (`am-fs-ext4`). This is an integration
+//! through an independent ext4 reader (`rust-fs-ext4`). This is an integration
 //! test (its own crate), so it may depend on the dev-only oracle; the library
 //! itself never does.
 

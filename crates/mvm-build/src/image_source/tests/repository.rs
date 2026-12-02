@@ -15,7 +15,7 @@ pub fn init(root: &Path) {
     .unwrap();
 }
 
-fn object(root: &Path, kind: &str, body: &[u8]) -> [u8; 20] {
+pub fn object(root: &Path, kind: &str, body: &[u8]) -> [u8; 20] {
     let mut bytes = format!("{kind} {}\0", body.len()).into_bytes();
     bytes.extend(body);
     let id: [u8; 20] = Sha1::digest(&bytes).into();
@@ -113,7 +113,11 @@ pub fn stage(root: &Path) {
 }
 
 pub fn commit(root: &Path, message: &str) {
-    let tree = tree(root, root, &mut Vec::new());
+    commit_tree(root, tree(root, root, &mut Vec::new()), message);
+}
+
+/// Commit `tree` on `main`, for a tree the working directory cannot express.
+pub fn commit_tree(root: &Path, tree: [u8; 20], message: &str) {
     let head = root.join(".git/refs/heads/main");
     let parent = std::fs::read_to_string(&head).ok();
     let mut body = format!("tree {}\n", hex::encode(tree));

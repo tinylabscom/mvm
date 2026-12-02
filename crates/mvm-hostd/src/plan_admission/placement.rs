@@ -116,7 +116,7 @@ pub(super) fn admit_core_placement(
     // no machine entry is read, so one unreadable entry refuses nothing.
     let admitted = crate::topology_admission::placement::admitted_cores(home, host_signer_keys_dir)
         .map_err(|e| {
-            audit(anyhow::Error::new(super::AuditedReason(
+            audit(anyhow::Error::new(super::AuditedReason::new(
                 "the admitted topology records cannot be read",
             )))
             .context(format!("{e:#}"))
@@ -126,7 +126,7 @@ pub(super) fn admit_core_placement(
     }
     // The chain gets a fixed reason; paths and io text reach the caller only.
     let host = HostCpus::probe(home).map_err(|e| {
-        audit(anyhow::Error::new(super::AuditedReason(
+        audit(anyhow::Error::new(super::AuditedReason::new(
             "which machines run on this host, and what they hold, cannot be read",
         )))
         .context(format!("{e:#}"))

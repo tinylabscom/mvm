@@ -22,6 +22,9 @@ quote = "1"
 mvm-core = { workspace = true, features = ["host-state"] }
 mvm-fs.workspace = true
 tempfile.workspace = true
+mvm-http.workspace = true
+# Already in the lockfile; matches RustSec version requirements.
+semver = "1"
 toml.workspace = true
 nextest-metadata = "0.14"
 
