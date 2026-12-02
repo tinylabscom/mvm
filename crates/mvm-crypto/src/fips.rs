@@ -5,7 +5,11 @@
 //! power-on integrity check and CASTs run at load, and a module that failed
 //! them refuses all cryptographic services. The gate's signal is
 //! `aws_lc_rs::try_fips_mode()`, which reports that the module initialized in
-//! FIPS mode — which happens only after those self-tests pass. `aws-lc-rs`
+//! FIPS mode — which happens only after those self-tests pass. At the same
+//! initialization the gate holds the process to the Security Policy's
+//! operating-environment requirement: a ptrace-traced process (or one whose
+//! trace state is unreadable) refuses all services, because tracing tools in
+//! the OE invalidate the module's validation. `aws-lc-rs`
 //! 1.17.x does not publicly expose the module's per-operation service
 //! indicator (`FIPS_service_indicator_*` is wrapped crate-internally and only
 //! in debug builds), so this backend cannot assert approved-ness per call;
@@ -81,6 +85,10 @@ pub enum FipsError {
     InvalidKey,
     /// A MAC or signature did not verify.
     Verify,
+    /// The process is ptrace-traced (or its trace state is unreadable) at
+    /// module initialization: tracing tools in the operating environment
+    /// invalidate the module's validation, so every operation refuses.
+    TracedEnvironment,
 }
 
 impl std::fmt::Display for FipsError {
@@ -108,6 +116,11 @@ impl std::fmt::Display for FipsError {
             }
             Self::InvalidKey => f.write_str("Ed25519 key failed to parse"),
             Self::Verify => f.write_str("MAC or signature verification failed"),
+            Self::TracedEnvironment => f.write_str(
+                "process is ptrace-traced (or its trace state is unreadable); tracing tools in \
+                 the operating environment invalidate the module's validation — refusing \
+                 cryptographic services",
+            ),
         }
     }
 }
@@ -123,15 +136,24 @@ impl std::error::Error for FipsError {}
 enum ModuleState {
     Ready,
     SelfTestFailed,
+    Traced,
 }
 
 /// Probe the loaded module once. `try_fips_mode` reports whether the module
 /// initialized in FIPS mode, which happens only after its power-on integrity
-/// check and CASTs pass.
+/// check and CASTs pass. A module that reports ready is then held to the
+/// operating-environment requirement: a ptrace-traced process (or one whose
+/// trace state cannot be read) is refused. The check runs once, at module
+/// initialization — a tracer attaching afterwards is an OE violation this
+/// profile cannot detect, which the deployment documentation states as an
+/// operator obligation.
 fn probe() -> ModuleState {
-    match aws_lc_rs::try_fips_mode() {
-        Ok(()) => ModuleState::Ready,
-        Err(_) => ModuleState::SelfTestFailed,
+    if aws_lc_rs::try_fips_mode().is_err() {
+        return ModuleState::SelfTestFailed;
+    }
+    match crate::env::ptrace_traced() {
+        Ok(false) => ModuleState::Ready,
+        Ok(true) | Err(_) => ModuleState::Traced,
     }
 }
 
@@ -143,6 +165,7 @@ fn gate(state: ModuleState) -> Result<(), FipsError> {
     match state {
         ModuleState::Ready => Ok(()),
         ModuleState::SelfTestFailed => Err(FipsError::ModuleNotReady),
+        ModuleState::Traced => Err(FipsError::TracedEnvironment),
     }
 }
 
@@ -425,6 +448,11 @@ mod tests {
             Err(FipsError::ModuleNotReady)
         );
         assert_eq!(gate(ModuleState::Ready), Ok(()));
+    }
+
+    #[test]
+    fn a_traced_environment_refuses_operations() {
+        assert_eq!(gate(ModuleState::Traced), Err(FipsError::TracedEnvironment));
     }
 
     #[test]

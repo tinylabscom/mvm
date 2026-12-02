@@ -661,8 +661,19 @@ signing and verification as well as the connections it originates, and on the
 modules that perform them, not only on the algorithm names. CNSA 2.0 alignment
 is likewise a requirements-led direction, not a current compliance claim. The
 algorithms, cryptographic modules, deployment configuration and supporting
-evidence would be scoped against a deployment's requirements. No qualified FIPS
-deployment is claimed.
+evidence would be scoped against a deployment's requirements.
+
+An opt-in `fips` build feature (Linux only) is the first installment of that
+constraint: it routes the host-side audit chain, at-rest sealing, and Ed25519
+signing through an embedded AWS-LC-FIPS validated module, refuses to build
+alongside eBPF telemetry, and refuses cryptographic service in a ptrace-traced
+process. What the feature does not yet carry is the operational profile a
+deployment claim needs: measured startup budgets on the validated operating
+environment, operator procedures, and the published deployment boundary.
+`xtask check-fips-claims` holds this section to that boundary: the disclaimer
+below stands while no deployment page exists, and the day one lands, both
+must carry the same approved claim wording.
+No qualified FIPS deployment is claimed.
 
 ### Design principles
 
