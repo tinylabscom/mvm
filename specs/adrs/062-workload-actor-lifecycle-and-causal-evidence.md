@@ -12,13 +12,13 @@ section 0, and the proposed rebuild outbox (record 060), now section 4.2. Both
 were Proposed and stay Proposed here.
 **Complements:** ADR-001, ADR-014, ADR-004, ADR-035, ADR-057 and
 ADR-110.
-**Related issues:** #5097 (distributed host interface), #5292 (shared mailbox
+**Related issues:** #5097 (distributed host interface), #4622 (shared mailbox
 daemon and its key-custody decision D1), #5510 (density), #5121 and the
 factory-edge presentation merged in #5396.
 **Tracked in:** #5544 (design, decisions and phases); first issues #5538,
-#5539, #5540, #5541, #5542 and #5543. Nothing here may be described as shipped,
+#5539 and #5543, and the #5544 checklist. Nothing here may be described as shipped,
 and no ADR-001 claim changes, until the evidence listed at the end exists.
-**Continuation design:** [#5126](https://github.com/tinylabscom/mvm/issues/5126)
+**Continuation design:** [#4622](https://github.com/tinylabscom/mvm/issues/4622)
 and sections 4.1 and 4.2. Neither accepts a mailbox protocol amendment or
 qualifies cross-epoch Call completion.
 
@@ -303,7 +303,7 @@ dispatch marker does not prove no disclosure occurred. Partial or lost handoff
 is possibly dispatched/`Unknown`, not permission to reseal or retry with a new
 message ID.
 
-Still open under #5126: transfer representation and eligibility, cancellation
+Still open under #4622: transfer representation and eligibility, cancellation
 scope and timeout/expiry races, context revisions/retention and key recovery,
 and crash-safe ordering of Reply consumption, continuation update and ACK.
 Existing ADR-057 retention and retry rules are not replaced by new defaults.
@@ -393,7 +393,7 @@ Open: a reviewed finite-state model of outbox commit, build outcome, fencing,
 switch, envelope persistence, dispatch, lost response, receipt and application
 outcome, with crash injection at every commit and I/O edge; build-to-ready,
 cutover and queued-send latency measured separately from cold and warm boot.
-The local mailbox service (#4629) and durable store (#4630) come first;
+The local mailbox service and durable store (#4622) come first;
 cross-host movement stays under #4631.
 
 ### 5. Evidence and tracing
@@ -486,7 +486,7 @@ A missing history key refuses recovery rather than minting a replacement or
 reporting empty history. Selective workload/epoch erasure cannot be claimed
 until the key hierarchy and retention mechanism satisfy these conditions.
 
-**Mailbox custody.** ADR-057 §11 and #5292 govern mailbox keys: the shared
+**Mailbox custody.** ADR-057 §11 and #4622 govern mailbox keys: the shared
 scheduler routes and stores sealed messages and holds no mailbox keys.
 Signing and MAC secrets are also excluded from the shared scheduler.
 Mailbox seal/open and authorization remain with VM-scoped holders; an
@@ -494,7 +494,8 @@ authorized host endpoint needs its own explicitly scoped custody, not ambient
 access to other actors. Shared trace or snapshot infrastructure acquires no
 mailbox-key authority from handling related records.
 
-**Private context.** #5126 starts with a minimal encrypted task/workload space,
+**Private context.** The continuation design (#4622) starts with a minimal
+encrypted task/workload space,
 not a boot-scoped memory image or an agent-only API. It carries attributable
 untrusted data, not authority, following decision record 047, section 3 (a retired proposal: see
 specs/README.md §"Retired proposals").
@@ -660,10 +661,10 @@ Requirements the presentation makes visible:
 - #5097's host interface gains a residency report and a wake preflight.
 - The audit pipeline gains a rule that decisions are recorded before results
   are returned, and per-epoch seals with completeness labels.
-- Mailbox scheduling and custody follow ADR-057 §11 and #5292. Shared tracing
+- Mailbox scheduling and custody follow ADR-057 §11 and #4622. Shared tracing
   and snapshot infrastructure must not widen that custody boundary.
 - The warm budget becomes a messaging budget. The HVF warm gap, and warm claims
-  for mailbox-granted launches (#5292), move onto the critical path.
+  for mailbox-granted launches (#4622), move onto the critical path.
 
 ## Alternatives rejected
 
@@ -685,7 +686,7 @@ Requirements the presentation makes visible:
 ## Owner decisions
 
 The initial decisions were recorded on 2026-11-14. Mailbox custody follows
-the subsequent ADR-057 §11 amendment and #5292; the inbox/outbox API model
+the subsequent ADR-057 §11 amendment and #4622; the inbox/outbox API model
 was clarified on 2026-11-16.
 
 1. One durable execution epoch per workload, shared by the plan, the host
@@ -696,8 +697,8 @@ was clarified on 2026-11-16.
 2. Under `--prod`, three consecutive audit-write failures stop the workload. In
    development the workload keeps running and its epoch is sealed as host
    record incomplete. The threshold is revisited once measured.
-3. #5292 D1 follows ADR-057 §11: a keyless shared scheduler handles sealed
-   messages; mailbox seal/open and authorization remain VM-scoped. This
+3. The shared mailbox scheduler's D1 (#4622) follows ADR-057 §11: a keyless
+   shared scheduler handles sealed messages; mailbox seal/open and authorization remain VM-scoped. This
    supersedes the earlier per-tenant key-holding-daemon wording. Authorized
    host endpoints require independently scoped custody as described in §6.
 4. A per-workload mailbox storage key survives a wake; the per-epoch authority

@@ -9,7 +9,7 @@ and claim witnesses belong to the dependent mailbox issues.
 **Owner:** `mvm` maintainers
 **Tracks:** [#4622](https://github.com/tinylabscom/mvm/issues/4622) and
 [#4627](https://github.com/tinylabscom/mvm/issues/4627)
-**Implemented by:** #4628, #4629, #4630, #4631, #4632, #4633, and #4635
+**Implemented by:** #4622 (checklist), #4628, #4631, #4632, and #4633
 **Supersedes:** decision record 046 (the secure message fabric) for mailbox identity, envelope ownership, delivery,
 durability, storage, host-blindness, and the `mvmd` boundary. Decision record 046 was a
 proposal, retired on 2026-12-01 with its non-mailbox lanes unimplemented: see specs/README.md §"Retired proposals".
@@ -450,7 +450,7 @@ honest host does not by itself establish host-blind execution. A platform
 without confidential-computing memory protection must refuse a requested
 host-blind mailbox profile rather than silently relabel the ordinary tier.
 
-#### Local key custody at fleet density (#5292)
+#### Local key custody at fleet density (#4622)
 
 One resident scheduler per host routes, queues, journals, and schedules wakes
 for **sealed messages only**. It holds no mailbox key and cannot open or forge
@@ -572,12 +572,8 @@ implementable as a decision until a maintainer accepts it here, one item at a
 time. It adds no claim to ADR-001 and promotes nothing. Sections 1-15 above
 stay authoritative where they speak; D7 only restates them.
 
-**Tracks:** [#4629](https://github.com/tinylabscom/mvm/issues/4629) and
-[#4622](https://github.com/tinylabscom/mvm/issues/4622); also bears on
-[#4630](https://github.com/tinylabscom/mvm/issues/4630),
-[#5126](https://github.com/tinylabscom/mvm/issues/5126),
-[#5255](https://github.com/tinylabscom/mvm/issues/5255),
-[#5292](https://github.com/tinylabscom/mvm/issues/5292), and
+**Tracks:** [#4622](https://github.com/tinylabscom/mvm/issues/4622); also bears on
+[#5255](https://github.com/tinylabscom/mvm/issues/5255) and
 [#4633](https://github.com/tinylabscom/mvm/issues/4633).
 
 Section 5 fixes what Call, Cast and Reply mean. It does not say how they are
@@ -691,8 +687,8 @@ plan keeps the decision in signed authority. A pending Call is never revived
 as a wait by transfer (ADR-062 keeps this separate from recovering a committed
 outcome). Until accepted, the behavior is option 1.
 
-Blocks: the epoch-end handling in the conversation core, and #5126's transfer
-work. The default (Unavailable) needs no new storage and can proceed.
+Blocks: the epoch-end handling in the conversation core, and the transfer
+work in #4622. The default (Unavailable) needs no new storage and can proceed.
 
 ### D5. Quotas and admission
 
@@ -721,7 +717,7 @@ Options:
 Recommendation: option 3. The scheduler cannot be the authority because it is
 keyless and a counter held there is not authority; the per-VM service can commit
 and compare against the current generation. Defining the ledger as an
-interface keeps fleet-density scheduling (#5292) possible without moving
+interface keeps fleet-density scheduling (#4622) possible without moving
 authority. A quota that survives its grant's epoch would let a stale holder
 spend a fresh one's budget, so ledger state is dropped with the authority.
 
