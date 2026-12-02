@@ -15,7 +15,7 @@ until its evidence item at the end is met.
 **Extends, if accepted:** ADR-062 (workload actors: epochs, residency,
 supervision, cryptographic agility) and the
 [host interface contract](../contracts/host-interface-distributed-execution.md).
-**Complements:** ADR-001, ADR-014, ADR-022, ADR-004, ADR-023 §"Decision record 003",
+**Complements:** ADR-001, ADR-014, ADR-061 §"Decision record 022", ADR-004, ADR-023 §"Decision record 003",
 ADR-057 and ADR-059.
 **Related issues:** #5097 (host interface), #5544 (workload actors), #5292
 (shared mailbox scheduler), #5510 (density), #5676 (disconnected host
@@ -639,7 +639,7 @@ task tier that requires the plan and topology verifiers to live in
 `mvm-contract`, which is free of the standard library. Today it holds the
 audit-log and Merkle verifiers; plan verification is in `mvm-core`, and the
 32-bit microcontroller build of `mvm-contract` is compiled but never run
-(ADR-022). A topology may require
+(ADR-061 §"Decision record 022"). A topology may require
 a minimum tier, and the tier a unit actually ran under is recorded.
 
 A microcontroller does not host a VM and this ADR does not pretend it does.
