@@ -28,8 +28,12 @@ def answer(text, ok=True):
     sys.exit(0 if ok else 1)
 if name == "git":
     verb = args[0]
+    if verb == "ls-remote" and "--tags" in args:
+        sys.exit(0 if env("TAGGED") else 2)
+    if verb == "ls-remote" and "--exit-code" in args:
+        sys.exit(0 if env("BRANCH_ON_ORIGIN") else 2)
     if verb == "ls-remote":
-        sys.exit(0 if env("TAGGED" if "--tags" in args else "BRANCH_ON_ORIGIN") else 2)
+        answer(env("BRANCH_TIP", "head1") + "\t" + args[-1])
     if verb == "rev-parse" and "--abbrev-ref" in args:
         answer(env("HEAD_BRANCH", "main"))
     if verb == "rev-parse" and any(a.startswith("refs/tags/") for a in args):
@@ -48,6 +52,8 @@ if name == "git":
         answer("0")
 if name == "gh":
     verb = args[:2]
+    if verb == ["repo", "view"]:
+        answer("o/r")
     if verb == ["pr", "list"]:
         answer(env("PRS"))
     if verb == ["pr", "view"]:
@@ -59,8 +65,12 @@ if name == "gh":
 """
 # Calls that only read state; everything else is a write (or a sleep).
 READS = ("git ls-remote", "git rev-parse", "git log", "git status", "git show",
-         "git merge-base", "git rev-list", "gh pr list", "gh pr view",
+         "git merge-base", "git rev-list", "gh repo view", "gh pr list", "gh pr view",
          "gh run list", "sleep")
+# The rest of a `gh pr list` line after STATE NUMBER MERGE-COMMIT: head commit,
+# cross-repository, head repository, base, head owner.
+SAME = "head1 false o/r main o"
+FORK = "head1 true evil/r main evil"
 SUCCEEDED = "7 https://github.com/o/r/actions/runs/7 completed success"
 
 
@@ -174,7 +184,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("no release.yml run", result.stderr)
 
     def test_a_merged_release_pr_is_tagged_at_its_merge_commit(self):
-        result, calls = self.release("0.99.0-rc.1", PRS="MERGED 41 abc123",
+        result, calls = self.release("0.99.0-rc.1", PRS=f"MERGED 41 abc123 {SAME}",
                                      MAIN_VERSION="0.99.0-rc.1", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [
@@ -187,27 +197,27 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("publish-crates", result.stdout)
 
     def test_a_merge_commit_that_is_not_on_main_is_not_tagged(self):
-        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+        result, calls = self.release("0.99.0", PRS=f"MERGED 41 abc123 {SAME}",
                                      MAIN_VERSION="0.99.0", NOT_ON_MAIN="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes(calls), ["git fetch origin main"])
         self.assertIn("abc123", result.stderr)
 
     def test_a_local_tag_on_another_commit_is_refused(self):
-        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+        result, calls = self.release("0.99.0", PRS=f"MERGED 41 abc123 {SAME}",
                                      MAIN_VERSION="0.99.0", LOCAL_TAG="def456", RUN=SUCCEEDED)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes(calls), ["git fetch origin main"])
         self.assertIn("git tag -d v0.99.0", result.stderr)
 
     def test_a_local_tag_on_the_merge_commit_is_pushed(self):
-        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+        result, calls = self.release("0.99.0", PRS=f"MERGED 41 abc123 {SAME}",
                                      MAIN_VERSION="0.99.0", LOCAL_TAG="abc123", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), ["git fetch origin main", "git push origin v0.99.0"])
 
     def test_an_open_release_pr_is_merged_through_the_queue_then_tagged(self):
-        result, calls = self.release("0.99.0", PRS="CLOSED 40 -\nOPEN 41 -",
+        result, calls = self.release("0.99.0", PRS=f"CLOSED 40 - {SAME}\nOPEN 41 - {SAME}",
                                      MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [
@@ -218,8 +228,40 @@ class ReleaseTests(unittest.TestCase):
             "git push origin v0.99.0",
         ])
 
+    def test_a_pr_from_another_repository_or_base_is_ignored_in_every_state(self):
+        others = {"fork": FORK, "other repository": "head1 false evil/r main evil",
+                  "other base": "head1 false o/r develop o"}
+        for state in ["OPEN", "MERGED", "CLOSED"]:
+            for kind, rest in others.items():
+                with self.subTest(state=state, kind=kind):
+                    result, _ = self.release("--dry-run", "0.99.0",
+                                             PRS=f"{state} 41 abc123 {rest}")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    owner = rest.split()[-1]
+                    self.assertIn(f"ignoring PR #41 from {owner}:release/v0.99.0: "
+                                  "not from this repository", result.stdout)
+                    self.assertNotIn("release PR #41", result.stdout)
+                    self.assertNotIn("abc123", result.stdout)
+                    self.assertIn("[dry-run] git switch -c release/v0.99.0", result.stdout)
+
+    def test_the_release_pr_from_this_repository_is_used_beside_a_fork_pr(self):
+        result, calls = self.release("0.99.0", PRS=f"MERGED 40 bad999 {FORK}\nOPEN 41 - {SAME}",
+                                     MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ignoring PR #40 from evil:release/v0.99.0", result.stdout)
+        self.assertEqual(self.writes(calls)[0], "gh pr merge 41 --auto --squash")
+        self.assertNotIn("bad999", "\n".join(calls))
+
+    def test_an_open_release_pr_whose_head_is_not_the_branch_tip_is_refused(self):
+        result, calls = self.release("0.99.0", PRS=f"OPEN 41 - {SAME}", BRANCH_TIP="head2",
+                                     MAIN_VERSION="0.99.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(calls), [])
+        self.assertIn("#41", result.stderr)
+        self.assertIn("head2", result.stderr)
+
     def test_a_closed_release_pr_is_left_closed_and_a_new_one_opened_from_the_branch(self):
-        result, calls = self.release("0.99.0", PRS="CLOSED 40 -", BRANCH_ON_ORIGIN="1",
+        result, calls = self.release("0.99.0", PRS=f"CLOSED 40 - {SAME}", BRANCH_ON_ORIGIN="1",
                                      MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("#40", result.stdout)
@@ -228,7 +270,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(writes[1], "gh pr merge 42 --auto --squash")
 
     def test_a_closed_release_pr_without_its_branch_prepares_a_new_one(self):
-        result, _ = self.release("--dry-run", "0.99.0", PRS="CLOSED 40 -")
+        result, _ = self.release("--dry-run", "0.99.0", PRS=f"CLOSED 40 - {SAME}")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("[dry-run] git switch -c release/v0.99.0", result.stdout)
 
@@ -256,7 +298,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("start from a clean checkout of main", result.stderr)
 
     def test_a_dry_run_changes_nothing_in_any_state(self):
-        for state in [{}, {"PRS": "OPEN 41 -"}, {"PRS": "MERGED 41 abc123"},
+        for state in [{}, {"PRS": f"OPEN 41 - {SAME}"}, {"PRS": f"MERGED 41 abc123 {SAME}"},
                       {"TAGGED": "1", "RUN": SUCCEEDED}]:
             with self.subTest(state=state):
                 result, calls = self.release("--dry-run", "0.99.0", **state)

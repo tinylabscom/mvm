@@ -580,19 +580,38 @@ release *ARGS:
       *) fail "could not read origin's tags" ;;
     esac
 
-    # One line per PR from the release branch: "STATE NUMBER MERGE-COMMIT".
-    prs="$(gh pr list --head "$BRANCH" --state all --limit 100 --json state,number,mergeCommit \
-      --jq '.[] | "\(.state) \(.number) \(.mergeCommit.oid // "-")"')"
+    # `--head` matches the branch name only, so a fork's `release/vX` is
+    # listed too: keep the PRs from this repository into main, name the rest.
+    # One line per kept PR: "STATE NUMBER MERGE-COMMIT HEAD-COMMIT".
+    repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+    listed="$(gh pr list --head "$BRANCH" --state all --limit 100 \
+      --json state,number,mergeCommit,headRefOid,isCrossRepository,headRepository,baseRefName,headRepositoryOwner \
+      --jq '.[] | "\(.state) \(.number) \(.mergeCommit.oid // "-") \(.headRefOid) \(.isCrossRepository) \(.headRepository.nameWithOwner // "-") \(.baseRefName) \(.headRepositoryOwner.login // "-")"')"
+    prs=""
+    while read -r state number merge head cross from base owner; do
+      [ -n "$number" ] || continue
+      if [ "$cross" != false ] || [ "$from" != "$repo" ] || [ "$base" != main ]; then
+        step "ignoring PR #$number from $owner:$BRANCH: not from this repository"
+        continue
+      fi
+      prs+="$state $number $merge $head"$'\n'
+    done <<<"$listed"
     merged="$(grep -m1 '^MERGED ' <<<"$prs" || true)"
     open="$(grep -m1 '^OPEN ' <<<"$prs" || true)"
     commit=""
     if [ -n "$merged" ]; then
-      read -r _ n commit <<<"$merged"
+      read -r _ n commit _ <<<"$merged"
       step "release PR #$n has merged as $commit"
     else
       if [ -n "$open" ]; then
-        read -r _ n _ <<<"$open"
+        read -r _ n _ head <<<"$open"
         step "release PR #$n is open"
+        # Auto-merge lands whatever the PR's head is; it must be the branch
+        # this repository holds.
+        tip="$(git ls-remote origin "refs/heads/$BRANCH")"
+        tip="${tip%%[[:space:]]*}"
+        [ -n "$tip" ] && [ "$head" = "$tip" ] \
+          || fail "release PR #$n's head $head is not the tip of $BRANCH on origin (${tip:-absent}) — look before going on"
       else
         while read -r _ closed _; do
           [ -z "$closed" ] || step "release PR #$closed was closed unmerged — left closed, ignored"
