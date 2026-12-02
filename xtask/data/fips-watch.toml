@@ -1,0 +1,46 @@
+# What the FIPS watch (xtask check-fips-watch, .github/workflows/fips-watch.yml)
+# keeps visible after the deployment profile shipped. Two kinds of entries:
+#
+# - Machine signals: the leftover call-site count below (regression or
+#   completion alerts) and the aws-lc-rs version on crates.io (the 4.x
+#   module line unpins the crate and brings ML-DSA once certified).
+# - Checklist items: things no machine can verify. The monthly digest on the
+#   program issue lists whatever remains here; delete an item when it is
+#   done, in the same PR that does it.
+
+# Production files under crates/ (excluding the funnel itself, the wasm seam
+# arm, dev targets, and the guest crates the scope decision excludes) that
+# still reference sha2/ed25519-dalek/hmac directly. The count includes files
+# that only name key-custody TYPES (SigningKey/VerifyingKey), which stay by
+# design, so the floor is nonzero: the signals are growth (regression) and
+# the per-crate trend in the digest, not zero.
+[leftover_call_sites]
+baseline_files = 279
+
+[[item]]
+title = "Call-site inventory"
+detail = "Migrate the remaining direct sha2/ed25519-dalek/hmac sites onto the mvm-crypto funnel (per-crate list in the issue comment). The machine signal above tracks the count."
+
+[[item]]
+title = "Dedicated fips CI lane"
+detail = "The fips feature only compile-checks via --all-features lanes today; a dedicated lane should build (and eventually test) the profile on Linux."
+
+[[item]]
+title = "Closure-level removal of cfg'd-out software deps"
+detail = "Under fips the software backend's crates are cfg'd out but still resolve; removing them from the closure kills the unused-dependency warnings and tightens the compile-out claim."
+
+[[item]]
+title = "SP residual checks before submission-grade claims"
+detail = "The AWS-LC-FIPS Security Policy's section 11.1 OE table and the X25519 algorithm row are image-only in the PDF; confirm visually or with the lab."
+
+[[item]]
+title = "Submission-grade measurement host"
+detail = "The committed startup-cost evidence comes from a nested AL2023 guest; claims-grade runs want a non-nested AL2023 host (consideration F on the program issue)."
+
+[[item]]
+title = "Optional real-binary startup sample"
+detail = "Belt-and-braces beside the probe evidence: one startup sample of a real fips binary (mvm-mailbox) on AL2023."
+
+[[item]]
+title = "Phase 2 — TLS provider"
+detail = "rustls CryptoProvider on the module with the certified hybrid group as the safe default, per the program issue's phase-2 plan."

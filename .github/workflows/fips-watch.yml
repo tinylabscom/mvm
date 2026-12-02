@@ -1,0 +1,131 @@
+name: FIPS follow-up watch
+
+# Watches the FIPS program's follow-ups (issue #6125): the leftover
+# direct-crypto call-site count, the next AWS-LC-FIPS module line becoming
+# bindable on crates.io, and the human checklist in
+# xtask/data/fips-watch.toml.
+#
+# - schedule (daily)  → assess; open/update a tracking issue only when the
+#                       attention set CHANGES (a hash marker in the issue
+#                       comments dedupes), so a months-long signal does not
+#                       spam a comment per day.
+# - schedule (monthly) → post a digest of the current advisory on #6125, so
+#                        the follow-ups stay visible even with no change.
+# - workflow_dispatch  → manual.
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PROGRAM_ISSUE: "6125"
+
+jobs:
+  watch:
+    name: FIPS follow-up assessment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+
+      - name: Assess the FIPS follow-ups
+        id: assess
+        # The xtask exits nonzero on attention events; capture that without
+        # failing the step so the issue plumbing below can branch on it. The
+        # advisory JSON goes to stdout regardless of exit code.
+        run: |
+          set +e
+          cargo run -q -p xtask -- check-fips-watch --quiet > advisory.json
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+          set -e
+          echo "=== advisory ==="
+          cat advisory.json
+
+      - name: Upload advisory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fips-watch-advisory
+          path: advisory.json
+
+      - name: Open or update the tracking issue when the attention set changes
+        if: github.event_name == 'schedule' && steps.assess.outputs.exit != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TITLE: "FIPS watch: attention needed"
+        run: |
+          hash="$(jq -c '.attention' advisory.json | sha256sum | cut -c1-16)"
+          marker="<!-- fips-watch-hash: $hash -->"
+          EXISTING=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            # Only comment when the attention set differs from the last one
+            # this workflow reported; a stable signal must not comment daily.
+            if gh issue view "$EXISTING" --json comments \
+                 --jq '.comments[].body' | grep -qF "$marker"; then
+              echo "attention set unchanged; not commenting"
+              exit 0
+            fi
+          fi
+          {
+            echo "The FIPS follow-up watch needs attention:"
+            echo
+            jq -r '.attention[] | "- " + .' advisory.json
+            echo
+            echo "Current advisory:"
+            echo
+            echo '```json'
+            cat advisory.json
+            echo '```'
+            echo
+            echo "$marker"
+          } > issue-body.md
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file issue-body.md
+          else
+            gh issue create --title "$TITLE" --body-file issue-body.md
+          fi
+
+      - name: Monthly digest on the program issue
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Day-of-month gate: the digest posts on the first, the daily
+          # assessment stays quiet unless the attention set changes.
+          if [ "$(date -u +%d)" != "01" ]; then
+            echo "not the first of the month; no digest"
+            exit 0
+          fi
+          {
+            echo "### FIPS follow-up digest ($(date -u +%Y-%m-%d))"
+            echo
+            echo "Leftover direct-crypto files: **$(jq '.leftover_call_sites.current_files' advisory.json)** (baseline $(jq '.leftover_call_sites.baseline_files' advisory.json)):"
+            echo
+            jq -r '.leftover_call_sites.per_crate[] | "- `" + .[0] + "`: " + (.[1] | tostring)' advisory.json
+            echo
+            echo "aws-lc-rs latest: **$(jq -r '.aws_lc_rs.latest // "unknown"' advisory.json)** (next module line bindable: $(jq '.aws_lc_rs.next_module_line_available' advisory.json))"
+            echo
+            echo "Open checklist (prune in \`xtask/data/fips-watch.toml\`):"
+            jq -r '.checklist[] | "- " + .' advisory.json
+            echo
+            if [ "$(jq '.attention | length' advisory.json)" != "0" ]; then
+              echo "**Attention:**"
+              jq -r '.attention[] | "- " + .' advisory.json
+            else
+              echo "No attention events this month."
+            fi
+          } > digest.md
+          gh issue comment "$PROGRAM_ISSUE" --body-file digest.md
