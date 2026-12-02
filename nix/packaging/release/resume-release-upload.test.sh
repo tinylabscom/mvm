@@ -21,6 +21,8 @@ case "$1 $2" in
   "api repos/o/r/commits/refs/tags/v1.0.0") printf '{"sha":"%s"}\n' "$FAKE_TAG_SHA" ;;
   "release upload")
     shift 5 # release upload <tag> --repo <repo>
+    # A case may have the upload report success without the asset listed yet.
+    [ -z "${FAKE_UPLOAD_UNLISTED:-}" ] || exit 0
     for f in "$@"; do
       name="$(basename "$f")"; name="${name//\~/.}"
       digest="sha256:$(shasum -a 256 "$f" | cut -d' ' -f1)"
@@ -57,7 +59,7 @@ setup() {
   echo bundle > "$FAKE/assets/mvmctl-x86_64.tar.gz.bundle"
   echo deb > "$FAKE/assets/mvmctl_1.0.0~rc.1-1_amd64.deb"
   : > "$FAKE/log"
-  export FAKE_TAG_SHA="$commit" FAKE_COSIGN=0
+  export FAKE_TAG_SHA="$commit" FAKE_COSIGN=0 FAKE_UPLOAD_UNLISTED=
   local fields="$1"; shift
   local assets="[]" name file digest
   for name in "$@"; do
@@ -91,7 +93,7 @@ expect_refused() {
 setup '{}' mvmctl-x86_64.tar.gz mvmctl-x86_64.tar.gz.bundle
 if run && grep -q "release upload v1.0.0 --repo o/r $FAKE/assets/mvmctl_1.0.0~rc.1-1_amd64.deb$" "$FAKE/log" \
   && [ "$(grep -c 'release upload' "$FAKE/log")" = 1 ] \
-  && grep -q "release edit v1.0.0 --repo o/r --draft=false" "$FAKE/log"; then
+  && grep -q "release edit v1.0.0 --repo o/r --draft=false --prerelease$" "$FAKE/log"; then
   pass "a staged draft gets only its missing asset, then is published"
 else fail "a staged draft gets only its missing asset, then is published"; fi
 
@@ -134,7 +136,7 @@ jq '(.assets[0] | .digest, .state) |= null | .assets[0].state = "starter"' \
   "$FAKE/release.json" > "$FAKE/next.json"
 mv "$FAKE/next.json" "$FAKE/release.json"
 expect_refused "a partial upload is refused with the command that clears it" \
-  "gh release delete-asset v1.0.0 mvmctl-x86_64.tar.gz --repo o/r --yes"
+  "(state starter, no digest).*gh release delete-asset v1.0.0 mvmctl-x86_64.tar.gz --repo o/r --yes"
 
 # The release is read again after the upload and checked in full before it is
 # published: metadata and every asset.
@@ -152,6 +154,10 @@ publish_refused_after_upload "a release taken over during the upload is not publ
 setup '{}' mvmctl-x86_64.tar.gz
 publish_refused_after_upload "an asset swapped during the upload is not published" \
   '(.assets[] | select(.name == "mvmctl-x86_64.tar.gz") | .digest) = "sha256:0000"' "refusing to replace"
+
+setup '{}' mvmctl-x86_64.tar.gz
+FAKE_UPLOAD_UNLISTED=1
+publish_refused_after_upload "an upload the release does not list is not published" '.' "still lacks"
 
 # A bundle differs on every signing; a different one is kept only if it
 # verifies this run's blob under the release identity.

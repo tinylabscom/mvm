@@ -68,8 +68,12 @@ reconcile() {
   tagged="$(gh api "repos/${repo}/commits/refs/tags/${tag}" | jq -r .sha)"
   [ "$tagged" = "$commit" ] || die "tag ${tag} points at ${tagged}, not the commit this run built (${commit})"
 
-  listing="$(field '.assets[] | [.name, (.digest // ""), (.state // "")] | @tsv')"
-  while IFS=$'\t' read -r name digest state; do
+  # Unit separator, not a tab: `read` collapses runs of whitespace, so an
+  # empty digest would shift the state into its place. Control characters in
+  # a name become "?", which matches no asset this run built.
+  listing="$(field '.assets[] | [.name, (.digest // ""), (.state // "")]
+    | map(gsub("[[:cntrl:]]"; "?")) | join("\u001f")')"
+  while IFS=$'\x1f' read -r name digest state; do
     [ -n "$name" ] || continue
     [ -n "${path_of[$name]+x}" ] || die "${name} is on release ${tag} but this run did not produce it"
     if [ "$state" != uploaded ] || [ -z "$digest" ]; then
@@ -108,7 +112,8 @@ reconcile
 
 # A create killed part-way through its uploads leaves a draft (`gh release
 # create` uploads to a draft and publishes it last). The check above
-# guarantees it is a prerelease, so publishing it does not make it latest.
+# guarantees it is a prerelease; --prerelease keeps it one even if it changed
+# since, so publishing never makes a full or latest release.
 if [ "$(field .isDraft)" = true ]; then
-  gh release edit "$tag" --repo "$repo" --draft=false
+  gh release edit "$tag" --repo "$repo" --draft=false --prerelease
 fi
