@@ -227,6 +227,12 @@ pub enum AuditError {
     #[error("io error writing audit entry: {0}")]
     Io(String),
 
+    /// The crypto backend refused to seal an entry (a validated module in
+    /// its error state). Distinct from `Io` so an operator reading the
+    /// failure knows the disk is not the suspect.
+    #[error("crypto backend refused to seal audit entry: {0}")]
+    Seal(String),
+
     /// The tenant stream's last record has no terminating newline, so a
     /// previous append died mid-write. Chaining onto it would hash a partial
     /// record, and every later entry would then verify against a prefix no

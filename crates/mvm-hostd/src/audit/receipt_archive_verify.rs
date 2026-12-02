@@ -34,7 +34,6 @@ use mvm_contract::merkle::{InclusionProof, verify_membership};
 use mvm_core::plan::bundle::ensure_safe_path;
 use mvm_core::receipt::SignedExecutionReceipt;
 use mvm_core::receipt_archive::{Completeness, SignedEvidenceManifest};
-use sha2::{Digest, Sha256};
 
 use crate::audit::receipt_archive::{HOST_PUBKEY_MEMBER, MANIFEST_MEMBER, proof_member_for};
 
@@ -215,7 +214,10 @@ fn check_integrity(
         let Some(bytes) = members.get(name) else {
             return CheckResult::Failed(format!("manifest names member {name}, archive lacks it"));
         };
-        let got = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let got = format!(
+            "sha256:{}",
+            hex::encode(mvm_contract::crypto::sha256(bytes))
+        );
         if &got != want {
             return CheckResult::Failed(format!("member {name}: digest {got} != manifest {want}"));
         }

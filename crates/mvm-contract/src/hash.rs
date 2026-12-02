@@ -14,10 +14,13 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// sha256 of `bytes` as lowercase hex.
+///
+/// # Panics
+/// Under `host-crypto`, panics if the crypto backend refuses the operation
+/// (a validated module in its error state); never otherwise.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    hex(&sha2::Sha256::digest(bytes))
+    hex(&crate::crypto::sha256(bytes))
 }
 
 #[cfg(test)]

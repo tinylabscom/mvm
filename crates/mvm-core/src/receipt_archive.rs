@@ -28,10 +28,10 @@ use crate::did_key::DidKey;
 use crate::receipt::{ReceiptError, canonical_json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use mvm_contract::merkle::SignedAuditRoot;
+use mvm_crypto::backend::{HashBackend as _, Selected, SigningBackend as _};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Wire schema and canonicalization identifier for evidence manifests.
@@ -152,7 +152,8 @@ impl EvidenceManifest {
         let mut canonical_self = self.clone();
         canonical_self.archive_id.clear();
         let canonical = canonical_json(&canonical_self)?;
-        let digest = Sha256::digest(&canonical);
+        let digest =
+            Selected::sha256(&canonical).map_err(|err| ReceiptError::Backend(err.to_string()))?;
         Ok(format!("{}{}", Self::ID_PREFIX, hex::encode(digest)))
     }
 
@@ -194,12 +195,13 @@ impl SignedEvidenceManifest {
         manifest.archive_id = manifest.compute_id()?;
         let did = DidKey::from_verifying_key(signing_key.verifying_key());
         let canonical = canonical_json(&manifest)?;
-        let signature = signing_key.sign(&canonical);
+        let signature = Selected::ed25519_sign(&signing_key.to_bytes(), &canonical)
+            .map_err(|err| ReceiptError::Backend(err.to_string()))?;
         Ok(Self {
             manifest,
             signed_by: did.to_did_key(),
             signed_at: signed_at.into(),
-            signature: BASE64_STANDARD.encode(signature.to_bytes()),
+            signature: BASE64_STANDARD.encode(signature),
         })
     }
 
@@ -217,7 +219,8 @@ impl SignedEvidenceManifest {
             .decode(&self.signature)
             .map_err(|e| ReceiptError::InvalidValueSpace(format!("base64: {e}")))?;
         let sig = ed25519_dalek::Signature::from_slice(&sig_bytes)?;
-        vk.verify(&canonical, &sig)?;
+        Selected::ed25519_verify(&vk.to_bytes(), &canonical, &sig.to_bytes())
+            .map_err(|err| ReceiptError::Backend(err.to_string()))?;
         if *vk != self.resolve_signer()? {
             return Err(ReceiptError::SignerMismatch);
         }

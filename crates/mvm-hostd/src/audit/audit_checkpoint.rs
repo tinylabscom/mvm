@@ -21,10 +21,7 @@ fn checkpoint_dir() -> PathBuf {
 /// basename under different roots (a test `MVM_HOME`, a second audit dir) must
 /// not share a checkpoint, or one would resume onto the other's history.
 fn checkpoint_name(chain_path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(chain_path.as_os_str().as_encoded_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest = mvm_contract::crypto::sha256(chain_path.as_os_str().as_encoded_bytes());
     let stem = chain_path
         .file_name()
         .and_then(|n| n.to_str())

@@ -4,14 +4,22 @@
 // `mvm-sdk`'s host-side `emit_schema`/`emit_addon_schema` codegen bins —
 // never for the wasm32 target — so this drops `no_std` in that one
 // build configuration and keeps it everywhere else, including the
-// default build the wasm-clean gate exercises.
+// default build the wasm-clean gate exercises. `volume` and `host-crypto`
+// drop `no_std` for the same reason: their dependencies (`tokio`, the
+// mvm-crypto backend funnel) are std-only, and both are host-build
+// features that the wasm32 verifier build never enables.
 //
 // `not(test)` keeps the crate `std` under `cargo test`: libtest itself
 // needs `std` to link, so a `no_std` lib can't host the harness. The
 // wasm32-unknown-unknown *library* build (the wasm-clean gate) is never
 // built `--test`, so it stays `no_std` regardless of this clause.
 #![cfg_attr(
-    all(not(feature = "schema"), not(feature = "volume"), not(test)),
+    all(
+        not(feature = "schema"),
+        not(feature = "volume"),
+        not(feature = "host-crypto"),
+        not(test)
+    ),
     no_std
 )]
 #![forbid(unsafe_code)]
@@ -30,6 +38,12 @@ pub mod assurance;
 /// The one error a generated builder returns: a required field was
 /// never set. Shared so every input struct reports it identically.
 pub mod builder;
+/// The one seam the audit chain's hashing and Ed25519 operations go
+/// through; `host-crypto` routes it into the mvm-crypto backend funnel.
+/// Public so host-side verifiers outside this crate (the segment-set and
+/// live-tail checks in `mvm-core`) apply the identical backend policy
+/// rather than growing a second one.
+pub mod crypto;
 #[cfg(feature = "protocol")]
 pub mod deploy_record;
 #[cfg(feature = "protocol")]

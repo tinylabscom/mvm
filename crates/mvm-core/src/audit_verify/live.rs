@@ -94,7 +94,6 @@ fn authenticate_line(
     active_seq: u64,
     trusted_key: &VerifyingKey,
 ) -> Result<()> {
-    use ed25519_dalek::{Signature, Verifier as _};
     use mvm_contract::verify::{hash_line, signed_bytes_for};
 
     let prev = match idx {
@@ -123,9 +122,11 @@ fn authenticate_line(
     let mut signed = signed_bytes_for(envelope, idx)
         .map_err(|e| anyhow::anyhow!("audit entry is not authentic: {e}"))?;
     signed.extend_from_slice(&prev);
-    trusted_key
-        .verify(&signed, &Signature::from_bytes(&signature))
-        .map_err(|_| anyhow::anyhow!("audit entry signature is invalid"))
+    if mvm_contract::crypto::ed25519_verify(&trusted_key.to_bytes(), &signed, &signature) {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("audit entry signature is invalid"))
+    }
 }
 
 /// Check that the live segment is unbroken from its first line containing

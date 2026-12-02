@@ -428,8 +428,7 @@ pub(crate) fn mark_path(audit_dir: &Path, tenant: &str, sink: &dyn WitnessSink) 
     // The sink name can contain a URL or an absolute path, neither of which
     // is a filename. Address the mark by a digest of the name so two sinks
     // never share one and no name can escape the directory.
-    use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(sink.mark_key().as_bytes()));
+    let digest = hex::encode(mvm_contract::crypto::sha256(sink.mark_key().as_bytes()));
     audit_dir.join(format!("{tenant}.witness-{}.mark", &digest[..16]))
 }
 

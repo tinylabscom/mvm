@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
 
 use super::SignedEnvelope;
@@ -379,8 +379,11 @@ fn verify_line(
     let mut to_verify =
         mvm_contract::verify::signed_bytes_for(envelope, 0).map_err(|error| fail(error.into()))?;
     to_verify.extend_from_slice(&prev);
-    vk.verify(&to_verify, &Signature::from_bytes(&sig))
-        .map_err(|_| fail(VerifyError::SignatureInvalid { line: 0 }))
+    if mvm_contract::crypto::ed25519_verify(&vk.to_bytes(), &to_verify, &sig) {
+        Ok(())
+    } else {
+        Err(fail(VerifyError::SignatureInvalid { line: 0 }))
+    }
 }
 
 fn base64_32(s: &str) -> Option<[u8; 32]> {
