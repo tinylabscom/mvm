@@ -137,7 +137,9 @@ echo ">> provisioning the guest toolchain and running the measurement"
 guest 'bash -s' >"$results/fips-cast-guest.log" 2>&1 <<'GUEST'
 set -euo pipefail
 cd ~/mvm
-sudo dnf install -y -q gcc cmake golang git curl perl tar gzip
+# The image ships curl-minimal, which provides curl and conflicts with the
+# full curl package; everything else here is additive.
+sudo dnf install -y -q gcc cmake golang git perl tar gzip
 toolchain="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
