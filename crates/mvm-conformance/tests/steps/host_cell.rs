@@ -1,8 +1,8 @@
 //! Steps for host-held state cells on a real backend.
 //!
-//! The topology is admitted and the workload ledger is advanced by the test,
-//! through the same host functions an operator path would call; nothing here
-//! is reachable from the CLI. The guest side is a fixture script that speaks
+//! The topology is admitted through `mvmctl topology admit`. The workload
+//! ledger is advanced by the test through the host's own functions, since no
+//! command does that. The guest side is a fixture script that speaks
 //! the broker framing itself, since no guest library exports the service.
 
 use std::path::Path;
@@ -14,12 +14,8 @@ use mvm_contract::plan::topology::{
     CorePlacement, CryptoSuite, SealedTransitions, StateCell, TOPOLOGY_SCHEMA_VERSION, Topology,
     Unit, UnitResources, UnitRole,
 };
-use mvm_contract::protocol::vm_backend::BackendKind;
 use mvm_core::host_interface::workload::WorkloadChange;
 use mvm_core::plan::{TenantId, WorkloadId};
-use mvm_hostd::topology_admission::{
-    HostCpus, TopologyAdmissionRequest, admit_topology, sign_topology_as_host,
-};
 
 use crate::support::service_plane_fixture;
 use crate::world::CliWorld;
@@ -117,26 +113,30 @@ fn materialize_cell_fixture(world: &mut CliWorld) {
 )]
 fn admit_cell_topology(world: &mut CliWorld, writer: String, reader: String) {
     let home = crate::steps::cli::selected_live_home(world);
-    let keys = mvm_core::config::mvm_keys_dir_at(&home);
-    let signer = mvm_hostd::audit::host_keypair::load_or_init_at(&keys).expect("host signer");
-    let emitter =
-        mvm_hostd::audit::emitter::AuditEmitter::with_dir(signer.signing, &home.join("audit"))
-            .expect("audit emitter");
-    let recipe = image_recipe(&home);
+    let file = tempfile::NamedTempFile::new().expect("topology file");
+    let topology = topology(&writer, &reader, &image_recipe(&home));
+    std::fs::write(
+        file.path(),
+        serde_json::to_vec(&topology).expect("encode the topology"),
+    )
+    .expect("write the topology");
+    // A file witness in the home: on this host's own disk, so it satisfies
+    // the requirement and witnesses nothing against this host.
     let mut env = mvm_core::util::test_env::TestEnv::new();
-    env.isolate_mvm_home(&home);
-    admit_topology(&TopologyAdmissionRequest {
-        tenant: &TenantId(TENANT.to_string()),
-        signed: &sign_topology_as_host(&topology(&writer, &reader, &recipe), Some(&keys))
-            .expect("sign the topology"),
-        backend: BackendKind::Firecracker,
-        measured_failover: None,
-        host_cpus: &HostCpus::probe(&home),
-        clock: &mvm_core::time::SystemClock,
-        host_signer_keys_dir: Some(&keys),
-        emitter: &emitter,
-    })
-    .expect("the topology is admitted");
+    env.set("MVM_AUDIT_WITNESS", home.join("audit-witness.jsonl"));
+    let argv = ["topology", "admit", "--backend", "firecracker"]
+        .into_iter()
+        .map(str::to_string)
+        .chain([file.path().display().to_string()])
+        .collect();
+    crate::steps::cli::run_mvmctl_isolated_live_home_argv(world, argv);
+    let output = world.last_run.as_ref().expect("topology admit ran");
+    assert!(
+        output.status.success(),
+        "the topology is admitted\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn cell_run_argv(world: &CliWorld, unit: &str, mode: &str) -> Vec<String> {

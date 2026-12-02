@@ -128,7 +128,9 @@ pub(crate) use start::{
     LaunchSource, admit_synthesized_with_verified_release, prepare_launch,
     start_admitted_with_verified_release, start_operator_trial_with_verified_release,
 };
-pub use topology_binding::{CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE};
+pub use topology_binding::{
+    CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE, topology_refusal_reason,
+};
 
 /// Result of a successful admission. Carries everything the caller
 /// needs to hand to the backend (the plan + its id), to the audit

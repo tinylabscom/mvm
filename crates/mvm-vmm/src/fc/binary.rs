@@ -27,7 +27,9 @@ use mvm_core::crypto::verified_digest::sha256_open_file_verified;
 use mvm_core::firecracker_lock::{FirecrackerArchPin, firecracker_lock};
 
 /// The environment variable that names a Firecracker to run instead of the
-/// shipped one.
+/// shipped one. It applies when a Firecracker process is started: a launch
+/// that claims a warm standby, or takes an idle Firecracker started earlier,
+/// runs that already-running process.
 pub const OVERRIDE_ENV: &str = "MVM_FIRECRACKER_BIN";
 
 /// The directory, and the file inside it, a release stages.

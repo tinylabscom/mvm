@@ -1,12 +1,15 @@
 # ADR-064 — Critical-systems profile: sealed topology, core placement, standby pairs and host-held state cells
 
 Backing: preview
-Validation: none — sections 1 to 3 and 9 are implemented and tested; the
-rest is a proposed design that no code implements.
+Validation: none — sections 1 to 3 and 9 are implemented and tested in the
+host; one production command, `mvmctl topology admit`, admits a topology the
+host signs, and no managed-mode signer exists; the rest is a proposed design
+that no code implements.
 
 **Status:** Accepted in part — 2026-11-19. Sections 1, 2, 3 and 9 are
-Accepted. Sections 4 to 8 and 10 to 14 remain Proposed, each until its
-evidence item at the end is met.
+Accepted. On a single host they are reached only through
+`mvmctl topology admit`. Sections 4 to 8 and 10 to 14 remain Proposed, each
+until its evidence item at the end is met.
 **Date:** 2026-11-17
 **Owner:** `mvm` maintainers
 **Extends, if accepted:** ADR-062 (workload actors: epochs, residency,
@@ -88,8 +91,182 @@ per VM cannot express them. A **topology** names the whole system:
 Each unit still boots from its own signed plan, as claim 8 requires. The plan
 carries the topology digest and the unit's name in it; admission refuses a plan
 whose topology is absent, differs, or does not name that unit. Locally the host
-signs the topology; in managed mode `mvmd` does, and carries it to each node
-inside the signed placement lease it already uses for plans.
+signs the topology: `mvmctl topology admit` has the tenant's resident signer
+helper sign the document with the host key, and the command process never
+signs it. In managed mode `mvmd` is to sign it, with a key pinned as a plan
+signer, and carry it to each node inside the signed placement lease it already
+uses for plans; that path does not exist yet.
+
+Admission is refused, naming the machines, while a machine of the tenant runs
+that the new generation would not admit: under the admission lock, each
+running machine's persisted plan must be bound to the generation admitted
+before and boot, with the same image, size, placement and isolation, a unit
+the new generation still declares. A first admission therefore refuses every
+running machine of the tenant. A running machine of any tenant whose plan
+cannot be read counts against admission, unless its placement owner record
+names another tenant, or it has no plan file and no owner record and is one
+of: a builder VM (a builder-reserved name and the marker only the builder
+launch path writes; plan admission refuses a workload under such a name), an
+idle warm standby (the pool's own record names it, at this process, and it is
+not claimed; a Firecracker preloaded child runs under a random name, and its
+reservation file names the standby whose idle record names the child back), or the process of another listed machine that has a plan (a
+warm parent after its claim, judged by its child's plan); so does a
+machine list that cannot be read at all, and a machine whose owner record
+names another unit than its plan. There is no override and no withdrawal:
+once admitted, a tenant stays under the profile, and a change is a new
+generation.
+
+Every check that looks at running machines reads one classification of the
+machines that run no tenant's workload, made when the machines are listed:
+the running-units check above, and the exclusive-core check, which refuses a
+core any running machine may use. The exclusive-core check lets an idle
+standby and a second entry for a planned machine's process through, since
+neither executes on its own account, and still counts a builder VM, which
+executes builds on any core. An idle standby executes nothing: a Firecracker
+preloaded child is restored paused, and the pool records it only after that.
+It stays paused: a launch placed on host cores (every Firecracker launch
+while any core is held exclusively) never claims a warm standby and boots
+cold on its granted cores, and no standby is prepared while any core is held
+exclusively. A placed unnamed launch that had already reserved a preloaded
+child releases it, child and standby, as any launch that boots cold under a
+reserved child's name does; with no refill while cores are held, the pool
+empties. Exclusive cores are admitted only where a throwaway scope asked for
+one core (the last the user manager may use; `cat` found by absolute path
+only) is confined to it: a host whose user manager does not apply
+`AllowedCPUs=` refuses them ("this host cannot confine a workload to
+exclusive cores"), and `mvmctl doctor` reports the probe. A pass shows the
+manager applies `AllowedCPUs=` to its scopes, not that every requested core
+is reachable or exclusive; the binding check is the exact read-back of each
+placed launch's effective set. A child that was idle when cores were admitted therefore sits
+paused on every core until the pool retires it; it costs memory, not
+isolation. A floating unit that was running before any core was held is
+unconfined, so it blocks a generation that adds an exclusive core until it
+is stopped and relaunched.
+
+Launches started by `mvmctl` run as the local tenant (`local`): a topology
+admitted for another tenant (`--tenant`, `MVM_TENANT`) binds the launches
+that carry that tenant in their signed plan, such as a fleet controller's;
+tenants are bound by the signed plan, not by an environment variable. Its
+exclusive cores are held host-wide either way.
+
+A unit left running across a new generation keeps running, but its plan is
+bound to the earlier digest, so the seal gate refuses every change it guards
+for that unit, including the transitions the unit permits, until it is
+relaunched under the new generation.
+
+A launch that races a first admission is closed by the post-start recheck.
+Plan admission reads the admitted topology without the admission lock, so a
+launch can be admitted unbound just before a topology. After the VM starts,
+the launch's existing recheck (cold start, warm claim and fork restore) takes
+the admission lock shared (rechecks do not exclude each other, only an
+admission excludes them), waiting at most five seconds and refusing if it
+cannot, verifies its own tenant's record again, reads the cores every tenant
+holds from a cache of the records, and refuses a plan its tenant's topology
+does not bind, or a launch that may use cores any topology now holds
+exclusively (unconfined, or confined to cores that overlap). The refusal stops
+the VM and records `plan.failed`.
+
+The other tenants' cores come from a cache, `topologies-held-cores.json`
+beside the store. It is a staleness guard, not tamper evidence: an unsigned
+input to an isolation decision, trusted to the operator's uid exactly as the
+records are. Every reader falls back to the records when a binding fails; a
+cache whose bindings hold is believed, so a cache that same uid wrote with
+valid bindings and fewer cores would let launches onto cores the records
+hold. It is trusted only as far as the operator's uid, which can read the
+host signing key and sign records itself, so it adds no capability that uid
+lacked. Each
+entry is bound to the inode, size and change time of the tenant's record
+directory (a record added or removed changes them) and of its last record (a
+record rewritten or replaced in place changes them). A reader uses the cache
+only when it has an entry for exactly the tenant directories in the store
+and every binding holds; otherwise it verifies the records, and it never
+writes the cache. Only an admission writes it, holding the exclusive lock: it
+removes the cache before writing a record and rebuilds it from every verified
+record only after the new generation is in force, so a generation that never
+came into force never reaches it. `mvmctl doctor` reports the cores
+the cache says are held. If a trusted signer is removed, the records stop
+verifying (every launch is refused) while a still-valid cache keeps holding
+that tenant's cores, until the next admission's rebuild fails and the records
+decide; both paths keep the cores held.
+
+No generation is in force without its audit entry, across a crash too. An
+admission reserves the new generation's state cells, writes it under a
+pending name that readers never match, syncs it and its directory, writes
+`topology.admitted`, renames the record to its active name, and syncs the
+directory again; only then does it remove what the previous generation
+declared and the new one dropped.
+
+- A failure before `topology.admitted` is written removes the pending record
+  and releases the cells it reserved; the previous generation stays in force.
+- Once `topology.admitted` may be written, the pending record and its cells
+  stay, and the generation is reserved for that digest: admitting the same
+  document again completes it (and writes a second `topology.admitted`),
+  another document for that generation or a lower one is refused, and a
+  higher generation first records `topology.admission_abandoned` for it, then
+  removes it. A pending record a crash left behind is treated the same way,
+  whether or not its entry was written, and `mvmctl doctor` lists it. It
+  never blocks launches. The way out: admit the same document again while
+  it is valid (the same signed document as the pending record holds, byte
+  for byte; the same topology signed by another key is refused), or sign a
+  higher generation. A host that loses confinement refuses repeats, so a
+  generation that is not yet durable cannot be completed there. A pending record that cannot be
+  parsed refuses every admission for its tenant until it is deleted by hand
+  (`topologies/<tenant>/generation-<N>.json.pending`; `doctor` names it).
+- A rename whose directory sync fails is reported as not durable (one
+  attempt: a failed fsync can clear its error, so a later success would
+  prove nothing): the record is in force on disk, the cells stay reserved,
+  and nothing the previous generation declared is removed. Admitting the
+  same document again writes the record afresh (a new inode, synced, renamed
+  over it, the directory synced once; every repeat does this, so the
+  record's modification time changes even when nothing else does), then completes the admission and
+  sends the witness its root; a write that fails again removes nothing.
+- A higher generation abandons a pending one only after every check of its
+  own, its cells' limits and sizes included, and only once the generation in
+  force is written durably afresh (else it is refused and nothing is
+  removed); the abandonment then removes every cell the generation in force
+  does not declare, before the new generation's cells are reserved. Every
+  new generation does the same, so a cell an interrupted abandonment left
+  never blocks a later one. A removed cell keeps its empty lock file, since
+  removing it would let two holders lock different inodes; a cell declared
+  again under the same name reuses it, so lock files grow only with the
+  distinct cell names a tenant ever declared.
+- An abandonment entry does not end a generation for good: if the higher
+  generation then fails, or the pending record outlives a failed removal,
+  the abandoned generation can still be admitted, and the chain reads
+  `topology.admitted`, `topology.admission_abandoned`, `topology.admitted`
+  for it. The last entry for a generation is what holds.
+
+Admission releases the lock before it
+contacts the witness, and an HTTP witness gets ten seconds per POST. Either that
+recheck sees the new record, or the admission, which reads the running
+machines under the same lock afterwards, sees the VM. This holds where the
+VM's live marker is on disk before the start returns: Firecracker writes
+`fc.pid` when it spawns the VMM (cold start, idle-pool claim, and fork
+restore, which starts its VMM through the same daemon path), libkrun and HVF
+wait for their supervisor's marker, an HVF warm claim links the child's
+marker to the live parent's before resuming it, apple-container starts
+through the HVF supervisor, and the QEMU driver waits for QEMU's `-pidfile`
+(`qemu.pid`) before the start returns.
+It is not closed for Wasm: a Wasm module leaves no live marker and has
+already run to completion when the recheck fires, so a Wasm launch admitted
+just before a tenant's first topology runs unbound. Wasm holds no cores and
+is opt-in.
+
+Limit: the persisted plan beside a machine is not bound to its boot's pid, as
+the placement owner record is. Firecracker, libkrun, HVF and apple-container
+write it before the start and stop the launch if the write fails, so a stale
+plan is overwritten before the new marker exists. QEMU, which is dev and test
+only, writes it after the boot and tolerates a failed write; there a plan
+left by an earlier boot of the same machine name is read as the running
+one's.
+
+While any tenant on a host holds cores exclusively, every launch there on a
+backend other than Firecracker (libkrun, QEMU, HVF, apple-container, Wasm) is
+refused, for every tenant,
+since only Firecracker's spawn scope keeps a launch off the held cores.
+Firecracker launches of floating units run on the cores left over. Scoping
+this to the tenant that holds the cores is open. A host on which no admitted
+topology holds a core does not read its machine list to place a launch.
 
 The topology is a new signed format, so it names its algorithms from its first
 version (section 12).
@@ -259,15 +436,16 @@ The rules that keep this safe:
   runs again, which fails in the safe direction, as an early expiry does. The
   supervisor's wait detects the suspend (the wall clock running more than two
   seconds ahead of the monotonic one) and records its length on the expiry
-  entry as `host_suspended_ms`, so an operator can tell a unit fenced on wake
-  from one that hung. Every unit with a deadline on a host that slept past it
-  is fenced on wake; a deployment that cannot accept that keeps the host
-  awake.
+  entry under the `HOST_SUSPENDED_MS_LABEL` label, so an operator can tell a
+  unit fenced on wake from one that hung. Every unit with a deadline on a host
+  that slept past it is fenced on wake; a deployment that cannot accept that
+  keeps the host awake.
 - An early expiry on a loaded host fails in the safe direction: the old epoch
   is fenced before the standby is promoted, so there are never two writers.
 - Expiry and promotion are audited. Individual liveness signals are not.
-- An expiry is reported as ADR-057's `epoch_replaced` observation, after the
-  fence, so a supervisor sees a terminal fact and not an uncertain one.
+- An expiry is reported as ADR-057's epoch-replaced observation
+  (`LIVENESS_EPOCH_REPLACED_EVENT`), after the fence, so a supervisor sees a
+  terminal fact and not an uncertain one.
 - A recovery bound shorter than the liveness period plus the measured
   promotion time is refused at admission.
 
@@ -549,9 +727,10 @@ establishment, then hybrid signatures on long-lived artifacts. This ADR adds:
 
 ### 14. An off-host witness sink is required at admission
 
-Proposed (owner decision, 2026-11-30); nothing enforces it yet. Without a
-witness, every published audit root is signed by the host that wrote the log
-and stored beside it, so a rewrite by that host is undetectable.
+Proposed (owner decision, 2026-11-30); `admit_topology` enforces it, so every
+caller of it does. Without a witness, every published audit root is signed by
+the host that wrote the log and stored beside it, so a rewrite by that host is
+undetectable.
 
 - **Required.** Topology admission (`admit_topology`) refuses when
   `configured_sink` returns no sink, that is when the audit witness variable is
@@ -560,12 +739,21 @@ and stored beside it, so a rewrite by that host is undetectable.
   other stage, and reads: "topology admission refused at witness: the
   critical-systems profile requires an off-host audit witness; set
   MVM_AUDIT_WITNESS to an http(s) URL or a path the host cannot rewrite".
+  After an admission, a root covering `topology.admitted` is published and
+  sent to the sink once, fail-open.
 - **Still fail-open.** Delivery of roots does not change. An unreachable
   sink costs delay, not evidence: unsent roots stay above the per-sink mark
-  and go out on the next flush. A running unit never depends on the sink.
+  and go out on the next flush. A mark past the newest root, or one naming
+  a root the chain does not hold at that tree size, is never sent past: every
+  admission and flush reports it until an operator resolves the mark, since
+  it may be the only sign of a rewritten log. A running unit never depends on
+  the sink.
 - **Not checked.** Whether the sink is really off-host. A
   `FileWitnessSink` on the host's own disk passes the check and witnesses
-  nothing. `HttpWitnessSink` is an unauthenticated POST that follows no
+  nothing. Delivery reads only the host's own mark, never the witness file;
+  `mvmctl trust audit verify` compares the witness file's roots with the
+  chain and prints any disagreement. A file witness detects nothing a host
+  that can rewrite both files can do. `HttpWitnessSink` is an unauthenticated POST that follows no
   redirects.
 - **Limits.** A witness detects a host that rewrites the log after a root
   reached the sink, nothing more. Everything before the first witnessed root
@@ -644,9 +832,11 @@ is Accepted once its items are met; the first two and the resource report are,
 and the rest are open.
 
 - Met (#5722): a plan whose topology digest is absent, differs, or omits the
-  unit is refused.
+  unit is refused. Its witnesses admit their topologies in test code;
+  `mvmctl topology admit` is the production path that now reaches the check.
 - Met (#5723): each refused post-admission mutation in section 3 is refused
-  and audited.
+  and audited, against topologies admitted by test code. Volume, grant, sleep
+  and wake have no production caller to refuse.
 - A unit admitted with exclusive cores runs only on them, and a second unit is
   refused those cores; a backend with no mechanism refuses the requirement.
 - A write to a cell from a fenced epoch, from a reader, from a standby epoch,
@@ -664,6 +854,6 @@ and the rest are open.
   host. Launch latency (#5746), standby memory and CPU, and the fit check are
   not yet in the report.
 - An idle unit under the profile produces no periodic host wakeups.
-- Topology admission with no witness sink configured is refused and the
-  refusal audited, through the production admission path. `admit_topology`
-  has no production caller today, so the check attaches when it is wired.
+- Met: topology admission with no witness sink configured is refused and the
+  refusal audited, through `mvmctl topology admit` (a CLI integration test in
+  `tests/topology_admit_cli.rs` runs the binary).

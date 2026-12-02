@@ -61,6 +61,44 @@ pub fn topology_for(plan: &ExecutionPlan, generation: u64, permits: SealedTransi
 ///
 /// The topology was refused or could not be signed.
 pub fn admit(topology: &Topology) -> Result<()> {
+    admit_on(
+        topology,
+        &crate::topology_admission::HostCpus {
+            scope_cpuset: false,
+            online: None,
+            isolated: None,
+            live: Vec::new(),
+        },
+    )
+}
+
+/// Admit, for a fixture plan's tenant, a topology whose one unit holds
+/// `cores` exclusively, on a host whose scope carries a CPU set of 0-7.
+///
+/// # Errors
+///
+/// The topology was refused or could not be signed.
+pub fn admit_holding(cores: &[u32]) -> Result<()> {
+    let plan = mvm_core::plan::test_support::PlanFixture::new().build();
+    let mut topology = topology_for(&plan, 1, SealedTransitions::default());
+    topology.units[0].placement = mvm_contract::plan::topology::CorePlacement::Exclusive(
+        cores
+            .iter()
+            .map(|core| mvm_contract::plan::topology::CoreId(*core))
+            .collect(),
+    );
+    admit_on(
+        &topology,
+        &crate::topology_admission::HostCpus {
+            scope_cpuset: true,
+            online: Some(mvm_contract::protocol::cpu_set::CpuSet::parse("0-7")?),
+            isolated: None,
+            live: Vec::new(),
+        },
+    )
+}
+
+fn admit_on(topology: &Topology, host_cpus: &crate::topology_admission::HostCpus) -> Result<()> {
     let signed = sign_topology_as_host(topology, None)?;
     let emitter = AuditEmitter::new(crate::audit::host_keypair::load_or_init()?.signing)?;
     admit_topology(&TopologyAdmissionRequest {
@@ -68,16 +106,13 @@ pub fn admit(topology: &Topology) -> Result<()> {
         signed: &signed,
         backend: mvm_core::vm_backend::BackendKind::Firecracker,
         measured_failover: None,
-        // The topology places nothing, so no host fact is read.
-        host_cpus: &crate::topology_admission::HostCpus {
-            scope_cpuset: false,
-            online: None,
-            isolated: None,
-            live: Vec::new(),
-        },
+        host_cpus,
         clock: &mvm_core::time::SystemClock,
         host_signer_keys_dir: None,
         emitter: &emitter,
+        witness: Some(&crate::audit::witness::FileWitnessSink::new(
+            emitter.audit_dir().join("witness.jsonl"),
+        )),
     })?;
     Ok(())
 }

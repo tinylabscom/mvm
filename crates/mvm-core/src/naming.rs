@@ -119,6 +119,19 @@ pub fn is_builder_owned_vm_name(name: &str) -> bool {
     name.starts_with(PERSISTENT_BUILDER_PREFIX) || is_ephemeral_builder_vm_name(name)
 }
 
+/// Written into a builder VM's state dir by the builder launch path, and by
+/// nothing else, so a machine is known to be a builder by more than its name.
+pub const BUILDER_STATE_MARKER: &str = "builder-vm";
+
+/// Mark `state_dir` as a builder VM's.
+///
+/// # Errors
+///
+/// The marker cannot be written.
+pub fn mark_builder_state_dir(state_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(state_dir.join(BUILDER_STATE_MARKER), b"")
+}
+
 /// True when `name` is a per-job builder VM: state that exists only for the
 /// duration of one build and is safe to remove once nothing owns it.
 ///

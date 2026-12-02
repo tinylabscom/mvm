@@ -161,6 +161,9 @@ impl Host {
             clock: self.clock.as_ref(),
             host_signer_keys_dir: Some(&keys),
             emitter: &self.emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                self.emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
     }
 
@@ -521,7 +524,7 @@ fn admission_refuses_a_period_no_backend_deadline_or_host_range_serves() {
         let refused = err
             .downcast_ref::<TopologyRefused>()
             .unwrap_or_else(|| panic!("expected a refusal, got {err:#}"));
-        (refused.stage, refused.reason.clone())
+        (refused.stage, refused.detail.clone())
     };
     let (stage, reason) =
         stage_and_reason(host.admit(&topology(1, PERIOD_MS), BackendKind::Firecracker));

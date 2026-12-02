@@ -10,15 +10,13 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use mvm_contract::plan::topology::{CorePlacement, Unit};
 use mvm_contract::protocol::cpu_set::CpuSet;
 use mvm_contract::protocol::resource_controls::EnforcedGrants;
 use mvm_contract::protocol::vm_backend::BackendKind;
 
-use crate::topology_admission::placement::{
-    HostCpus, HostPlacementRefusal, held_on_host, remaining_cores,
-};
+use crate::topology_admission::placement::{HostCpus, HostPlacementRefusal, remaining_cores};
 
 /// The cores admission placed a launch on, and whether they are the unit's
 /// own exclusive cores or the cores left over.
@@ -62,11 +60,10 @@ pub(crate) enum PlanPlacementRefusal {
 ///
 /// The admitted topologies cannot be read, or a [`PlanPlacementRefusal`].
 pub(super) fn admitted_placement(
-    home: &Path,
+    admitted: &CpuSet,
     unit: Option<&Unit>,
     backend: Option<BackendKind>,
     host: &HostCpus,
-    host_signer_keys_dir: Option<&Path>,
 ) -> Result<Option<AdmittedPlacement>> {
     if let Some(cpus) = unit.and_then(exclusive) {
         return Ok(Some(AdmittedPlacement {
@@ -74,8 +71,7 @@ pub(super) fn admitted_placement(
             exclusive: true,
         }));
     }
-    let held = held_on_host(home, host, host_signer_keys_dir)
-        .context("reading the core placements held on this host")?;
+    let held = admitted.union(&host.held_by_live_machines());
     if held.is_empty() {
         return Ok(None);
     }
@@ -99,8 +95,7 @@ pub(super) fn admit_core_placement(
     backend: Option<BackendKind>,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<Option<AdmittedPlacement>> {
-    let host = HostCpus::probe(home);
-    admitted_placement(home, unit, backend, &host, host_signer_keys_dir).map_err(|refusal| {
+    let audit = |refusal: anyhow::Error| {
         super::topology_binding::audit_refusal(
             home,
             plan,
@@ -108,7 +103,35 @@ pub(super) fn admit_core_placement(
             super::topology_binding::AuditedRefusal::CORE_PLACEMENT,
             refusal,
         )
-    })
+    };
+    // An exclusive unit gets its own cores; nothing else is read.
+    if let Some(cpus) = unit.and_then(exclusive) {
+        return Ok(Some(AdmittedPlacement {
+            cpus,
+            exclusive: true,
+        }));
+    }
+    // No admitted topology holds a core: nothing is held (a running machine
+    // keeps its placement across generations, so none holds one either), and
+    // no machine entry is read, so one unreadable entry refuses nothing.
+    let admitted = crate::topology_admission::placement::admitted_cores(home, host_signer_keys_dir)
+        .map_err(|e| {
+            audit(anyhow::Error::new(super::AuditedReason::new(
+                "the admitted topology records cannot be read",
+            )))
+            .context(format!("{e:#}"))
+        })?;
+    if admitted.is_empty() {
+        return Ok(None);
+    }
+    // The chain gets a fixed reason; paths and io text reach the caller only.
+    let host = HostCpus::probe(home).map_err(|e| {
+        audit(anyhow::Error::new(super::AuditedReason::new(
+            "which machines run on this host, and what they hold, cannot be read",
+        )))
+        .context(format!("{e:#}"))
+    })?;
+    admitted_placement(&admitted, unit, backend, &host).map_err(audit)
 }
 
 /// The cores left for a floating launch while `held` are held.
@@ -274,6 +297,7 @@ mod tests {
                     workload: mvm_core::plan::WorkloadId("a".into()),
                     exclusive: true,
                 }),
+                runs_no_workload: None,
             }],
         }
     }
@@ -285,14 +309,13 @@ mod tests {
 
     #[test]
     fn a_unit_holding_cores_is_confined_to_them_on_any_backend() {
-        let home = tempfile::tempdir().unwrap();
         let mut unit = floating_unit();
         unit.placement = CorePlacement::Exclusive(vec![
             mvm_contract::plan::topology::CoreId(4),
             mvm_contract::plan::topology::CoreId(5),
         ]);
         assert_eq!(
-            admitted_placement(home.path(), Some(&unit), None, &no_host(), None).unwrap(),
+            admitted_placement(&CpuSet::default(), Some(&unit), None, &no_host()).unwrap(),
             Some(AdmittedPlacement {
                 cpus: set("4-5"),
                 exclusive: true
@@ -302,7 +325,6 @@ mod tests {
 
     #[test]
     fn nothing_is_confined_or_refused_while_no_core_is_held() {
-        let home = tempfile::tempdir().unwrap();
         let unit = floating_unit();
         for backend in [
             Some(BackendKind::Firecracker),
@@ -313,7 +335,7 @@ mod tests {
         ] {
             for unit in [None, Some(&unit)] {
                 assert_eq!(
-                    admitted_placement(home.path(), unit, backend, &no_host(), None).unwrap(),
+                    admitted_placement(&CpuSet::default(), unit, backend, &no_host()).unwrap(),
                     None,
                     "{backend:?}"
                 );
@@ -323,14 +345,12 @@ mod tests {
 
     #[test]
     fn a_floating_firecracker_launch_gets_the_cores_left_over() {
-        let home = tempfile::tempdir().unwrap();
         assert_eq!(
             admitted_placement(
-                home.path(),
+                &CpuSet::default(),
                 None,
                 Some(BackendKind::Firecracker),
                 &held_host(),
-                None
             )
             .unwrap(),
             Some(AdmittedPlacement {
@@ -342,7 +362,6 @@ mod tests {
 
     #[test]
     fn a_launch_that_cannot_be_confined_is_refused_while_cores_are_held() {
-        let home = tempfile::tempdir().unwrap();
         for backend in [
             Some(BackendKind::Qemu),
             Some(BackendKind::Libkrun),
@@ -350,7 +369,7 @@ mod tests {
             Some(BackendKind::Wasm),
             None,
         ] {
-            let err = admitted_placement(home.path(), None, backend, &held_host(), None)
+            let err = admitted_placement(&CpuSet::default(), None, backend, &held_host())
                 .expect_err("refused");
             assert_eq!(
                 refusal(err),
@@ -365,11 +384,10 @@ mod tests {
             ..held_host()
         };
         let err = admitted_placement(
-            home.path(),
+            &CpuSet::default(),
             None,
             Some(BackendKind::Firecracker),
             &no_scope,
-            None,
         )
         .expect_err("refused");
         assert_eq!(
@@ -381,11 +399,10 @@ mod tests {
             ..held_host()
         };
         let err = admitted_placement(
-            home.path(),
+            &CpuSet::default(),
             None,
             Some(BackendKind::Firecracker),
             &no_list,
-            None,
         )
         .expect_err("refused");
         assert_eq!(

@@ -345,6 +345,11 @@ fn finish_admission(parts: VerifiedAdmission<'_>) -> Result<AdmittedPlan> {
     verified
         .validate_ingress()
         .context("validating signed ingress mappings")?;
+    anyhow::ensure!(
+        !mvm_core::naming::is_builder_owned_vm_name(&verified.workload.0),
+        "workload {:?} uses a name reserved for builder VMs",
+        verified.workload.0
+    );
 
     // Validity window — refuses plans whose now() is outside
     // [valid_from, valid_until). For freshly-synthesized plans this

@@ -131,8 +131,9 @@ pub(super) fn emit_cmd_outcome<T>(
 }
 
 /// What `cmd.<verb>.failed` records: a fixed text, never the error's. A
-/// launch failure records its fixed reason or the launch constant, anything
-/// else a constant for the command. The error itself reaches the operator's stderr.
+/// refusal by the topology checks records its stage and fixed reason, a
+/// launch failure its fixed reason or the launch constant, anything else a
+/// constant for the command. The error itself reaches the operator's stderr.
 fn failure_label(error: &anyhow::Error) -> String {
     mvm_client::audit::fixed_failure_reason(error).unwrap_or_else(|| COMMAND_FAILED.to_string())
 }
@@ -283,6 +284,7 @@ impl Commands {
             Commands::Dev(a) => a.action.verb_name(),
             Commands::Deploy(_) => "deploy",
             Commands::Deployments(_) => "deployments",
+            Commands::Topology(_) => "topology",
             Commands::ShellInit(_) => "shell-init",
             // `ops <sub>` delegates to the per-op verb (metrics/config/MCP).
             Commands::Ops(a) => a.action.verb_name(),
@@ -414,7 +416,7 @@ mod tests {
                 LAUNCH_FAILED,
             ),
         ];
-        for verb in ["up", "run", "machine", "doctor"] {
+        for verb in ["up", "run", "machine", "topology", "doctor"] {
             for (error, want) in cases {
                 let (rec, signer) = recorder_with_capturing_signer();
                 let r: anyhow::Result<()> = Err(error());
@@ -428,6 +430,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_topology_refusal_records_its_fixed_reason_never_its_detail() {
+        use mvm_hostd::topology_admission::{RefusalStage, TopologyRefused};
+        let refused = || TopologyRefused {
+            stage: RefusalStage::Requirements,
+            reason: "an exclusive core is missing, held, or not isolated",
+            detail: "running machine vm-51959d49 may use them".into(),
+        };
+        for verb in ["topology", "machine"] {
+            let (rec, signer) = recorder_with_capturing_signer();
+            let r: anyhow::Result<()> = Err(anyhow::Error::new(refused()).context("admitting"));
+            emit_cmd_outcome(Some(&rec), verb, &r);
+            let label = signer.entries()[0].labels["error"].clone();
+            assert_eq!(
+                label,
+                "topology admission refused at requirements: an exclusive core is missing, \
+                 held, or not isolated"
+            );
+        }
+        let (rec, signer) = recorder_with_capturing_signer();
+        let r: anyhow::Result<()> = Err(anyhow::anyhow!("reading /secret/topo.json failed"));
+        emit_cmd_outcome(Some(&rec), "topology", &r);
+        assert_eq!(signer.entries()[0].labels["error"], COMMAND_FAILED);
     }
 
     #[test]

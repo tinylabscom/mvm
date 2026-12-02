@@ -91,6 +91,20 @@ pub struct MockBackend {
     /// Test knob: preload a paused child at refill, with this live process
     /// standing in for its VMM.
     preloaded_child_pid: Option<u32>,
+    /// Standby spawns attempted, live or not.
+    standby_spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Test knob: run this as each standby is spawned.
+    standby_spawn_hook: Option<SpawnHook>,
+}
+
+/// Something a test runs as a standby is spawned.
+#[derive(Clone)]
+struct SpawnHook(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for SpawnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpawnHook")
+    }
 }
 
 impl MockBackend {
@@ -206,6 +220,18 @@ impl MockBackend {
     }
 
     /// Test builder: make every `stop` return an error.
+    /// Test builder: run `hook` as each standby is spawned, before it exists.
+    pub fn with_standby_spawn_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.standby_spawn_hook = Some(SpawnHook(std::sync::Arc::new(hook)));
+        self
+    }
+
+    /// Test helper: standby spawns attempted, whether or not they were kept.
+    pub fn standby_spawns(&self) -> usize {
+        self.standby_spawns
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn with_failing_stop(mut self) -> Self {
         self.fail_stop = true;
         self
@@ -268,6 +294,11 @@ impl MockBackend {
         ctx: &crate::workload_runner::SpawnContext<'_>,
         spec: &StandbySpec,
     ) -> std::result::Result<StandbyHandle, StandbyError> {
+        self.standby_spawns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(SpawnHook(hook)) = &self.standby_spawn_hook {
+            hook();
+        }
         let mut handle = self.spawn_standby(spec)?;
         let rootfs = spec.image_path.as_deref().ok_or_else(|| {
             StandbyError::SpawnFailed(
