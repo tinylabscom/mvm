@@ -158,8 +158,16 @@ fn the_release_does_not_sign_image_manifests_nothing_produces() {
 /// presence of the `sort -u` that fixes it, so removing the overlap a different
 /// way keeps the test honest, and re-introducing an overlapping catch-all
 /// without deduplicating fails it.
+///
+/// Nor may a re-run upload an asset the release already carries. A job killed
+/// part-way through `gh release create` leaves a draft, and a re-run whose
+/// release is already published fails on "release already exists". A re-run
+/// now takes the guarded resume, which uploads only the missing assets, and
+/// only to a staged prerelease of this tag at this commit. `--clobber` would let a re-run replace bytes a user may
+/// already have downloaded, so it appears nowhere. The guard's behaviour is
+/// exercised by `nix/packaging/release/resume-release-upload.test.sh`.
 #[test]
-fn the_release_asset_list_cannot_upload_one_file_twice() {
+fn the_release_never_uploads_one_asset_twice() {
     let workflow = release_workflow();
 
     let start = workflow
@@ -221,6 +229,49 @@ fn the_release_asset_list_cannot_upload_one_file_twice() {
             "the list must be deduplicated before the release is created"
         );
     }
+
+    let release = job_block(&workflow, "release");
+
+    let probe = release
+        .find(r#"gh release view "${publish_tag}""#)
+        .expect("the publish step must look for an earlier attempt's release");
+    let resume = release
+        .find(r#"bash nix/packaging/release/resume-release-upload.sh "${publish_tag}" "${GITHUB_SHA}" "${assets[@]}""#)
+        .expect("an existing release must go through the guarded resume, with the built commit and the full asset list");
+    let create = release
+        .find("gh release create \"${publish_tag}\"")
+        .expect("a release that does not exist yet is still created");
+    assert!(
+        probe < resume && resume < create,
+        "the publish step must check for an existing release and resume it before reaching the create"
+    );
+    assert!(
+        release[probe.saturating_sub(120)..probe].contains(r#"[ "${DRY_RUN}" != "true" ]"#),
+        "only a tag push may resume a release; a rehearsal always creates its own scratch draft"
+    );
+    assert!(
+        !workflow.contains("--clobber"),
+        "release.yml must never replace a published asset"
+    );
+
+    let script = fs::read_to_string("nix/packaging/release/resume-release-upload.sh")
+        .expect("the resume script exists");
+    for guard in [
+        r#""$(field .author.login)" = "github-actions[bot]""#,
+        r#"[ "$(field .isPrerelease)" = true ] \"#,
+        r#"[ "$tagged" = "$commit" ]"#,
+        r#"[ "${digest_of[$name]}" != "$want" ] || continue"#,
+        "this run did not produce it",
+    ] {
+        assert!(
+            script.contains(guard),
+            "resume-release-upload.sh lost a guard: {guard}"
+        );
+    }
+    assert!(
+        !script.contains("--clobber"),
+        "the resume must never replace an asset"
+    );
 }
 
 /// The release prep must test the tree it pushes, not the tree before it.
