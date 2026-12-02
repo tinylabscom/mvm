@@ -19,23 +19,49 @@ STUB = r"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
-with open(os.environ["CALLS"], "a") as log:
+env = os.environ.get
+with open(env("CALLS"), "a") as log:
     log.write(" ".join([name, *args]) + "\n")
-version = 'version = "%s"' % os.environ.get("MAIN_VERSION", "0.1.0")
-if name == "git" and args[:1] == ["ls-remote"]:
-    sys.exit(0 if os.environ.get("TAGGED") and "--tags" in args else 2)
-if name == "git" and args[:1] == ["rev-parse"]:
-    sys.exit(1)
-if name == "git" and args[:1] == ["show"]:
-    print(version)
-if name == "gh" and args[:1] == ["api"]:
-    print(version)
-if name == "gh" and args[:2] == ["pr", "list"]:
-    print(os.environ.get("PR", ""))
-if name == "gh" and args[:2] == ["pr", "view"]:
-    print("MERGED")
+def answer(text, ok=True):
+    if text:
+        print(text)
+    sys.exit(0 if ok else 1)
+if name == "git":
+    verb = args[0]
+    if verb == "ls-remote":
+        sys.exit(0 if env("TAGGED" if "--tags" in args else "BRANCH_ON_ORIGIN") else 2)
+    if verb == "rev-parse" and "--abbrev-ref" in args:
+        answer(env("HEAD_BRANCH", "main"))
+    if verb == "rev-parse" and any(a.startswith("refs/tags/") for a in args):
+        answer(env("LOCAL_TAG"), bool(env("LOCAL_TAG")))
+    if verb == "rev-parse":
+        answer("", bool(env("LOCAL_BRANCH")))
+    if verb == "log":
+        answer(env("LOCAL_BRANCH"))
+    if verb == "status":
+        answer(env("DIRTY"))
+    if verb == "show":
+        answer('version = "%s"' % env("MAIN_VERSION", "0.1.0"))
+    if verb == "merge-base":
+        answer("", not env("NOT_ON_MAIN"))
+    if verb == "rev-list":
+        answer("0")
+if name == "gh":
+    verb = args[:2]
+    if verb == ["pr", "list"]:
+        answer(env("PRS"))
+    if verb == ["pr", "view"]:
+        answer(env("PR_VIEW", "MERGED abc123"))
+    if verb == ["pr", "create"]:
+        answer("https://github.com/o/r/pull/42")
+    if verb == ["run", "list"]:
+        answer(env("RUN"))
 """
-READS = ("git ls-remote", "gh api", "gh pr list")
+# Calls that only read state; everything else is a write (or a sleep).
+READS = ("git ls-remote", "git rev-parse", "git log", "git status", "git show",
+         "git merge-base", "git rev-list", "gh pr list", "gh pr view",
+         "gh run list", "sleep")
+SUCCEEDED = "7 https://github.com/o/r/actions/runs/7 completed success"
 
 
 def just(*args, **kwargs):
@@ -109,58 +135,133 @@ class ReleaseTests(unittest.TestCase):
         return [call for call in calls if not call.startswith(READS)]
 
     def test_a_version_that_is_not_a_release_is_refused_before_anything_runs(self):
-        for args in [[], ["v0.99.0"], ["0.99"], ["0.99.0-beta"], ["--dry-run"]]:
+        for args in [[], ["v0.99.0"], ["0.99"], ["0.99.0-beta"], ["--dry-run"],
+                     ["0.99.0", "0.98.0"], ["--dry-run", "0.99.0", "0.99.0"]]:
             with self.subTest(args=args):
                 result, calls = self.release(*args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
 
-    def test_a_pushed_tag_leaves_nothing_but_the_follow_ups(self):
-        result, calls = self.release("0.99.0", TAGGED="1")
+    def test_a_pushed_tag_reports_its_release_run_and_the_follow_ups(self):
+        result, calls = self.release("0.99.0", TAGGED="1", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [])
+        self.assertIn("release.yml for v0.99.0 succeeded: https://github.com/o/r/actions/runs/7",
+                      result.stdout)
         self.assertIn("publish-crates.yml -f tag=v0.99.0", result.stdout)
 
-    def test_a_merged_bump_is_tagged_from_origin_main(self):
-        result, calls = self.release("0.99.0-rc.1", MAIN_VERSION="0.99.0-rc.1")
+    def test_a_failed_or_cancelled_release_run_exits_non_zero_with_its_url(self):
+        for conclusion in ["failure", "cancelled"]:
+            with self.subTest(conclusion=conclusion):
+                run = f"7 https://github.com/o/r/actions/runs/7 completed {conclusion}"
+                result, _ = self.release("0.99.0", TAGGED="1", RUN=run)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"ended {conclusion}: https://github.com/o/r/actions/runs/7",
+                              result.stderr)
+                self.assertIn("gh run rerun 7 --failed", result.stderr)
+
+    def test_a_release_run_in_progress_says_how_to_resume(self):
+        run = "7 https://github.com/o/r/actions/runs/7 in_progress"
+        result, _ = self.release("0.99.0", TAGGED="1", RUN=run)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release.yml for v0.99.0 is in_progress: https://github.com/o/r/actions/runs/7",
+                      result.stdout)
+        self.assertIn("re-run `just release 0.99.0` to resume", result.stdout)
+
+    def test_a_tag_push_with_no_release_run_exits_non_zero(self):
+        result, _ = self.release("0.99.0", TAGGED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no release.yml run", result.stderr)
+
+    def test_a_merged_release_pr_is_tagged_at_its_merge_commit(self):
+        result, calls = self.release("0.99.0-rc.1", PRS="MERGED 41 abc123",
+                                     MAIN_VERSION="0.99.0-rc.1", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [
             "git fetch origin main",
-            "git show origin/main:Cargo.toml",
-            "git rev-parse -q --verify refs/tags/v0.99.0-rc.1",
-            "git tag v0.99.0-rc.1 origin/main",
+            "git tag v0.99.0-rc.1 abc123",
             "git push origin v0.99.0-rc.1",
         ])
+        self.assertIn("git show abc123:Cargo.toml", calls)
+        self.assertIn("release.yml for v0.99.0-rc.1 succeeded", result.stdout)
         self.assertNotIn("publish-crates", result.stdout)
 
-    def test_an_open_release_pr_is_merged_through_the_queue_then_tagged(self):
-        # The stub answers every `git show` and `gh api` with one version, so
-        # main reads as bumped only once the PR is reported merged.
-        result, calls = self.release("0.99.0", PR="41 OPEN")
+    def test_a_merge_commit_that_is_not_on_main_is_not_tagged(self):
+        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+                                     MAIN_VERSION="0.99.0", NOT_ON_MAIN="1")
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(calls), ["git fetch origin main"])
+        self.assertIn("abc123", result.stderr)
+
+    def test_a_local_tag_on_another_commit_is_refused(self):
+        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+                                     MAIN_VERSION="0.99.0", LOCAL_TAG="def456", RUN=SUCCEEDED)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(calls), ["git fetch origin main"])
+        self.assertIn("git tag -d v0.99.0", result.stderr)
+
+    def test_a_local_tag_on_the_merge_commit_is_pushed(self):
+        result, calls = self.release("0.99.0", PRS="MERGED 41 abc123",
+                                     MAIN_VERSION="0.99.0", LOCAL_TAG="abc123", RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.writes(calls), ["git fetch origin main", "git push origin v0.99.0"])
+
+    def test_an_open_release_pr_is_merged_through_the_queue_then_tagged(self):
+        result, calls = self.release("0.99.0", PRS="CLOSED 40 -\nOPEN 41 -",
+                                     MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [
             "gh pr merge 41 --auto --squash",
             "gh pr checks 41 --watch --fail-fast",
-            "sleep 0",
-            "gh pr view 41 --json state --jq .state",
             "git fetch origin main",
-            "git show origin/main:Cargo.toml",
+            "git tag v0.99.0 abc123",
+            "git push origin v0.99.0",
         ])
-        self.assertIn("origin/main is not at version 0.99.0", result.stderr)
 
-    def test_a_closed_release_pr_stops_the_release(self):
-        result, calls = self.release("0.99.0", PR="41 CLOSED")
+    def test_a_closed_release_pr_is_left_closed_and_a_new_one_opened_from_the_branch(self):
+        result, calls = self.release("0.99.0", PRS="CLOSED 40 -", BRANCH_ON_ORIGIN="1",
+                                     MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("#40", result.stdout)
+        writes = self.writes(calls)
+        self.assertTrue(writes[0].startswith("gh pr create --base main --head release/v0.99.0"))
+        self.assertEqual(writes[1], "gh pr merge 42 --auto --squash")
+
+    def test_a_closed_release_pr_without_its_branch_prepares_a_new_one(self):
+        result, _ = self.release("--dry-run", "0.99.0", PRS="CLOSED 40 -")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[dry-run] git switch -c release/v0.99.0", result.stdout)
+
+    def test_an_interrupted_prepare_prints_the_one_line_cleanup_and_changes_nothing(self):
+        result, calls = self.release("0.99.0", LOCAL_BRANCH="docs: an earlier commit",
+                                     HEAD_BRANCH="release/v0.99.0", DIRTY=" M Cargo.toml")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.writes(calls), [])
+        self.assertIn("git switch --discard-changes main && git branch -D release/v0.99.0"
+                      " && rm -f Cargo.toml.bak", result.stderr)
+
+    def test_a_prepared_release_commit_that_was_never_pushed_is_pushed(self):
+        result, calls = self.release("0.99.0", LOCAL_BRANCH="release: v0.99.0",
+                                     HEAD_BRANCH="release/v0.99.0", MAIN_VERSION="0.99.0",
+                                     RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        writes = self.writes(calls)
+        self.assertEqual(writes[:2], ["git push -u origin release/v0.99.0", "git switch main"])
+        self.assertTrue(writes[2].startswith("gh pr create"))
+
+    def test_a_dirty_checkout_is_still_refused_before_a_prepare(self):
+        result, calls = self.release("0.99.0", DIRTY=" M README.md")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(calls), [])
+        self.assertIn("start from a clean checkout of main", result.stderr)
 
     def test_a_dry_run_changes_nothing_in_any_state(self):
-        for state in [{}, {"PR": "41 OPEN"}, {"MAIN_VERSION": "0.99.0"}, {"TAGGED": "1"}]:
+        for state in [{}, {"PRS": "OPEN 41 -"}, {"PRS": "MERGED 41 abc123"},
+                      {"TAGGED": "1", "RUN": SUCCEEDED}]:
             with self.subTest(state=state):
                 result, calls = self.release("--dry-run", "0.99.0", **state)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                # Reading the checkout to say what a real run would refuse.
-                reads = (*READS, "git status --porcelain", "git rev-parse")
-                self.assertEqual([c for c in calls if not c.startswith(reads)], [])
+                self.assertEqual(self.writes(calls), [])
                 if not state.get("TAGGED"):
                     self.assertIn("[dry-run] git push origin v0.99.0", result.stdout)
 
