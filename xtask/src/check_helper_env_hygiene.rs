@@ -84,6 +84,10 @@ enum Where {
     /// On the host, started by a direct `exec` with the environment the
     /// filter returns. The enclosing function must call it.
     FilteredExec,
+    /// A development target (a cargo example) that never links into a
+    /// shipped artifact and spawns only itself; there is no helper
+    /// environment to sanitize.
+    DevTool,
 }
 
 impl Where {
@@ -91,7 +95,7 @@ impl Where {
     /// are on the host.
     fn witnesses(self) -> &'static [&'static str] {
         match self {
-            Self::Guest | Self::BuilderVm => &[],
+            Self::Guest | Self::BuilderVm | Self::DevTool => &[],
             Self::Filter => &["scrub_command(", "env_remove("],
             Self::FilteredExec => &["env_hygiene::filtered_env("],
         }
@@ -159,6 +163,13 @@ const fn on_host(
 /// Every raw process creation under `crates/`. Each is outside the host, or is
 /// the filter itself.
 const RAW_SITES: &[RawSite] = &[
+    on_host(
+        "crates/mvm-crypto/examples/fips_cast_probe.rs",
+        "main",
+        "Command::new(&exe)",
+        Where::DevTool,
+        "the CAST probe times its own spawn-to-ready cost; a cargo example that runs only on the disposable measurement host",
+    ),
     builder(
         "crates/mvm-agentd/src/bin/mvm-builder-agent.rs",
         "child_command",
