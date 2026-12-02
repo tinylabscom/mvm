@@ -854,13 +854,14 @@ impl FileLock {
     /// How a lock file is opened: created owner-only, an existing one reused
     /// as it is.
     fn open_options() -> fs::OpenOptions {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let mut options = fs::OpenOptions::new();
-        options
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(PRIVATE_FILE_MODE);
+        options.create(true).truncate(false).write(true);
+        // The lock file carries no data; elsewhere it takes the platform default ACL.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(PRIVATE_FILE_MODE);
+        }
         options
     }
 
@@ -1194,6 +1195,7 @@ mod tests {
     }
 
     /// A new lock file is owner-only; an existing one is reused as it is.
+    #[cfg(unix)]
     #[test]
     fn a_new_lock_file_is_private_and_an_existing_one_is_kept_as_is() {
         use std::os::unix::fs::PermissionsExt as _;
