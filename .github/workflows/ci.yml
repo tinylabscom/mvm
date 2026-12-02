@@ -363,6 +363,8 @@ jobs:
           shellcheck -S warning install.sh
           shellcheck nix/packaging/release/verify-release-assets.sh \
                      nix/packaging/release/verify-release-assets.test.sh \
+                     nix/packaging/release/resume-release-upload.sh \
+                     nix/packaging/release/resume-release-upload.test.sh \
                      nix/packaging/release/assert-init-shebang.sh \
                      nix/packaging/release/assert-kernel-format.sh \
                      scripts/check-no-orchestration-server.sh \
@@ -397,6 +399,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           bash nix/packaging/release/verify-release-assets.test.sh
+          bash nix/packaging/release/resume-release-upload.test.sh
           python3 nix/packaging/release/verify-release-assets.auth.test.py
           python3 scripts/test-sdk-release-preflight.py
           python3 scripts/test_publish_source_host_helpers.py

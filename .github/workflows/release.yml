@@ -1077,6 +1077,16 @@ jobs:
             prerelease=()
             echo "::notice::dry run — publishing ${publish_tag} as a draft, then deleting it"
           fi
+          # A re-run after a create that stopped part-way finds the release
+          # already there. Finish it rather than burn a new tag: the script
+          # refuses anything but this workflow's staged release of this tag at
+          # this commit, uploads only the missing assets and replaces none.
+          if [ "${DRY_RUN}" != "true" ] \
+            && gh release view "${publish_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::notice::${publish_tag} already exists — resuming its publication"
+            bash nix/packaging/release/resume-release-upload.sh "${publish_tag}" "${GITHUB_SHA}" "${assets[@]}"
+            exit 0
+          fi
           gh release create "${publish_tag}" \
             --title "${publish_tag}" \
             "${draft[@]}" \
