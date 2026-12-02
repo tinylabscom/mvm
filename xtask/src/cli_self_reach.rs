@@ -91,11 +91,14 @@ fn production_code(source: &str) -> String {
     blank_ranges(&blank_comments(source, CommentSyntax::Rust), &tests)
 }
 
-/// Files the inventory does not read: separate processes, tests and benches.
+/// Files the inventory does not read: separate processes, tests, benches
+/// and examples. Examples join benches as targets cargo never links into a
+/// shipped artifact — they build only when explicitly requested.
 fn is_test_or_bin(file: &str) -> bool {
     file.contains("/src/bin/")
         || file.contains("/tests/")
         || file.contains("/benches/")
+        || file.contains("/examples/")
         || file.ends_with("tests.rs")
         || file.ends_with("/test_support.rs")
 }

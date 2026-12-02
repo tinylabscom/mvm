@@ -167,6 +167,14 @@ Put artifacts that must be downloaded in
 `scripts/run-gcp-kvm-test.sh [options] -- PROGRAM [ARG ...]` entry point for
 project, zone, machine, result-directory, dry-run, or diagnostic options.
 
+The FIPS startup-cost measurement is one preset command on this runner:
+`--run-as-root -- bash scripts/measure-fips-cast-al2023.sh` downloads the
+pinned, digest-verified official Amazon Linux 2023 KVM image (Compute Engine
+publishes no AL2023 image), boots it as a nested guest on the disposable
+host, and times the module probe inside it, so the evidence comes from a
+real AL2023 kernel and userspace. The same explicit operator authorization
+and cleanup rules as every other invocation apply.
+
 This host is a test/dev-tier KVM provider only. Never use it for Nix builds or
 evals, ordinary compilation, or work the builder VM can perform. The VM has no
 Google service account or OAuth scopes and refuses project-wide SSH keys.
