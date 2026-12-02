@@ -5,7 +5,7 @@ Validation: none — this contract defines required behavior; the channel it des
 
 This contract belongs to [#4460](https://github.com/tinylabscom/mvm/issues/4460),
 which owns status. The direction is decided in
-[ADR-056](../adrs/056-owner-mediated-application-access.md); this document fixes
+[ADR-057 §"Decision record 056"](../adrs/057-mailbox-semantics-and-threat-model.md); this document fixes
 the interface. It adds no numbered claim and promotes none. Claims 4, 8, 12, 13,
 15 and 17 keep the wording in ADR-001, and nothing here widens the sealed
 runtime console surface.
@@ -136,7 +136,7 @@ code, and nothing about guest internals. The same text is the audit reason.
 
 | Bullet | Status |
 | --- | --- |
-| 1. Alternatives and threat model recorded | Specified in ADR-056 |
+| 1. Alternatives and threat model recorded | Specified in ADR-057 §"Decision record 056" |
 | 2. Authorization, protocol, precedence, lifecycle specified | Specified here |
 | 3. Dev/demo separate from sealed production | Specified here; sealed refusals tested by `console_refused_on_sealed_image`, `gate_force_does_not_bypass_sealed_refusal`, `interactive_terminal_under_sealed_prod_is_refused`, `prod_safe_grant_refuses_all_dev_only_requests` |
 | 4. Tests: unauthorized caller, wrong app/instance, replay, denied capability, credential non-disclosure, bounded use | Unauthorized caller on the existing input route: `input_is_refused_without_a_plan_grant`, `a_second_writer_is_refused_while_the_lease_is_held`. Replay/order on that route: `a_frame_that_does_not_advance_the_sequence_is_refused_rather_than_reordered`. Refusals audited: `every_refusal_is_audited`. Credential non-disclosure: `handed_placeholders_never_contain_the_secret_value`, `secret_material_split_across_frames_is_still_refused`, `stream_audit_entries_carry_the_binding_and_no_payload_bytes`. Unknown fields: `service_call_rejects_unknown_envelope_fields`. Unbound service refused: `unbound_service_returns_not_bound`. Write-only console: `following_the_console_never_writes_to_it`. **NOT YET IMPLEMENTED — slices 2-5** for wrong instance/entrypoint, epoch replay, declared-operation denial, and message bounds, because the message channel has no code |
@@ -157,7 +157,7 @@ slice 5 is enabled.
 3. **Host gate.** A gate module beside `input_gate.rs`: precedence ladder,
    instance/plan/entrypoint binding, epoch and sequence replay refusal, limits,
    fingerprint scan, `access.*` audit entries. Acceptance: the negative tests in
-   ADR-056's test plan pass against a mock guest.
+   the test plan of ADR-057 §"Decision record 056" pass against a mock guest.
 4. **Revocation and lifecycle.** Revocation entry, cancel, timeout, disconnect,
    epoch minting on stop/restore/fork. Acceptance: revocation mid-request
    cancels; a restored snapshot refuses an old envelope.
