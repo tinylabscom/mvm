@@ -355,6 +355,7 @@ A = {
     "mvm-core/src/env_hygiene.rs": ("factory", "the sanctioned Command constructor: scrubs denied env, then everything above calls it"),
     "mvm-core/src/host_storage_encryption.rs": ("host probe", "diskutil / findmnt / tune2fs / lsblk encryption-at-rest probes"),
     "mvm-core/src/platform/platform.rs": ("host probe", "sw_vers and nix presence probe"),
+    "mvm-core/src/spawn_scope/cpuset.rs": ("systemd-run", "probe whether a scope is confined to the CPU it asks for"),
     "mvm-core/src/spawn_scope.rs": ("systemd-run", "wrap a VMM spawn in a systemd transient scope; systemctl show"),
     "mvm-fs/src/oci_to_rootfs/ext4.rs": ("storage tool", "mke2fs to materialize an OCI rootfs (Linux)"),
     "mvm-fs/src/oci_to_rootfs/verity.rs": ("storage tool", "veritysetup format of a rootfs (Linux)"),

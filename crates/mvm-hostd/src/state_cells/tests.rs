@@ -134,6 +134,9 @@ impl Host {
             ),
             host_signer_keys_dir: Some(&keys),
             emitter: &self.emitter,
+            witness: Some(&crate::audit::witness::FileWitnessSink::new(
+                self.emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
     }
 
@@ -520,9 +523,9 @@ fn a_later_generation_inherits_a_cell_and_a_resized_one_is_refused() {
     let refused = err.downcast_ref::<TopologyRefused>().unwrap();
     assert_eq!(refused.stage, RefusalStage::StateCells);
     assert!(
-        refused.reason.contains("another size"),
+        refused.detail.contains("another size"),
         "{}",
-        refused.reason
+        refused.detail
     );
     assert_eq!(
         host.cells().read(&as_unit(&t, &controller, 1)).unwrap(),
@@ -557,6 +560,36 @@ fn admission_refuses_a_cell_it_cannot_reserve_and_keeps_nothing() {
             .exists(),
         "no generation was sealed"
     );
+}
+
+/// A removed cell keeps its lock file (removing it would let two holders lock
+/// different inodes), and a cell declared again reuses it: lock files grow
+/// only with the distinct cell names a tenant ever declared, never with
+/// removals.
+#[test]
+fn a_removed_cell_keeps_one_lock_file_that_a_redeclared_cell_reuses() {
+    let host = Host::new();
+    let dir = mvm_core::config::state_cells_dir_at(host.home.path()).join(TENANT);
+    let count = |ext: &str| {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == ext))
+            .count()
+    };
+    let mut generation = 0;
+    for _ in 0..3 {
+        generation += 1;
+        host.admit(&topology(generation, 16))
+            .expect("declares the cell");
+        assert_eq!(count("cell"), 1);
+        generation += 1;
+        let mut without = topology(generation, 16);
+        without.cells.clear();
+        host.admit(&without).expect("drops the cell");
+        assert_eq!(count("cell"), 0);
+        assert_eq!(count("lock"), 1, "one lock file, reused");
+    }
 }
 
 fn named_cell(name: &str, size: u64) -> StateCell {
@@ -605,7 +638,7 @@ fn a_topology_over_the_cell_count_or_byte_ceiling_is_refused_by_name() {
     let err = host.admit(&large).unwrap_err();
     let refused = err.downcast_ref::<TopologyRefused>().unwrap();
     assert_eq!(refused.stage, RefusalStage::StateCells);
-    assert!(refused.reason.contains("per tenant"), "{}", refused.reason);
+    assert!(refused.detail.contains("per tenant"), "{}", refused.detail);
     assert!(
         !mvm_core::config::state_cells_dir_at(host.home.path()).exists(),
         "nothing was reserved"

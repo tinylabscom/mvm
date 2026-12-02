@@ -93,6 +93,9 @@ pub use cli_cold::{
     DispatchedCliCold, PrepareCliColdParams, PreparedCliCold, PreparedCliWarmClaim,
     abandon_prepared_cli_cold, claim_prepared_cli_cold, prepare_cli_cold, start_prepared_cli_cold,
 };
+pub use containment_recheck::{
+    AuditedReason, CONTAINMENT_REASON, LAUNCH_FAILED, audited_reason, launch_failure_reason,
+};
 pub use extension_packs::{AdmittedExtension, ExtensionAdmissionContext};
 pub use fs_quick::{PreparedFilesystemFork, prepare_filesystem_fork};
 pub use launch_substrate::{
@@ -125,7 +128,9 @@ pub(crate) use start::{
     LaunchSource, admit_synthesized_with_verified_release, prepare_launch,
     start_admitted_with_verified_release, start_operator_trial_with_verified_release,
 };
-pub use topology_binding::{CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE};
+pub use topology_binding::{
+    CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE, topology_refusal_reason,
+};
 
 /// Result of a successful admission. Carries everything the caller
 /// needs to hand to the backend (the plan + its id), to the audit

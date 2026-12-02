@@ -40,6 +40,7 @@ mod seccomp_audit;
 pub(crate) mod shared;
 mod storage;
 mod template;
+mod topology;
 mod trust;
 pub(crate) mod vm;
 mod watch;
@@ -153,6 +154,9 @@ pub(in crate::commands) enum Commands {
     /// Inventory of recorded local deployments
     #[command(display_order = 4)]
     Deployments(deployments::Args),
+    /// Put a tenant under a sealed deployment topology
+    #[command(display_order = 4)]
+    Topology(topology::Args),
     /// Build the custom microVM kernels (builder / workload)
     #[command(display_order = 3)]
     Kernel(build::kernel::Args),

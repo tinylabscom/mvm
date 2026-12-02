@@ -39,6 +39,9 @@ pub enum CpusetGap {
     /// The scope exists, but the cpuset controller is not delegated to the
     /// user manager it is created under.
     NotDelegated,
+    /// The controller is delegated, but a scope asked for a CPU set still
+    /// runs on every core: the user manager does not apply `AllowedCPUs=`.
+    NotApplied,
 }
 
 impl CpusetGap {
@@ -51,6 +54,12 @@ impl CpusetGap {
                 "the cpuset controller is not delegated to the systemd user manager, so no \
                  allowed-CPU set can be attached to a VM — add `Delegate=cpu cpuset io memory \
                  pids` in a drop-in for user@.service and log in again"
+            }
+            Self::NotApplied => {
+                "a scope asked for a CPU set still runs on every core: the cpuset \
+                 controller reaches the systemd user manager but is not enabled for its \
+                 scopes (it is missing from the manager's cgroup.subtree_control), so no \
+                 workload can be confined to exclusive cores here"
             }
         }
     }
@@ -66,6 +75,72 @@ pub fn cpuset_gap() -> Option<CpusetGap> {
     let delegated =
         current_uid().is_some_and(|uid| cpuset_delegated_at(Path::new(CGROUP_ROOT), uid));
     (!delegated).then_some(CpusetGap::NotDelegated)
+}
+
+/// Whether a workload can be confined to exclusive cores here: [`cpuset_gap`],
+/// then, where that finds nothing missing, one throwaway scope asked for a
+/// single CPU, whose process reports the CPUs it may run on. Run once per
+/// process and remembered; bounded in time, and the scope ends with its
+/// process. `None` means it can.
+#[must_use]
+pub fn confinement_gap() -> Option<CpusetGap> {
+    static PROBED: std::sync::OnceLock<Option<CpusetGap>> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| cpuset_gap().or_else(probe_confinement))
+}
+
+/// Where `cat` is looked for, by absolute path only: one found through `PATH`
+/// could report a confinement that never happened.
+const CAT: [&str; 3] = ["/usr/bin/cat", "/bin/cat", "/run/current-system/sw/bin/cat"];
+
+/// Ask a throwaway scope for the last CPU the user manager may use and read
+/// back where its process may run. A pass proves the manager applies
+/// `AllowedCPUs=` to the scopes it creates; it does not prove that every
+/// core a topology asks for is reachable, nor exclusive. The binding check
+/// is the exact read-back of each placed launch's effective set. A manager
+/// with one CPU cannot tell confined from unconfined, and has no core to
+/// hold exclusively anyway.
+fn probe_confinement() -> Option<CpusetGap> {
+    let usable = current_uid()
+        .and_then(|uid| {
+            read_cpu_list(
+                &user_manager_controllers(Path::new(CGROUP_ROOT), uid)
+                    .with_file_name(EFFECTIVE_CPUS_FILE),
+            )
+        })
+        .or_else(online_cpus)?;
+    let wanted = usable.iter().last()?;
+    if usable.iter().count() < 2 {
+        return None;
+    }
+    // No `cat` at a known path: confinement cannot be shown, so it is not assumed.
+    let Some(cat) = CAT.into_iter().find(|path| Path::new(path).is_file()) else {
+        return Some(CpusetGap::NotApplied);
+    };
+    let launcher = super::mechanism_launcher().ok()?;
+    let mut cmd = crate::env_hygiene::helper_command(&launcher);
+    cmd.args(["--user", "--scope", "--quiet", "--collect", "--unit"])
+        .arg(super::scope_name(&super::boot_scope_id("mvm-cpuset-probe")))
+        .arg(allowed_cpus_property(
+            &CpuSet::parse(&wanted.to_string()).ok()?,
+        ))
+        .args(["--", cat, "/proc/self/status"]);
+    let output = crate::bounded_run::run_bounded(
+        cmd,
+        crate::bounded_run::RunBounds::new(std::time::Duration::from_secs(5), 64 * 1024),
+    );
+    match output {
+        Ok(output) if confined_to(&String::from_utf8_lossy(&output.stdout), wanted) => None,
+        _ => Some(CpusetGap::NotApplied),
+    }
+}
+
+/// Whether a `/proc/<pid>/status` says the process may run only on `cpu`.
+fn confined_to(status: &str, cpu: u32) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .and_then(|list| CpuSet::parse(list.trim()).ok())
+        .is_some_and(|allowed| allowed.iter().eq([cpu]))
 }
 
 /// Whether the user manager for `uid` under the hierarchy at `cgroup_root` has
@@ -183,6 +258,19 @@ impl ScopeProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_confined_only_when_it_may_run_on_the_one_cpu_asked_for() {
+        let status =
+            |list: &str| format!("Name:\tcat\nCpus_allowed:\t1\nCpus_allowed_list:\t{list}\n");
+        assert!(confined_to(&status("0"), 0));
+        assert!(
+            !confined_to(&status("0-11"), 0),
+            "the scope's set was not applied"
+        );
+        assert!(!confined_to(&status("1"), 0));
+        assert!(!confined_to("Name:\tcat\n", 0), "no list, no confinement");
+    }
 
     #[test]
     fn delegation_is_read_off_the_user_manager_controllers() {

@@ -509,6 +509,11 @@ path = "template search"
 tier = "exec"
 
 [[command]]
+path = "topology admit"
+tier = "parse"
+reason = "starts the tenant's host agent and signer helper and needs MVM_AUDIT_WITNESS; tests/topology_admit_cli.rs runs the real binary against an isolated home for every refusal stage and the admitted path"
+
+[[command]]
 path = "trust add"
 tier = "parse"
 reason = "names a publisher pubkey file that no fixture stages yet"

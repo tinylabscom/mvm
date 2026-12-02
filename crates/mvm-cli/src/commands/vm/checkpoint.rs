@@ -1285,6 +1285,9 @@ mod tests {
             clock: &mvm_core::time::SystemClock,
             host_signer_keys_dir: None,
             emitter: &emitter,
+            witness: Some(&mvm_hostd::audit::witness::FileWitnessSink::new(
+                emitter.audit_dir().join("witness.jsonl"),
+            )),
         })
         .expect("HVF holds a liveness deadline");
         let tenant = topology.tenant.0.as_str();

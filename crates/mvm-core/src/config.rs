@@ -2,8 +2,10 @@ use sha2::Digest as _;
 
 mod critical;
 mod output_parent;
-pub use critical::{liveness_dir_at, state_cells_dir_at, topologies_dir_at};
+mod pool;
+pub use critical::{held_cores_index_at, liveness_dir_at, state_cells_dir_at, topologies_dir_at};
 pub use output_parent::{create_output_parent, create_private_dir_resolved};
+pub use pool::{mvm_pool_dir, pool_standby_dir, pool_standby_dir_at};
 
 /// Default Firecracker version, overridable at build time via `MVM_FC_VERSION` env var.
 ///
@@ -771,20 +773,6 @@ pub fn host_agent_signer_helper_socket(tenant: &str) -> std::path::PathBuf {
     host_agent_socket_dir_in(&tenant_dir).join(HOST_AGENT_SIGNER_HELPER_SOCKET)
 }
 
-/// `<mvm_home>/pool/` — the supervisor standby pool root.
-/// Each idle standby gets a `pool/<id>/` subdir holding its control UDS +
-/// `standby.json`. Uses the strict resolver so a missing `$HOME`/`MVM_HOME`
-/// surfaces as an error rather than silently writing entitled processes' state to
-/// `/tmp`.
-pub fn mvm_pool_dir() -> std::io::Result<std::path::PathBuf> {
-    Ok(mvm_home_strict()?.join("pool"))
-}
-
-/// `<mvm_home>/pool/<id>/` for a single standby.
-pub fn pool_standby_dir(id: &str) -> std::io::Result<std::path::PathBuf> {
-    Ok(mvm_pool_dir()?.join(id))
-}
-
 /// Filename of libkrun's per-port vsock listener socket: `vsock-<port>.sock`.
 /// The single source of truth for the name. Callers that already hold the
 /// per-VM dir (e.g. a `VsockTransport` constructed from an explicit dir)
@@ -995,6 +983,13 @@ pub fn vm_libkrun_pid(name: &str) -> std::path::PathBuf {
 /// Guest console capture log: `<vm_state_dir>/console.log`.
 pub fn vm_console_log(name: &str) -> std::path::PathBuf {
     vm_state_dir(name).join("console.log")
+}
+
+/// The actor controller's diagnostic log: `<vm_state_dir>/actor-controller.log`.
+/// The controller runs detached with no terminal, so a child's launch error,
+/// which its audit entry records only as a fixed reason, is written here.
+pub fn actor_controller_log(name: &str) -> std::path::PathBuf {
+    vm_state_dir(name).join("actor-controller.log")
 }
 
 /// The VMM's own diagnostic log: `<vm_state_dir>/firecracker.log`.

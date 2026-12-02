@@ -156,7 +156,8 @@ The universal initramfs assumes a Linux guest kernel with virtio-blk devices
 and a vsock channel. Tiers that don't provide those get the model in adapted
 form — or honestly not at all:
 
-- **Wasm** (`WasmBackend`, ADR-024) — no Linux kernel and no initramfs: the
+- **Wasm** (`WasmBackend`, ADR-007 §"Decision record 024") — no Linux kernel
+  and no initramfs: the
   workload is a WASI module under host `wasmtime`, so `ActivateEnvironment`
   does not apply verbatim. Its implemented analog is the **capability
   handshake**: every run receives the same environment description adapted
@@ -170,7 +171,8 @@ form — or honestly not at all:
   the plan admits and nothing else; there is no in-guest signature
   verification because the WASI host is the trust boundary. Kernel,
   verified-boot, block-volume, and console requests still fail closed. Per
-  ADR-024 it stays opt-in, claim-free, and — if it ever executes real
+  decision record 024 (ADR-007) it stays opt-in, claim-free, and — if it ever
+  executes real
   workloads — the engine runs in-guest, never as a host process dependency.
 - **Docker / shared-kernel containers** — removed by Plan 329. The
   Docker dev tier has been deleted; mvm is microVM-only and a host with no

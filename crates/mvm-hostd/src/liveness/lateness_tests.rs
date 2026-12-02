@@ -158,6 +158,9 @@ fn report_how_late_an_expiry_fences_past_its_deadline() {
         clock: &SystemClock,
         host_signer_keys_dir: Some(&keys),
         emitter: &audit,
+        witness: Some(&crate::audit::witness::FileWitnessSink::new(
+            audit.audit_dir().join("witness.jsonl"),
+        )),
     })
     .expect("admits");
     let socket = crate::policy_generation::coordinator::serve_in_process(home.path())

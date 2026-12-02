@@ -9,6 +9,7 @@
 //! have or does not isolate, a core another tenant's admitted topology holds,
 //! and a core a machine that is already running may use.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -17,6 +18,7 @@ use mvm_contract::protocol::cpu_set::CpuSet;
 use mvm_core::plan::{TenantId, WorkloadId};
 
 mod live;
+pub(super) use live::live_machines;
 pub(crate) use live::record_owner;
 pub use live::{LiveMachine, PlacementOwner};
 
@@ -36,14 +38,17 @@ pub struct HostCpus {
 
 impl HostCpus {
     /// This host, as it is now, with the machines running under `home`.
-    #[must_use]
-    pub fn probe(home: &Path) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Which machines run, or what one of them holds, cannot be read.
+    pub fn probe(home: &Path) -> Result<Self> {
+        Ok(Self {
             scope_cpuset: mvm_core::spawn_scope::cpuset_gap().is_none(),
             online: mvm_core::spawn_scope::online_cpus(),
             isolated: mvm_core::spawn_scope::isolated_cpus(),
-            live: live::live_machines(home),
-        }
+            live: live::live_machines(home)?,
+        })
     }
 
     /// The cores a running machine may use: its recorded set, or every online
@@ -236,7 +241,8 @@ fn check_other_tenants(
 }
 
 /// Refuse cores a running machine may use, unless it runs this unit or the
-/// other member of its standby pair.
+/// other member of its standby pair, or executes nothing (an idle standby, or
+/// a second dir of a planned machine's process, judged through that machine).
 fn check_live_machines(
     tenant: &TenantId,
     topology: &Topology,
@@ -249,6 +255,7 @@ fn check_live_machines(
             .owner
             .as_ref()
             .is_some_and(|owner| owns_pair(tenant, topology, unit, owner))
+            || machine.runs_no_workload.is_some_and(|why| !why.executes())
         {
             continue;
         }
@@ -305,32 +312,43 @@ pub(crate) fn admitted_topologies(
     home: &Path,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<Vec<(TenantId, Topology)>> {
+    let mut admitted = Vec::new();
+    let mut trusted = None;
+    for tenant in tenants_on_record(home)? {
+        let trusted = match &mut trusted {
+            Some(trusted) => trusted,
+            slot @ None => slot.insert(super::trusted_topology_signers(host_signer_keys_dir)?),
+        };
+        if let Some(topology) = super::verified_last_record(home, &tenant, trusted)? {
+            admitted.push((tenant, topology));
+        }
+    }
+    admitted.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    Ok(admitted)
+}
+
+/// Every directory under the topology store named as a tenant. A directory
+/// whose name is not a tenant is skipped: nothing admits one.
+fn tenants_on_record(home: &Path) -> Result<Vec<TenantId>> {
     let dir = mvm_core::config::topologies_dir_at(home);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
     };
-    let mut admitted = Vec::new();
+    let mut tenants = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if crate::audit::prune_pins::validate_tenant(&name).is_err() {
-            continue;
-        }
-        let tenant = TenantId(name);
-        if let Some(topology) = super::last_admitted_topology(home, &tenant, host_signer_keys_dir)?
+        if let Some(name) = entry.file_name().to_str()
+            && crate::audit::prune_pins::validate_tenant(name).is_ok()
         {
-            admitted.push((tenant, topology));
+            tenants.push(TenantId(name.to_string()));
         }
     }
-    admitted.sort_by(|a, b| a.0.0.cmp(&b.0.0));
-    Ok(admitted)
+    Ok(tenants)
 }
 
 /// Every core held exclusively on this host, by an admitted topology or a
@@ -345,7 +363,7 @@ pub fn exclusive_cores_held_on_host() -> Result<CpuSet> {
         scope_cpuset: false,
         online: None,
         isolated: None,
-        live: live::live_machines(&home),
+        live: live::live_machines(&home)?,
     };
     held_on_host(&home, &live, None)
 }
@@ -362,11 +380,89 @@ pub(crate) fn held_on_host(
     host: &HostCpus,
     host_signer_keys_dir: Option<&Path>,
 ) -> Result<CpuSet> {
+    Ok(admitted_cores(home, host_signer_keys_dir)?.union(&host.held_by_live_machines()))
+}
+
+/// The exclusive cores each tenant's last admitted generation holds. From the
+/// held-cores index when it has an entry for exactly the tenants on record and
+/// every entry's stamp of its tenant's record still holds; otherwise from the
+/// verified records. This never writes the index: a stale one costs every
+/// reader a verification of every record until the next admission rebuilds
+/// it.
+///
+/// # Errors
+///
+/// The store or a record cannot be read, or a record does not verify.
+pub(crate) fn held_by_tenant(
+    home: &Path,
+    host_signer_keys_dir: Option<&Path>,
+) -> Result<BTreeMap<String, CpuSet>> {
+    let tenants = tenants_on_record(home)?;
+    if tenants.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if let Some(index) = super::record::read_held(home)
+        && index.tenants.len() == tenants.len()
+        && let Some(held) = tenants
+            .iter()
+            .map(|tenant| {
+                let entry = index.tenants.get(&tenant.0)?;
+                super::record::stamp_holds(home, &tenant.0, &entry.stamp)
+                    .then(|| entry.cores())
+                    .flatten()
+                    .map(|cores| (tenant.0.clone(), cores))
+            })
+            .collect::<Option<BTreeMap<_, _>>>()
+    {
+        return Ok(held);
+    }
     Ok(admitted_topologies(home, host_signer_keys_dir)?
-        .iter()
-        .fold(host.held_by_live_machines(), |held, (_, topology)| {
-            held.union(&exclusive_cores(topology))
-        }))
+        .into_iter()
+        .map(|(tenant, topology)| (tenant.0, exclusive_cores(&topology)))
+        .collect())
+}
+
+/// Rebuild the held-cores index from every tenant's verified last record.
+/// Only an admission calls this, holding the exclusive lock across the
+/// stamps, the reads and the write, so no record changes meanwhile.
+///
+/// # Errors
+///
+/// As [`admitted_topologies`], or the index cannot be written; either way the
+/// records decide until the next admission.
+pub(crate) fn rebuild_held(
+    _exclusive: &mvm_core::atomic_io::FileLock,
+    home: &Path,
+    host_signer_keys_dir: Option<&Path>,
+) -> Result<()> {
+    let trusted = super::trusted_topology_signers(host_signer_keys_dir)?;
+    let mut tenants = BTreeMap::new();
+    // Per tenant: stamp, verify, then require the stamp still holds, so an
+    // entry binds exactly the bytes that verified. A directory with no record
+    // holds no core and is bound by its directory alone.
+    for tenant in tenants_on_record(home)? {
+        let stamp = super::record::stamp(home, &tenant.0)?;
+        let cores = super::verified_last_record(home, &tenant, &trusted)?
+            .map(|topology| exclusive_cores(&topology))
+            .unwrap_or_default();
+        anyhow::ensure!(
+            super::record::stamp_holds(home, &tenant.0, &stamp),
+            "a tenant's records changed while the held-cores cache was rebuilt"
+        );
+        tenants.insert(tenant.0, super::record::HeldEntry::new(stamp, &cores));
+    }
+    super::record::write_held(home, &super::record::HeldIndex { tenants })
+}
+
+/// Every core an admitted topology holds exclusively, across tenants.
+///
+/// # Errors
+///
+/// As [`held_by_tenant`].
+pub(crate) fn admitted_cores(home: &Path, host_signer_keys_dir: Option<&Path>) -> Result<CpuSet> {
+    Ok(held_by_tenant(home, host_signer_keys_dir)?
+        .values()
+        .fold(CpuSet::default(), |held, cores| held.union(cores)))
 }
 
 #[cfg(test)]

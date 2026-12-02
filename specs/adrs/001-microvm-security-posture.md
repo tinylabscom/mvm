@@ -812,7 +812,7 @@ second path or socket owner fails CI, while a projection test proves all flow
 classes share the same admitted object graph.
 
 **The retired `l3-vsock` path.** Two earlier ADRs historically supplied an
-opt-in raw-packet compatibility mode. ADR-003 retired them, and the public
+opt-in raw-packet compatibility mode. ADR-023 §"Decision record 003" retired them, and the public
 mode, guest TUN and agent, packet protocol, policy branch, host forwarders,
 VMM hooks, dependencies, packaging, and temporary migration ratchets are now
 deleted. Stale serialized declarations fail at the outer compatibility
@@ -1739,7 +1739,7 @@ supervisor-config target is
 `crates/deps/libkrun-sys/fuzz/fuzz_targets/fuzz_supervisor_config.rs`. The
 third-party virtio-net frame parsers once tracked as an upstream fuzz gap have
 no in-tree caller since the userspace network gateways were deleted with the
-guest-NIC path; `specs/adrs/003-hypervisor-egress-policy.md` is written around
+guest-NIC path; ADR-023 §"Decision record 003" is written around
 the vsock-only chokepoint.
 
 ### Claim 6
@@ -1981,7 +1981,7 @@ and the missing walk, not Sigstore. The published `v0.28.0-rc.2`, `rc.4` and
   surface the boundary-language decision above governs.
 - `specs/adrs/023-secrets-subsystem-egress-substitution.md` — the
   substitution mechanism behind claim 13 and preview claim 16.
-- `specs/adrs/024-wasm-sandbox-backend.md` — the `wasm-sandbox` backend's
-  own decision record.
+- `specs/adrs/007-vmbackend-single-trait.md` §"Decision record 024" — the
+  `wasm-sandbox` backend's own decision record.
 - `CLAUDE.md` §"Security model" — a one-line-per-claim index pointing at
   this ADR; the ledger above stays authoritative.

@@ -101,6 +101,19 @@ impl DoctorWorkflow {
     }
 }
 
+/// The prefix of a passing check's info that still deserves attention: it
+/// is shown as WARN, and does not fail `doctor`.
+const WARNING: &str = "warning: ";
+
+/// The status word shown for `check`.
+fn status_of(check: &Check) -> &'static str {
+    match (check.ok, check.info.starts_with(WARNING)) {
+        (false, _) => "MISSING",
+        (true, true) => "WARN",
+        (true, false) => "OK",
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Check {
     name: &'static str,
@@ -142,7 +155,9 @@ fn describe_firecracker(
             FirecrackerOrigin::Override => (
                 true,
                 format!(
-                    "{} — {} — named by MVM_FIRECRACKER_BIN, not checked against the pin",
+                    "{} — {} — named by MVM_FIRECRACKER_BIN, not checked against the pin; it applies \
+                     to Firecracker processes started from now on, not to a warm standby or \
+                     idle Firecracker already running",
                     found.path.display(),
                     override_version().unwrap_or_else(|| "version unknown".into())
                 ),
@@ -287,6 +302,7 @@ pub fn run(json: bool, workflow: Option<DoctorWorkflow>) -> Result<()> {
     checks.push(runtime::runtime_backend_check(plat));
     checks.push(runtime::core_placement_check());
     checks.push(runtime::isolated_cores_check());
+    checks.push(runtime::pending_topology_records_check());
     checks.push(platform_checks::residency_check());
     checks.push(builder::builder_residency_check());
     checks.push(platform_checks::network_backend_check(plat));
@@ -441,11 +457,9 @@ fn render_text(report: &DoctorReport) {
             println!("\n{}", title);
             println!("{}", "-".repeat(title.len()));
         }
-        let status = if c.ok { "OK" } else { "MISSING" };
-        ui::status_line(
-            &format!("  {}:", c.name),
-            &format!("{} ({})", status, c.info),
-        );
+        let status = status_of(c);
+        let info = c.info.strip_prefix(WARNING).unwrap_or(&c.info);
+        ui::status_line(&format!("  {}:", c.name), &format!("{status} ({info})"));
     }
     security::render_security_posture(&report.security_posture);
     security::render_balloon_support(&report.balloon_support);

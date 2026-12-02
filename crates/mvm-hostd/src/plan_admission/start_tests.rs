@@ -131,6 +131,16 @@ fn assert_selector_refuses_before_host_launch_preparation(persistent: bool) {
         );
         assert!(!chain.contains("\"plan.launched\""));
         assert!(chain.contains("mailbox-profile"));
+        // The stage is audited with the fixed reason, never the error chain.
+        let failed = chain
+            .lines()
+            .find(|line| line.contains("\"plan.failed\""))
+            .unwrap();
+        assert!(
+            failed.contains(super::containment_recheck::LAUNCH_FAILED),
+            "{failed}"
+        );
+        assert!(!failed.contains("service-blind"), "{failed}");
         assert_eq!(key_names(), original_keys, "no legacy key material minted");
     }
 }
@@ -1389,25 +1399,26 @@ fn cli_cold_preparation_orders_attach_and_admission_without_starting_backend() {
         .expect("stop prepared CLI cold fixture");
 }
 
-#[test]
-fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
-    struct NoAnchor;
-    impl mvm_runtime::checkpoint::CheckpointChainAnchor for NoAnchor {
-        fn recorded_creation_digest(
-            &self,
-            _meta: &mvm_core::checkpoint::CheckpointMeta,
-        ) -> anyhow::Result<Option<mvm_core::checkpoint::CheckpointDigest>> {
-            Ok(None)
-        }
-
-        fn recorded_creation_tenant(
-            &self,
-            _meta: &mvm_core::checkpoint::CheckpointMeta,
-        ) -> anyhow::Result<Option<String>> {
-            Ok(None)
-        }
+/// A checkpoint chain with no recorded creation, for claim fixtures.
+struct NoAnchor;
+impl mvm_runtime::checkpoint::CheckpointChainAnchor for NoAnchor {
+    fn recorded_creation_digest(
+        &self,
+        _meta: &mvm_core::checkpoint::CheckpointMeta,
+    ) -> anyhow::Result<Option<mvm_core::checkpoint::CheckpointDigest>> {
+        Ok(None)
     }
 
+    fn recorded_creation_tenant(
+        &self,
+        _meta: &mvm_core::checkpoint::CheckpointMeta,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
     let (_env, _home) = host_with_ceiling(Default::default());
     let keys = tempfile::tempdir().expect("keys");
     let audit = tempfile::tempdir().expect("audit");
@@ -3563,6 +3574,8 @@ fn admit_and_start_refuses_a_grant_over_the_host_ceiling_and_boots_nothing() {
 enum Containment {
     Quarantine,
     Replace,
+    /// The tenant's first topology is admitted after the plan, unbound.
+    TopologyAdmitted,
 }
 
 /// Admit a launch, commit `change` to the ledger, then start it: the order a
@@ -3576,10 +3589,27 @@ fn start_after_containment(
     mvm_runtime::mock::MockBackend,
     String,
 ) {
+    start_after_containment_on(
+        name,
+        change,
+        cli_transient,
+        mvm_runtime::mock::MockBackend::new(),
+    )
+}
+
+fn start_after_containment_on(
+    name: &str,
+    change: Containment,
+    cli_transient: bool,
+    mock: mvm_runtime::mock::MockBackend,
+) -> (
+    anyhow::Result<String>,
+    mvm_runtime::mock::MockBackend,
+    String,
+) {
     use mvm_core::host_interface::workload::WorkloadChange;
     let (_env, home) = host_with_ceiling(Default::default());
     let dir = tempfile::tempdir().expect("test directory");
-    let mock = mvm_runtime::mock::MockBackend::new();
     let backend = mvm_runtime::AnyBackend::Mock(mock.clone());
     let config = VmStartConfig {
         name: name.into(),
@@ -3599,20 +3629,30 @@ fn start_after_containment(
     let epoch =
         mvm_contract::protocol::mailbox::ExecutionEpoch::new(admitted.plan().execution_epoch)
             .unwrap();
-    let store = crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
-        .expect("workload store");
-    store
-        .commit(&match change {
-            Containment::Quarantine => WorkloadChange::Quarantine {
-                workload: workload.clone(),
-            },
-            Containment::Replace => WorkloadChange::Replace {
-                workload: workload.clone(),
-                from_epoch: epoch,
-            },
-        })
-        .expect("containment commit");
-    drop(store);
+    let ledger_change = match change {
+        Containment::Quarantine => Some(WorkloadChange::Quarantine {
+            workload: workload.clone(),
+        }),
+        Containment::Replace => Some(WorkloadChange::Replace {
+            workload: workload.clone(),
+            from_epoch: epoch,
+        }),
+        Containment::TopologyAdmitted => {
+            crate::seal_gate::test_support::admit(&crate::seal_gate::test_support::topology_for(
+                admitted.plan(),
+                1,
+                Default::default(),
+            ))
+            .expect("the tenant's first topology is admitted");
+            None
+        }
+    };
+    if let Some(ledger_change) = ledger_change {
+        crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+            .expect("workload store")
+            .commit(&ledger_change)
+            .expect("containment commit");
+    }
     let audit_dir = dir.path().join("audit");
     let emitter = crate::audit::emitter::AuditEmitter::with_dir(
         ed25519_dalek::SigningKey::from_bytes(&[43; 32]),
@@ -3652,7 +3692,128 @@ fn a_launch_contained_after_admission_is_stopped_and_audited() {
         assert!(chain.contains("plan.failed"), "{chain}");
         assert!(chain.contains("workload-contained"), "{chain}");
         assert!(!chain.contains("plan.launched"), "{chain}");
+        // The chain gets the fixed reason, never the error chain.
+        assert!(!chain.contains("no longer admits"), "{chain}");
     }
+}
+
+/// A launch admitted unbound, whose tenant's first topology is admitted
+/// before the post-start recheck, is stopped and audited: either that
+/// admission's probe sees the machine or this recheck sees the record.
+#[cfg(unix)]
+#[test]
+fn a_launch_overtaken_by_a_first_topology_admission_is_stopped_and_audited() {
+    for cli_transient in [false, true] {
+        let name = format!("overtaken-{cli_transient}");
+        let (result, mock, chain) =
+            start_after_containment(&name, Containment::TopologyAdmitted, cli_transient);
+        let error = result.expect_err("an unbound launch under a topology must not succeed");
+        assert!(
+            format!("{error:#}").contains("topologies admitted on this host no longer admit"),
+            "{error:#}"
+        );
+        assert_eq!(mock.count(), 0, "the started VM was stopped");
+        assert!(!chain.contains("plan.launched"), "{chain}");
+        // The CLI transient's caller records its own failure, and what it
+        // records is the fixed reason its context carries.
+        if cli_transient {
+            assert!(
+                matches!(
+                    error.downcast_ref::<CliStartFailure>(),
+                    Some(CliStartFailure::Unrecorded(_))
+                ),
+                "{error:#}"
+            );
+            assert_eq!(
+                super::containment_recheck::audited_reason(&error),
+                super::containment_recheck::CONTAINMENT_REASON
+            );
+        } else {
+            assert!(chain.contains("plan.failed"), "{chain}");
+            // The chain gets the fixed reason, never the error chain.
+            assert!(!chain.contains("no longer admit"), "{chain}");
+        }
+    }
+}
+
+/// A contained launch whose stop also fails: custody is uncertain, the
+/// operator gets the whole chain, and every audit gets only the fixed reason.
+#[cfg(unix)]
+#[test]
+fn a_contained_launch_whose_stop_fails_audits_only_the_fixed_reason() {
+    for cli_transient in [false, true] {
+        let name = format!("contained-stop-fails-{cli_transient}");
+        let (result, _mock, chain) = start_after_containment_on(
+            &name,
+            Containment::TopologyAdmitted,
+            cli_transient,
+            mvm_runtime::mock::MockBackend::new().with_failing_stop(),
+        );
+        let error = result.expect_err("a contained launch must not succeed");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("forced stop failure"), "{shown}");
+        assert!(shown.contains("no longer admit"), "{shown}");
+        let audited = super::containment_recheck::audited_reason(&error);
+        assert_eq!(audited, super::containment_recheck::CONTAINMENT_REASON);
+        if cli_transient {
+            assert!(
+                matches!(
+                    error.downcast_ref::<CliStartFailure>(),
+                    Some(CliStartFailure::UncertainStop(_))
+                ),
+                "{shown}"
+            );
+        }
+        assert!(!chain.contains("forced stop failure"), "{chain}");
+        assert!(!chain.contains("no longer admit"), "{chain}");
+    }
+}
+
+/// A restored fork the recheck refuses, whose stop fails: custody stays
+/// uncertain and the audited reason is the fixed one, through the fork's own
+/// failure type.
+#[cfg(unix)]
+#[test]
+fn a_contained_fork_whose_stop_fails_audits_only_the_fixed_reason() {
+    use mvm_core::host_interface::workload::WorkloadChange;
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().expect("test directory");
+    let backend = mvm_runtime::AnyBackend::Mock(mvm_runtime::mock::MockBackend::new());
+    let config = VmStartConfig {
+        name: "fork-contained".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("admitted before the containment");
+    crate::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+        .expect("workload store")
+        .commit(&WorkloadChange::Quarantine {
+            workload: admitted.plan().workload.0.clone(),
+        })
+        .expect("containment commit");
+    let error = super::containment_recheck::recheck_live_fork(&admitted, "fork-child", &|_| {
+        anyhow::bail!("stopping /secret/fork-child failed")
+    })
+    .expect_err("a contained fork must not survive");
+    assert!(
+        error
+            .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("/secret/fork-child"));
+    assert_eq!(
+        super::containment_recheck::audited_reason(&error),
+        super::containment_recheck::CONTAINMENT_REASON
+    );
 }
 
 #[cfg(unix)]
@@ -3663,8 +3824,82 @@ fn a_cli_transient_contained_after_admission_is_stopped() {
         ("cli-contained-replace", Containment::Replace),
     ] {
         let (result, mock, chain) = start_after_containment(name, change, true);
-        assert!(result.is_err());
+        let error = result.expect_err("a contained launch must not succeed");
+        // Its caller records the failure, with the fixed reason it carries.
+        assert_eq!(
+            super::containment_recheck::audited_reason(&error),
+            super::containment_recheck::CONTAINMENT_REASON
+        );
         assert_eq!(mock.count(), 0, "the started VM was stopped");
         assert!(!chain.contains("plan.launched"), "{chain}");
     }
+}
+
+/// A launch placed on host cores (every Firecracker launch while a topology
+/// holds a core) never claims a warm standby, preloaded child included: the
+/// standby's scope was created unconfined. The claim is refused before
+/// anything starts, and the launch boots cold on its granted cores instead.
+#[cfg(unix)]
+#[test]
+fn a_placed_launch_never_claims_a_warm_standby() {
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().expect("test directory");
+    let mock = mvm_runtime::mock::MockBackend::new().with_standby();
+    let backend = mvm_runtime::AnyBackend::Mock(mock.clone());
+    let config = VmStartConfig {
+        name: "placed-claim".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("one admission")
+    .with_allowed_cpus_for_test(mvm_contract::protocol::cpu_set::CpuSet::parse("4-7").unwrap());
+    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(home.path().join("pool"));
+    let checkpoints = mvm_runtime::checkpoint::CheckpointStore::at(home.path().join("checkpoints"));
+    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(home.path().join("snapshots"))
+        .expect("snapshot store");
+    let parent_checkpoint = mvm_core::checkpoint::CheckpointId::new("parent");
+    let registry_path = home.path().join("names.json");
+    let ctx = mvm_runtime::workload_runner::ClaimContext {
+        pool: &pool,
+        checkpoints: &checkpoints,
+        snapshots: &snapshots,
+        anchor: &NoAnchor,
+        parent_checkpoint: &parent_checkpoint,
+        registry_path: &registry_path,
+        grant_issuer: None,
+        preloaded_child_lifecycle: None,
+    };
+    let handle = mvm_core::vm_backend::StandbyHandle {
+        id: "standby-preloaded".into(),
+        template_id: None,
+        control_socket: String::new(),
+        pid: 0,
+        kernel_sha256: String::new(),
+        vcpus: 1,
+        mem_mib: 128,
+        binding_nonce: String::new(),
+        spawned_unix_secs: 0,
+        state: mvm_core::vm_backend::StandbyState::Idle,
+        image_sha256: None,
+        root_strategy: Default::default(),
+        parent_checkpoint: Some(parent_checkpoint.to_string()),
+        preloaded_child_vm_name: Some("vm-preloaded".into()),
+        vsock_egress: false,
+    };
+    let Err(error) = claim_cli_transient(&backend, admitted, config, None, &ctx, &handle) else {
+        panic!("a placed launch claimed a warm standby");
+    };
+    assert!(
+        format!("{error:#}").contains("cannot claim a warm standby"),
+        "{error:#}"
+    );
+    assert_eq!(mock.count(), 0, "nothing was started or resumed");
 }

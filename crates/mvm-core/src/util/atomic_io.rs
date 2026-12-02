@@ -813,7 +813,8 @@ fn add_owner_write(_path: &Path) -> std::io::Result<()> {
 
 /// RAII file lock using `flock(2)`.
 ///
-/// Acquires an exclusive lock on a `.lock` file adjacent to the target path.
+/// Locks a `.lock` file adjacent to the target path, exclusively unless
+/// taken with [`FileLock::try_acquire_shared`].
 /// The lock is released when the guard is dropped.
 pub struct FileLock {
     _file: fs::File,
@@ -842,10 +843,7 @@ impl FileLock {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let file = Self::open_options()
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file: {}", lock_path.display()))?;
         file.lock()
@@ -853,23 +851,47 @@ impl FileLock {
         Ok(Self { _file: file })
     }
 
+    /// How a lock file is opened: created owner-only, an existing one reused
+    /// as it is.
+    fn open_options() -> fs::OpenOptions {
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        // The lock file carries no data; elsewhere it takes the platform default ACL.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(PRIVATE_FILE_MODE);
+        }
+        options
+    }
+
     /// Try to acquire the lock without blocking.
     ///
     /// Returns `None` if another process holds the lock.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        Self::try_lock_with(path, fs::File::try_lock)
+    }
+
+    /// [`Self::try_acquire`], shared: any number of shared holders at once,
+    /// none while an exclusive holder has it.
+    pub fn try_acquire_shared(path: &Path) -> Result<Option<Self>> {
+        Self::try_lock_with(path, fs::File::try_lock_shared)
+    }
+
+    fn try_lock_with(
+        path: &Path,
+        lock: fn(&fs::File) -> Result<(), std::fs::TryLockError>,
+    ) -> Result<Option<Self>> {
         let lock_path = path.with_extension("lock");
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let file = Self::open_options()
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file: {}", lock_path.display()))?;
         // std distinguishes contention from a real error in the type, so
         // "another process holds it" no longer rides on an errno comparison.
-        match file.try_lock() {
+        match lock(&file) {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
@@ -909,6 +931,19 @@ mod tests {
         assert!(FileLock::try_acquire(&path).unwrap().is_none());
         drop(held);
         assert!(FileLock::try_acquire(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn shared_locks_coexist_and_exclude_an_exclusive_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let first = FileLock::try_acquire_shared(&path).unwrap().unwrap();
+        let second = FileLock::try_acquire_shared(&path).unwrap().unwrap();
+        assert!(FileLock::try_acquire(&path).unwrap().is_none());
+        drop((first, second));
+        let exclusive = FileLock::try_acquire(&path).unwrap().unwrap();
+        assert!(FileLock::try_acquire_shared(&path).unwrap().is_none());
+        drop(exclusive);
     }
 
     #[test]
@@ -1157,6 +1192,34 @@ mod tests {
         }
         // Lock released on drop — should be acquirable again
         let _lock2 = FileLock::acquire(&path).expect("lock again");
+    }
+
+    /// A new lock file is owner-only; an existing one is reused as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_lock_file_is_private_and_an_existing_one_is_kept_as_is() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        drop(FileLock::acquire(&dir.path().join("new")).unwrap());
+        drop(FileLock::try_acquire(&dir.path().join("tried")).unwrap());
+        assert_eq!(mode("new.lock"), 0o600);
+        assert_eq!(mode("tried.lock"), 0o600);
+        let old = dir.path().join("old.lock");
+        fs::write(&old, b"").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(FileLock::acquire(&dir.path().join("old")).unwrap());
+        assert_eq!(
+            mode("old.lock"),
+            0o644,
+            "an existing lock file is not changed"
+        );
     }
 
     #[test]

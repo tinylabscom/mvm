@@ -370,6 +370,25 @@ fn caller_identity_help_exposes_explicit_enrollment_and_read_only_show() {
 }
 
 #[test]
+fn topology_admit_help_names_the_witness_and_what_admission_refuses() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mvmctl"))
+        .args(["help", "topology", "admit"])
+        .output()
+        .expect("run topology admit help");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "MVM_AUDIT_WITNESS",
+        "--tenant",
+        "--backend",
+        "--json",
+        "libkrun",
+    ] {
+        assert!(help.contains(needle), "{needle}: {help}");
+    }
+}
+
+#[test]
 fn caller_identity_show_does_not_create_state() {
     let temp = tempfile::tempdir().expect("isolated caller identity home");
     let home = temp.path().join("absent");

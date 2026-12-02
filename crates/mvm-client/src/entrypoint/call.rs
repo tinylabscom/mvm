@@ -309,7 +309,7 @@ fn close_native_audit<O>(group: &mut TransientCustody<O>) {
             ctx.emitter.emit_failed(
                 ctx.admitted.plan(),
                 "native-entrypoint",
-                &format!("{error:#}"),
+                mvm_hostd::plan_admission::audited_reason(error),
             )?;
             ctx.emitter.seal_session(
                 ctx.admitted.plan(),

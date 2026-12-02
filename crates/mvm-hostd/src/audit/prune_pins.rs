@@ -19,12 +19,15 @@ pub(crate) struct PinGuard {
 }
 
 /// Validate a tenant before using it to locate prune authority. On Unix this
-/// must be exactly one normal filename component, not a path or normalized alias.
+/// must be exactly one normal filename component, not a path or normalized
+/// alias, with no NUL and short enough to name a file.
 pub fn validate_tenant(tenant: &str) -> Result<()> {
     let mut components = Path::new(tenant).components();
     ensure!(
         matches!(components.next(), Some(std::path::Component::Normal(name)) if name == tenant)
-            && components.next().is_none(),
+            && components.next().is_none()
+            && !tenant.contains('\0')
+            && tenant.len() <= 200,
         "invalid prune tenant component"
     );
     Ok(())

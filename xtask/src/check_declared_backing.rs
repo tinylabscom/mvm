@@ -106,13 +106,11 @@ const SCANNED_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 /// if an entry names a file that no longer exists, so the list cannot rot into
 /// a set of stale names that quietly permits nothing.
 const PENDING: &[&str] = &[
-    "specs/adrs/003-hypervisor-egress-policy.md",
     "specs/adrs/004-sealed-signed-builder-image.md",
     "specs/adrs/007-vmbackend-single-trait.md",
     "specs/adrs/014-signed-audited-execution-plans.md",
     "specs/adrs/022-target-architecture.md",
     "specs/adrs/023-secrets-subsystem-egress-substitution.md",
-    "specs/adrs/024-wasm-sandbox-backend.md",
     "specs/adrs/035-workload-stream-plane.md",
 ];
 

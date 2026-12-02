@@ -108,15 +108,13 @@ pub(super) fn emit_cmd_invoked(recorder: Option<&Recorder>, verb: &'static str) 
 }
 
 /// Emit `cmd.<verb>.completed` or `cmd.<verb>.failed` after the
-/// dispatch arm returns. The error message is captured in the
-/// `error` label on failure; success carries no extras.
-pub(super) fn emit_cmd_outcome<T, E>(
+/// dispatch arm returns. On failure the `error` label carries
+/// [`failure_label`]; success carries no extras.
+pub(super) fn emit_cmd_outcome<T>(
     recorder: Option<&Recorder>,
     verb: &'static str,
-    outcome: &Result<T, E>,
-) where
-    E: std::fmt::Display,
-{
+    outcome: &anyhow::Result<T>,
+) {
     let Some(rec) = recorder else { return };
     let (phase, extras) = match outcome {
         Ok(_) => ("completed", vec![("verb".to_string(), verb.to_string())]),
@@ -124,13 +122,24 @@ pub(super) fn emit_cmd_outcome<T, E>(
             "failed",
             vec![
                 ("verb".to_string(), verb.to_string()),
-                ("error".to_string(), e.to_string()),
+                ("error".to_string(), failure_label(e)),
             ],
         ),
     };
     let event = format!("cmd.{verb}.{phase}");
     emit_unbound(rec, event, extras);
 }
+
+/// What `cmd.<verb>.failed` records: a fixed text, never the error's. A
+/// refusal by the topology checks records its stage and fixed reason, a
+/// launch failure its fixed reason or the launch constant, anything else a
+/// constant for the command. The error itself reaches the operator's stderr.
+fn failure_label(error: &anyhow::Error) -> String {
+    mvm_client::audit::fixed_failure_reason(error).unwrap_or_else(|| COMMAND_FAILED.to_string())
+}
+
+/// What `cmd.<verb>.failed` records for a failure with no fixed reason.
+const COMMAND_FAILED: &str = "the command failed";
 
 fn emit_unbound(recorder: &Recorder, event: String, extras: Vec<(String, String)>) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -275,6 +284,7 @@ impl Commands {
             Commands::Dev(a) => a.action.verb_name(),
             Commands::Deploy(_) => "deploy",
             Commands::Deployments(_) => "deployments",
+            Commands::Topology(_) => "topology",
             Commands::ShellInit(_) => "shell-init",
             // `ops <sub>` delegates to the per-op verb (metrics/config/MCP).
             Commands::Ops(a) => a.action.verb_name(),
@@ -371,17 +381,80 @@ mod tests {
     }
 
     #[test]
-    fn emit_cmd_outcome_failed_captures_error_message() {
+    fn emit_cmd_outcome_failed_records_a_fixed_reason_never_the_message() {
+        use mvm_hostd::plan_admission::{AuditedReason, CliStartFailure, LAUNCH_FAILED};
+        fn secret() -> anyhow::Error {
+            anyhow::anyhow!("reading /secret/path failed")
+        }
+        type Case = (fn() -> anyhow::Error, &'static str);
+        let cases: [Case; 6] = [
+            (secret, COMMAND_FAILED),
+            (
+                || secret().context(AuditedReason::new("a fixed reason")),
+                "a fixed reason",
+            ),
+            (
+                || CliStartFailure::Unrecorded(secret()).into(),
+                LAUNCH_FAILED,
+            ),
+            (
+                || CliStartFailure::UncertainStop(secret()).into(),
+                LAUNCH_FAILED,
+            ),
+            (
+                || {
+                    anyhow::Error::new(mvm_runtime::checkpoint::ForkStopUncertain {
+                        name: "child".into(),
+                        primary: secret(),
+                        stop: secret(),
+                    })
+                },
+                LAUNCH_FAILED,
+            ),
+            (
+                || anyhow::Error::new(CliStartFailure::Unrecorded(secret())).context("starting"),
+                LAUNCH_FAILED,
+            ),
+        ];
+        for verb in ["up", "run", "machine", "topology", "doctor"] {
+            for (error, want) in cases {
+                let (rec, signer) = recorder_with_capturing_signer();
+                let r: anyhow::Result<()> = Err(error());
+                emit_cmd_outcome(Some(&rec), verb, &r);
+                let entries = signer.entries();
+                assert_eq!(entries[0].event, format!("cmd.{verb}.failed"));
+                assert_eq!(
+                    entries[0].labels.get("error").map(String::as_str),
+                    Some(want),
+                    "{verb}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_topology_refusal_records_its_fixed_reason_never_its_detail() {
+        use mvm_hostd::topology_admission::{RefusalStage, TopologyRefused};
+        let refused = || TopologyRefused {
+            stage: RefusalStage::Requirements,
+            reason: "an exclusive core is missing, held, or not isolated",
+            detail: "running machine vm-51959d49 may use them".into(),
+        };
+        for verb in ["topology", "machine"] {
+            let (rec, signer) = recorder_with_capturing_signer();
+            let r: anyhow::Result<()> = Err(anyhow::Error::new(refused()).context("admitting"));
+            emit_cmd_outcome(Some(&rec), verb, &r);
+            let label = signer.entries()[0].labels["error"].clone();
+            assert_eq!(
+                label,
+                "topology admission refused at requirements: an exclusive core is missing, \
+                 held, or not isolated"
+            );
+        }
         let (rec, signer) = recorder_with_capturing_signer();
-        let r: Result<(), anyhow::Error> = Err(anyhow::anyhow!("policy refused"));
-        emit_cmd_outcome(Some(&rec), "up", &r);
-        let entries = signer.entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].event, "cmd.up.failed");
-        assert_eq!(
-            entries[0].labels.get("error"),
-            Some(&"policy refused".to_string())
-        );
+        let r: anyhow::Result<()> = Err(anyhow::anyhow!("reading /secret/topo.json failed"));
+        emit_cmd_outcome(Some(&rec), "topology", &r);
+        assert_eq!(signer.entries()[0].labels["error"], COMMAND_FAILED);
     }
 
     #[test]

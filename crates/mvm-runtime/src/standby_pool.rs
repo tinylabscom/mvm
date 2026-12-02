@@ -14,7 +14,8 @@ use mvm_core::vm_backend::{StandbyCompat, StandbyHandle, StandbyState};
 use crate::vm::instance_snapshot::MachineLifecycleLock;
 
 /// Filename of the per-standby metadata JSON inside its dir.
-const HANDLE_FILE: &str = "standby.json";
+/// The standby record inside its pool directory.
+pub const HANDLE_FILE: &str = "standby.json";
 
 /// Marker in a preloaded child's state dir naming the standby that owns it.
 /// A cold launch refuses a name whose state carries it.
@@ -514,6 +515,8 @@ impl SupervisorStandbyPool {
         };
         self.release_preloaded_child(gate);
         self.remove(&h.id)?;
+        // The saved-state parent runs no process; its state dir goes too.
+        reap_dead_standby_runtime(&h.id);
         Ok(true)
     }
 
@@ -1707,6 +1710,8 @@ mod tests {
         let mut process = sleeper();
         pool.record(&preloaded_handle("pre", "child-pre-f", &process, 1))
             .unwrap();
+        let parent_dir = mvm_core::config::vm_state_dir("pre");
+        std::fs::create_dir_all(&parent_dir).unwrap();
         let (handle, lifecycle) = pool
             .reserve_preloaded_compatible(&compat("aa"))
             .unwrap()
@@ -1716,6 +1721,7 @@ mod tests {
 
         assert!(!process.wait().unwrap().success());
         assert!(!mvm_core::config::vm_state_dir("child-pre-f").exists());
+        assert!(!parent_dir.exists(), "no empty parent state dir is left");
         assert!(
             pool.load("pre").is_err(),
             "no demoted parent is left behind"
