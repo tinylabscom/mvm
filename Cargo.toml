@@ -583,8 +583,6 @@ trusted-apfs = ["mvm-cli/trusted-apfs", "mvm-runtime/trusted-apfs"]
 # yanked. Keep BLAKE3 on the reviewed 0.3.9 source at an immutable upstream
 # revision.
 arrayref = { path = "third_party/arrayref" }
-gix = { path = "third_party/gix-0.87.1" }
-gix-object = { path = "third_party/gix-object-0.64.1" }
 notify = { path = "third_party/notify-8.2.0" }
 io-extras = { path = "third_party/io-extras-0.19.0" }
 
@@ -645,21 +643,13 @@ debug = "line-tables-only"
 incremental = true
 
 # Local-image integration tests repeatedly fingerprint the full source checkout.
-# Optimize the measured observation/attribute/object-decoding hot paths without
-# changing test assertions, overflow checks, or production build profiles.
+# Optimize the observation and object-decoding hot paths without changing test
+# assertions, overflow checks, or production build profiles.
 [profile.test.package.mvm-build]
 opt-level = 2
-[profile.test.package.gix-worktree]
+[profile.test.package.sha1]
 opt-level = 2
-[profile.test.package.gix-attributes]
-opt-level = 2
-[profile.test.package.gix-glob]
-opt-level = 2
-[profile.test.package.gix-pack]
-opt-level = 2
-[profile.test.package.gix-odb]
-opt-level = 2
-[profile.test.package.zlib-rs]
+[profile.test.package.miniz_oxide]
 opt-level = 2
 
 # The test profile inherits dev settings, including package overrides unless

@@ -299,14 +299,8 @@ fn repository_path_bytes(path: &Path) -> Result<Vec<u8>, String> {
         .map(|p| p.replace('\\', "/").into_bytes())
         .ok_or_else(|| "repository path is not UTF-8".to_owned())
 }
-#[cfg(test)]
-#[path = "tests/git_differential.rs"]
-mod differential;
 #[path = "git_objects.rs"]
 mod git_objects;
-#[cfg(test)]
-#[path = "git_stage1.rs"]
-mod stage1;
 #[cfg(test)]
 #[path = "tests/git_identity.rs"]
 mod tests;

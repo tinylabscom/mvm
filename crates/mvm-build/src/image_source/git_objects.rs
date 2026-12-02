@@ -486,7 +486,7 @@ impl Pack {
         let fixed = 8 + 1024 + 28 * count + 40;
         let (body, checksum) = index.split_at(index.len() - 20);
         if index.len() < fixed
-            || (index.len() - fixed) % 8 != 0
+            || !(index.len() - fixed).is_multiple_of(8)
             || Sha1::digest(body).as_slice() != checksum
         {
             return Err(bad());

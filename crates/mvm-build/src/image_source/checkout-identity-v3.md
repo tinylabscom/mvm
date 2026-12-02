@@ -57,6 +57,7 @@ independently of the encoder (`hand_encoded_v3_vectors_exercise_the_encoder`):
 | --- | --- |
 | HEAD = 20 zero bytes, no paths | `01ac587d6fe2531cb6154d1f9bea6bf5ec1b0a60377b7273790b14bd0a4e1472` |
 | HEAD = `11`×20; `d` 040000; `l` 120000 body `ff0a`; `m` absent; `x` 100755 empty; `ff` 100644 body `00ff0a` | `268c9e9960c1c2d56f85d0de7821ed976c69e4f2fb50ba1b9605011c0a538e72` |
+| The fixture repository with `a.txt` = `tracked\n` committed (commit `d40e7ed3d340d03c7ad6910387c60943c0ff3d0d`), then `a.txt` = `tracked\nchanged\n`, `u.txt` = `untracked\n` and `link` → `a.txt` (`the_dirty_fingerprint_matches_the_emitters_for_a_fixed_tree`) | `0483a46a509bf28bc6db480e20ae20209ca7478c73672e2476e1946efb155c91` |
 
 ## Repository observation
 
