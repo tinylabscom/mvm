@@ -735,8 +735,8 @@ supervisor/lifecycle review is implied by this focused change.
 ## Superseded: manager-owned policy coordinator identification
 
 This records the former implementation, not the current command contract.
-The direct coordinator observation review above and ADR-111's 2026-11-21
-amendment supersede it. The native manager transport has been removed;
+The direct coordinator observation review above and decision record 111's
+2026-11-21 amendment (ADR-110 §"Decision record 111") supersede it. The native manager transport has been removed;
 `mvmctl policy coordinator` no longer queries or requires a service manager.
 
 Covers `mvm-hostd/src/policy_generation/managed.rs`, the `Status` request and
