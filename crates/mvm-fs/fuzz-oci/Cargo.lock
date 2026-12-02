@@ -775,6 +775,10 @@ name = "mvm-crypto"
 version = "0.28.0-rc.11"
 dependencies = [
  "aes-gcm",
+ "ed25519-dalek",
+ "hmac",
+ "rand",
+ "sha2",
 ]
 
 [[package]]
