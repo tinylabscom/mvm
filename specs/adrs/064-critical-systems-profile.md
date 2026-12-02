@@ -134,7 +134,7 @@ empties. Exclusive cores are admitted only where a throwaway scope asked for
 one core (the last the user manager may use; `cat` found by absolute path
 only) is confined to it: a host whose user manager does not apply
 `AllowedCPUs=` refuses them ("this host cannot confine a workload to
-exclusive cores"), and `mvmctl doctor` reports the probe. A pass proves the
+exclusive cores"), and `mvmctl doctor` reports the probe. A pass shows the
 manager applies `AllowedCPUs=` to its scopes, not that every requested core
 is reachable or exclusive; the binding check is the exact read-back of each
 placed launch's effective set. A child that was idle when cores were admitted therefore sits
@@ -436,15 +436,16 @@ The rules that keep this safe:
   runs again, which fails in the safe direction, as an early expiry does. The
   supervisor's wait detects the suspend (the wall clock running more than two
   seconds ahead of the monotonic one) and records its length on the expiry
-  entry as `host_suspended_ms`, so an operator can tell a unit fenced on wake
-  from one that hung. Every unit with a deadline on a host that slept past it
-  is fenced on wake; a deployment that cannot accept that keeps the host
-  awake.
+  entry under the `HOST_SUSPENDED_MS_LABEL` label, so an operator can tell a
+  unit fenced on wake from one that hung. Every unit with a deadline on a host
+  that slept past it is fenced on wake; a deployment that cannot accept that
+  keeps the host awake.
 - An early expiry on a loaded host fails in the safe direction: the old epoch
   is fenced before the standby is promoted, so there are never two writers.
 - Expiry and promotion are audited. Individual liveness signals are not.
-- An expiry is reported as ADR-057's `epoch_replaced` observation, after the
-  fence, so a supervisor sees a terminal fact and not an uncertain one.
+- An expiry is reported as ADR-057's epoch-replaced observation
+  (`LIVENESS_EPOCH_REPLACED_EVENT`), after the fence, so a supervisor sees a
+  terminal fact and not an uncertain one.
 - A recovery bound shorter than the liveness period plus the measured
   promotion time is refused at admission.
 
@@ -854,6 +855,5 @@ and the rest are open.
   not yet in the report.
 - An idle unit under the profile produces no periodic host wakeups.
 - Met: topology admission with no witness sink configured is refused and the
-  refusal audited, through `mvmctl topology admit`
-  (`without_a_witness_admission_is_refused_and_audited`, which runs the
-  binary).
+  refusal audited, through `mvmctl topology admit` (a CLI integration test in
+  `tests/topology_admit_cli.rs` runs the binary).
