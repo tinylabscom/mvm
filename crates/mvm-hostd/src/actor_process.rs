@@ -44,17 +44,19 @@ pub fn launch(bootstrap: &crate::actor_bootstrap::ActorBootstrap) -> Result<Acto
 
 /// The detached controller's stderr: its diagnostic log, appended, owner-only.
 fn controller_log(bootstrap: &crate::actor_bootstrap::ActorBootstrap) -> Result<Stdio> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let path = mvm_core::config::actor_controller_log(&bootstrap.parent.workload.0);
+    open_controller_log(&mvm_core::config::actor_controller_log(
+        &bootstrap.parent.workload.0,
+    ))
+}
+
+/// Open `path` as the controller's log: never through a link, only a regular
+/// file of this user's, mode 0600.
+fn open_controller_log(path: &Path) -> Result<Stdio> {
     if let Some(dir) = path.parent() {
         mvm_core::config::create_private_dir(dir)
             .with_context(|| format!("creating {}", dir.display()))?;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
+    let file = mvm_core::util::atomic_io::open_private_append(path)
         .with_context(|| format!("opening {}", path.display()))?;
     Ok(Stdio::from(file))
 }
@@ -249,6 +251,23 @@ pub(crate) fn await_commit(stream: &mut impl io::Read) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The controller's log is never opened through a link, and a new one is
+    /// owner-only.
+    #[test]
+    fn the_controller_log_refuses_a_link_and_is_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("actor-controller.log");
+        open_controller_log(&log).unwrap();
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        let linked = dir.path().join("linked.log");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        assert!(open_controller_log(&linked).is_err());
+    }
 
     #[test]
     fn preparation_probes_each_native_launch_spec_before_bootstrap() {
