@@ -75,9 +75,9 @@ impl RunPhaseTimingReport {
             out.push_str(&format!("{name:<width$}  {ms:>8.1}ms\n"));
         }
         out.push_str(&format!(
-            "dispatch window: {:.1}ms\nwarm SLO: {}",
+            "dispatch window: {:.1}ms\nhard max ({WARM_START_MAX_MS:.0}ms): {}",
             self.phases.dispatch_window_ms(),
-            self.phases.warm_slo_status()
+            self.phases.hard_max_status()
         ));
         out
     }
@@ -435,9 +435,11 @@ impl RunPhaseTimings {
             && self.startup_ms.is_none_or(within_warm_start_slo_ms)
     }
 
-    /// Render the warm SLO only for a warm claim. Cold launches are diagnostic
-    /// baselines, not warm-SLO failures.
-    fn warm_slo_status(&self) -> &'static str {
+    /// Render the [`WARM_START_MAX_MS`] verdict only for a warm claim. Cold
+    /// launches are diagnostic baselines, not failures. This is the per-run
+    /// hard maximum, not the 30/50 ms warm-claim p50/p99 budgets: those are
+    /// percentiles over many runs and only the bench lane can judge them.
+    fn hard_max_status(&self) -> &'static str {
         match self.launch_mode {
             LaunchMode::Warm if self.within_warm_start_slo() => "ok",
             LaunchMode::Warm => "over",
@@ -446,16 +448,16 @@ impl RunPhaseTimings {
     }
 
     /// A single stable, greppable line for logs and the benchmark harness.
-    /// The trailing `warm_slo=ok|over` token reports this run against the
-    /// warm-start ceiling so a regression is visible in the line itself, not
-    /// just inferable from the raw window.
+    /// The trailing `hard_max=ok|over|na` token reports this run against the
+    /// [`WARM_START_MAX_MS`] ceiling so a regression is visible in the line
+    /// itself, not just inferable from the raw window.
     pub fn render(&self) -> String {
         format!(
             "[mvm] phase-timing: resolve={:.1}ms drives={:.1}ms admit={:.1}ms \
              pool_wait_ms={:.1} claim_ms={:.1} backend_start={:.1}ms \
              vsock_wait={:.1}ms warm_window_ms={:.1} command={:.1}ms \
              teardown={:.1}ms total={:.1}ms launch_mode={} dispatch_window={:.1}ms \
-             startup={} warm_slo={}",
+             startup={} hard_max={}",
             self.resolve_ms,
             self.drives_ms,
             self.admit_ms,
@@ -471,7 +473,7 @@ impl RunPhaseTimings {
             self.dispatch_window_ms(),
             self.startup_ms
                 .map_or_else(|| "na".to_string(), |ms| format!("{ms:.1}ms")),
-            self.warm_slo_status(),
+            self.hard_max_status(),
         )
     }
 }
@@ -650,7 +652,7 @@ mod tests {
         };
         assert_eq!(
             t.render(),
-            "[mvm] phase-timing: resolve=5.0ms drives=7.0ms admit=8.0ms pool_wait_ms=5.0 claim_ms=95.0 backend_start=100.0ms vsock_wait=30.0ms warm_window_ms=130.0 command=10.0ms teardown=15.0ms total=175.0ms launch_mode=warm dispatch_window=130.0ms startup=na warm_slo=ok"
+            "[mvm] phase-timing: resolve=5.0ms drives=7.0ms admit=8.0ms pool_wait_ms=5.0 claim_ms=95.0 backend_start=100.0ms vsock_wait=30.0ms warm_window_ms=130.0 command=10.0ms teardown=15.0ms total=175.0ms launch_mode=warm dispatch_window=130.0ms startup=na hard_max=ok"
         );
     }
 
@@ -686,7 +688,7 @@ mod tests {
     }
 
     /// Build timings with a chosen dispatch window (`backend_start +
-    /// vsock_wait`); the other phases are irrelevant to the warm SLO.
+    /// vsock_wait`); the other phases are irrelevant to the hard max.
     fn timings_with_dispatch_window(backend_start_ms: f64, vsock_wait_ms: f64) -> RunPhaseTimings {
         RunPhaseTimings {
             launch_mode: LaunchMode::Warm,
@@ -727,14 +729,32 @@ mod tests {
     }
 
     #[test]
-    fn render_reports_warm_slo_over_for_a_cold_window() {
+    fn render_reports_hard_max_na_for_a_cold_window() {
         let cold = timings_with_dispatch_window(2250.0, 30.0);
         let mut cold = cold;
         cold.launch_mode = LaunchMode::Cold;
         assert!(
             cold.render()
-                .ends_with("launch_mode=cold dispatch_window=2280.0ms startup=na warm_slo=na")
+                .ends_with("launch_mode=cold dispatch_window=2280.0ms startup=na hard_max=na")
         );
+    }
+
+    #[test]
+    fn a_117ms_warm_claim_reports_the_hard_max_not_a_warm_slo() {
+        // 117 ms clears the 300 ms hard maximum but misses the 30/50 ms warm
+        // budgets, so neither output may call the per-run verdict a warm SLO.
+        let slow = timings_with_dispatch_window(87.0, 30.0);
+        let line = slow.render();
+        assert!(line.ends_with("dispatch_window=117.0ms startup=na hard_max=ok"));
+        assert!(!line.contains("warm_slo="));
+        let table =
+            RunPhaseTimingReport::new(slow, LaunchSubTimings::default(), Vec::new(), Vec::new())
+                .render_table();
+        assert!(table.ends_with("hard max (300ms): ok"));
+        assert!(!table.contains("warm SLO"));
+
+        let at_ceiling = timings_with_dispatch_window(270.0, 30.0);
+        assert!(at_ceiling.render().ends_with("hard_max=over"));
     }
 
     #[test]
@@ -960,7 +980,7 @@ mod tests {
         assert!(
             phases
                 .render()
-                .ends_with("launch_mode=cold dispatch_window=74.3ms startup=na warm_slo=na")
+                .ends_with("launch_mode=cold dispatch_window=74.3ms startup=na hard_max=na")
         );
     }
 }
