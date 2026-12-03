@@ -280,19 +280,19 @@ The full mkGuest parameter list is documented in [Writing Nix Flakes](/guides/ni
 
 ## The build pipeline — turning the derivation into artifacts
 
-You now have a Nix derivation. To get a bootable rootfs on disk, `mvmctl` runs `nix build` against it. On Linux with KVM, that can happen natively; on macOS (and Linux hosts without a usable Nix), the build runs inside a **builder VM**.
+You now have a Nix derivation. To get a bootable rootfs on disk, `mvmctl` runs `nix build` against it. On every host, the build runs inside a **builder VM**.
 
 **Orchestrator:** `crates/mvm-build/src/pipeline/dev_build.rs::dev_build`
 
 The orchestrator picks a builder backend (`crates/mvm-build/src/builder_backend_select.rs`) and runs the build in it. For each build it:
 
-1. **Prepares mounts.** Workspace mounted RO at `/work` inside the builder VM. Host `/nix` mounted RO when present; otherwise an empty store. Artifact dir mounted RW at `/out`.
+1. **Prepares mounts.** Workspace mounted RO at `/work` inside the builder VM. The host's `/nix` is not mounted. Artifact dir mounted RW at `/out`.
 2. **Boots the builder VM.** 4 vCPU, 4096 MiB default. The builder image itself is built in mvm-images: from a selected mvm-images checkout when running from a source checkout that has one, and otherwise fetched from the signed image set `images.lock` pins.
 3. **Runs `nix build`.** With `--override-input mvm git+file://...?dir=nix` so the builder VM consumes the in-tree `nix/lib` you're editing, not a pinned release.
 4. **Extracts artifacts.** Copies `rootfs.ext4`, `vmlinux`, and `mvm-meta.json` back to the host artifact dir.
 
 The host never runs `nix` itself. The standard builder VM runs on native HVF on
-supported Apple Silicon macOS hosts and QEMU on native Linux. macOS 26+ neither
+supported Apple Silicon macOS hosts, Firecracker on Linux with `/dev/kvm`, and QEMU elsewhere. macOS 26+ neither
 installs nor selects libkrun. The build contract is otherwise unchanged.
 
 ### Caching and reuse

@@ -262,8 +262,8 @@ Instead:
 3. the produced artifacts are handed to the runtime layer,
 4. a runtime backend boots those artifacts later.
 
-The builder VM is the Linux execution boundary for Nix eval/builds and microVM-management
-operations. It is not the same thing as the selected workload runtime backend.
+The builder VM is the Linux execution boundary for Nix evals and builds. `mvmctl` itself runs on
+the host, and the builder VM is not the same thing as the selected workload runtime backend.
 
 ## Platform Support
 
