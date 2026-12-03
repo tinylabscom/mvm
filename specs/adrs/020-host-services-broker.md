@@ -349,7 +349,7 @@ Negative:
 - Registration writes its entry synchronously while the daemon holds its
   lock, on the launch path, and a daemon restart writes it again for every
   restored VM; one VM whose entry cannot be written stops the restore of
-  every VM (#6070).
+  every VM (#6068).
 - `host.beacon.v1` is registered only by the per-VM `mvm-broker`; on the
   default resident-daemon path the guest agent's report returns `NotBound`
   and is dropped.
