@@ -3,7 +3,6 @@
 
 use super::Check;
 use mvm_core::platform::Platform;
-use mvm_runtime::shell;
 
 pub(super) fn platform_description(plat: Platform) -> String {
     match plat {
@@ -95,23 +94,24 @@ pub(super) fn kvm_check(plat: Platform, in_vm: bool) -> Check {
         || plat == Platform::LinuxNoKvm
         || plat == Platform::Wsl2
     {
-        // Use test -c (character device exists) rather than test -r (readable),
-        // because KVM access may be via group membership which doesn't imply -r.
-        return match shell::run_host("bash", &["-c", "test -c /dev/kvm && echo ok"]) {
-            Ok(out) if out.status.success() => {
-                let context = if in_vm {
-                    "available (inside the Linux execution environment)"
-                } else {
-                    "available"
-                };
-                Check {
-                    name: "kvm",
-                    category: "platform",
-                    ok: true,
-                    info: context.to_string(),
-                }
+        // A character device, not "readable": KVM access may come through group
+        // membership, which the doctor's own permissions do not reflect.
+        use std::os::unix::fs::FileTypeExt;
+        let present = std::fs::metadata("/dev/kvm").is_ok_and(|m| m.file_type().is_char_device());
+        return if present {
+            let context = if in_vm {
+                "available (inside the Linux execution environment)"
+            } else {
+                "available"
+            };
+            Check {
+                name: "kvm",
+                category: "platform",
+                ok: true,
+                info: context.to_string(),
             }
-            _ => Check {
+        } else {
+            Check {
                 name: "kvm",
                 category: "platform",
                 ok: false,
@@ -121,7 +121,7 @@ pub(super) fn kvm_check(plat: Platform, in_vm: bool) -> Check {
                     "not available. Enable virtualization in BIOS or check permissions on /dev/kvm."
                         .to_string()
                 },
-            },
+            }
         };
     }
 
@@ -329,14 +329,10 @@ pub(super) fn ts_runner_check() -> Check {
     }
 }
 
-pub(super) fn disk_space_check(in_vm: bool) -> Check {
-    let result = if in_vm {
-        parse_disk_space("df -BG ~/.mvm 2>/dev/null || df -BG / 2>/dev/null")
-    } else if cfg!(target_os = "macos") {
-        parse_disk_space("df -g ~ 2>/dev/null")
-    } else {
-        parse_disk_space("df -BG ~/.mvm 2>/dev/null || df -BG / 2>/dev/null")
-    };
+pub(super) fn disk_space_check() -> Check {
+    let result = crate::bench::host_probe::filesystem_space(&mvm_core::config::mvm_home())
+        .ok()
+        .map(|(_, available)| available / (1024 * 1024 * 1024));
 
     match result {
         Some(gib) if gib >= 10 => Check {
@@ -358,17 +354,6 @@ pub(super) fn disk_space_check(in_vm: bool) -> Check {
             info: "unable to determine (skipped)".to_string(),
         },
     }
-}
-
-/// Parse free disk space in GiB from `df` output.
-/// Expects the 4th column of the 2nd line to be the available space with a G suffix.
-fn parse_disk_space(cmd: &str) -> Option<u64> {
-    let output = shell::run_host("bash", &["-c", cmd]).ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().nth(1)?;
-    let avail = line.split_whitespace().nth(3)?;
-    let num_str = avail.trim_end_matches('G').trim_end_matches('i');
-    num_str.parse().ok()
 }
 
 #[cfg(test)]
@@ -589,10 +574,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_disk_space_typical_output() {
-        let result = parse_disk_space(
-            "printf 'Filesystem     1G-blocks  Used Available Use%% Mounted on\n/dev/sda1           100G   55G       45G  55%% /\n'",
-        );
-        assert_eq!(result, Some(45));
+    fn kvm_check_on_linux_reports_whether_dev_kvm_is_a_character_device() {
+        use std::os::unix::fs::FileTypeExt;
+        let present = std::fs::metadata("/dev/kvm").is_ok_and(|m| m.file_type().is_char_device());
+        let c = kvm_check(Platform::LinuxNative, false);
+        assert_eq!(c.ok, present, "{}", c.info);
+    }
+
+    #[test]
+    fn disk_space_check_reports_free_gib_of_the_mvm_home_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        // Not created: the probe walks up to the nearest existing ancestor.
+        env.set("MVM_HOME", dir.path().join("not-yet"));
+        let c = disk_space_check();
+        assert!(c.info.contains("GiB free"), "{}", c.info);
     }
 }

@@ -103,7 +103,6 @@ const ALLOWLIST: &[(&str, &[Below])] = &[
     ("commands/vm/exec/image_source.rs", BUILD),
     ("commands/vm/up/kernel.rs", BUILD),
     ("doctor/nix_checks.rs", RUNTIME),
-    ("doctor/platform_checks.rs", RUNTIME),
     ("doctor/registry.rs", RUNTIME),
     ("doctor/security.rs", RUNTIME),
     ("doctor/security_checks.rs", BOTH),
