@@ -10,7 +10,7 @@ cargo check --workspace
 cargo test --workspace
 ```
 
-Use the builder VM for Nix builds, Firecracker operations, microVM runtime commands, and Linux-specific tests.
+Nix builds and evals run inside the builder VM that `mvmctl` launches; there is no shell into it, and `mvmctl` runs on the host. `#[cfg(target_os = "linux")]` tests are compiled by `just check gated` and run in CI's Linux lanes or on a [disposable KVM host](/contributing/ai-coding-workflow/#disposable-remote-kvm-test-host).
 
 Docs live under `public/`:
 

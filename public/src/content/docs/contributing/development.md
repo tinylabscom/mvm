@@ -783,15 +783,13 @@ mvmctl's supported local microVM hosts are native Linux with `/dev/kvm` and Appl
 
 ### Host vs. VM
 
-All Linux build operations run inside the builder VM on macOS:
+`mvmctl` and workload microVMs run from the host. Nix evaluation and
+`nix build` run inside the builder VM on every host; there is no shell into it.
 
-```rust
-// On Linux this runs directly on the host; on supported macOS hosts it
-// routes into the libkrun-backed builder VM.
-mvm_runtime::shell::run_in_vm("ip link add br-tenant-1 type bridge")?;
-```
-
-On native Linux, `run_in_vm` executes directly on the host. On supported macOS Apple Silicon hosts, it delegates into the builder VM.
+`mvm_runtime::shell::run_in_vm` is not a route into that builder VM. On Linux it
+runs the script directly on the host. On macOS it targets a legacy `mvm-dev` VM
+that nothing boots, so a caller must expect it to fail; gate such an operation
+with `mvm_runtime::linux_env::require_guest_exec_available`.
 
 ### Key Patterns
 

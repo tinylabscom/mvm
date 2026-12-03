@@ -1,13 +1,11 @@
 //! Attestation surface.
 //!
-//! Three layers:
+//! Two layers:
 //!
 //! - [`identity`] — Ed25519 identity-key lifecycle (`load_or_init_at`,
 //!   refuse-on-loose-perms; mirrors the host signer pattern).
 //! - [`header`]   — `AttestationBody` + `AttestationReport`,
 //!   `sign_report` / `verify_report`.
-//! - [`provider`] — `HwProviderKind`, the provider name a runtime quote
-//!   verifier reports. No hardware provider ships.
 //!
 //! Re-exports below collapse the module path so callers can write
 //! `use crate::crypto::attestation::{IdentityKey, sign_report, ...}`.
@@ -19,7 +17,6 @@
 pub mod error;
 pub mod header;
 pub mod identity;
-pub mod provider;
 
 pub use error::AttestationError;
 pub use header::{
@@ -29,4 +26,3 @@ pub use identity::{
     IdentityKey, KEY_BYTES, PUBLIC_FILENAME, PUBLIC_MODE, SECRET_FILENAME, SECRET_MODE,
     default_identity_dir, identity_signer_id, load_or_init, load_or_init_at,
 };
-pub use provider::HwProviderKind;

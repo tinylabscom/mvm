@@ -158,7 +158,7 @@ For managed encrypted local volumes and workspace cleanup policy, see
 
 ## Host-Side Layout
 
-On the host (on Linux) or inside the builder VM (on macOS), mvm stores data at:
+On the host, on both Linux and macOS, mvm stores data at:
 
 ```
 ~/.mvm/                  # MVM_HOME

@@ -263,8 +263,7 @@ error: No space left on device
 # Check Nix store size (mvmctl doctor warns if >20 GiB)
 mvmctl doctor
 
-# Remove old build artifacts and run Nix garbage collection
-# inside the builder VM (no shell needed):
+# Remove old cached dev builds
 mvmctl env cleanup
 ```
 
