@@ -61,6 +61,68 @@ mvmctl trust receipt verify /tmp/run-receipt.json --pubkey ./host-signer.pub
 Verification should happen before a receipt is trusted by CI, copied into a
 release artifact bundle, or attached to an external audit record.
 
+## Compare a completed run with a policy refusal
+
+Use this local development experiment to answer four questions: Was the run
+admitted? Did the guest become ready? What did the command return? Did the VM
+stop? It uses a disposable MVM home, no guest network grants, and no secrets.
+The first run may need to fetch Alpine and runtime assets on the host. This is
+not a production or latency test.
+
+```sh
+(
+  umask 077
+  evidence=$(mktemp -d /tmp/mvm-evidence.XXXXXX) || exit 1
+  export MVM_HOME="$evidence/home" MVM_RESIDENCY=cold
+  cd "$evidence" || exit 1
+  printf 'Evidence directory: %s\n' "$evidence"
+  mvmctl --version >version.txt
+
+  printf '[env]\ndeny = ["MVM_EXPERIMENT_BLOCKED"]\n' >deny.toml
+  mvmctl machine run --name evidence-refusal --profile dev --image alpine \
+    --no-detect --cpus 1 --memory 256M --timeout 30 --policy "$evidence/deny.toml" \
+    --env MVM_EXPERIMENT_BLOCKED=synthetic --json \
+    --receipt "$evidence/refusal.receipt.json" -- /bin/true \
+    >refusal.json 2>refusal.stderr && rc=0 || rc=$?
+  printf '%s\n' "$rc" >refusal.status
+
+  # Keep the foreground workload alive briefly so another CLI can observe it.
+  mvmctl machine run --name evidence-success --profile dev --image alpine \
+    --no-detect --cpus 1 --memory 256M --timeout 30 --json \
+    --receipt "$evidence/success.receipt.json" -- /bin/sleep 8 \
+    >success.json 2>success.stderr &
+  run_pid=$!
+  mvmctl machine wait evidence-success --for control-plane --timeout 90 --json \
+    >readiness.json 2>readiness.stderr && rc=0 || rc=$?
+  printf '%s\n' "$rc" >readiness.status
+  wait "$run_pid" && rc=0 || rc=$?
+  printf '%s\n' "$rc" >success.status
+
+  mvmctl trust receipt verify success.receipt.json >receipt-verification.txt 2>&1
+  mvmctl trust audit sessions --tenant local --json >sessions.json
+  mvmctl machine ps --json >machines-after.json
+)
+```
+
+Set `evidence` to the printed directory. In `sessions.json`, find the
+`plan_id` for `evidence-success` and set `plan_id` to that value. Use the same
+MVM home to verify and inspect that specific session:
+
+```sh
+MVM_HOME="$evidence/home" mvmctl trust audit verify "$plan_id" --json
+MVM_HOME="$evidence/home" mvmctl trust audit show "$plan_id" --kind 'plan.*'
+```
+
+| Question | Completed run | Expected refusal |
+| --- | --- | --- |
+| Admitted? | Look for `plan.admitted` in the verified session. | `refusal.stderr` must name the denied `MVM_EXPERIMENT_BLOCKED` variable. An unrelated nonzero exit is not a policy refusal. |
+| Ready? | Check that `readiness.status` is `0` and `control_plane` is `ready` in `readiness.json`. That witnesses live guest-agent readiness, not application readiness. If the probe misses the guest, mark readiness unknown. | Not reached for this pre-launch refusal. |
+| Result? | Match the guest exit code in `success.json` with the verified receipt. | No guest result or execution receipt is expected. The CLI exit status is not a guest exit code. |
+| Stopped? | A verified `exited` seal records that the host stopped the VM. `machines-after.json` is a separate check for anything still listed. A missing seal is not proof of stop. | Not applicable: this invocation was refused before launch. |
+
+Keep the evidence directory private: its MVM home contains a local signing
+key, and logs can include local paths. Do not share the whole directory.
+
 ## Verify signed-root extension
 
 Keep a previously verified signed root as `saved.json` on independent storage,
