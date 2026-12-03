@@ -1,4 +1,4 @@
-use crate::ir::addon::{AddonUse, ThreatTier};
+use crate::ir::addon::AddonUse;
 use crate::ir::hooks::Hooks;
 // Only pulled in by the `#[cfg(feature = "schema")]` `JsonSchemaShape`
 // impl and the `#[cfg_attr(feature = "schema", derive(...))]` derives
@@ -79,14 +79,6 @@ pub struct App {
     /// behavior) until a future ADR flips that default.
     #[serde(default)]
     pub dependencies: Option<Dependencies>,
-    /// Threat tier of the consumer (this app). Recorded in the plan;
-    /// no scheduler consumes it today. Defaults to
-    /// `Untrusted` (most protective). Workloads that run only
-    /// first-party reviewed code can opt into `Trusted`. **Skip-serialized when default
-    /// (`Untrusted`)** so legacy corpus fixtures stay byte-identical;
-    /// the default is the maximally-protective value.
-    #[serde(default, skip_serializing_if = "ThreatTier::is_default")]
-    pub threat_tier: ThreatTier,
     /// Composable addon-uses. Each entry pulls a sha-attested addon
     /// from the registry (or a local-path during development); mvmd
     /// instantiates each addon-use as a separate microVM and bridges
@@ -932,7 +924,6 @@ mod tests {
                 rootfs_size_mb: 512,
             },
             dependencies: None,
-            threat_tier: Default::default(),
             addons: vec![],
             hooks: Default::default(),
             files: vec![],
@@ -980,6 +971,15 @@ mod tests {
         // (back-compat with existing workloads).
         let json = serde_json::to_value(minimal_app()).unwrap();
         assert!(json.get("files").is_none(), "empty files must be skipped");
+    }
+
+    #[test]
+    fn an_app_naming_a_threat_tier_is_refused() {
+        let mut json = serde_json::to_value(minimal_app()).unwrap();
+        assert!(json.get("threat_tier").is_none(), "{json}");
+        json["threat_tier"] = "untrusted".into();
+        let err = serde_json::from_value::<App>(json).unwrap_err();
+        assert!(err.to_string().contains("threat_tier"), "{err}");
     }
 
     #[test]

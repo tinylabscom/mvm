@@ -305,7 +305,6 @@ mod tests {
                 },
                 dependencies: None,
                 health_check: None,
-                threat_tier: Default::default(),
                 addons: vec![],
                 hooks: Default::default(),
                 files: vec![],

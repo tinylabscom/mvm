@@ -90,7 +90,6 @@ pub fn lower(spec: &PackSpec) -> Result<Workload, PackError> {
                 rootfs_size_mb: PACK_ROOTFS_SIZE_MIB,
             },
             dependencies,
-            threat_tier: Default::default(),
             addons: Vec::new(),
             hooks: Default::default(),
             files: Vec::new(),

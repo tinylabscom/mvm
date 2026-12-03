@@ -43,7 +43,6 @@ fn rust_fixture() -> Workload {
                 rootfs_size_mb: 1024,
             },
             dependencies: None,
-            threat_tier: Default::default(),
             addons: vec![],
             hooks: Default::default(),
             files: vec![],

@@ -184,7 +184,6 @@ def app(
     dependencies: _ir.Dependencies | None = None,
     depends_on: list[WorkloadRef] | None = None,
     addons: list[_ir.AddonUse] | None = None,
-    threat_tier: _ir.ThreatTier | str | None = None,
     before_build: str | list[str] | _ir.HookCmd | list[_ir.HookCmd] | None = None,
     before_start: str | list[str] | _ir.HookCmd | list[_ir.HookCmd] | None = None,
     after_start: str | list[str] | _ir.HookCmd | list[_ir.HookCmd] | None = None,
@@ -233,15 +232,6 @@ def app(
         )
     resolved_entrypoints = list(entrypoints)
     resolved_network = _resolve_network_with_depends_on(network, depends_on)
-    resolved_threat_tier: _ir.ThreatTier | None
-    if isinstance(threat_tier, str):
-        # Accept the string form for ergonomics. The lower-layer
-        # `ThreatTier` is a Union of single-variant enums (one per
-        # value) — `_resolve_union_member` walks the variants and
-        # returns the matching one.
-        resolved_threat_tier = _resolve_union_member(_ir.ThreatTier, threat_tier)
-    else:
-        resolved_threat_tier = threat_tier
     resolved_hooks: _ir.Hooks | None = None
     bb = _resolve_hook_kwarg(before_build, "before_build")
     bs = _resolve_hook_kwarg(before_start, "before_start")
@@ -266,7 +256,6 @@ def app(
         network=resolved_network,
         dependencies=dependencies,
         addons=list(addons) if addons else None,
-        threat_tier=resolved_threat_tier,
         hooks=resolved_hooks,
     )
     _state["apps"].append(record)
@@ -1070,7 +1059,7 @@ def _to_plain(obj: Any) -> Any:
     Fields in :data:`_SKIP_IF_NONE_FIELDS` are omitted entirely when their
     value is ``None``. Mirrors the Rust IR's ``#[serde(skip_serializing_if =
     "Option::is_none")]`` for additive fields whose absence preserves
-    byte-identity with legacy IR (ADR-0018: ``addons`` + ``threat_tier``).
+    byte-identity with legacy IR (ADR-0018: ``addons``).
     """
     if isinstance(obj, Enum):
         return obj.value
@@ -1100,7 +1089,6 @@ def _to_plain(obj: Any) -> Any:
 _SKIP_IF_NONE_FIELDS: frozenset[str] = frozenset(
     {
         "addons",
-        "threat_tier",
         "hooks",
         "files",
         "health_check",

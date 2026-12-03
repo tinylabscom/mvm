@@ -24,8 +24,8 @@
 //!   lands in a follow-up.
 //! - `verify` — `mvm addon verify <ref>` reproducible-build check.
 //!
-//! The consumer-side IR shape (`AddonUse`, `AddonRef`, `AddonTier`,
-//! `ThreatTier`) lives in `mvm-sdk::ir` and is re-exported through
+//! The consumer-side IR shape (`AddonUse`, `AddonRef`, `AddonTier`)
+//! lives in `mvm-sdk::ir` and is re-exported through
 //! `mvm_sdk::addon` for convenience.
 
 pub mod archive;
@@ -40,10 +40,10 @@ pub mod verify;
 pub use lockfile::{LocalLockfileEntry, Lockfile, LockfileEntry, RegistryLockfileEntry};
 pub use manifest::{
     AddonExport, AddonManifest, AddonParam, AddonParamType, AddonSection, CredentialsKind,
-    SeccompProfile, SecuritySection, TrustTier,
+    SeccompProfile, SecuritySection,
 };
 
 // Re-export the consumer-side IR shapes so authors can write
 // `use mvm_sdk::addon::{AddonUse, AddonRef, ...}` rather than reaching
 // across two crates.
-pub use crate::ir::{AddonRef, AddonTier, AddonUse, ThreatTier};
+pub use crate::ir::{AddonRef, AddonTier, AddonUse};
