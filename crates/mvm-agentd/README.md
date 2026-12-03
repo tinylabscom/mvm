@@ -25,7 +25,6 @@ Specialized binaries keep privilege and dependency boundaries small:
 
 - `mvm-guest-agent` owns normal workload lifecycle and health.
 - `mvm-runner` and `mvm-oci-entrypoint` prepare and exec the workload.
-- `mvm-builder-agent` handles isolated builder sessions and file transfer.
 - `mvm-guest-netinit` and `mvm-egress-client` configure or mediate network
   access.
 - `mvm-addon-dns` and `mvm-addon-vsock-bridge` expose optional local addon

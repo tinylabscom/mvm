@@ -322,8 +322,6 @@ A = {
     "mvm-agentd/src/worker_pool.rs": ("guest workload", "warm worker-pool process"),
     "mvm-setpriv/src/lib.rs": ("guest helper", "privilege-drop-and-exec of the target command"),
     # builder VM
-    "mvm-agentd/src/bin/mvm-builder-agent.rs": ("builder job", "run a builder job's command"),
-    "mvm-agentd/src/builder_agent.rs": ("builder job", "run a builder job's command"),
     "mvm-builder-guest/src/bin/mvm-host-vm-init.rs": ("builder init", "builder VM PID 1: busybox/mount/network setup, nix-store, mkfs, workload netns, agent fork"),
     "mvm-builder-guest/src/bin/mvm-host-vm-init/boot_stage.rs": ("builder init", "exec the next boot stage"),
     "mvm-builder-guest/src/bin/mvm-host-vm-init/builder_hooks.rs": ("builder init", "fsck and loop-device hooks"),
@@ -413,9 +411,7 @@ AUTH = {
     "mvm-cli": "CLI (`mvmctl`)", "mvm-hostd": "host daemon role",
     "mvm-conformance": "dev harness, not shipped",
 }
-AUTH_OVERRIDE = {f: "builder VM" for f in (
-    "mvm-agentd/src/bin/mvm-builder-agent.rs", "mvm-agentd/src/builder_agent.rs")}
-AUTH_OVERRIDE["mvm-hostd/src/bin/mvm-hvf-supervisor.rs"] = "per-VM supervisor bin"
+AUTH_OVERRIDE = {"mvm-hostd/src/bin/mvm-hvf-supervisor.rs": "per-VM supervisor bin"}
 AUTH_OVERRIDE["mvm-hostd/src/bin/mvm-network-endpoint.rs"] = "per-VM endpoint bin"
 AUTH_OVERRIDE["mvm-hostd/src/bin/mvm-host-agent.rs"] = "host daemon bin"
 AUTH_OVERRIDE["mvm-cli/src/commands/bootstrap.rs"] = "CLI hidden verb"

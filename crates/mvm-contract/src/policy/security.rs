@@ -93,8 +93,8 @@ pub struct SessionHelloConfirm {
 /// absence of the policy file as an unprovisioned dev image
 /// (`SecurityPolicy::dev_defaults`).
 ///
-/// **Builder uses a different protocol.** `mvm-builder-agent`'s wire
-/// type is `HostVmRequest`, not `GuestRequest`; the `Builder`
+/// **Builder uses a different protocol.** The builder VM speaks
+/// `HostVmRequest`, not `GuestRequest`; the `Builder`
 /// profile is reserved for any future `GuestRequest` variant that
 /// only makes sense during a build. No current variant is
 /// `BuilderOnly`, so the value is wire-stable but unused for the

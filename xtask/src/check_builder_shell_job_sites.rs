@@ -2,8 +2,7 @@
 //!
 //! The builder VM's stable API is the typed `mvm-builderd` request set, not a
 //! free-form shell job. The legacy "controlled shell-job" channel
-//! (`builder_protocol::HostVmRequest::Run` and the older
-//! `builder_agent::HostVmRequest::Build`) is being migrated onto
+//! (`builder_protocol::HostVmRequest::Run`) is being migrated onto
 //! `builderd_client::BuilderdClient`; until that lands, this gate freezes the
 //! set of source files that *construct* a shell-job request so a new
 //! normal-path shell job can't be added in a new location while the migration
@@ -20,16 +19,15 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 
 /// Source files allowed to construct a legacy builder shell-job request.
-/// Host-side dispatch: `persistent_builder.rs` (dev_build). Protocol-definition + guest-agent files carry the type
-/// and its tests.
+/// Host-side dispatch: `persistent_builder.rs` (dev_build). The protocol
+/// definition file carries the type and its tests.
 const ALLOWLIST: &[&str] = &[
     "crates/mvm-build/src/persistent_builder.rs",
     "crates/mvm-builder-guest/src/builder_protocol.rs",
-    "crates/mvm-agentd/src/builder_agent.rs",
 ];
 
 pub(crate) fn run(workspace: &Path) -> Result<()> {
-    let re = Regex::new(r"HostVmRequest::(Run|Build)\s*\{").expect("static regex");
+    let re = Regex::new(r"HostVmRequest::Run\s*\{").expect("static regex");
     let mut rs_files = Vec::new();
     collect_rs_files(&workspace.join("crates"), &mut rs_files)?;
 
@@ -61,7 +59,7 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
             "check-builder-shell-job-sites: {} file(s) construct a legacy builder shell-job \
              request outside the allowlist: {}.\n\
              Drive builder work through the typed `mvm-builderd` API (`BuilderdClient`) instead \
-             of `HostVmRequest::Run`/`Build`. If this is a sanctioned dispatch site, add it to \
+             of `HostVmRequest::Run`. If this is a sanctioned dispatch site, add it to \
              ALLOWLIST in xtask/src/check_builder_shell_job_sites.rs with a justification.",
             offenders.len(),
             offenders.join(", ")
@@ -149,10 +147,7 @@ mod tests {
     #[test]
     fn removed_dispatch_site_is_stale() {
         // A dispatch site that stops matching is reported as stale.
-        let hits = vec![
-            "crates/mvm-builder-guest/src/builder_protocol.rs".to_string(),
-            "crates/mvm-agentd/src/builder_agent.rs".to_string(),
-        ];
+        let hits = vec!["crates/mvm-builder-guest/src/builder_protocol.rs".to_string()];
         assert_eq!(
             stale(&hits, ALLOWLIST),
             vec!["crates/mvm-build/src/persistent_builder.rs"]
@@ -161,9 +156,8 @@ mod tests {
 
     #[test]
     fn regex_matches_construction_not_match_arm() {
-        let re = Regex::new(r"HostVmRequest::(Run|Build)\s*\{").unwrap();
+        let re = Regex::new(r"HostVmRequest::Run\s*\{").unwrap();
         assert!(re.is_match("let r = HostVmRequest::Run {"));
-        assert!(re.is_match("HostVmRequest::Build {"));
         // A match arm binding (`HostVmRequest::Run { job_id, .. } =>`) also has
         // a brace, so it is intentionally treated as a reference site too; the
         // file-level allowlist covers both. A bare path with no brace does not.

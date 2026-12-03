@@ -367,12 +367,6 @@ anchor = "NETWORK_UTILITY_REPLACEMENTS"
 activation = "mediated"
 
 [[launch_edge]]
-producer = "mvm-agentd/mvm-builder-agent"
-launcher = "crates/mvm-agentd/Cargo.toml"
-anchor = "mvm-builder-agent"
-activation = "unwired"
-
-[[launch_edge]]
 producer = "mvm-builder-guest/mvm-host-vm-init"
 launcher = "crates/mvm-builder-guest/src/builder_boot/cmdline.rs"
 anchor = "init={BAKED_INIT}"

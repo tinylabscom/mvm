@@ -2104,16 +2104,14 @@ mod linux {
     // AF_VSOCK constants are inlined rather than going through
     // `nix` because the size-budget comment in this crate's
     // Cargo.toml (≤ 1.5 MiB) discourages new dep
-    // features. The pattern mirrors
-    // `crates/mvm-agentd/src/bin/mvm-builder-agent.rs` exactly.
+    // features.
     // -----------------------------------------------------------
     // AF_VSOCK helpers
     // -----------------------------------------------------------
     //
     // Shared between the single-shot send and the
     // dispatch loop. Inlined FFI rather than `nix` because the
-    // 1.5 MiB size budget discourages new dep features; the
-    // pattern mirrors `mvm-agentd/src/bin/mvm-builder-agent.rs`.
+    // 1.5 MiB size budget discourages new dep features.
 
     /// Must match
     /// `mvm_agentd::builder_agent::BUILDER_DISPATCH_PORT`. Hardcoded
