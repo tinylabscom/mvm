@@ -1377,11 +1377,26 @@ mod tests {
         ActorRequest,
         PathBuf,
     ) {
+        let (engine, owner, mailboxes, request, audit_file) = authored_fixture(home, |_| {});
+        (engine.unwrap(), owner, mailboxes, request, audit_file)
+    }
+
+    fn authored_fixture(
+        home: &std::path::Path,
+        author: impl FnOnce(&mut crate::actor_bootstrap::ActorBootstrap),
+    ) -> (
+        Result<ActorLifecycle>,
+        ActorOwner,
+        Arc<InterruptedMailboxes>,
+        ActorRequest,
+        PathBuf,
+    ) {
         let mut authored = crate::actor_bootstrap::tests::authored();
         authored.launch.kernel_path = None;
         for template in &mut authored.templates {
             template.definition.launch.kernel_path = None;
         }
+        author(&mut authored);
         mvm_core::user_config::save(
             &mvm_core::user_config::MvmConfig {
                 host_budget_memory_mib: Some(4096),
@@ -1475,11 +1490,280 @@ mod tests {
                 variant: Variant::Dev,
             },
             &owner,
-        )
-        .unwrap();
+        );
         let audit_file =
             crate::audit::emitter::audit_path_for_tenant(&audit, &started.admitted.plan().tenant.0);
         (engine, owner, mailboxes, request, audit_file)
+    }
+
+    #[test]
+    fn a_child_template_exceeding_parent_authority_is_refused_before_any_launch() {
+        use crate::actor_authority::{AuthorityDimension, ChildAuthorityError};
+        type Widen = fn(&mut super::super::TemplateDefinition);
+        let cases: [(AuthorityDimension, Widen); 3] = [
+            (AuthorityDimension::Services, |child| {
+                child
+                    .plan
+                    .services
+                    .push(mvm_contract::protocol::broker::ServiceId::parse("host.kv.v1").unwrap());
+            }),
+            (AuthorityDimension::Policy, |child| {
+                child.launch.network_policy = NetworkPolicy::allow_list(vec![
+                    mvm_contract::policy::network_policy::HostPort::new("example.com", 443),
+                ]);
+            }),
+            (AuthorityDimension::Resources, |child| {
+                child.plan.resources.cpus += 1;
+            }),
+        ];
+        for (dimension, widen) in cases {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let mut env = mvm_core::util::test_env::TestEnv::new();
+            env.isolate_mvm_home(home.path());
+            // The host signs the widened template into the parent plan, so only
+            // the comparison against the parent's authority can refuse it.
+            let (engine, mut parent, mailboxes, _, audit_file) =
+                authored_fixture(home.path(), |authored| {
+                    widen(&mut authored.templates[0].definition);
+                });
+            let Err(error) = engine else {
+                panic!("{dimension:?} widening was accepted");
+            };
+            assert_eq!(
+                error.downcast_ref::<ChildAuthorityError>(),
+                Some(&ChildAuthorityError { dimension }),
+                "{error:#}"
+            );
+            assert_eq!(mailboxes.derives.load(Ordering::SeqCst), 0);
+            assert!(!audit_file.exists(), "refusal precedes any actor effect");
+            let _proof = parent.stop_and_reap().unwrap();
+        }
+    }
+
+    /// Every spelling under which a serializer or formatter could carry `bytes`.
+    fn encodings(bytes: &[u8]) -> Vec<String> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+        let mut forms = vec![
+            hex::encode(bytes),
+            hex::encode_upper(bytes),
+            bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ];
+        // Whole base64 quanta at each alignment, so a value encoded inside a
+        // larger buffer is still found.
+        for skip in 0..3 {
+            let tail = &bytes[skip..];
+            let whole = &tail[..tail.len() / 3 * 3];
+            forms.push(STANDARD.encode(whole));
+            forms.push(URL_SAFE.encode(whole));
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            forms.push(text.split_whitespace().collect());
+        }
+        forms
+    }
+
+    /// Every key and string value, unescaped and without whitespace.
+    fn flattened(value: &serde_json::Value, into: &mut String) {
+        match value {
+            serde_json::Value::String(text) => into.extend(text.split_whitespace()),
+            serde_json::Value::Array(items) => {
+                into.push_str(&value.to_string());
+                items.iter().for_each(|item| flattened(item, into));
+            }
+            serde_json::Value::Object(fields) => {
+                for (key, item) in fields {
+                    into.push_str(key);
+                    into.push(':');
+                    flattened(item, into);
+                    into.push(';');
+                }
+            }
+            other => into.push_str(&other.to_string()),
+        }
+    }
+
+    fn carries(haystack: &str, needle: &[u8]) -> bool {
+        encodings(needle)
+            .iter()
+            .any(|form| haystack.contains(form.as_str()))
+    }
+
+    /// The mock backend cannot serve a mailbox, so the child is admitted and
+    /// then refused at dispatch, and release stops a substituted mock owner. No
+    /// running-child or entrypoint entry is reached here.
+    #[test]
+    fn refused_child_dispatch_audit_carries_no_request_token_or_template_payload() {
+        use base64::Engine as _;
+        const LAUNCH_KEY: &str = "sentinel-launch-key-7d1f0c";
+        const RELEASE_KEY: &str = "sentinel-release-key-93ab4e";
+        const FILE_NAME: &str = "sentinel-template-file-51c2";
+        const FILE_BODY: &str = "sentinel-template-body-e8047a";
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let (engine, mut parent, _, mut launch, audit_file) =
+            authored_fixture(home.path(), |authored| {
+                // The child boots only on the backend its signed profile names,
+                // and with no kernel path it cannot pin a kernel.
+                for plan in [
+                    &mut authored.parent,
+                    &mut authored.templates[0].definition.plan,
+                ] {
+                    plan.runtime_profile.0 = "mock".into();
+                    plan.environment = None;
+                }
+                let child = &mut authored.templates[0].definition.launch;
+                // Child admission verifies the selected runtime bytes.
+                child.runtime = mvm_runtime::runtime_evidence::checked_source_runtime_fixture(
+                    "actor-runtime",
+                    std::path::Path::new(&child.rootfs_path),
+                )
+                .unwrap()
+                .1;
+                child
+                    .config_files
+                    .push(super::super::template::TemplateFile {
+                        name: FILE_NAME.into(),
+                        content: FILE_BODY.into(),
+                        mode: 0o444,
+                    });
+            });
+        let mut engine = engine.unwrap();
+        let mut config = mvm_core::user_config::load_strict(None).unwrap();
+        config.max_mailbox_retention_ms = Some(60_000);
+        mvm_core::user_config::save(&config, None).unwrap();
+        let ActorOperation::Launch {
+            idempotency_key, ..
+        } = &mut launch.operation
+        else {
+            panic!("fixture request is a launch");
+        };
+        *idempotency_key = ActorBindingId::new(LAUNCH_KEY).unwrap();
+
+        let (outcome, logged) = crate::test_fixtures::capturing_warnings(|| {
+            engine.handle(launch.clone(), &parent).outcome
+        });
+        assert!(matches!(outcome, ActorOutcome::Unknown { .. }));
+        assert!(
+            logged.contains("grants a mailbox, which the Mock backend cannot serve"),
+            "{logged}"
+        );
+        let record = engine.host.journal.read().unwrap().children.remove(0);
+        let handle = record.handle;
+        let observe = ActorRequest {
+            version: ActorProtocolVersion::V1,
+            operation: ActorOperation::ObserveChild {
+                handle: handle.clone(),
+            },
+        };
+        // A wrong token would be refused instead.
+        assert!(matches!(
+            engine.handle(observe.clone(), &parent).outcome,
+            ActorOutcome::Unknown { .. }
+        ));
+        let owner = engine
+            .host
+            .backend
+            .start_owned_actor(
+                &mvm_core::vm_backend::VmStartConfig {
+                    name: record.child_workload.clone(),
+                    cpus: 1,
+                    memory_mib: 64,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        engine.owners.insert(record.child_workload, owner);
+        let release = ActorRequest {
+            version: ActorProtocolVersion::V1,
+            operation: ActorOperation::ReleaseChild {
+                handle: handle.clone(),
+                idempotency_key: ActorBindingId::new(RELEASE_KEY).unwrap(),
+            },
+        };
+        assert!(matches!(
+            engine.handle(release.clone(), &parent).outcome,
+            ActorOutcome::Released { .. }
+        ));
+
+        // The sentinels really crossed the coordinator.
+        let token = handle.token.as_bytes().as_slice();
+        let frames = [&launch, &observe, &release].map(|r| serde_json::to_vec(r).unwrap());
+        for (frame, sent) in [
+            (&frames[0], LAUNCH_KEY.as_bytes()),
+            (&frames[1], token),
+            (&frames[2], token),
+            (&frames[2], RELEASE_KEY.as_bytes()),
+        ] {
+            assert!(carries(std::str::from_utf8(frame).unwrap(), sent));
+        }
+        for lead in 0..3 {
+            let buffer = [&[0; 3][..lead], token, &[0; 2]].concat();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(buffer);
+            assert!(carries(&encoded, token), "scan misses alignment {lead}");
+        }
+        let template_binding = &engine.host.parent.grant().unwrap().templates[0];
+        let template = engine.host.templates.resolve(template_binding).unwrap();
+        let files = &template.definition().launch.config_files;
+        assert!(files.iter().any(|file| file.content == FILE_BODY));
+
+        let entries = crate::audit::audit_file::verify_audit_chain_entries(
+            &audit_file,
+            &engine.host.emitter.verifying_key(),
+        )
+        .unwrap();
+        let expected: [(&str, &[&str]); 3] = [
+            (
+                "actor.launch.intent",
+                &["request_digest", "template_digest"],
+            ),
+            ("actor.release.intent", &["request_digest"]),
+            (
+                "actor.release.terminal",
+                &["cleanup_class", "request_digest", "teardown_digest"],
+            ),
+        ];
+        let actor: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.event.starts_with("actor."))
+            .collect();
+        assert_eq!(
+            actor.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+            expected.map(|(event, _)| event)
+        );
+        for (entry, (event, labels)) in actor.iter().zip(expected) {
+            let added: Vec<_> = entry
+                .labels
+                .keys()
+                .filter(|key| !engine.host.parent.plan().audit_labels.contains_key(*key))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(added, labels, "{event}");
+        }
+        let secrets: [&[u8]; 8] = [
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            token,
+            LAUNCH_KEY.as_bytes(),
+            RELEASE_KEY.as_bytes(),
+            FILE_NAME.as_bytes(),
+            FILE_BODY.as_bytes(),
+        ];
+        for entry in &entries {
+            let mut text = String::new();
+            flattened(&serde_json::to_value(entry).unwrap(), &mut text);
+            for (index, secret) in secrets.iter().enumerate() {
+                assert!(!carries(&text, secret), "secret {index} in {}", entry.event);
+            }
+        }
+        let _proof = parent.stop_and_reap().unwrap();
     }
 
     #[test]
