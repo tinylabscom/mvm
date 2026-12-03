@@ -486,7 +486,7 @@ drifts, doubles the test surface, and is the most common source of bugs here.
   helpers (`mvm_home`, `vm_state_dir`, `mvm_keys_dir`, `mvm_cache_dir`, …) —
   never build them from `std::env::var("HOME")` + `.join(...)`, which ignores
   `MVM_HOME` and breaks worktree isolation. Shell/VM ops go through the
-  `ShellEnvironment`/`BuildEnvironment` traits.
+  `ShellEnvironment` trait.
 - **Small, single-purpose functions** you can write a focused test for; if you
   can't test it, split it. A helper extracted to be testable ships with tests
   in the same change — positive, negative, and edge paths.
