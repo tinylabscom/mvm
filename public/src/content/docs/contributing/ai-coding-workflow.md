@@ -91,8 +91,8 @@ cd ../.worktrees/mvm-example
 
 ## Disposable remote KVM test host
 
-For a Linux/KVM E2E test that cannot run on the builder VM or a GitHub-hosted
-runner, use the repository-owned disposable host from the task's worktree:
+For a Linux/KVM E2E test that cannot run on a GitHub-hosted runner, use the
+repository-owned disposable host from the task's worktree:
 
 ```bash
 just e2e gcp-kvm just e2e live-ci
@@ -350,9 +350,8 @@ that safe as long as the boundaries are respected:
   agents never run `git` inside a worktree.
 - **Per-worktree state.** `scripts/dev-env.sh` isolates `MVM_HOME`, cargo
   target, and cargo registry; two worktrees can `cargo test` concurrently.
-- **Shared by design:** the builder VM, the Nix store, `~/.cargo`, `~/.rustup`.
-  Never fork a second builder VM — vary microVM and TAP names instead if two
-  worktrees run microVMs concurrently.
+- **Builder VM per `MVM_HOME`.** Each worktree's `MVM_HOME` holds its own
+  builder VM state and Nix store; reuse one worktree for repeated image builds.
 - **Still shared, so still careful:** `.git/objects` (the serialization rule
-  above), the builder VM's `/var/lib/mvm/` and `br-mvm` bridge (name your VMs
-  distinctly), and anything published to a registry.
+  above), `~/.rustup`, and anything published to a registry. Vary microVM names
+  if two worktrees run microVMs concurrently.

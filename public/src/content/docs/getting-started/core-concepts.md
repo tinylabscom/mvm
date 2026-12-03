@@ -9,7 +9,7 @@ description: The runtime, builder VM, Workload IR, plans, policies, and cold-mod
 
 ## Builder VM
 
-The builder VM is the Linux execution boundary for Nix evaluation, image builds, and microVM-specific build work. Host-side cargo checks can run on macOS when they compile cleanly; Linux-only runtime work belongs inside the builder VM.
+The builder VM is the Linux execution boundary for Nix evaluation, image builds, and microVM-specific build work. `mvmctl`, cargo and workload microVMs run from the host; there is no shell into the builder VM.
 
 ## Workload IR
 
