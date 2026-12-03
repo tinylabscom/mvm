@@ -1,8 +1,9 @@
 //! Bounded `strace`-backed dynamic tracer for explicit user commands.
 
 use crate::capture::CaptureError;
+use mvm_core::bounded_run::{BoundedRunError, RunBounds, run_bounded};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Events that a dynamic tracer may observe.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,37 +67,25 @@ impl StraceTracer {
             .map_err(|e| CaptureError::Io(PathBuf::from("<strace-output>"), e))?;
         let output_path = output_file.path().to_path_buf();
 
-        let mut cmd = build_trace_command(command, &output_path, self.limits.max_seconds);
-        cmd.current_dir(project_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CaptureError::Io(PathBuf::from("strace"), e))?;
-
-        let status = child
-            .wait()
-            .map_err(|e| CaptureError::Io(PathBuf::from("strace"), e))?;
-
-        let stderr = child
-            .stderr
-            .take()
-            .map(|mut r| {
-                let mut buf = String::new();
-                std::io::Read::read_to_string(&mut r, &mut buf).ok();
-                buf
-            })
-            .unwrap_or_default();
-
-        // strace exits with the traced process's status; 124 means timeout killed it.
-        if !status.success() && status.code() == Some(124) {
-            return Err(CaptureError::LimitExceeded(format!(
+        let mut cmd = build_trace_command(command, &output_path);
+        // Its own process group, so the deadline also kills what strace traced.
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        cmd.current_dir(project_dir);
+        let bounds = RunBounds {
+            timeout: std::time::Duration::from_secs(self.limits.max_seconds),
+            max_stdout: 0,
+            max_stderr: 64 * 1024,
+        };
+        let out = run_bounded(cmd, bounds).map_err(|e| match e {
+            BoundedRunError::TimedOut(_) => CaptureError::LimitExceeded(format!(
                 "strace timed out after {} seconds",
                 self.limits.max_seconds
-            )));
-        }
+            )),
+            BoundedRunError::Spawn(e) | BoundedRunError::Wait(e) => {
+                CaptureError::Io(PathBuf::from("strace"), e)
+            }
+        })?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
 
         let output = read_limited(&output_path, self.limits.max_output_bytes)
             .map_err(|e| CaptureError::Io(output_path.clone(), e))?;
@@ -123,37 +112,18 @@ fn read_limited(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn build_trace_command(command: &[String], output_path: &Path, max_seconds: u64) -> Command {
-    let has_timeout = mvm_core::util::which("timeout").is_some();
-    if has_timeout {
-        let mut cmd = mvm_core::env_hygiene::helper_command("timeout");
-        cmd.arg("--signal=KILL")
-            .arg("--kill-after=1s")
-            .arg(format!("{}", max_seconds))
-            .arg("strace")
-            .arg("-f")
-            .arg("-e")
-            .arg("trace=openat,open,connect,execve,execveat")
-            .arg("-s")
-            .arg("256")
-            .arg("-o")
-            .arg(output_path)
-            .arg("--")
-            .args(command);
-        cmd
-    } else {
-        let mut cmd = mvm_core::env_hygiene::helper_command("strace");
-        cmd.arg("-f")
-            .arg("-e")
-            .arg("trace=openat,open,connect,execve,execveat")
-            .arg("-s")
-            .arg("256")
-            .arg("-o")
-            .arg(output_path)
-            .arg("--")
-            .args(command);
-        cmd
-    }
+fn build_trace_command(command: &[String], output_path: &Path) -> Command {
+    let mut cmd = mvm_core::env_hygiene::helper_command("strace");
+    cmd.arg("-f")
+        .arg("-e")
+        .arg("trace=openat,open,connect,execve,execveat")
+        .arg("-s")
+        .arg("256")
+        .arg("-o")
+        .arg(output_path)
+        .arg("--")
+        .args(command);
+    cmd
 }
 
 fn parse_strace_output(output: &str, max_events: usize) -> Vec<TraceEvent> {
@@ -261,7 +231,7 @@ mod tests {
         let _ = tracer.trace_command(&argv, project.path());
         assert_eq!(std::env::current_dir().expect("cwd"), caller_dir);
 
-        let mut cmd = build_trace_command(&argv, Path::new("/dev/null"), 1);
+        let mut cmd = build_trace_command(&argv, Path::new("/dev/null"));
         cmd.current_dir(project.path());
         assert_eq!(cmd.get_current_dir(), Some(project.path()));
     }
