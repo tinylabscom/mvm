@@ -108,7 +108,6 @@ Measured at `b9731f0039`. `sha256_hex` of a byte slice now has one authority, `m
 - `copy_tree` in `mvm-client/.../pack_scenario/fs.rs`: refuses symlinks, enforces depth and entry budgets and records file hashes; a bounded reader, not a plain copier.
 - `copy_tree` in `mvm-build/examples/mvm-app-deps-fixture-tool.rs`: skips symlinks and non-files; example only.
 - `copy_tree` in `mvm-builder-guest/src/bin/stage0-init.rs`: seed environment with no `mvm-fs` or `mvm-contract` edge; overwrites symlinks and copies every non-directory.
-- `copy_tree` in `mvm-build/src/shell_scripts.rs`: emits a `cp -a` shell string for the builder VM, not a Rust copy.
 - `read_manifest`: the definitions return different types and no two are identical, so none is merged.
 
 The host-side Rust copies differ in symlink, special-file and pre-existing-destination handling, so merging them would change behaviour; each stays as recorded.

@@ -34,8 +34,6 @@ use mvm_core::env_hygiene::helper_command;
 pub mod app_deps;
 #[cfg(unix)]
 pub mod app_deps_gate;
-#[cfg(unix)]
-pub mod backend;
 /// Production admission gate over the base-image sidecar pair: missing
 /// scan, foreign shape, digest mismatch, or a high/critical finding
 /// refuse `--prod`; dev warns and admits.
@@ -118,8 +116,6 @@ pub mod builderd_client;
 #[cfg(unix)]
 pub use mvm_builder_guest::builderd_protocol;
 #[cfg(unix)]
-pub mod cache;
-#[cfg(unix)]
 pub use mvm_builder_guest::egress_readiness;
 /// Extract an FC-loadable ELF `vmlinux` from a published x86_64 bzImage.
 #[cfg(unix)]
@@ -166,8 +162,6 @@ pub mod published_image_set;
 /// sparse file; formatting and copying happen inside the builder VM.
 #[cfg(unix)]
 pub mod rootfs;
-#[cfg(unix)]
-pub(crate) mod shell_scripts;
 /// In-process newc cpio writer for host-assembled initramfs archives.
 #[cfg(unix)]
 pub use mvm_builder_guest::rootfs_inject;
@@ -196,8 +190,6 @@ pub mod stage0_kernel;
 /// Whether a builder guest may fall back to a tmpfs Nix store, or must stop.
 #[cfg(unix)]
 pub use mvm_builder_guest::store_readiness;
-#[cfg(unix)]
-pub mod template_reuse;
 /// Persistent ext4 image materialization for user-attached block volumes.
 #[cfg(unix)]
 pub mod volume_image;
@@ -298,10 +290,6 @@ mod source_stamp;
 #[cfg(unix)]
 pub mod yocto;
 
-// Legacy re-exports — preserve `mvm_build::build::*`, `mvm_build::scripts::*`, etc.
+// Legacy re-export — preserves `mvm_build::dev_build::*`.
 #[cfg(unix)]
-pub use nix::manifest as nix_manifest;
-#[cfg(unix)]
-pub use nix::scripts;
-#[cfg(unix)]
-pub use pipeline::{build, dev_build, orchestrator};
+pub use pipeline::dev_build;
