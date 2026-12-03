@@ -60,9 +60,6 @@ pub mod receipt_type {
     pub const ASSURANCE_OBSERVER_COMPLETED: &str = "assurance.observer_completed";
     /// Emitted after the admitted disposable VM is confirmed stopped.
     pub const ASSURANCE_CLEANUP_COMPLETED: &str = "assurance.cleanup_completed";
-    /// Emitted after a trusted runtime verifier joins a native quote to the
-    /// admitted assurance session.
-    pub const ASSURANCE_ATTESTATION_VERIFIED: &str = "assurance.attestation_verified";
 }
 
 /// Namespaced keys for the extensions an exporter attaches.

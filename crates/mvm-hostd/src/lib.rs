@@ -44,7 +44,6 @@ pub mod actor_reservations;
 pub mod admission_budget;
 pub mod admitted_campaign_runner;
 pub mod assurance_agent_adapter;
-pub mod assurance_attestation;
 pub mod assurance_provider;
 pub mod assurance_session;
 pub mod audit;
