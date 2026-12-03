@@ -397,7 +397,8 @@ mod tests {
     #[test]
     fn a_non_writable_install_refuses_with_the_command_that_stages_the_backend() {
         use std::os::unix::fs::PermissionsExt;
-        let row = row_for(BackendKind::Firecracker);
+        // HVF links a binary, so the PATH directory is written too.
+        let row = row_for(BackendKind::Hvf);
         let (_root, install) = fake_install();
         require_writable_install(row, &install).expect("a writable install is accepted");
         for locked in [&install.release_dir, &install.install_dir] {
@@ -411,7 +412,7 @@ mod tests {
             let error = format!("{:#}", result.expect_err("a host-owned install is refused"));
             assert!(error.contains(&locked.display().to_string()), "{error}");
             assert!(
-                error.contains("MVM_VERSION=v9.9.9 MVM_INSTALL_BACKEND=firecracker "),
+                error.contains("MVM_VERSION=v9.9.9 MVM_INSTALL_BACKEND=hvf "),
                 "{error}"
             );
             assert!(!error.contains("sudo"), "{error}");
