@@ -20,7 +20,7 @@ pub(crate) use validate::is_secret_field_name;
 mod version;
 mod workload;
 
-pub use addon::{AddonRef, AddonTier, AddonUse, ThreatTier};
+pub use addon::{AddonRef, AddonTier, AddonUse};
 pub use canonicalize::canonicalize;
 pub use error_codes::ErrorCode;
 pub use hash::ir_hash;

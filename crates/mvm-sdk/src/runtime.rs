@@ -512,7 +512,6 @@ pub fn compile_recording(rec: &RuntimeRecording) -> Result<CompiledRecording, Lo
         resources,
         dependencies: None,
         health_check: None,
-        threat_tier: Default::default(),
         addons: Vec::new(),
         hooks: Hooks {
             before_build: Vec::new(),

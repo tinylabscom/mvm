@@ -72,7 +72,6 @@ Each `App` carries:
 | `network` | Optional egress policy |
 | `resources` | `vcpus`, `memory_mb`, `boot_timeout_secs` |
 | `dependencies` | Lockfile declaration (Python/Node) or `none` |
-| `threat_tier` | `Untrusted` (default) or `Trusted` |
 | `addons` | Composable addon-uses (ADR-0018) |
 
 Entrypoints come in two shapes:
@@ -735,7 +734,6 @@ A few choices look unusual until you've seen them play out.
 - **Agent** — The Rust binary in the guest that handles vsock RPCs. Forks the wrapper.
 - **ExecutionPlan** — Signed admission contract; carries the IR hash and policy refs.
 - **Audit chain** — Hash-chained log of `plan.admitted` / `plan.launched` / `plan.failed` entries.
-- **Threat tier** — `Untrusted` (default) or `Trusted`. Recorded in the plan; no scheduler consumes it today.
 - **Addon** — Composable sibling microVM bridged into the workload mesh (ADR-0018/0020).
 
 ## Where to read next

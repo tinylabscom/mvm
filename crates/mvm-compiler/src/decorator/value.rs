@@ -262,7 +262,6 @@ pub fn lower_to_workload(
         resources,
         dependencies,
         health_check: None,
-        threat_tier: Default::default(),
         addons: vec![],
         hooks,
         files: Vec::new(),

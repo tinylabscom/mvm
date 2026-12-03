@@ -511,7 +511,6 @@ mod tests {
                     rootfs_size_mb: 256,
                 },
                 dependencies: None,
-                threat_tier: Default::default(),
                 addons: Vec::new(),
                 hooks: Default::default(),
                 files: Vec::new(),
