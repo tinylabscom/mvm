@@ -1814,3 +1814,29 @@ no host installation was changed. Cargo workflow-path tests and the executable
 gate, release-asset, instruction-signing, and security-lane tests passed, as
 did workspace Clippy with warnings denied and actionlint. These are local
 contract/fixture results, not a hosted SDK rehearsal or publication witness.
+
+## Two unused `wasmtime` features (#4839)
+
+Accepted 2026-12-03, measured from `146b382932` on an `aarch64-apple-darwin`
+host. `mvm-runtime` no longer enables `wasmtime/profiling` or
+`wasmtime/compile-time-builtins`. No source, workflow, script or sibling
+repository named a profiling strategy, a guest profiler or a compile-time
+builtin; `wat` stays, because tests load `.wat` files.
+
+Seven packages leave `Cargo.lock`: `ittapi`, `ittapi-sys`,
+`fxprof-processed-profile`, `debugid`, `wasm-compose`, `petgraph` and
+`fixedbitset`. `ittapi-sys` compiled C with `cc` on x86_64 targets. Counts are
+distinct `name version` entries, raw `sort -u | wc -l` lines in brackets, for
+`-e normal,build`. No build time is claimed: the host was heavily loaded.
+
+| Surface | Before | After |
+|---|---:|---:|
+| `Cargo.lock` packages | 620 | 613 |
+| `mvmctl`, `aarch64-apple-darwin` / `x86_64-unknown-linux-gnu` | 251[357] / 256[359] | unchanged |
+| `mvmctl` release features, aarch64 macOS / x86_64 Linux / aarch64 Linux | 257[365] / 263[368] / 262[368] | unchanged |
+| `mvm-builder-guest`, host / `aarch64-unknown-linux-musl` | 102[135] / 85[116] | unchanged |
+| `mvm-runtime --features wasm-backend`, host / x86_64 Linux | 273[373] / 276[371] | 268[367] / 269[363] |
+| Workspace all features, `x86_64-unknown-linux-gnu` | 485[658] | 478[650] |
+
+The shipped default and release closures never held `wasmtime`, so only the
+all-features budget in `xtask` is lowered, from 485 to 478.
