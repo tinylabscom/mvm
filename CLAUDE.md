@@ -17,9 +17,9 @@ never used by `mvmd`), `apple-container` (Apple's container kernel on the HVF
 VMM) and Wasm run only when selected. `mvmctl` refuses macOS below 26. Builds
 run Nix inside a builder VM (`public/src/content/docs/guides/builder-vm.md`).
 
-Images come from the released set; `bin/dev` sets `MVM_IMAGES_DIR` for a
-sibling mvm-images checkout, and a release build refuses it (ADR-004). What
-mvm-images, mvm-packs and mvmd own: AGENTS.md (product and image boundaries).
+Images come from the released set unless `MVM_IMAGES_DIR` names an mvm-images
+checkout; a release build refuses that variable (ADR-004). What mvm-images,
+mvm-packs and mvmd own: AGENTS.md (product and image boundaries).
 
 ## Crates, low to high
 
@@ -93,9 +93,10 @@ scope. `mvmctl doctor` reports the live posture on a host.
 Prose gates: in this file, `README.md`, `AGENTS.md`, ADR-001, ADR-035 and
 every Accepted ADR, `check-witness-citations` requires each backticked
 `snake_case` name of 12+ characters, and each such `kebab-case` name on a line
-saying "job", to exist in code or a workflow. Put a name never written inside
+saying "job", to exist in code or a workflow (comments and strings do not
+count). Put a name never written inside
 `<!-- absent:begin -->` ... `<!-- absent:end -->` (`check-asserted-absence`).
-ADR numbers are not contiguous (`check-adr-coverage`).
+ADR numbers are not contiguous; citing a missing one fails `check-adr-coverage`.
 
 ## Build, test, gates
 
