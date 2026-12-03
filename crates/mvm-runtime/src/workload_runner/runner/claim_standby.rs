@@ -74,13 +74,10 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
                 "caller registration requires cold launch; caller-authenticated warm handoff is unavailable".into(),
             ));
         }
-        use std::io::Write;
-
         let claim_started = Instant::now();
-        let mut claim_debug = mvm_vmm::agent_debug::open();
         macro_rules! claim_phase {
             ($phase:literal) => {
-                warm_claim::record_phase(claim_started, &mut claim_debug, $phase);
+                warm_claim::record_phase(claim_started, $phase);
                 mvm_core::launch_trace::lap(concat!("warm_claim.", $phase));
             };
         }
@@ -319,14 +316,14 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
             .effective_network_limits()
             .map_err(|e| StandbyError::ClaimFailed(format!("network limits: {e:#}")))?;
         let ingress = plan.ingress.clone();
-        if let Some(file) = claim_debug.as_mut() {
-            let _ = writeln!(
-                file,
-                "[warm-claim] inputs allows_egress={} secrets={}",
+        mvm_vmm::agent_debug::line(
+            "warm-claim",
+            format_args!(
+                "inputs allows_egress={} secrets={}",
                 claim.network_policy.allows_egress(),
                 secrets.len()
-            );
-        }
+            ),
+        );
         // A saved-state parent's own dir is gone; its identity travelled in
         // the checkpoint and was materialized into the child's dir. A resident
         // parent keeps its dir and has nothing materialized.

@@ -177,11 +177,7 @@ fn cleanup_consumed_parent(child_dir: &Path, marker_file: &str, child_exit_confi
     }
 }
 
-pub(super) fn record_phase(
-    claim_started: Instant,
-    claim_debug: &mut Option<std::fs::File>,
-    phase: &'static str,
-) {
+pub(super) fn record_phase(claim_started: Instant, phase: &'static str) {
     let elapsed_us = claim_started.elapsed().as_micros();
     tracing::debug!(
         target: "mvm_runtime::warm_claim",
@@ -189,11 +185,10 @@ pub(super) fn record_phase(
         elapsed_us,
         "warm claim phase"
     );
-    if let Some(file) = claim_debug.as_mut() {
-        use std::io::Write;
-
-        let _ = writeln!(file, "[warm-claim] phase={phase} elapsed_us={elapsed_us}");
-    }
+    mvm_vmm::agent_debug::line(
+        "warm-claim",
+        format_args!("phase={phase} elapsed_us={elapsed_us}"),
+    );
 }
 
 /// Record how long into a standby spawn a step finished, beside the claim

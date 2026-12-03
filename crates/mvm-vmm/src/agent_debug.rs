@@ -9,7 +9,7 @@
 //! dropped; the caller never falls back to a looser open.
 
 use std::fs::File;
-use std::io::Write as _;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -23,12 +23,6 @@ pub fn path() -> Option<&'static Path> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| std::env::var_os(AGENT_DEBUG_ENV).map(PathBuf::from))
         .as_deref()
-}
-
-/// Open the trace for appending, or `None` when tracing is off or the file
-/// cannot be opened privately.
-pub fn open() -> Option<File> {
-    open_at(path()?)
 }
 
 /// Append `[tag] message` to the trace when tracing is on.
@@ -65,10 +59,18 @@ fn open_at(path: &Path) -> Option<File> {
 
 fn line_at(path: &Path, tag: &str, message: impl std::fmt::Display) {
     if let Some(mut file) = open_at(path) {
-        // One write per line: several processes append here, and a formatted
-        // write issued in pieces interleaves with theirs.
-        let _ = file.write_all(format!("[{tag}] {message}\n").as_bytes());
+        let _ = write_line(&mut file, tag, message);
     }
+}
+
+fn write_line(
+    out: &mut impl Write,
+    tag: &str,
+    message: impl std::fmt::Display,
+) -> std::io::Result<()> {
+    // One write per line: several processes append here, and a formatted
+    // write issued in pieces interleaves with theirs.
+    out.write_all(format!("[{tag}] {message}\n").as_bytes())
 }
 
 #[cfg(all(test, unix))]
@@ -90,6 +92,35 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&trace).unwrap(),
             "[vsock] SYNTHETIC_MARKER first\n[handoff] second\n"
+        );
+    }
+
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl Write for Writes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_trace_line_reaches_the_file_in_one_write() {
+        let mut writes = Writes::default();
+        write_line(
+            &mut writes,
+            "warm-claim",
+            format_args!("phase={} elapsed_us={}", "child_forked", 7),
+        )
+        .unwrap();
+        assert_eq!(
+            writes.0,
+            [b"[warm-claim] phase=child_forked elapsed_us=7\n".to_vec()]
         );
     }
 
