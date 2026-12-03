@@ -276,20 +276,37 @@ mod tests {
 
     #[test]
     fn a_timed_out_group_leader_takes_its_whole_group_with_it() {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The grandchild inherits the write end of a FIFO. A process's
+        // descriptors close when it dies, before anyone reaps it, so EOF on
+        // the read end means no descendant survived, whoever reaps orphans
+        // and however slowly the script started.
         let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("grandchild.pid");
+        let fifo = dir.path().join("held");
+        let made = crate::env_hygiene::helper_command("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
         let mut cmd = script(
             &dir,
-            &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+            &format!("exec 3> {}; sleep 30 & wait", fifo.display()),
         );
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let err = run_bounded(cmd, RunBounds::new(Duration::from_secs(3), 0)).unwrap_err();
         assert!(matches!(err, BoundedRunError::TimedOut(_)), "{err}");
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-        // The orphaned grandchild is reaped by init, so it disappears shortly.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while rustix::process::test_kill_process(pid).is_ok() {
+        loop {
+            match held.read(&mut [0u8; 1]) {
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("unexpected read from the FIFO: {other:?}"),
+            }
             assert!(
                 Instant::now() < deadline,
                 "the grandchild outlived the bound"

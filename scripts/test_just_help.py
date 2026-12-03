@@ -56,6 +56,12 @@ if name == "gh":
         answer("o/r")
     if verb == ["pr", "list"]:
         answer(env("PRS"))
+    # GitHub refuses a merge pinned to a head the PR no longer has.
+    if verb == ["pr", "merge"] and "--match-head-commit" in args:
+        pinned = args[args.index("--match-head-commit") + 1]
+        sys.exit(0 if pinned == env("PR_HEAD", "head1") else 1)
+    if verb == ["pr", "view"] and "headRefOid" in args:
+        answer(env("PR_HEAD", "head1"))
     if verb == ["pr", "view"]:
         answer(env("PR_VIEW", "MERGED abc123"))
     if verb == ["pr", "create"]:
@@ -221,7 +227,7 @@ class ReleaseTests(unittest.TestCase):
                                      MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.writes(calls), [
-            "gh pr merge 41 --auto --squash",
+            "gh pr merge 41 --auto --squash --match-head-commit head1",
             "gh pr checks 41 --watch --fail-fast",
             "git fetch origin main",
             "git tag v0.99.0 abc123",
@@ -229,17 +235,20 @@ class ReleaseTests(unittest.TestCase):
         ])
 
     def test_a_pr_from_another_repository_or_base_is_ignored_in_every_state(self):
-        others = {"fork": FORK, "other repository": "head1 false evil/r main evil",
-                  "other base": "head1 false o/r develop o"}
+        others = {"fork": (FORK, "not from this repository"),
+                  "other repository": ("head1 false evil/r main evil", "not from this repository"),
+                  "other base": ("head1 false o/r develop o", "not into main"),
+                  "fork into another base": ("head1 true evil/r develop evil",
+                                             "not from this repository")}
         for state in ["OPEN", "MERGED", "CLOSED"]:
-            for kind, rest in others.items():
+            for kind, (rest, why) in others.items():
                 with self.subTest(state=state, kind=kind):
                     result, _ = self.release("--dry-run", "0.99.0",
                                              PRS=f"{state} 41 abc123 {rest}")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     owner = rest.split()[-1]
-                    self.assertIn(f"ignoring PR #41 from {owner}:release/v0.99.0: "
-                                  "not from this repository", result.stdout)
+                    self.assertIn(f"ignoring PR #41 from {owner}:release/v0.99.0: {why}",
+                                  result.stdout)
                     self.assertNotIn("release PR #41", result.stdout)
                     self.assertNotIn("abc123", result.stdout)
                     self.assertIn("[dry-run] git switch -c release/v0.99.0", result.stdout)
@@ -249,7 +258,8 @@ class ReleaseTests(unittest.TestCase):
                                      MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ignoring PR #40 from evil:release/v0.99.0", result.stdout)
-        self.assertEqual(self.writes(calls)[0], "gh pr merge 41 --auto --squash")
+        self.assertEqual(self.writes(calls)[0],
+                         "gh pr merge 41 --auto --squash --match-head-commit head1")
         self.assertNotIn("bad999", "\n".join(calls))
 
     def test_an_open_release_pr_whose_head_is_not_the_branch_tip_is_refused(self):
@@ -259,6 +269,23 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.writes(calls), [])
         self.assertIn("#41", result.stderr)
         self.assertIn("head2", result.stderr)
+
+    def test_a_push_to_the_branch_after_its_head_was_checked_is_not_merged(self):
+        result, calls = self.release("0.99.0", PRS=f"OPEN 41 - {SAME}", PR_HEAD="head2",
+                                     MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(calls),
+                         ["gh pr merge 41 --auto --squash --match-head-commit head1"])
+        self.assertIn("moved from head1 to head2", result.stderr)
+
+    def test_a_re_run_on_a_pr_already_auto_merging_waits_for_it(self):
+        self.bin.joinpath("gh").write_text(STUB.replace(
+            'if verb == ["pr", "merge"] and', 'if verb == ["pr", "merge"]: sys.exit(1)\n    if'))
+        result, calls = self.release("0.99.0", PRS=f"OPEN 41 - {SAME}",
+                                     MAIN_VERSION="0.99.0", RUN=SUCCEEDED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("auto-merge was not newly enabled on #41", result.stdout)
+        self.assertIn("git tag v0.99.0 abc123", calls)
 
     def test_a_closed_release_pr_is_left_closed_and_a_new_one_opened_from_the_branch(self):
         result, calls = self.release("0.99.0", PRS=f"CLOSED 40 - {SAME}", BRANCH_ON_ORIGIN="1",

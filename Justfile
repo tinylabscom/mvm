@@ -609,8 +609,11 @@ release *ARGS:
     prs=""
     while read -r state number merge head cross from base owner; do
       [ -n "$number" ] || continue
-      if [ "$cross" != false ] || [ "$from" != "$repo" ] || [ "$base" != main ]; then
-        step "ignoring PR #$number from $owner:$BRANCH: not from this repository"
+      why=""
+      [ "$base" = main ] || why="not into main"
+      { [ "$cross" = false ] && [ "$from" = "$repo" ]; } || why="not from this repository"
+      if [ -n "$why" ]; then
+        step "ignoring PR #$number from $owner:$BRANCH: $why"
         continue
       fi
       prs+="$state $number $merge $head"$'\n'
@@ -618,6 +621,7 @@ release *ARGS:
     merged="$(grep -m1 '^MERGED ' <<<"$prs" || true)"
     open="$(grep -m1 '^OPEN ' <<<"$prs" || true)"
     commit=""
+    head=""
     if [ -n "$merged" ]; then
       read -r _ n commit _ <<<"$merged"
       step "release PR #$n has merged as $commit"
@@ -706,10 +710,18 @@ release *ARGS:
         n="${n:-NEW}"
       fi
 
-      # Not fatal: on a re-run the PR may already be auto-merging or queued,
-      # and the wait below reports a PR that never merges.
-      run gh pr merge "$n" --auto --squash \
-        || echo "    auto-merge was not newly enabled on #$n — waiting for it anyway"
+      # Pinned to the head checked above, so a push to the branch after that
+      # check is never merged. Otherwise not fatal: on a re-run the PR may
+      # already be auto-merging or queued, and the wait below reports a PR
+      # that never merges.
+      if ! run gh pr merge "$n" --auto --squash ${head:+--match-head-commit "$head"}; then
+        if [ -n "$head" ]; then
+          now="$(gh pr view "$n" --json headRefOid --jq .headRefOid)"
+          [ "$now" = "$head" ] \
+            || fail "release PR #$n's head moved from $head to $now after it was checked — look before going on"
+        fi
+        echo "    auto-merge was not newly enabled on #$n — waiting for it anyway"
+      fi
       step "waiting for the checks on #$n, then for the merge queue"
       if [ -n "$DRY" ]; then
         echo "    [dry-run] gh pr checks $n --watch --fail-fast"
