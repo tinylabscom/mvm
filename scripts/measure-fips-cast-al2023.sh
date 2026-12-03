@@ -1,25 +1,54 @@
 #!/usr/bin/env bash
 # Measure the validated module's startup cost on its validated operating
 # environment: boot the pinned official Amazon Linux 2023 KVM image as a
-# nested guest on the disposable GCP host, build the CAST probe inside it,
-# and bring the raw sample JSON back.
+# nested guest, build the CAST probe inside it, and bring the raw sample
+# JSON back.
 #
-# Amazon publishes no AL2023 image for Compute Engine, so the AL2023 host is
-# a KVM guest on the disposable Ubuntu instance: the guest runs a real
-# AL2023 kernel and userspace, and the measured cost is userspace CPU work
-# (integrity HMAC plus CASTs), which nesting does not materially change —
-# and the baseline probe runs in the same guest, so the delta the budgets
-# use cancels any nesting overhead that remains.
+# Amazon publishes no AL2023 image for the hosts we measure on, so the
+# AL2023 host is a KVM guest: it runs a real AL2023 kernel and userspace,
+# and the measured cost is userspace CPU work (integrity HMAC plus CASTs),
+# which nesting does not materially change — and the baseline probe runs in
+# the same guest, so the delta the budgets use cancels any nesting overhead
+# that remains.
 #
-# Runs on the disposable GCP host via the standard Ubuntu lane:
-#   scripts/run-gcp-kvm-test.sh --run-as-root --run-name fips-cast \
-#     -- bash scripts/measure-fips-cast-al2023.sh
-# (--run-as-root because this orchestrates qemu and apt on the disposable
-# host; nothing here runs Firecracker or a workload builder.)
+# Runs from a git checkout, directly on any x86_64 Linux host with read-write
+# /dev/kvm, qemu-system-x86_64, qemu-img, python3, curl, git and sha256sum;
+# it installs nothing on the host:
+#   scripts/measure-fips-cast-al2023.sh [RESULTS_DIR]
+# RESULTS_DIR (or FIPS_CAST_RESULTS_DIR) defaults to a fresh temporary
+# directory, printed at the end. The pinned image is cached under
+# FIPS_CAST_CACHE_DIR (default ${XDG_CACHE_HOME:-~/.cache}/mvm-fips-cast) and
+# reused while its digest matches.
+#
+# The guest runs the measurement from cloud-init at first boot. Its seed,
+# the checkout (committed HEAD) and the returned results all cross
+# scripts/fips_cast_helper.py, which qemu runs once per guest HTTP
+# connection on that connection's stdio: the host opens no listening socket,
+# and nothing on the host ever logs into the guest. Every file this script
+# creates lives in one temporary directory that its exit trap removes, and
+# it stops only the process it started.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-results="${MVM_GCP_KVM_RESULTS_DIR:?MVM_GCP_KVM_RESULTS_DIR is required}"
+
+for tool in qemu-system-x86_64 qemu-img python3 curl git sha256sum; do
+  command -v "$tool" >/dev/null || {
+    echo "error: $tool is required on this host" >&2
+    exit 1
+  }
+done
+[[ -r /dev/kvm && -w /dev/kvm ]] || {
+  echo "error: /dev/kvm must be readable and writable by this user" >&2
+  exit 1
+}
+
+results="${1:-${FIPS_CAST_RESULTS_DIR:-}}"
+if [[ -z "$results" ]]; then
+  results="$(mktemp -d "${TMPDIR:-/tmp}/fips-cast-results.XXXXXX")"
+fi
+mkdir -p "$results"
+cache="${FIPS_CAST_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mvm-fips-cast}"
+mkdir -p "$cache"
 
 # The measured operating environment, pinned by version and digest. Bump
 # both together, deliberately, and re-run the measurement.
@@ -29,9 +58,6 @@ al2023_sha256=d99dd3477cdaf7aa6c0aa79ae27ff4487432985a45651d5dbbd0e32834feae31
 al2023_url="https://cdn.amazonlinux.com/al2023/os-images/${al2023_version}/kvm/${al2023_image}"
 
 work="$(mktemp -d /var/tmp/fips-cast-al2023.XXXXXX)"
-# The guest's sshd is forwarded to loopback only; the port is overridable
-# because this script also runs on shared hosts where 2222 may be taken.
-ssh_port="${FIPS_CAST_SSH_PORT:-2222}"
 qemu_pid=""
 # Invoked indirectly by the EXIT trap installed below.
 # shellcheck disable=SC2317,SC2329
@@ -47,123 +73,133 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo ">> installing the seed-ISO tool"
-export DEBIAN_FRONTEND=noninteractive
-apt-get install -y -q --no-install-recommends genisoimage
+image="$cache/$al2023_image"
+digest() { sha256sum "$1" | cut -d' ' -f1; }
+if [[ -f "$image" ]] && [[ "$(digest "$image")" == "$al2023_sha256" ]]; then
+  echo ">> reusing the pinned AL2023 KVM image from $cache"
+else
+  echo ">> fetching the pinned AL2023 KVM image into $cache"
+  curl -fsSL -o "$image.part" "$al2023_url"
+  if [[ "$(digest "$image.part")" != "$al2023_sha256" ]]; then
+    rm -f -- "$image.part"
+    echo "error: the downloaded AL2023 image does not match its pinned digest" >&2
+    exit 1
+  fi
+  mv -- "$image.part" "$image"
+fi
 
-# The outer runner fetched this checkout at an exact commit; carry the
-# identity into the evidence.
-cp /tmp/mvm-source.sha "$results/fips-cast-source.sha" 2>/dev/null || true
+echo ">> preparing the guest overlay, the checkout and the cloud-init seed"
+qemu-img create -q -f qcow2 -b "$image" -F qcow2 "$work/overlay.qcow2" 30G
+mkdir "$work/serve" "$work/upload"
+# Tracked files only, at the commit the evidence names.
+git archive --format=tar.gz -o "$work/serve/source.tar.gz" HEAD
+git rev-parse HEAD >"$work/serve/source.sha"
+cp "$work/serve/source.sha" "$results/fips-cast-source.sha"
 
-echo ">> fetching the pinned AL2023 KVM image"
-curl -fsSL -o "$work/$al2023_image" "$al2023_url"
-printf '%s  %s\n' "$al2023_sha256" "$work/$al2023_image" | sha256sum -c -
+# The whole measurement runs unattended at first boot; the guest powers off
+# when it finishes, pass or fail, and the exit status travels back in the
+# results tar. $1 is the helper's base URL.
+cat >"$work/guest.sh" <<'GUEST'
+#!/bin/bash
+set -uo pipefail
+base="$1"
+export HOME=/root
+out=/root/results
+mkdir -p "$out" /root/mvm
+measure() {
+  set -euo pipefail
+  # The image ships curl-minimal, which provides curl and conflicts with the
+  # full curl package; everything else here is additive.
+  dnf install -y -q gcc cmake golang git perl tar gzip
+  curl -fsS -o /tmp/mvm-source.sha "$base/source.sha"
+  curl -fsS "$base/source.tar.gz" | tar -xzf - -C /root/mvm
+  cd /root/mvm
+  toolchain="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
+  # shellcheck source=/dev/null
+  . "$HOME/.cargo/env"
+  FIPS_CAST_RESULTS_DIR="$out" bash scripts/measure-fips-cast.sh
+}
+# The console log mirrors the run, so a guest that never returns results
+# still leaves its evidence on the host.
+(measure) 2>&1 | tee "$out/fips-cast-guest.log"
+echo "${PIPESTATUS[0]}" >"$out/exit-status"
+tar -cf /root/results.tar -C "$out" .
+curl -fsS -H 'Expect:' -T /root/results.tar "$base/results.tar"
+GUEST
 
-echo ">> preparing the guest overlay and cloud-init seed"
-qemu-img create -q -f qcow2 -b "$work/$al2023_image" -F qcow2 \
-  "$work/overlay.qcow2" 30G
+# The guest reaches the helper at a fixed address inside qemu's user-mode
+# network; qemu parses the guestfwd command with commas as separators.
+python="$(command -v python3)"
+helper="$PWD/scripts/fips_cast_helper.py"
+if [[ "$python$helper$work" == *[,[:space:]]* ]]; then
+  echo "error: the python3, checkout and work paths must not contain commas or spaces" >&2
+  exit 1
+fi
+helper_addr=10.0.2.100
+base="http://$helper_addr"
 
-ssh_key="$work/guest_key"
-ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
-cat >"$work/meta-data" <<EOF
+cat >"$work/serve/meta-data" <<EOF
 instance-id: fips-cast-al2023
 local-hostname: fips-cast-al2023
 EOF
-cat >"$work/user-data" <<EOF
+: >"$work/serve/vendor-data"
+{
+  cat <<'EOF'
 #cloud-config
-users:
-  - name: ec2-user
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
-    ssh_authorized_keys:
-      - $(cat "$ssh_key.pub")
-ssh_pwauth: false
+write_files:
+  - path: /root/fips-cast-guest.sh
+    permissions: '0755'
+    content: |
 EOF
-genisoimage -quiet -output "$work/seed.iso" -volid cidata \
-  -joliet -rock "$work/user-data" "$work/meta-data"
-# NoCloud accepts the seed as any block device carrying a filesystem
-# labeled cidata; a virtio disk avoids depending on cdrom emulation.
+  sed 's/^/      /' "$work/guest.sh"
+  cat <<EOF
+runcmd:
+  - [bash, /root/fips-cast-guest.sh, "$base"]
+power_state:
+  mode: poweroff
+  condition: true
+EOF
+} >"$work/serve/user-data"
 
 echo ">> booting the nested AL2023 guest"
+# NoCloud-net reads its seed URL from the SMBIOS serial. The user-mode
+# network is outbound only; its one inbound path is the helper.
 qemu-system-x86_64 \
   -machine pc,accel=kvm -cpu host -smp 4 -m 8192 \
   -drive file="$work/overlay.qcow2",if=virtio,format=qcow2 \
-  -drive file="$work/seed.iso",if=virtio,format=raw,readonly=on \
-  -netdev user,id=net0,hostfwd="tcp:127.0.0.1:${ssh_port}-:22" \
+  -smbios "type=1,serial=ds=nocloud-net;s=$base/" \
+  -netdev "user,id=net0,guestfwd=tcp:$helper_addr:80-cmd:$python $helper serve $work" \
   -device virtio-net-pci,netdev=net0 \
-  -display none -serial file:"$work/console.log" \
-  -daemonize -pidfile "$work/qemu.pid"
-qemu_pid="$(cat "$work/qemu.pid")"
+  -display none -serial file:"$work/console.log" &
+qemu_pid=$!
 
-# IdentitiesOnly keeps the operator's agent keys out of the handshake: the
-# guest accepts exactly one key, and a chatty agent trips MaxAuthTries.
-ssh_opts=(
-  -o StrictHostKeyChecking=no
-  -o UserKnownHostsFile=/dev/null
-  -o ConnectTimeout=10
-  -o LogLevel=ERROR
-  -o IdentitiesOnly=yes
-  -i "$ssh_key"
-)
-# ssh takes the port as -p; scp takes it as -P.
-scp_opts=(-P "$ssh_port" "${ssh_opts[@]}")
-guest() { ssh "${ssh_opts[@]}" -p "$ssh_port" ec2-user@127.0.0.1 "$@"; }
-
-# The guest's sshd is externally owned state with no event this host can
+# The guest's run is externally owned state with no event this host can
 # arm; reconcile at a bounded cadence with a hard deadline, and keep the
-# console log as the failure evidence.
-echo ">> waiting for the guest to accept ssh"
-ssh_ready=0
-for _ in $(seq 1 60); do
-  if guest true 2>/dev/null; then
-    ssh_ready=1
+# console log as evidence either way.
+echo ">> waiting for the guest to measure and power off"
+deadline=$((SECONDS + 4500))
+while kill -0 "$qemu_pid" 2>/dev/null; do
+  if ((SECONDS >= deadline)); then
+    echo "error: the guest did not power off in time" >&2
     break
   fi
-  if ! kill -0 "$qemu_pid" 2>/dev/null; then
-    echo "error: the guest exited while booting; console follows" >&2
-    cat "$work/console.log" >&2 || true
-    exit 1
-  fi
-  sleep 5
+  sleep 10
 done
-if ((ssh_ready == 0)); then
-  echo "error: the guest never accepted ssh; console follows" >&2
+cp "$work/console.log" "$results/fips-cast-console.log" 2>/dev/null || true
+
+echo ">> collecting the guest evidence"
+if [[ ! -f "$work/upload/results.tar" ]]; then
+  echo "error: the guest returned no results; console tail follows" >&2
   tail -100 "$work/console.log" >&2 || true
   exit 1
 fi
+guest_status="$("$python" "$helper" unpack "$work/upload/results.tar" "$results")"
+if [[ "$guest_status" != 0 ]]; then
+  echo "error: the guest measurement exited $guest_status; see $results/fips-cast-guest.log" >&2
+  exit 1
+fi
 
-echo ">> copying the checkout into the guest"
-# .mvm-test holds the host bootstrap's toolchain state, which the guest
-# rebuilds for itself.
-tar --exclude=./.mvm-test -czf - . | guest 'mkdir -p ~/mvm && tar -xzf - -C ~/mvm'
-
-echo ">> provisioning the guest toolchain and running the measurement"
-guest 'bash -s' >"$results/fips-cast-guest.log" 2>&1 <<'GUEST'
-set -euo pipefail
-cd ~/mvm
-# The image ships curl-minimal, which provides curl and conflicts with the
-# full curl package; everything else here is additive.
-sudo dnf install -y -q gcc cmake golang git perl tar gzip
-toolchain="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-  | sh -s -- -y --profile minimal --default-toolchain "$toolchain"
-# shellcheck source=/dev/null
-. "$HOME/.cargo/env"
-export MVM_GCP_KVM_RESULTS_DIR="$HOME/results"
-mkdir -p "$MVM_GCP_KVM_RESULTS_DIR"
-bash scripts/measure-fips-cast.sh
-GUEST
-
-echo ">> collecting the guest evidence"
-scp "${scp_opts[@]}" \
-  'ec2-user@127.0.0.1:~/results/fips-cast-*' "$results/"
-guest 'sudo poweroff' || true
-# The guest powers itself off; give qemu a bounded window to exit before the
-# trap's kill becomes the answer.
-for _ in $(seq 1 12); do
-  kill -0 "$qemu_pid" 2>/dev/null || break
-  sleep 5
-done
-
-echo ">> measurement complete"
+echo ">> measurement complete: $results"
 ls -l "$results"/fips-cast-*
