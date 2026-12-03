@@ -12,9 +12,6 @@
 //!
 //! [`MAX_ECHO_COUNT`]: mvm_core::icmp_wire::MAX_ECHO_COUNT
 
-#[cfg(target_os = "linux")]
-use std::future::Future;
-
 use crate::supervisor::audit::audit_recorder::{EventCategory, Recorder};
 
 /// What the gate decided about one echo request.
@@ -65,32 +62,6 @@ pub async fn emit_icmp_echo(recorder: &Recorder, audit: &EchoAudit) {
     {
         tracing::warn!(%error, "ICMP echo audit emit failed");
     }
-}
-
-/// Record an echo decision from a blocking transport.
-///
-/// Not Linux-gated. It was, because the blocking vsock transport was the only
-/// caller and that transport is Linux-only. The FlowMux session thread is the
-/// second caller and runs on every host, so gating this would have left an
-/// echo served on macOS unaudited — a hole in the chain rather than a missing
-/// feature.
-pub fn emit_icmp_echo_blocking(recorder: &Recorder, audit: &EchoAudit) {
-    emit_blocking(emit_icmp_echo(recorder, audit));
-}
-
-fn emit_blocking(emit: impl Future<Output = ()>) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!("ICMP audit runtime unavailable");
-        return;
-    };
-    if !matches!(
-        handle.runtime_flavor(),
-        tokio::runtime::RuntimeFlavor::MultiThread
-    ) {
-        tracing::warn!("ICMP audit requires a multi-thread runtime on the blocking transport");
-        return;
-    }
-    tokio::task::block_in_place(|| handle.block_on(emit));
 }
 
 #[cfg(test)]

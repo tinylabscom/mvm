@@ -505,7 +505,7 @@ Within `supervisor/`:
 | `services/config_signer` | Admission |
 | `services/frame`, `services/spawn`, `services/binary_integrity` | Shared host support, after separating service-specific adapters |
 | `telemetry/ai_meter`, action enforcement, egress eBPF support | Egress |
-| `telemetry/instance_sampler`, `telemetry/self_usage` | Supervisor |
+| `telemetry/self_usage` | Supervisor |
 
 `stream::redact` is a shared scanner seam used by the endpoint's telemetry
 sink as well as the broker. Move that existing seam and curated-construction
@@ -572,7 +572,7 @@ the named operations are design obligations, not implemented changes.
 | Shared guest vocabulary outside `vsock` | Move `flowmux_drive::{GuestIngressTarget,IDENTITY_DRIVE_LABEL}`, `late_volumes::MAX_SLOTS`, `stream_input::MAX_PENDING_INPUT_BYTES`, the three `builder_agent` port constants and `encode_workload_forward_handshake` to core's corresponding guest/builder contract. Preserve the exact handshake bytes. VMM's nested transport uses that encoder; moving only the vsock directory does not remove its guest-daemon dependency. |
 | Grant helpers | Core owns `verifying_key_from_hex`, `host_signer_pub_token`, `pin_verb_grant`, `re_pin_verb_grant`, `is_verb_trust_baseline`, `TrustDecision`, `trust_decision`, `parse_require_grant_cmdline`, `launch_requires_grant` and `load_host_signer_verifying_key`, with their shared constants. The last function is also called by the host runner. |
 | Guest enforcement | Agentd retains `enforce_verb_grant`, `enforce_drive_grant`, `enforce_application_terminal_grant`, `program_identity_refusal`, `path_is_in_drive_roots`, anchor writing/provisioning, `load_pinned_verb_grant` and its persisted-envelope readers, and `load_verb_trust_policy`. |
-| Audit substrate | Audit owns `supervisor/audit/{signer,audit_file,audit_recorder,audit_mirror,audit_checkpoint,audit_dedup,transcript_sink}`. Existing supervisor exports may re-export downward temporarily. DNS/ICMP/gateway/secret producer adapters remain egress-owned. |
+| Audit substrate | Audit owns `supervisor/audit/{signer,audit_file,audit_recorder,audit_mirror,audit_checkpoint,transcript_sink}`. Existing supervisor exports may re-export downward temporarily. DNS/ICMP/gateway/secret producer adapters remain egress-owned. |
 | Audit clients and stream vocabulary | Move `broker/audit_client.rs` to audit; move `stream/input_gate.rs::InputRefusal` and its stable reason mapping to audit vocabulary. Move the single capture seed filename to core configuration. Keep input leases, session gates and journal implementation in broker. |
 | Combined signer helper | Admission owns `audit_signer/helper.rs`, `SignerHelperConfig` and the same helper executable/process. Core transport owns `helper_client.rs` and its frame limit. Change the helper config's serde default from the audit server's private default function to the identical shared helper frame limit. Audit retains `Chain`, canonical validation and audit-category handling. |
 | Admission versus boot transaction | Admission retains opaque `AdmittedPlan`, checked construction, policy/replay decisions and `MailboxLaunchPosture`. Supervisor owns `AdmitAndStartParams`, `StartAdmittedParams`, `StartedMachine`, `admit_and_start*`, `start_admitted*`, post-admission enforcement, `final_gates::run_post_admission_gates`, rollback and verb-grant-sidecar composition. Moving the caller but leaving `final_gates` in admission retains an upward edge through `use super::*`. |
