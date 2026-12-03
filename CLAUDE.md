@@ -116,7 +116,9 @@ header) and `check-agent-notes` run outside `check-all`.
 
 Gitignored: one finding per `.agent-memory/notes/<slug>.md` (`title`, `date`,
 `tags` frontmatter; `just mem recall|notes|remember`, then `check-agent-notes`).
-Recall before you investigate; ADRs and the ledger win over a note.
+Recall before you investigate; record what the diff will not say, above all what
+proved false. Anything others need goes somewhere tracked; ADRs and the ledger
+win over a note.
 
 ## Where things live
 
