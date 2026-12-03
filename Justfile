@@ -302,6 +302,7 @@ lint SUBSET="all":
       bash scripts/check-no-orchestration-server.test.sh
       env -u CARGO_TARGET_DIR bash scripts/cargo-target-dir-guard.test.sh
       bash scripts/prune-targets.test.sh
+      bash scripts/prune-worktrees.test.sh
       bash scripts/dev-run-guard.test.sh
       bash examples/mission-node/mission-node.test.sh
       python3 scripts/test_install_zigbuild.py
@@ -782,7 +783,9 @@ release *ARGS:
 #       MINUTES (default 30); the backstop for the in-binary parent-death
 #       watchdog. DRY_RUN=1 previews.
 #   worktrees [apply]  preview or remove clean, unlocked, branch-backed
-#       worktrees with no process using them. Removal is preview-only by default.
+#       worktrees with no process using them whose HEAD is the head of a merged
+#       pull request (asks gh; removes nothing if gh cannot answer). Removal is
+#       preview-only by default.
 
 # Clean build artifacts, caches and dev state, or: payload, helpers, worktrees
 clean WHAT="" ARG="":

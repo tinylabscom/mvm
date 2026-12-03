@@ -24,7 +24,7 @@ pub struct AddonManifest {
     pub manifest_version: String,
     /// Addon-level metadata + composition policy.
     pub addon: AddonSection,
-    /// Security posture defaults (trust tier, seccomp profile).
+    /// Security posture defaults (seccomp profile).
     #[serde(default)]
     pub security: SecuritySection,
 }
@@ -167,32 +167,11 @@ pub enum CredentialsKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SecuritySection {
-    /// Trust tier — recorded in the manifest; no scheduler consumes it today.
-    /// Default `high` (most protective).
-    #[serde(default)]
-    pub trust_tier: TrustTier,
     /// Seccomp profile applied to the addon-instance microVM.
     /// `strict` (default) | `moderate`. `permissive` is rejected for
     /// the official namespace (`E_ADDON_SECCOMP_PROFILE_DENIED`).
     #[serde(default)]
     pub seccomp_profile: SeccompProfile,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum TrustTier {
-    /// Holds secrets at rest (DB passwords, encryption keys, customer
-    /// PII). Default. Forces strict scheduler isolation against
-    /// untrusted consumers.
-    #[default]
-    High,
-    /// Handles user data but doesn't aggregate secrets (caches, queues
-    /// with TTL'd tokens).
-    Medium,
-    /// Ephemeral, non-secret-handling (stateless transformers, log
-    /// shippers). Packs freely.
-    Low,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -284,7 +263,6 @@ credential_format = "scram-sha-256"
         assert!(matches!(manifest.addon.tier, ManifestTier::Separate));
         assert_eq!(manifest.addon.persistent_storage_gb, 10);
         assert_eq!(manifest.addon.graceful_shutdown_seconds, 30);
-        assert_eq!(manifest.security.trust_tier, TrustTier::High);
         assert_eq!(manifest.security.seccomp_profile, SeccompProfile::Strict);
 
         let export = &manifest.addon.exports[0];
@@ -305,6 +283,16 @@ credential_format = "scram-sha-256"
         let bad = format!("{}\nbogus = true\n", sample_manifest_toml());
         let err = parse(&bad).unwrap_err();
         assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn a_manifest_naming_a_trust_tier_is_refused() {
+        let bad = format!(
+            "{}\n[security]\ntrust_tier = \"high\"\n",
+            sample_manifest_toml()
+        );
+        let err = parse(&bad).unwrap_err();
+        assert!(err.to_string().contains("trust_tier"), "{err}");
     }
 
     #[test]

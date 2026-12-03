@@ -208,7 +208,6 @@ fn workload_ir_with_env_secret(world: &mut CliWorld, secret: String, var: String
                 rootfs_size_mb: 256,
             },
             dependencies: None,
-            threat_tier: Default::default(),
             addons: Vec::new(),
             hooks: Default::default(),
             files: Vec::new(),

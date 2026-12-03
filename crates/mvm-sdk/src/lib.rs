@@ -69,7 +69,7 @@ pub use mvm_contract::protocol::agent_session;
 /// Author-side machinery for composable attested addons. Exposes
 /// `addon::{manifest, lockfile, validator, registry, archive, sbom,
 /// verify}` plus re-exports the consumer-side IR shapes (`AddonUse`,
-/// `AddonRef`, `AddonTier`, `ThreatTier`) for one-stop authoring.
+/// `AddonRef`, `AddonTier`) for one-stop authoring.
 pub mod addon;
 
 /// Deploy-bundle assembly and local attestation for mvmd-owned control-plane

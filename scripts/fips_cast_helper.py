@@ -23,7 +23,12 @@ import tarfile
 SERVED = ("meta-data", "user-data", "vendor-data", "source.tar.gz", "source.sha")
 UPLOAD = "results.tar"
 UPLOAD_LIMIT = 64 << 20
-RESULT_FILES = ("fips-cast-baseline.json", "fips-cast-module.json", "fips-cast-guest.log")
+RESULT_FILES = (
+    "fips-cast-baseline.json",
+    "fips-cast-module.json",
+    "fips-cast-guest.log",
+    "fips-cast-host.txt",
+)
 EXIT_STATUS = "exit-status"
 
 

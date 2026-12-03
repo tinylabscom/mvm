@@ -238,12 +238,6 @@ digest: string
 kind: "oci_image"
 reference: string
 })
-/**
- * Threat-tier label on the *consumer* (App). Recorded in the plan alongside each addon's `[security].trust_tier`; no scheduler consumes either today.
- *
- * Defaults to `Untrusted` (most protective). Workloads that run only first-party reviewed code can opt into `Trusted` for finer packing.
- */
-export type ThreatTier = ("untrusted" | "trusted")
 
 export interface Workload {
 apps: App[]
@@ -294,10 +288,6 @@ name: string
 network?: (Network | null)
 resources: Resources
 source: Source
-/**
- * Threat tier of the consumer (this app). Recorded in the plan; no scheduler consumes it today. Defaults to `Untrusted` (most protective). Workloads that run only first-party reviewed code can opt into `Trusted`. **Skip-serialized when default (`Untrusted`)** so legacy corpus fixtures stay byte-identical; the default is the maximally-protective value.
- */
-threat_tier?: ThreatTier
 }
 /**
  * One use of an addon by the consuming app.

@@ -29,7 +29,6 @@ fn base_app() -> App {
             rootfs_size_mb: 512,
         },
         dependencies: None,
-        threat_tier: Default::default(),
         addons: vec![],
         hooks: Default::default(),
         files: vec![],

@@ -3,6 +3,7 @@
 import io
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -14,6 +15,7 @@ GOOD = {
     "fips-cast-baseline.json": b'{"samples": [1]}',
     "fips-cast-module.json": b'{"samples": [2]}',
     "fips-cast-guest.log": b"log\n",
+    "fips-cast-host.txt": b"== date\n",
     "exit-status": b"0\n",
 }
 
@@ -92,6 +94,14 @@ class Unpack(unittest.TestCase):
             sorted(p.name for p in self.out.iterdir()), sorted(set(GOOD) - {"exit-status"})
         )
         json.loads((self.out / "fips-cast-module.json").read_bytes())
+
+    def test_accepts_every_file_the_guest_measurement_writes(self):
+        script = HELPER.with_name("measure-fips-cast.sh").read_text()
+        written = set(re.findall(r"\$results/([\w.-]+)", script))
+        self.assertTrue(written)
+        make_tar(self.tar, {**{name: b"{}" for name in written}, "exit-status": b"0\n"})
+        result = self.unpack()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_refuses_symlink_member(self):
         link = tarfile.TarInfo("./fips-cast-guest.log")

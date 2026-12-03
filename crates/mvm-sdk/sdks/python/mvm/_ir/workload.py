@@ -472,17 +472,6 @@ class Source3:
 Source = Union[Source1, Source2, Source3]
 
 
-class ThreatTier1(Enum):
-    untrusted = 'untrusted'
-
-
-class ThreatTier2(Enum):
-    trusted = 'trusted'
-
-
-ThreatTier = Union[ThreatTier1, ThreatTier2]
-
-
 @dataclass
 class Volume:
     name: str
@@ -629,7 +618,6 @@ class App:
     hooks: Optional[Hooks] = None
     mounts: Optional[List[Mount]] = field(default_factory=lambda: [])
     network: Optional[Network] = None
-    threat_tier: Optional[ThreatTier] = None
 
 
 @dataclass

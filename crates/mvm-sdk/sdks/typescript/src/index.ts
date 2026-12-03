@@ -51,7 +51,6 @@ import type {
   PortForward,
   Resources,
   Source,
-  ThreatTier,
   Workload,
 } from "./ir/workload.js";
 
@@ -545,7 +544,6 @@ export interface AppOptions {
   network?: Network;
   dependencies?: Dependencies;
   addons?: AddonUse[];
-  threat_tier?: ThreatTier;
   before_build?: HookKwarg;
   before_start?: HookKwarg;
   after_start?: HookKwarg;
@@ -595,7 +593,6 @@ export function app(opts: AppOptions): <F extends (...args: never[]) => unknown>
     network: opts.network,
     dependencies: opts.dependencies,
     addons: opts.addons,
-    threat_tier: opts.threat_tier,
     hooks,
   };
 
