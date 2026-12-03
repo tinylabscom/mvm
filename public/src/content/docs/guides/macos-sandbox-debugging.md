@@ -1,14 +1,14 @@
 ---
 title: macOS sandbox debugging
-description: Debug local macOS workflows while keeping Linux runtime work in the builder VM.
+description: Debug local macOS workflows, with Nix builds in the builder VM and workloads run from the host.
 ---
 
-macOS is a supported local development target. Linux-specific build and runtime work still belongs inside the builder VM.
+macOS is a supported local development target. Nix evaluation and builds run inside the builder VM; `mvmctl` and its workload microVMs run from the host.
 
 ## Checklist
 
 - Use host cargo for checks that compile cleanly.
-- Use the builder VM for Nix builds and microVM operations.
+- Let `mvmctl` run Nix builds in the builder VM; there is no shell into it.
 - Keep worktree state isolated with `MVM_HOME`, `CARGO_TARGET_DIR`, and `CARGO_HOME`.
 
 ## Useful commands
