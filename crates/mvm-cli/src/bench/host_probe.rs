@@ -15,7 +15,7 @@ pub fn probe_host_capacity() -> Result<HostCapacity> {
     Ok(HostCapacity {
         total_vcpus: u32::try_from(cores.get()).unwrap_or(u32::MAX),
         total_mem_mib: total_memory_bytes()? / (1024 * 1024),
-        total_disk_gib: filesystem_bytes(&mvm_core::config::mvm_home())? / (1024 * 1024 * 1024),
+        total_disk_gib: filesystem_space(&mvm_core::config::mvm_home())?.0 / (1024 * 1024 * 1024),
     })
 }
 
@@ -65,9 +65,9 @@ fn total_memory_bytes() -> Result<u64> {
     }
 }
 
-/// Size of the filesystem holding `path`, or its nearest existing ancestor
-/// (the mvm home need not exist yet).
-fn filesystem_bytes(path: &str) -> Result<u64> {
+/// Total and unprivileged-available bytes of the filesystem holding `path`, or
+/// its nearest existing ancestor (the mvm home need not exist yet).
+pub(crate) fn filesystem_space(path: &str) -> Result<(u64, u64)> {
     let mut dir = PathBuf::from(path);
     while !dir.exists() {
         if !dir.pop() {
@@ -90,7 +90,11 @@ fn filesystem_bytes(path: &str) -> Result<u64> {
     // SAFETY: statvfs returned 0, so it initialised the struct.
     let st = unsafe { st.assume_init() };
     #[allow(clippy::unnecessary_cast)] // field widths differ per platform
-    Ok((st.f_blocks as u64).saturating_mul(st.f_frsize as u64))
+    let block = st.f_frsize as u64;
+    Ok((
+        (st.f_blocks as u64).saturating_mul(block),
+        (st.f_bavail as u64).saturating_mul(block),
+    ))
 }
 
 #[cfg(test)]
@@ -113,7 +117,7 @@ mod tests {
 
     #[test]
     fn filesystem_probe_walks_up_to_an_existing_ancestor() {
-        assert!(filesystem_bytes("/definitely/not/here/at/all").unwrap() > 0);
+        assert!(filesystem_space("/definitely/not/here/at/all").unwrap().0 > 0);
     }
 
     #[test]

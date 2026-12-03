@@ -317,7 +317,7 @@ pub fn run(json: bool, workflow: Option<DoctorWorkflow>) -> Result<()> {
     checks.push(builder::builderd_daemon_check());
     checks.push(builder::builder_transport_check(plat));
 
-    checks.push(platform_checks::disk_space_check(false));
+    checks.push(platform_checks::disk_space_check());
 
     // Nix store health
     checks.push(if vm_up {
