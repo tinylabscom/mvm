@@ -101,7 +101,7 @@ pipe-EOF/reaping waits. VM-lifetime collection remains separate work.
 |---|---|
 | Session transport | `guest_vsock_session`, `flowmux`, `exec_stream` |
 | Workload launch | `entrypoint`, `guest_bootstrap`, `runner`, `child_wait` |
-| Builder guest | `builder_agent`, `builder_session`, `builder_transfer` |
+| Builder guest | `builder_agent`, `builder_session` |
 | Host services | `broker_client`, `host_audit`, `host_time`, `host_cost`, `host_kv` |
 | Networking | `guest_net`, `netinit`, `flowmux_egress`, `flowmux_sync` |
 | Guest resources | `guest_mount`, `genid`, `lifecycle_hooks`, `console` |
