@@ -5,9 +5,7 @@ Validation: check-claim-catalog
 
 Read `AGENTS.md` before changing this repository: it owns the product and
 design boundaries, git and worktrees, the Definition of Done and the coding
-rules (scratch under `/tmp`, reuse first, `~/.mvm` paths only through
-`mvm-core::config`, no `too_many_arguments` suppression). This file is what
-every task needs about the current code; ADR-001 governs every security claim.
+rules. This file is what every task needs about the current code.
 
 ## What this repository is
 
@@ -19,14 +17,9 @@ never used by `mvmd`), `apple-container` (Apple's container kernel on the HVF
 VMM) and Wasm run only when selected. `mvmctl` refuses macOS below 26. Builds
 run Nix inside a builder VM (`public/src/content/docs/guides/builder-vm.md`).
 
-[mvmd](https://github.com/tinylabscom/mvmd) owns fleet orchestration;
-[mvm-images](https://github.com/tinylabscom/mvm-images) owns the Linux layer
-(builder image, kernels, base root filesystems, Stage 0 seeds);
-[mvm-packs](https://github.com/tinylabscom/mvm-packs) publishes packs. The
-guest runtime is built here and ships with each `mvmctl` release (AGENTS.md
-"Image boundary", ADR-054). Images come from the released set unless
-`MVM_IMAGES_DIR` names an mvm-images checkout (`bin/dev` sets it for a sibling
-one); a release build refuses that variable (ADR-004).
+Images come from the released set unless `MVM_IMAGES_DIR` names an mvm-images
+checkout; a release build refuses that variable (ADR-004). What mvm-images,
+mvm-packs and mvmd own: AGENTS.md (product and image boundaries).
 
 ## Crates, low to high
 
@@ -49,9 +42,9 @@ tooling and gates; `mvm-conformance` is the dev-only BDD harness
 
 ## Invariants agents trip on
 
-- **Host Nix is never used**: `mvmctl` never shells out to a host `nix`, a
-  `nix-darwin` linux-builder or a `nix-daemon`; every Nix evaluation runs in a
-  VM we launched (ADR-004; `check-no-host-nix`).
+- **Host Nix is never used**, nor a `nix-darwin` linux-builder or host
+  `nix-daemon`: every Nix evaluation runs in a VM we launched (ADR-004;
+  `check-no-host-nix`).
 - **No SSH in any microVM or the builder VM**; both are headless. The only
   interactive path is the dev-only PTY-over-vsock console.
 - **Guests have no NIC.** Every workload backend and the builder VM boot with
@@ -98,13 +91,12 @@ A malicious host, multi-tenant guests and hardware key attestation are out of
 scope. `mvmctl doctor` reports the live posture on a host.
 
 Prose gates: in this file, `README.md`, `AGENTS.md`, ADR-001, ADR-035 and
-every Accepted ADR, `check-witness-citations` requires each backticked name of
-12+ characters shaped like a test (`snake_case`) or CI job (`kebab-case`) to
-exist in code or a workflow (comments and string literals do not count). Put
-a name never written inside an absence region
-(`<!-- absent:begin -->` ... `<!-- absent:end -->`); `check-asserted-absence`
-fails if it starts to exist. ADR numbers are not contiguous: resolve each
-citation against `specs/adrs/` (`check-adr-coverage`).
+every Accepted ADR, `check-witness-citations` requires each backticked
+`snake_case` name of 12+ characters, and each such `kebab-case` name on a line
+saying "job", to exist in code or a workflow (comments and strings do not
+count). Put a name never written inside
+`<!-- absent:begin -->` ... `<!-- absent:end -->` (`check-asserted-absence`).
+ADR numbers are not contiguous; citing a missing one fails `check-adr-coverage`.
 
 ## Build, test, gates
 
@@ -116,21 +108,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p xtask -- check-all          # not every gate: the CI workflows hold the full list
 ```
 
-`just lint`, `just ci` (lint, tests, doctests, BDD), `just test scoped <crate>
-<filter>` and `just check gated` (AGENTS.md, Definition of Done 4) wrap these.
-`check-declared-backing` (this file's header) and `check-agent-notes` run
-outside `check-all`. Setup: `public/src/content/docs/contributing/development.md`.
+`just lint`, `just ci`, `just test scoped <crate> <filter>` and
+`just check gated` are the wrappers. `check-declared-backing` (this file's
+header) and `check-agent-notes` run outside `check-all`.
 
 ## Local findings (`.agent-memory/`)
 
-Gitignored and local: one finding per `.agent-memory/notes/<slug>.md`
-(`title`, `date`, `tags` frontmatter); `just mem recall|notes|remember`; run
-`check-agent-notes` after writing one. Recall before you investigate; record
-what the diff will not say, above all what proved false. Anything others need
-goes somewhere tracked; ADRs and the ledger win over a note.
+Gitignored: one finding per `.agent-memory/notes/<slug>.md` (`title`, `date`,
+`tags` frontmatter; `just mem recall|notes|remember`, then `check-agent-notes`).
+Recall before you investigate; record what the diff will not say, above all what
+proved false. Anything others need goes somewhere tracked; ADRs and the ledger
+win over a note.
 
 ## Where things live
 
-- `specs/adrs/` (e.g. ADR-001 security, ADR-004 builder trust, ADR-054 image boundary, ADR-058 trust-first posture), `specs/contracts/`
-- `specs/prd.md`, `specs/README.md` -- requirements and specs policy; GitHub issues own work status
-- `public/src/content/docs/contributing/` -- contributor guides; `public/src/content/docs/guides/` -- `nix-flakes.md` (mkGuest), `troubleshooting.md`
+- `specs/adrs/` (ADR-058: trust-first posture), `specs/contracts/`, `specs/prd.md`, `specs/README.md` (specs policy)
+- `public/src/content/docs/` -- `contributing/development.md` (setup), `guides/nix-flakes.md` (mkGuest), `guides/troubleshooting.md`
