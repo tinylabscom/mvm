@@ -521,7 +521,6 @@ dev = [
 # Optional integration test/development path for the libkrun C VMM. Standard
 # source builds and release artifacts never enable these features.
 libkrun-sys = ["mvm-cli/libkrun-sys"]
-libkrun-live = ["mvm-cli/libkrun-live"]
 
 # Platform-native caller custody, included in the standard user surface only.
 native-caller-identity = ["mvm-cli/native-caller-identity"]

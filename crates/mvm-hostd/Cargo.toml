@@ -235,8 +235,6 @@ fips = ["mvm-core/fips", "mvm-contract/fips"]
 wasm-backend = ["mvm-runtime/wasm-backend"]
 # Build the libkrun supervisor bin against libkrun's FFI.
 libkrun-sys = ["libkrun-sys/libkrun-sys"]
-# Live-boot integration tests (dev host with libkrun). Never in CI's no-VM lanes.
-libkrun-live = ["libkrun-sys"]
 # Propagate the debug-only HVF warm-restore validation lane to the supervisor.
 hvf-live-validation = ["mvm-runtime/hvf-live-validation"]
 trusted-apfs = ["mvm-runtime/trusted-apfs"]
