@@ -5,7 +5,7 @@
 //! every page it has mapped into a guest, so releasing a mapped page returns
 //! nothing to the host.
 
-use mvm_vmm::vmm::virtio_balloon::{GuestPageRelease, GuestSpan, PageReleaseError, RamRegion};
+use crate::vmm::virtio_balloon::{GuestPageRelease, GuestSpan, PageReleaseError, RamRegion};
 
 use super::guest_ram::{HVF_PAGE_SIZE, file_page_is_private};
 use super::sys::{HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_SUCCESS};
@@ -180,7 +180,7 @@ pub(crate) fn release_host_pages(host: *mut u8, len: usize) -> Result<(), PageRe
 
 #[cfg(test)]
 mod tests {
-    use mvm_vmm::vmm::virtio_balloon::RamBacking;
+    use crate::vmm::virtio_balloon::RamBacking;
 
     use super::super::guest_ram::GuestRam;
     use super::*;

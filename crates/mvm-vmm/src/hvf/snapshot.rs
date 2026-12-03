@@ -1240,8 +1240,8 @@ mod tests {
 
     #[test]
     fn a_captured_image_round_trips_through_verification_into_a_private_mapping() {
-        use mvm_vmm::host::restore_image::VerifiedRestoreFile;
-        use mvm_vmm::runtime_artifacts::{Observer, RuntimeArtifact, RuntimeArtifacts};
+        use crate::host::restore_image::VerifiedRestoreFile;
+        use crate::runtime_artifacts::{Observer, RuntimeArtifact, RuntimeArtifacts};
         use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(regions.len(), 1, "{regions:?}");
         assert_eq!(
             regions[0].backing,
-            mvm_vmm::vmm::virtio_balloon::RamBacking::PrivateFile
+            crate::vmm::virtio_balloon::RamBacking::PrivateFile
         );
         assert_eq!(
             restored.snapshot_bytes(),

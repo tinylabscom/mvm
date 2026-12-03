@@ -27,6 +27,9 @@ pub mod driver;
 pub mod fc;
 #[cfg(unix)]
 pub mod host;
+/// The raw `Hypervisor.framework` substrate the HVF driver boots guests on.
+#[cfg(all(unix, feature = "hvf"))]
+pub mod hvf;
 pub mod hvf_handoff;
 #[cfg(unix)]
 pub mod mock;

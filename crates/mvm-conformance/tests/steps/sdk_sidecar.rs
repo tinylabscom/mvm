@@ -14,8 +14,8 @@ use mvm_core::vm_backend::{VmStartConfig, VmVolume, VmVolumeKind};
 use mvm_fs::sdk_sidecar::{
     SDK_SIDECAR_IMAGE_FILE, SDK_SIDECAR_VERSION_FILE, SdkSidecarLayout, SdkSidecarResolver,
 };
-use mvm_runtime::backends::hvf::HvfDriver;
 use mvm_runtime::driver::VmmDriver;
+use mvm_vmm::hvf::HvfDriver;
 
 use crate::world::CliWorld;
 

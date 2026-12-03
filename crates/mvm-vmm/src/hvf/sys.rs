@@ -4,7 +4,7 @@
 //!
 //! Linked against the system `Hypervisor` framework. Every call needs the
 //! `com.apple.security.hypervisor` entitlement on the launching binary (the
-//! same entitlement `crate::codesign` already applies), otherwise
+//! same entitlement `crate::host::codesign` already applies), otherwise
 //! `hv_vm_create` returns a denied error.
 
 #![allow(non_camel_case_types)]

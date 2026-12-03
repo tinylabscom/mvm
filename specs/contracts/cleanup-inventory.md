@@ -702,7 +702,7 @@ Columns: class (`live-read` = a literal on a non-test, non-write line; `set-only
 | `MVM_HVF_LEGACY_CONFIG_REPLAY` | live-read | `crates/mvm-hostd/src/bin/mvm-hvf-supervisor.rs:23` | 2 | NO | - |
 | `MVM_HVF_SIGNED` | live-read | `crates/mvm-hostd/src/bin/mvm-hvf-supervisor.rs:347` | 2 | NO | - |
 | `MVM_HVF_STARTUP_DIAGNOSTICS_FD` | live-read | `crates/mvm-hostd/src/supervisor/admission/caller_registration.rs:202` | 2 | NO | - |
-| `MVM_HVF_SUBSTITUTION_SOCKET` | test-only | `crates/mvm-runtime/src/backends/hvf/kernel_boot.rs:1581` | 0 | NO | - |
+| `MVM_HVF_SUBSTITUTION_SOCKET` | test-only | `crates/mvm-vmm/src/hvf/kernel_boot.rs:1581` | 0 | NO | - |
 | `MVM_HVF_SUPERVISOR_PATH` | live-read | `crates/mvm-vmm/src/driver/hvf_process.rs:116` | 9 | yes | yes |
 | `MVM_HVF_TIMEOUT` | live-read | `crates/mvm-runtime/examples/hvf-backend-persistent.rs:22` | 2 | NO | - |
 | `MVM_HVF_VIRTIO_DEBUG` | live-read | `crates/mvm-vmm/src/vmm/virtio.rs:36` | 1 | NO | - |

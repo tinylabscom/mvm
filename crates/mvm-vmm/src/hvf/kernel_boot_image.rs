@@ -6,8 +6,8 @@ use std::path::Path;
 
 use super::super::guest_ram::{GuestRam, page_rounded_len};
 use super::{BootFault, HvfError};
+use crate::runtime_artifacts::RuntimeArtifact;
 use crate::vmm::kernel_image;
-use mvm_vmm::runtime_artifacts::RuntimeArtifact;
 
 #[derive(Clone, Copy)]
 pub(super) enum KernelImageSource<'a> {
@@ -136,7 +136,7 @@ mod tests {
         image[16..24].copy_from_slice(&4096_u64.to_le_bytes());
         image[56..60].copy_from_slice(&0x644d_5241_u32.to_le_bytes());
         std::fs::write(&source, &image).unwrap();
-        let held = mvm_vmm::host::restore_image::VerifiedRestoreFile::prepare(
+        let held = crate::host::restore_image::VerifiedRestoreFile::prepare(
             &source,
             directory.path(),
             &mvm_core::plan::bundle::sha256_hex(&image),

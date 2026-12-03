@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::snapshot::RamLayout;
 use super::{BootFault, HvfError};
-use mvm_vmm::host::hvf_supervisor::HvfRamScrubRecord;
-use mvm_vmm::vmm::virtio_balloon::{GuestSpan, RamBacking, RamRegion};
+use crate::host::hvf_supervisor::HvfRamScrubRecord;
+use crate::vmm::virtio_balloon::{GuestSpan, RamBacking, RamRegion};
 use std::ops::Range;
 use zeroize::Zeroize;
 

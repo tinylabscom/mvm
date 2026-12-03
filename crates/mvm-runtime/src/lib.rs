@@ -55,8 +55,6 @@ pub mod artifacts;
 /// Shared resolve-or-build for the per-VM helper binaries `mvmctl` spawns
 /// (supervisors + the substitution endpoint); one impl, no drift.
 pub mod backend;
-/// Concrete hypervisor backend implementations.
-pub mod backends;
 pub mod base;
 /// Per-VM broker-services (`mvm-broker` / `mvm-audit-signer`) subprocess
 /// spawn/reap helpers, mirroring [`network_endpoint_spawn`].

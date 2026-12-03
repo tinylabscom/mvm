@@ -31,9 +31,9 @@ const WATCHED: &[&str] = &[
     "crates/mvm-vmm/src/host",
     "crates/mvm-vmm/src/driver",
     "crates/mvm-vmm/src/fc",
+    "crates/mvm-vmm/src/hvf",
     "crates/mvm-hostd/src/bin",
     "crates/mvm-runtime/src/workload_runner",
-    "crates/mvm-runtime/src/backends",
     "crates/mvm-build/src/libkrun_builder.rs",
 ];
 
