@@ -1197,7 +1197,6 @@ mod tests {
                 .expect("Justfile must be readable");
         for step in [
             "cargo run -p xtask -- check-all",
-            "bash scripts/cargo-target-dir-guard.test.sh",
             "bash scripts/dev-run-guard.test.sh",
         ] {
             assert!(

@@ -20,7 +20,7 @@ class CargoWrapper(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ["cargo.sh", "cargo-target-dir-guard.sh"]:
+        for name in ["cargo.sh", "dev-env.sh"]:
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.97.1"\n')
         self.tools = self.root / "tools"

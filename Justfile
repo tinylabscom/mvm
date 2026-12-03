@@ -300,7 +300,6 @@ lint SUBSET="all":
     invariant() {
       actionlint .github/workflows/*.yml
       bash scripts/check-no-orchestration-server.test.sh
-      env -u CARGO_TARGET_DIR bash scripts/cargo-target-dir-guard.test.sh
       bash scripts/prune-targets.test.sh
       bash scripts/prune-worktrees.test.sh
       bash scripts/dev-run-guard.test.sh
