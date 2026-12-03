@@ -447,14 +447,7 @@ fn extract_and_install(target: &str, tmp_dir: &Path, current_exe: &Path) -> Resu
     let archive_name = format!("mvmctl-{}.tar.gz", target);
     let archive_path = tmp_dir.join(&archive_name);
 
-    let output = run_host(
-        "tar",
-        &["xzf", utf8_arg(&archive_path)?, "-C", utf8_arg(tmp_dir)?],
-    )?;
-
-    if !output.status.success() {
-        anyhow::bail!("Failed to extract archive");
-    }
+    mvm_core::util::tar_gz::unpack(&archive_path, tmp_dir).context("Failed to extract archive")?;
 
     let extracted_dir = tmp_dir.join(format!("mvmctl-{}", target));
     let new_binary = extracted_dir.join("mvmctl");
@@ -620,11 +613,8 @@ pub(crate) fn prepare_release_host_binaries() -> Result<()> {
     let archive_name = format!("mvmctl-{target}.tar.gz");
     let archive_path = tmp.path().join(&archive_name);
     verify_signature(&tag, &archive_name, &archive_path)?;
-    let output = run_host(
-        "tar",
-        &["xzf", utf8_arg(&archive_path)?, "-C", utf8_arg(tmp.path())?],
-    )?;
-    anyhow::ensure!(output.status.success(), "failed to extract host helpers");
+    mvm_core::util::tar_gz::unpack(&archive_path, tmp.path())
+        .context("failed to extract host helpers")?;
     let extracted = tmp.path().join(format!("mvmctl-{target}"));
     install_release_host_binaries(&extracted, install_dir, false)?;
     sign_installed_binaries(cfg!(target_os = "macos"), || {
@@ -722,14 +712,8 @@ fn prepare_source_host_binaries(
         proof.is_some(),
         "source host helpers require a verified signature; signature bypass is not supported"
     );
-    let output = run_host(
-        "tar",
-        &["xzf", utf8_arg(&archive_path)?, "-C", utf8_arg(tmp_dir)?],
-    )?;
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to extract source host helpers"
-    );
+    mvm_core::util::tar_gz::unpack(&archive_path, tmp_dir)
+        .context("failed to extract source host helpers")?;
     let extracted = tmp_dir.join(format!("mvm-host-helpers-{commit}-{target}"));
     validate_source_helper_bundle(&extracted, &commit)?;
     install_release_host_binaries(&extracted, install_dir, false)?;
