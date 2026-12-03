@@ -2115,51 +2115,31 @@ fn output_with_read_only(locked: &Path, command: &mut Command) -> Option<Output>
 }
 
 #[test]
-fn install_sh_refuses_an_unwritable_install_dir_without_elevating() {
-    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
-    let host = Host::new();
-    std::fs::create_dir_all(host.bin()).unwrap();
-    std::fs::create_dir_all(host.lib()).unwrap();
-    let (path, sudo_called) = recording_sudo(&host);
-    let before = host.snapshot();
-
-    let mut command = host.installer(&base, "v1.0.0");
-    command.env("PATH", path);
-    let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
-        return;
-    };
-
-    assert!(!output.status.success());
-    let message = stderr(&output);
-    assert!(message.contains("never elevates"), "{message}");
-    assert!(
-        message.contains(r#"MVM_INSTALL_DIR="$HOME/.local/bin""#),
-        "{message}"
-    );
-    assert!(!sudo_called.exists(), "sudo must never run: {message}");
-    assert_eq!(host.snapshot(), before);
-}
-
-#[test]
-fn uninstall_refuses_an_unwritable_install_dir_without_elevating() {
-    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
+fn install_and_uninstall_refuse_an_unwritable_install_dir_without_elevating() {
+    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0"), &Release::new("v2.0.0")]);
     let host = Host::new();
     host.install_ok(&base, "v1.0.0");
     let (path, sudo_called) = recording_sudo(&host);
     let before = host.snapshot();
 
-    let mut command = host.script("uninstall.sh");
-    command.env("PATH", path);
-    let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
-        return;
-    };
-
-    assert!(!output.status.success());
-    let message = stderr(&output);
-    assert!(message.contains("never elevates"), "{message}");
-    assert!(message.contains("Nothing was removed"), "{message}");
-    assert!(!sudo_called.exists(), "sudo must never run: {message}");
-    assert_eq!(host.snapshot(), before);
+    for (mut command, expected) in [
+        (
+            host.installer(&base, "v2.0.0"),
+            r#"MVM_INSTALL_DIR="$HOME/.local/bin""#,
+        ),
+        (host.script("uninstall.sh"), "Nothing was removed"),
+    ] {
+        command.env("PATH", &path);
+        let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
+            return;
+        };
+        assert!(!output.status.success());
+        let message = stderr(&output);
+        assert!(message.contains("never elevates"), "{message}");
+        assert!(message.contains(expected), "{message}");
+        assert!(!sudo_called.exists(), "sudo must never run: {message}");
+        assert_eq!(host.snapshot(), before);
+    }
 }
 
 #[cfg(target_os = "macos")]
