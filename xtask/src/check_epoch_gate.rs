@@ -76,24 +76,6 @@ const AGREEMENT: &[Entry] = &[
         "an enrollment and a lease name the plan's epoch",
     ),
     (
-        "crates/mvm-core/src/host_interface/offline.rs",
-        "check_epoch",
-        1,
-        "allocation bound of a new restart epoch under signed offline authority",
-    ),
-    (
-        "crates/mvm-core/src/host_interface/recovery.rs",
-        "new",
-        1,
-        "history is self-consistent: its original epoch is under its high-water mark",
-    ),
-    (
-        "crates/mvm-core/src/host_interface/recovery.rs",
-        "request",
-        1,
-        "allocation: a proposed epoch is above every epoch already used",
-    ),
-    (
         "crates/mvm-core/src/mailbox/conversation.rs",
         "drop_epoch",
         1,
