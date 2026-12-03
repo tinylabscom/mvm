@@ -210,7 +210,6 @@ These are the main behavior seams in the current codebase:
 | --------------------- | ------------- | ---------------------------------------------- |
 | `VmBackend`           | `mvm-core`    | Runtime VM lifecycle and capability contract   |
 | `ShellEnvironment`    | `mvm-core`    | Minimal shell/logging seam for build flows     |
-| `BuildEnvironment`    | `mvm-core`    | Extended build orchestration environment       |
 | `LinuxEnv`            | `mvm-core`    | Linux execution boundary abstraction           |
 | `KeyProvider`         | `mvm-core`    | Snapshot/secret key loading                    |
 | `SecretStore`         | `mvm-core`    | Secret retrieval/storage seam                  |
