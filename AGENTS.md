@@ -250,9 +250,9 @@ before building.
 
 **Still shared between worktrees** — vary microVM names if two worktrees
 run microVMs concurrently: `.git/objects` + packed refs + hooks (the git rule
-above is what keeps these safe), the builder VM's `/var/lib/mvm/`; the Nix store (shared by design; Nix locking handles
-it). The builder VM itself is shared across worktrees — **never fork a
-per-worktree VM** (boot cost, duplicated tens-of-GB store, warm-cache loss).
+above is what keeps these safe). Each worktree's `MVM_HOME` (set by
+`scripts/dev-env.sh`) holds its own builder VM state and Nix store; reuse one
+worktree for repeated image builds.
 
 One-time per clone: `just setup hooks` points `core.hooksPath` at
 `.githooks/`. The pre-commit hook runs `cargo fmt --all` (auto-restaging),
