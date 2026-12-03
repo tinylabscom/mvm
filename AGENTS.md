@@ -100,11 +100,9 @@ direction here is not evidence that an unshipped target works.
 
 ## Execution boundaries
 
-**Builder VM requirement.** All Nix builds/evals, Firecracker operations,
-`mvmctl` runtime commands (anything that boots, talks to, or manages microVMs),
-and Linux-specific syscalls MUST run inside the project builder VM — never a
-Lima VM; do not use `limactl` for this repo. The builder VM is the Linux
-execution boundary.
+**Builder VM requirement.** All Nix builds and evals run inside the builder VM
+that `mvmctl` launches, never on host Nix or a Lima VM. There is no shell into
+it. `mvmctl` runs on the host.
 
 Builder VM images are treated as published artifacts produced by the `mvm-images`
 repository and are downloaded and verified by default. Building the builder VM
@@ -130,25 +128,11 @@ The guest runtime ships as a signed asset with each `mvmctl` release (a source
 build makes the archive from this tree), and `mvmctl` assembles the overlay,
 initramfs and sidecars from it. Do not add guest-runtime work to `mvm-images`.
 
-Owner-approved exceptions (unchanged):
+**Cargo runs on the host.** `#[cfg(target_os = "linux")]` tests are compiled
+by `just check gated` and run in CI's Linux lanes or on the GCP KVM host.
 
-- **Native macOS HVF live lifecycle tests and teardown benchmarks** — explicit
-  HVF test/benchmark commands, because the Linux builder VM cannot provide
-  Hypervisor.framework. All other runtime commands still require the builder VM.
-- **`mvmctl machine run --hypervisor wasm` (or any explicit `wasm` backend
-  target)** — runs a `wasm32-wasip1` module under host `wasmtime`; no KVM, no
-  Firecracker/jailer/seccomp/netns tooling. May run on the macOS host.
-
-**Cargo defaults to the macOS host.** `cargo test` / `check` / `build` run on
-the host so worktrees do not deadlock on shared builder state. Tests needing
-Linux (vsock, jailer/seccomp, dm-verity, network namespaces, `/dev/kvm`,
-`/proc/net`) are gated `#[cfg(target_os = "linux")]` and only those sub-targets
-run inside the builder VM. `mvmctl` via `cargo run` (`build`, `machine run`,
-`machine stop`, `machine logs`, `machine ls`) runs inside the builder VM
-(explicit `wasm` target excepted).
-
-**Disposable GCP KVM test host.** Linux/KVM E2E tests that cannot run on the
-builder VM or GitHub-hosted runners have one repository-owned remote lifecycle.
+**Disposable GCP KVM test host.** Linux/KVM E2E tests that cannot run on
+GitHub-hosted runners have one repository-owned remote lifecycle.
 Run the requested test from its worktree:
 
 ```bash
