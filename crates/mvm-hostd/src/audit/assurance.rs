@@ -37,8 +37,6 @@ pub const EVENT_PROBE: &str = "assurance.probe";
 pub const EVENT_OBSERVER_COMPLETED: &str = "assurance.observer_completed";
 /// Audit event emitted only after the admitted disposable VM is read back as stopped.
 pub const EVENT_CLEANUP_COMPLETED: &str = "assurance.cleanup_completed";
-/// Audit event emitted only after a trusted runtime verifier accepts a native quote.
-pub const EVENT_ATTESTATION_VERIFIED: &str = "assurance.attestation_verified";
 /// Audit event emitted when a trial's outcome is derived.
 pub const EVENT_TRIAL_COMPLETED: &str = "assurance.trial_completed";
 
@@ -101,15 +99,6 @@ pub struct SessionIdentity {
     pub campaign_id: AssuranceId,
     pub trial_id: AssuranceId,
     pub source_digest: Sha256Digest,
-}
-
-/// Public, bounded fields from a runtime attestation verification.
-#[derive(Debug, Clone, Copy)]
-pub struct AttestationRecord<'a> {
-    pub provider: &'a str,
-    pub challenge_digest: &'a Sha256Digest,
-    pub quote_digest: &'a Sha256Digest,
-    pub trust_root_ref: &'a EvidenceRef,
 }
 
 /// What an emit produced, in the form a binding cites.
@@ -385,50 +374,6 @@ impl<'a> AssuranceLedger<'a> {
             ),
         ];
         self.emit(EVENT_CLEANUP_COMPLETED, labels, EvidenceReceipt::Required)
-    }
-
-    /// Commit a verified native quote without storing the quote bytes.
-    pub fn record_attestation(
-        &self,
-        identity: &SessionIdentity,
-        attestation: &AttestationRecord<'_>,
-    ) -> Result<LedgerRefs> {
-        let labels = [
-            (
-                "assurance_session".to_string(),
-                identity.session_id.to_string(),
-            ),
-            (
-                "assurance_campaign".to_string(),
-                identity.campaign_id.to_string(),
-            ),
-            ("assurance_trial".to_string(), identity.trial_id.to_string()),
-            (
-                "assurance_source_digest".to_string(),
-                identity.source_digest.to_string(),
-            ),
-            (
-                "assurance_attestation_provider".to_string(),
-                attestation.provider.to_string(),
-            ),
-            (
-                "assurance_attestation_challenge_digest".to_string(),
-                attestation.challenge_digest.to_string(),
-            ),
-            (
-                "assurance_attestation_quote_digest".to_string(),
-                attestation.quote_digest.to_string(),
-            ),
-            (
-                "assurance_attestation_trust_root".to_string(),
-                attestation.trust_root_ref.to_string(),
-            ),
-        ];
-        self.emit(
-            EVENT_ATTESTATION_VERIFIED,
-            labels,
-            EvidenceReceipt::Required,
-        )
     }
 
     /// Record the derived outcome of a trial.
