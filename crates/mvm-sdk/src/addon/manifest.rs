@@ -24,7 +24,7 @@ pub struct AddonManifest {
     pub manifest_version: String,
     /// Addon-level metadata + composition policy.
     pub addon: AddonSection,
-    /// Security posture defaults (trust tier, seccomp profile).
+    /// Security posture defaults (seccomp profile).
     #[serde(default)]
     pub security: SecuritySection,
 }
