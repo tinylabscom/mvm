@@ -380,6 +380,8 @@ jobs:
                      scripts/cargo-target-dir-guard.test.sh \
                      scripts/prune-targets.sh \
                      scripts/prune-targets.test.sh \
+                     scripts/prune-worktrees.sh \
+                     scripts/prune-worktrees.test.sh \
                      scripts/run-gcp-kvm-test.sh \
                      scripts/run-gcp-kvm-test-remote.sh \
                      scripts/run-gcp-kvm-test.test.sh \
