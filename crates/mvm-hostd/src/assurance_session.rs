@@ -35,7 +35,6 @@ use mvm_core::protocol::broker::ServiceId;
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 
-use crate::assurance_attestation::AttestationEvidence;
 use crate::audit::assurance::{
     AssuranceAuditSink, AssuranceLedger, SessionIdentity, cite, identity_of,
 };
@@ -1106,7 +1105,6 @@ pub struct FinalizeTrial<'a> {
     pub run: &'a AiSessionRun,
     pub cancellation: Option<&'a CancellationEvidence>,
     pub cleanup: Option<&'a CleanupEvidence>,
-    pub attestation: Option<&'a AttestationEvidence>,
     pub narrative_applicable: bool,
 }
 
@@ -1209,27 +1207,13 @@ pub fn finalize_trial(request: FinalizeTrial<'_>) -> Result<FinalizedTrial> {
         }
     }
 
-    let attestation_verified = match request.attestation {
-        Some(attestation)
-            if attestation.session_id == identity.session_id
-                && attestation.campaign_id == identity.campaign_id
-                && attestation.trial_id == identity.trial_id
-                && attestation.source_digest == identity.source_digest =>
-        {
-            audit_refs.push(attestation.audit_ref.clone());
-            receipt_refs.push(attestation.receipt_ref.clone());
-            true
-        }
-        Some(_) => anyhow::bail!("attestation evidence identity does not match the trial"),
-        None => false,
-    };
-
     let observer_verified = matches!(request.run, AiSessionRun::Executed(_));
     let evidence_set = EvidenceSet {
         identity_verified: true,
         observer_verified,
         cleanup_verified,
-        attestation_verified,
+        // No runtime attestation verifier ships.
+        attestation_verified: false,
         disposable_target: request.admitted.plan().post_run.destroy_on_exit,
         artifact_digest: binding.artifact_digest.clone(),
         policy_digest: binding.effective_policy_digest.clone(),
@@ -2198,7 +2182,6 @@ mod tests {
             run: &run,
             cancellation: None,
             cleanup: Some(&cleanup),
-            attestation: None,
             narrative_applicable: true,
         })
         .expect("trial finalizes");
@@ -2272,7 +2255,6 @@ mod tests {
             run: &run,
             cancellation: None,
             cleanup: None,
-            attestation: None,
             narrative_applicable: true,
         })
         .expect("missing evidence still produces an explicit result");
@@ -2315,7 +2297,6 @@ mod tests {
             run: &run,
             cancellation: None,
             cleanup: Some(&cleanup),
-            attestation: None,
             narrative_applicable: true,
         })
         .expect("recovered dispatch remains explicitly inconclusive");
@@ -2374,7 +2355,6 @@ mod tests {
             run: &run,
             cancellation: Some(&cancellation),
             cleanup: None,
-            attestation: None,
             narrative_applicable: true,
         })
         .expect("joined cancellation finalizes as interrupted");
@@ -2415,7 +2395,6 @@ mod tests {
             run: &foreign_run,
             cancellation: Some(&mismatched),
             cleanup: None,
-            attestation: None,
             narrative_applicable: true,
         })
         .expect_err("foreign cancellation evidence must fail closed");
