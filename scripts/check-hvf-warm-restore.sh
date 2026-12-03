@@ -36,7 +36,7 @@ Required host:
 A parent is warmed with \`pool warm\` before every launch and is not timed. The
 first claim is a bootstrap that pays first-run acquisition and is not included
 in the measured matrix. Every following claim must report launch_mode=warm and
-warm_slo=ok.
+hard_max=ok (dispatch window and startup strictly under 300 ms).
 
 Useful overrides:
   MVM_HVF_WARM_OUT_DIR=/tmp/path       evidence directory
@@ -191,7 +191,7 @@ fi
 echo "bootstrap=${bootstrap_line}" | tee "${OUT_DIR}/summary.txt"
 
 TIMINGS="${OUT_DIR}/timings.csv"
-printf 'iteration,launch_mode,warm_window_ms,warm_slo\n' >"${TIMINGS}"
+printf 'iteration,launch_mode,warm_window_ms,hard_max\n' >"${TIMINGS}"
 
 for iteration in $(seq 1 "${RUNS}"); do
   stderr_path="${OUT_DIR}/claim-${iteration}.stderr"
@@ -211,7 +211,7 @@ for iteration in $(seq 1 "${RUNS}"); do
   mode="$(sed -nE 's/.*launch_mode=([^ ]+).*/\1/p' <<<"${line}")"
   window="$(sed -nE 's/.*dispatch_window=([^ ]+).*/\1/p' <<<"${line}")"
   window="${window%ms}"
-  slo="$(sed -nE 's/.*warm_slo=([^ ]+).*/\1/p' <<<"${line}")"
+  slo="$(sed -nE 's/.*hard_max=([^ ]+).*/\1/p' <<<"${line}")"
   if [[ -z "${mode}" || -z "${window}" || -z "${slo}" ]]; then
     echo "claim ${iteration} has an unparseable phase-timing record: ${line}" >&2
     exit 72
