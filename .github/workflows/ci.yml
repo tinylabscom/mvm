@@ -444,7 +444,7 @@ jobs:
       # it picked a package cargo cannot address with `-p`, it reported that as
       # "clippy failed" while clippy was fine. These tests pin the scoping
       # decision; they do not run clippy.
-      - name: Pre-commit hook scoping tests
+      - name: Pre-commit hook tests
         run: bash .githooks/pre-commit.test.sh
 
       - name: Install just for scoped feedback tests

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests the pre-commit hook's clippy-scoping decision.
+# Tests the pre-commit hook: it must not call host Nix, and its clippy-scoping
+# decision.
 #
 # The hook narrows `cargo clippy` to the packages owning the staged files. That
 # is only sound when cargo can address those packages with `-p`, and several
@@ -17,6 +18,43 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 hook="$repo_root/.githooks/pre-commit"
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
+
+# A staged Nix-only change must not reach host Nix, and the hook must work with
+# no Nix executable installed. A fake git stands in, so no real index changes.
+mkdir -p "$fixture/bin" "$fixture/repo/nix"
+printf '{}\n' >"$fixture/repo/nix/flake.nix"
+cat >"$fixture/bin/git" <<'SH'
+#!/bin/sh
+case "$*" in
+  'diff --cached --quiet') exit 1 ;;
+  'diff --cached --name-only --diff-filter=ACMR'|\
+  'diff --cached --name-only --diff-filter=ACM') printf 'nix/flake.nix\n' ;;
+  'rev-parse --show-toplevel') printf '%s\n' "$HOOK_TEST_ROOT" ;;
+  *) printf 'unexpected git invocation: %s\n' "$*" >&2; exit 1 ;;
+esac
+SH
+cat >"$fixture/bin/nix" <<'SH'
+#!/bin/sh
+printf 'called\n' >>"$HOOK_NIX_CALLED"
+exit 1
+SH
+chmod +x "$fixture/bin/git" "$fixture/bin/nix"
+ln -s "$(command -v grep)" "$fixture/bin/grep"
+
+run_hook() (
+  cd "$fixture/repo"
+  HOOK_TEST_ROOT="$fixture/repo" HOOK_NIX_CALLED="$fixture/nix-called" \
+    PATH="$fixture/bin" /bin/bash "$hook"
+)
+
+run_hook
+if [ -e "$fixture/nix-called" ]; then
+  echo 'pre-commit invoked host Nix for a staged Nix file' >&2
+  exit 1
+fi
+rm "$fixture/bin/nix"
+run_hook
+echo 'pre-commit: staged Nix files work with and without host Nix'
 
 # Source the hook's helpers without running it. Everything above the
 # "Bail out early" guard is definitions; the guard is the first statement that
@@ -94,4 +132,4 @@ if is_workspace_member "decoypkg"; then
 fi
 echo "  ok  a commented member path is not a member"
 
-echo "pre-commit scoping tests passed"
+echo "pre-commit hook tests passed"
