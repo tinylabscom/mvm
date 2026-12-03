@@ -119,6 +119,7 @@ pub fn run_bounded(mut cmd: Command, bounds: RunBounds) -> Result<BoundedOutput,
             // Readers are left to finish on their own: a grandchild holding
             // the pipe open must not hold this call open too.
             Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                kill_group_it_leads(&child);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(BoundedRunError::TimedOut(bounds.timeout));
@@ -138,6 +139,22 @@ pub fn run_bounded(mut cmd: Command, bounds: RunBounds) -> Result<BoundedOutput,
         stdout: join(stdout),
         stderr: join(stderr),
     })
+}
+
+/// A child the caller started in its own process group takes the group with it,
+/// so whatever it spawned does not outlive the bound. Any other child is left to
+/// `Child::kill`: its group is the caller's.
+fn kill_group_it_leads(child: &std::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        && rustix::process::getpgid(Some(pid)) == Ok(pid)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 /// Marker appended when [`excerpt`] cuts text.
@@ -255,6 +272,30 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BoundedRunError::TimedOut(_)), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_timed_out_group_leader_takes_its_whole_group_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let mut cmd = script(
+            &dir,
+            &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+        );
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let err = run_bounded(cmd, RunBounds::new(Duration::from_secs(3), 0)).unwrap_err();
+        assert!(matches!(err, BoundedRunError::TimedOut(_)), "{err}");
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        // The orphaned grandchild is reaped by init, so it disappears shortly.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rustix::process::test_kill_process(pid).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the grandchild outlived the bound"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

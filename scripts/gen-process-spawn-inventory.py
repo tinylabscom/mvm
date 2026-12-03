@@ -385,7 +385,7 @@ A = {
     "mvm-cli/src/bench/cold_launch_runner.rs": ("mvmctl self re-exec", "`mvmctl pool status` / launch for the bench harness"),
     "mvm-cli/src/bootstrap.rs": ("host probe", "wsl.exe on Windows hosts"),
     "mvm-cli/src/capture/collect/package.rs": ("capture probe", "dpkg / dpkg-query / nix-locate package ownership"),
-    "mvm-cli/src/capture/collect/trace.rs": ("capture probe", "strace under timeout to trace a project command"),
+    "mvm-cli/src/capture/collect/trace.rs": ("capture probe", "strace, under a run_bounded deadline, to trace a project command"),
     "mvm-cli/src/capture/verify.rs": ("mvmctl self re-exec", "run `mvmctl __builder-shell-job` to verify a capture"),
     "mvm-cli/src/commands/bootstrap.rs": ("helper bin", "builder egress supervisor runs the endpoint binary"),
     "mvm-cli/src/commands/build/kernel.rs": ("mvmctl self re-exec", "`mvmctl` subcommands for kernel build steps (run_self)"),
