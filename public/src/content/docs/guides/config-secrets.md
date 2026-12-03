@@ -106,9 +106,9 @@ worked LLM-agent example showing the pattern end-to-end.
 ```bash
 mvmctl machine build --flake ./openclaw
 mvmctl machine volume mount oc --volume config \
-    --host "$PWD/nix/examples/openclaw/config" --guest /data/config
+    --host "$PWD/openclaw/config" --guest /data/config
 mvmctl machine volume mount oc --volume secrets \
-    --host "$PWD/nix/examples/openclaw/secrets" --guest /data/secrets
+    --host "$PWD/openclaw/secrets" --guest /data/secrets
 mvmctl machine run --flake ./openclaw --name oc --port 3000:3000
 ```
 

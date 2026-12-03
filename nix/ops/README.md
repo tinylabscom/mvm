@@ -1,7 +1,6 @@
 # `ops/` — host-side operational scripts
 
-Per the [`mvm-nix-best-practices` guide](../../specs/references/mvm-nix-best-practices.md),
-**any script that mutates host state lives here**, not in `nix/`,
+**Any script that mutates host state lives here**, not in `nix/`,
 `devShells`, `shellHook`, or arbitrary places under `scripts/`.
 
 The dividing line is whether the script changes something *outside its
@@ -25,5 +24,6 @@ There is no host network setup to script. Workload microVMs boot without a
 NIC and their egress leaves over vsock to a per-VM host endpoint, so `mvmctl`
 creates no host bridge, TAP device, or firewall rule.
 
-Nothing invokes these scripts automatically — not `mvmctl`, not a flake
-output. A contributor runs each one by hand.
+Neither `mvmctl` nor a flake output invokes these scripts. A contributor runs
+them by hand, except `hetzner/job-cleanup.sh`, which `workspace-shard.yml` runs
+on the self-hosted runner.
