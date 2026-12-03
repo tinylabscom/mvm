@@ -1119,8 +1119,8 @@ pub struct FinalizedTrial {
 /// Derive and sign a trial result from host observer and cleanup evidence.
 ///
 /// No verification boolean is accepted from a provider, extension, or model.
-/// Attestation becomes true only when the trusted runtime-verifier path has
-/// rejoined a fresh native quote and produced signed ledger references.
+/// No runtime attestation verifier ships, so attestation is always recorded as
+/// unverified.
 pub fn finalize_trial(request: FinalizeTrial<'_>) -> Result<FinalizedTrial> {
     let binding = request
         .plane

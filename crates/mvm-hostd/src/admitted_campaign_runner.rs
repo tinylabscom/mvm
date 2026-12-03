@@ -1044,10 +1044,12 @@ mod tests {
         )
         .expect("runner");
         let (mut request, session) = joined_input();
-        request.require_attestation = true;
+        // The plan alone demands attestation, so only the binding check can
+        // record the missing marker.
+        request.require_attestation = false;
         let output = runner
             .run(&request, &[session])
-            .expect("required attestation produces bounded evidence");
+            .expect("configured attestation produces bounded evidence");
 
         assert_eq!(output.missing_brokers, vec![MISSING_TRUSTED_ATTESTATION]);
         assert!(!output.evidence[0].attestation_verified);

@@ -7,11 +7,9 @@ and requires explicit user invocation — nothing here runs from
 Currently empty. `/dev/kvm` access is the canonical case: on a Linux
 host where `/dev/kvm` exists but is not readable by the current user,
 Firecracker cannot open it until that user is granted access. The fix
-script (`kvm-access.sh`) is intentionally *not* shipped — strict
-reading of the
-[`mvm-nix-best-practices` guide](../../../specs/references/mvm-nix-best-practices.md)
-says the user runs it themselves so they see the `usermod -a -G kvm`
-or `chmod` change before it lands.
+script (`kvm-access.sh`) is intentionally *not* shipped: the user runs the
+change themselves so they see the `usermod -a -G kvm` or `chmod` before it
+lands.
 
 A skeleton:
 
