@@ -151,14 +151,6 @@ Put artifacts that must be downloaded in
 `scripts/run-gcp-kvm-test.sh [options] -- PROGRAM [ARG ...]` entry point for
 project, zone, machine, result-directory, dry-run, or diagnostic options.
 
-The FIPS startup-cost measurement is one preset command on this runner:
-`--run-as-root -- bash scripts/measure-fips-cast-al2023.sh` downloads the
-pinned, digest-verified official Amazon Linux 2023 KVM image (Compute Engine
-publishes no AL2023 image), boots it as a nested guest on the disposable
-host, and times the module probe inside it, so the evidence comes from a
-real AL2023 kernel and userspace. The same explicit operator authorization
-and cleanup rules as every other invocation apply.
-
 This host is a test/dev-tier KVM provider only. Never use it for Nix builds or
 evals, ordinary compilation, or work the builder VM can perform. The VM has no
 Google service account or OAuth scopes and refuses project-wide SSH keys.
@@ -182,6 +174,17 @@ explicitly requests an interactive diagnostic host. When requested, the runner p
 printed delete command as soon as diagnosis ends and verify the instance is
 gone. If automatic cleanup reports a failure, use that same printed delete
 command immediately; never leave a retained or uncertain instance billable.
+
+**FIPS startup-cost measurement.** `scripts/measure-fips-cast-al2023.sh
+[RESULTS_DIR]` runs directly on an existing x86_64 Linux host with read-write
+`/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `python3` and `curl`; it
+installs nothing on the host. It boots the pinned, digest-verified official
+Amazon Linux 2023 KVM image (cached and reused while the digest matches) as a
+nested guest that runs the module probe from cloud-init at first boot and
+returns its samples to a loopback-bound helper the script starts, so the
+evidence comes from a real AL2023 kernel and userspace. Everything it creates
+lives in one temporary directory its exit trap removes. Running it needs the
+same explicit operator authorization as any other use of a shared host.
 
 ## Git: one operator, one main
 

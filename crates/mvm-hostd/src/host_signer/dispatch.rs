@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_a_canonical_valid_ed25519_topology_is_refused() {
+    fn anything_but_a_canonical_well_formed_ed25519_topology_is_refused() {
         use mvm_contract::plan::topology::SignatureSuite;
         let topology = crate::topology_admission::tests::topology(1);
         let mut unsorted = topology.clone();

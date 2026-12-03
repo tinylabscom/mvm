@@ -6,12 +6,12 @@
 # analysis time, never here, so every number a budget cites stays
 # recomputable from the committed evidence.
 #
-# Runs on the disposable GCP host via:
-#   scripts/run-gcp-kvm-test.sh --image al2023 -- bash scripts/measure-fips-cast.sh
+# Runs inside the AL2023 guest that scripts/measure-fips-cast-al2023.sh
+# boots, which sets FIPS_CAST_RESULTS_DIR.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-results="${MVM_GCP_KVM_RESULTS_DIR:?MVM_GCP_KVM_RESULTS_DIR is required}"
+results="${FIPS_CAST_RESULTS_DIR:?FIPS_CAST_RESULTS_DIR is required}"
 target_dir="${CARGO_TARGET_DIR:-target}"
 samples="${FIPS_CAST_SAMPLES:-200}"
 [[ "$samples" =~ ^[1-9][0-9]*$ ]] || {
