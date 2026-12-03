@@ -40,8 +40,7 @@ pub use guards::{FirecrackerGuard, SlotReservationGuard};
 pub use host::{
     FC_VMSTATE_FILENAME, FcForkRestorer, FcVmFullControl, api_socket_answers, download_assets,
     has_base_assets, has_kernel, has_squashfs, install, is_firecracker_for_socket,
-    is_firecracker_pid_running, is_installed, is_running, is_vm_running, prepare_rootfs,
-    validate_rootfs_squashfs, write_state,
+    is_firecracker_pid_running, is_installed, is_running, is_vm_running, validate_rootfs_squashfs,
 };
 pub use io::{FirecrackerIO, RestoreBound};
 pub use lifecycle::{start, stop};

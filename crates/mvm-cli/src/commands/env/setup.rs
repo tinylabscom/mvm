@@ -31,10 +31,10 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         return Ok(());
     }
 
-    // Firecracker asset pipeline (kernel + rootfs + security baseline). The
+    // Firecracker asset pipeline (kernel + squashfs + security baseline). The
     // builder-VM sizing args are inert until direct-launch is wired up for
     // the no-KVM Linux path.
-    let total = 4;
+    let total = 3;
 
     // Step 1: Firecracker (+ jailer from same release tarball)
     if !force && firecracker::is_installed()? {
@@ -65,32 +65,23 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         firecracker::download_assets()?;
     }
 
-    // Step 3: Rootfs
-    ui::step(3, total, "Preparing root filesystem...");
-    firecracker::prepare_rootfs()?;
-
-    firecracker::write_state()?;
-
-    // Step 4: Security hardening
-    ui::step(4, total, "Setting up security baseline...");
+    // Step 3: Security hardening
+    ui::step(3, total, "Setting up security baseline...");
     setup_security_baseline()?;
 
     Ok(())
 }
 
-/// Deploy baseline security artifacts (seccomp profile, audit directory).
+/// Deploy the baseline security artifact (the seccomp profile) and report on
+/// the jailer.
 ///
-/// Idempotent — each step checks before acting.
+/// Idempotent.
 pub(super) fn setup_security_baseline() -> Result<()> {
     use mvm_client::firecracker_setup::{jailer, seccomp};
 
     // Deploy strict seccomp filter profile
     seccomp::ensure_strict_profile()?;
     ui::info("  Seccomp strict profile deployed.");
-
-    // Create audit log directory structure
-    shell::run_in_vm("sudo mkdir -p /var/lib/mvm/tenants")?;
-    ui::info("  Audit log directory created.");
 
     // Report jailer status (installed by firecracker::install() above)
     match jailer::jailer_available() {
@@ -117,9 +108,8 @@ mod tests {
         assert!(!firecracker_provisioning_applies());
     }
 
-    // Firecracker is fetched over the network and `setup_security_baseline`
-    // mutates `/var/lib/mvm`, so this only runs for real off Linux, where
-    // the gate must make it a no-op. This is the exact call `mvmctl
+    // Firecracker is fetched over the network, so this only runs for real off
+    // Linux, where the gate must make it a no-op. This is the exact call `mvmctl
     // bootstrap` makes; before the platform gate it failed here on macOS
     // 26+ because the first Firecracker probe shelled through the removed
     // dev-VM path.

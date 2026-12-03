@@ -61,14 +61,16 @@ This is a supported configuration shape, but it is usually a permissions issue. 
 ls -la /dev/kvm
 ```
 
-If the device is owned by root and your user isn't in the `kvm` group:
+If the device is owned by root and your user isn't in the `kvm` group, add it
+once from an administrator shell in the distro (`wsl -u root` from Windows):
 
 ```bash
-sudo usermod -aG kvm $(whoami)
-exit  # log out and back in for the group change to take effect
+usermod -aG kvm <user>
 ```
 
-If `kvm` group doesn't exist, `sudo groupadd kvm` then chown.
+Then close the distro session and open it again so the group change takes
+effect. If the `kvm` group doesn't exist, create it there with `groupadd kvm`
+and give it the device.
 
 ## Port forwarding
 

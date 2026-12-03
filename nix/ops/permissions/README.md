@@ -29,8 +29,8 @@ if [ ! -e /dev/kvm ]; then
   echo "/dev/kvm not present — this host has no KVM. Aborting." >&2
   exit 1
 fi
-sudo usermod -a -G kvm "$USER"
-echo "Added $USER to the kvm group. Log out and back in (or run 'newgrp kvm')."
+usermod -a -G kvm "$1"   # run by an administrator
+echo "Added $1 to the kvm group. Log out and back in (or run 'newgrp kvm')."
 ```
 
 Add the actual script here when a contributor needs it.

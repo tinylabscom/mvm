@@ -6,13 +6,16 @@ use crate::http;
 use crate::ui;
 use mvm_client::release::github_download_base;
 use mvm_core::release_version::{ReleaseVersion, VersionSyntax};
-use mvm_runtime::shell::run_host;
 
 const GITHUB_REPO: &str = "tinylabscom/mvm";
 const SOURCE_HELPER_RELEASE: &str = "source-builds";
 const SOURCE_HELPER_BASE_URL_ENV: &str = "MVM_SOURCE_HELPER_BASE_URL";
 const SOURCE_HELPER_COMMIT_MARKER: &str = ".mvm-host-helpers-source-commit";
 const RELEASE_HOST_BINS: &[&str] = &["mvm-hvf-supervisor", "mvm-network-endpoint"];
+
+/// The installer variables that put mvmctl in directories this user owns.
+const USER_INSTALL_ENV: &str =
+    r#"MVM_INSTALL_DIR="$HOME/.local/bin" MVM_INSTALL_LIB_DIR="$HOME/.local/lib/mvm""#;
 
 /// Current version compiled into the binary (from Cargo.toml).
 pub(crate) fn current_version() -> &'static str {
@@ -335,6 +338,34 @@ pub(crate) fn is_writable(path: &Path) -> bool {
         .is_ok()
 }
 
+/// The installer run that leaves this user with an install they can write.
+/// `extra_env` is empty or ends in a space.
+fn user_install_command(extra_env: &str) -> String {
+    format!("curl -fsSL https://runmvm.com/install.sh | {extra_env}{USER_INSTALL_ENV} sh")
+}
+
+/// Refuse a directory this user cannot write. `mvmctl` never elevates, so the
+/// way forward is an install in directories the user owns.
+pub(crate) fn require_writable(dir: &Path, extra_env: &str) -> Result<()> {
+    anyhow::ensure!(
+        is_writable(dir),
+        "{} is not writable by this user, and mvmctl never elevates. Nothing was changed. \
+         Install a copy you own instead:\n\n  {}\n\nthen put $HOME/.local/bin first on PATH.",
+        dir.display(),
+        user_install_command(extra_env),
+    );
+    Ok(())
+}
+
+/// The directory holding `current_exe`, refused unless this user can write it.
+fn writable_install_dir(current_exe: &Path) -> Result<&Path> {
+    let install_dir = current_exe
+        .parent()
+        .context("Cannot determine install directory")?;
+    require_writable(install_dir, "")?;
+    Ok(install_dir)
+}
+
 /// Verify that a binary responds to `--version`, exits 0, and prints version-like output.
 ///
 /// Called before and after swapping the binary to prevent a defective release from
@@ -412,15 +443,15 @@ fn package_install_refusal(install: &crate::install_layout::PackageInstall) -> S
         Some(PackageFormat::Deb) => (
             "the mvmctl .deb package, so dpkg owns it".to_string(),
             format!(
-                "download the new .deb from {releases} and run: \
-                 sudo apt install ./mvmctl_<version>-1_<arch>.deb"
+                "download the new .deb from {releases} and have an administrator run: \
+                 apt install ./mvmctl_<version>-1_<arch>.deb"
             ),
         ),
         Some(PackageFormat::Rpm) => (
             "the mvmctl .rpm package, so rpm owns it".to_string(),
             format!(
-                "download the new .rpm from {releases} and run: \
-                 sudo dnf install ./mvmctl-<version>-1.<arch>.rpm"
+                "download the new .rpm from {releases} and have an administrator run: \
+                 dnf install ./mvmctl-<version>-1.<arch>.rpm"
             ),
         ),
         None => (
@@ -431,19 +462,16 @@ fn package_install_refusal(install: &crate::install_layout::PackageInstall) -> S
     format!(
         "this mvmctl was installed from {origin} (marker: {marker}). Replacing it here \
          would leave the package database describing files that are no longer on disk. \
-         To upgrade, {upgrade}",
+         To upgrade, {upgrade}. To upgrade without administrator rights, install a copy you \
+         own instead: {own}",
         marker = install.marker.display(),
+        own = user_install_command(""),
     )
-}
-
-/// Borrow a path as UTF-8 for passing to an external command's argv.
-fn utf8_arg(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8: {}", path.display()))
 }
 
 /// Extract the archive and install the binary, adjacent helpers, and resources.
 fn extract_and_install(target: &str, tmp_dir: &Path, current_exe: &Path) -> Result<()> {
+    let install_dir = writable_install_dir(current_exe)?;
     let archive_name = format!("mvmctl-{}.tar.gz", target);
     let archive_path = tmp_dir.join(&archive_name);
 
@@ -462,63 +490,30 @@ fn extract_and_install(target: &str, tmp_dir: &Path, current_exe: &Path) -> Resu
     ui::info("Verifying new binary...");
     smoke_test_binary(&new_binary).context("New binary failed pre-install smoke test")?;
 
-    let install_dir = current_exe
-        .parent()
-        .context("Cannot determine install directory")?;
-
-    let needs_sudo = !is_writable(install_dir);
-
     ui::info(&format!("Installing to {}...", install_dir.display()));
-    if needs_sudo {
-        ui::warn("Requires elevated permissions.");
-    }
 
     // --- Replace binary ---
     let backup_path = current_exe.with_extension("old");
-
-    if needs_sudo {
-        run_sudo_mv(current_exe, &backup_path)?;
-        if let Err(e) = run_sudo_cp(&new_binary, current_exe) {
-            if let Err(e) = run_sudo_mv(&backup_path, current_exe) {
-                tracing::warn!("failed to rollback binary during update: {e}");
-            }
-            return Err(e);
+    std::fs::rename(current_exe, &backup_path).context("Failed to back up current binary")?;
+    if let Err(e) = std::fs::copy(&new_binary, current_exe) {
+        if let Err(e) = std::fs::rename(&backup_path, current_exe) {
+            tracing::warn!("failed to rollback binary during update: {e}");
         }
-        if let Err(e) = run_host("sudo", &["chmod", "+x", utf8_arg(current_exe)?]) {
-            tracing::warn!("failed to chmod during update: {e}");
+        return Err(anyhow::anyhow!(e).context("Failed to install new binary"));
+    }
+    set_executable(current_exe)?;
+    // Post-swap smoke test: verify installed binary before removing the backup.
+    if let Err(e) = smoke_test_binary(current_exe) {
+        if let Err(re) = std::fs::rename(&backup_path, current_exe) {
+            tracing::warn!("failed to restore backup after smoke test failure: {re}");
         }
-        // Post-swap smoke test: verify installed binary before removing the backup.
-        if let Err(e) = smoke_test_binary(current_exe) {
-            if let Err(re) = run_sudo_mv(&backup_path, current_exe) {
-                tracing::warn!("failed to restore backup after smoke test failure: {re}");
-            }
-            anyhow::bail!("New binary failed smoke test; restored previous version. ({e})");
-        }
-        if let Err(e) = run_host("sudo", &["rm", "-f", utf8_arg(&backup_path)?]) {
-            tracing::warn!("failed to rm during update: {e}");
-        }
-    } else {
-        std::fs::rename(current_exe, &backup_path).context("Failed to back up current binary")?;
-        if let Err(e) = std::fs::copy(&new_binary, current_exe) {
-            if let Err(e) = std::fs::rename(&backup_path, current_exe) {
-                tracing::warn!("failed to rollback binary during update: {e}");
-            }
-            return Err(anyhow::anyhow!(e).context("Failed to install new binary"));
-        }
-        set_executable(current_exe)?;
-        // Post-swap smoke test: verify installed binary before removing the backup.
-        if let Err(e) = smoke_test_binary(current_exe) {
-            if let Err(re) = std::fs::rename(&backup_path, current_exe) {
-                tracing::warn!("failed to restore backup after smoke test failure: {re}");
-            }
-            anyhow::bail!("New binary failed smoke test; restored previous version. ({e})");
-        }
-        if let Err(e) = std::fs::remove_file(&backup_path) {
-            tracing::warn!("failed to remove backup file: {e}");
-        }
+        anyhow::bail!("New binary failed smoke test; restored previous version. ({e})");
+    }
+    if let Err(e) = std::fs::remove_file(&backup_path) {
+        tracing::warn!("failed to remove backup file: {e}");
     }
 
-    install_release_host_binaries(&extracted_dir, install_dir, needs_sudo)
+    install_release_host_binaries(&extracted_dir, install_dir)
         .context("Failed to update adjacent host helper binaries")?;
     sign_installed_binaries(cfg!(target_os = "macos"), || {
         let targets = mvm_runtime::codesign::collect_sign_targets();
@@ -532,61 +527,26 @@ fn extract_and_install(target: &str, tmp_dir: &Path, current_exe: &Path) -> Resu
         let dest_resources = install_dir.join("resources");
         ui::info("Updating resources...");
 
-        if needs_sudo {
-            if let Err(e) = run_host("sudo", &["rm", "-rf", utf8_arg(&dest_resources)?]) {
-                tracing::warn!("failed to remove old resources directory: {e}");
-            }
-            let output = run_host(
-                "sudo",
-                &[
-                    "cp",
-                    "-r",
-                    utf8_arg(&new_resources)?,
-                    utf8_arg(&dest_resources)?,
-                ],
-            )?;
-            require_resource_copy_success(output.status.success())?;
-        } else {
-            if let Err(e) = std::fs::remove_dir_all(&dest_resources) {
-                tracing::warn!("failed to remove old resources: {e}");
-            }
-            copy_dir_recursive(&new_resources, &dest_resources)
-                .context("Failed to update resources directory")?;
+        if let Err(e) = std::fs::remove_dir_all(&dest_resources) {
+            tracing::warn!("failed to remove old resources: {e}");
         }
+        copy_dir_recursive(&new_resources, &dest_resources)
+            .context("Failed to update resources directory")?;
     }
 
     Ok(())
 }
 
-fn require_resource_copy_success(success: bool) -> Result<()> {
-    if !success {
-        anyhow::bail!("sudo cp failed while updating resources directory");
-    }
-    Ok(())
-}
-
-fn install_release_host_binaries(
-    extracted_dir: &Path,
-    install_dir: &Path,
-    needs_sudo: bool,
-) -> Result<()> {
+fn install_release_host_binaries(extracted_dir: &Path, install_dir: &Path) -> Result<()> {
     for hostbin in RELEASE_HOST_BINS {
         let src = extracted_dir.join(hostbin);
         if !src.is_file() {
             continue;
         }
         let dest = install_dir.join(hostbin);
-        if needs_sudo {
-            run_sudo_cp(&src, &dest)?;
-            let output = run_host("sudo", &["chmod", "+x", utf8_arg(&dest)?])?;
-            if !output.status.success() {
-                anyhow::bail!("sudo chmod failed for {}", dest.display());
-            }
-        } else {
-            std::fs::copy(&src, &dest)
-                .with_context(|| format!("copying {} to {}", src.display(), dest.display()))?;
-            set_executable(&dest)?;
-        }
+        std::fs::copy(&src, &dest)
+            .with_context(|| format!("copying {} to {}", src.display(), dest.display()))?;
+        set_executable(&dest)?;
     }
     Ok(())
 }
@@ -616,7 +576,7 @@ pub(crate) fn prepare_release_host_binaries() -> Result<()> {
     mvm_core::util::tar_gz::unpack(&archive_path, tmp.path())
         .context("failed to extract host helpers")?;
     let extracted = tmp.path().join(format!("mvmctl-{target}"));
-    install_release_host_binaries(&extracted, install_dir, false)?;
+    install_release_host_binaries(&extracted, install_dir)?;
     sign_installed_binaries(cfg!(target_os = "macos"), || {
         let targets = mvm_runtime::codesign::collect_sign_targets();
         mvm_runtime::codesign::sign_targets(&targets)
@@ -716,7 +676,7 @@ fn prepare_source_host_binaries(
         .context("failed to extract source host helpers")?;
     let extracted = tmp_dir.join(format!("mvm-host-helpers-{commit}-{target}"));
     validate_source_helper_bundle(&extracted, &commit)?;
-    install_release_host_binaries(&extracted, install_dir, false)?;
+    install_release_host_binaries(&extracted, install_dir)?;
     sign_installed_binaries(cfg!(target_os = "macos"), || {
         let targets = mvm_runtime::codesign::collect_sign_targets();
         mvm_runtime::codesign::sign_targets(&targets)
@@ -799,22 +759,6 @@ fn sign_installed_binaries(
             failed.join(", ")
         )
     }
-}
-
-fn run_sudo_mv(from: &Path, to: &Path) -> Result<()> {
-    let output = run_host("sudo", &["mv", utf8_arg(from)?, utf8_arg(to)?])?;
-    if !output.status.success() {
-        anyhow::bail!("sudo mv failed");
-    }
-    Ok(())
-}
-
-fn run_sudo_cp(from: &Path, to: &Path) -> Result<()> {
-    let output = run_host("sudo", &["cp", utf8_arg(from)?, utf8_arg(to)?])?;
-    if !output.status.success() {
-        anyhow::bail!("sudo cp failed");
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1078,6 +1022,8 @@ pub fn update(check_only: bool, force: bool, skip_verify: bool) -> Result<()> {
     }
 
     let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
+    // Refused here as well, before a download or a staged guest runtime.
+    writable_install_dir(&current_exe)?;
 
     let target = detect_target()?;
     ui::info(&format!("Platform: {}", target));
@@ -1177,22 +1123,10 @@ fn run_updated_binary_preparation(exe: &Path) -> bool {
 mod tests {
     use super::{
         Preparation, UpdateAction, decide_update, prepare_after_update, source_helper_commit,
-        source_helper_commit_for, source_helper_marker_matches, utf8_arg,
-        validate_source_helper_bundle, validate_source_helper_identity,
+        source_helper_commit_for, source_helper_marker_matches, validate_source_helper_bundle,
+        validate_source_helper_identity,
     };
     use mvm_build::artifact_acquisition::DistributionChannel;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_non_utf8_path_is_an_error_not_a_panic() {
-        use std::os::unix::ffi::OsStrExt;
-        let bad = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
-        assert!(utf8_arg(bad).is_err());
-        assert_eq!(
-            utf8_arg(std::path::Path::new("/tmp/ok")).unwrap(),
-            "/tmp/ok"
-        );
-    }
 
     /// An updated binary has no assembled guest runtime of its own version and
     /// nothing to fall back to, so the update gets it ready instead of asking.
@@ -1505,7 +1439,7 @@ mod tests {
         assert!(error.contains("mvmctl .deb package"), "{error}");
         assert!(error.contains("dpkg owns it"), "{error}");
         assert!(
-            error.contains("sudo apt install ./mvmctl_<version>-1_<arch>.deb"),
+            error.contains("apt install ./mvmctl_<version>-1_<arch>.deb"),
             "{error}"
         );
         assert!(error.contains("share/mvmctl/package-managed"), "{error}");
@@ -1513,6 +1447,7 @@ mod tests {
             error.contains("https://github.com/tinylabscom/mvm/releases"),
             "{error}"
         );
+        assert!(!error.contains("sudo"), "{error}");
     }
 
     #[test]
@@ -1521,7 +1456,7 @@ mod tests {
         let error = refuse_package_install(&exe).unwrap_err().to_string();
         assert!(error.contains("rpm owns it"), "{error}");
         assert!(
-            error.contains("sudo dnf install ./mvmctl-<version>-1.<arch>.rpm"),
+            error.contains("dnf install ./mvmctl-<version>-1.<arch>.rpm"),
             "{error}"
         );
         assert!(!error.contains("apt"), "{error}");
@@ -1586,7 +1521,7 @@ mod tests {
         std::fs::write(extracted.join("mvm-hvf-supervisor"), b"hvf").unwrap();
         std::fs::write(extracted.join("mvm-network-endpoint"), b"endpoint").unwrap();
 
-        install_release_host_binaries(&extracted, &install_dir, false).unwrap();
+        install_release_host_binaries(&extracted, &install_dir).unwrap();
 
         assert_eq!(
             std::fs::read(install_dir.join("mvm-hvf-supervisor")).unwrap(),
@@ -1596,15 +1531,6 @@ mod tests {
             std::fs::read(install_dir.join("mvm-network-endpoint")).unwrap(),
             b"endpoint"
         );
-    }
-
-    #[test]
-    fn a_failed_privileged_resource_copy_refuses_the_update() {
-        require_resource_copy_success(true).expect("a successful copy is accepted");
-        let error = require_resource_copy_success(false)
-            .expect_err("a failed resource copy must refuse the update")
-            .to_string();
-        assert!(error.contains("sudo cp failed"), "{error}");
     }
 
     #[test]
@@ -2341,32 +2267,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn run_sudo_cp_and_mv_bail_when_sudo_cannot_run_them() {
-        let scratch = tempfile::tempdir().unwrap();
-        let fake_sudo = scratch.path().join("sudo");
-        std::fs::write(&fake_sudo, b"#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut env = TestEnv::new();
-        env.set("PATH", scratch.path());
-        let from = scratch.path().join("from");
-        std::fs::write(&from, b"bytes").unwrap();
-        let to = scratch.path().join("to");
-
-        let cp_error = run_sudo_cp(&from, &to)
-            .expect_err("sudo cp failed")
-            .to_string();
-        assert!(cp_error.contains("sudo cp failed"), "{cp_error}");
-        let mv_error = run_sudo_mv(&from, &to)
-            .expect_err("sudo mv failed")
-            .to_string();
-        assert!(mv_error.contains("sudo mv failed"), "{mv_error}");
-    }
-
     /// Build a real release tarball the way the publish pipeline does: a
     /// `mvmctl-<target>/` directory holding a smoke-testable `mvmctl` script
     /// (plus optional helper and resources), archived with the same `tar`
@@ -2426,8 +2326,8 @@ mod tests {
 
     /// The swap is the claim: a complete, smoke-testable release replaces the
     /// running binary and its adjacent helper. A mutant that bails when the
-    /// extracted binary *is* present (or that takes the sudo branch on a
-    /// writable install dir) fails this end to end.
+    /// extracted binary *is* present (or that refuses a writable install dir)
+    /// fails this end to end.
     ///
     /// Linux-only because the macOS arm of the flow runs real codesigning
     /// against the running test executable's install, which a unit test must
@@ -2523,57 +2423,58 @@ mod tests {
         );
     }
 
-    /// An install dir the user does not own sends the flow down the sudo arm;
-    /// the non-sudo file operations would fail there, so a mutant that picks
-    /// the arm by writability the wrong way round dies on this case and the
-    /// previous one together.
-    #[cfg(target_os = "linux")]
+    /// `mvmctl` never elevates: an install directory the user cannot write is
+    /// refused with the command that installs a copy they own, before anything
+    /// is run, the new release's own smoke test included.
+    #[cfg(unix)]
     #[test]
-    fn extract_and_install_uses_sudo_for_a_host_owned_install_dir() {
+    fn a_non_writable_install_dir_refuses_and_spawns_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("spawned");
+        let record = format!(
+            "#!/bin/sh\n: > '{}'\necho 'mvmctl 9.9.9'\n",
+            marker.display()
+        );
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let sudo = bin.join("sudo");
-        std::fs::write(
-            &sudo,
-            b"#!/bin/sh\nprintf 'called\\n' >> \"$MVM_TEST_SUDO_MARKER\"\n/bin/chmod u+w \"$MVM_TEST_INSTALL_DIR\"\nexec \"$@\"\n",
-        )
-        .unwrap();
+        std::fs::write(&sudo, &record).unwrap();
         std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let archive = build_release_archive(tmp.path(), "unit-test", true, true);
+        let archive =
+            build_release_archive_with_binary(tmp.path(), "unit-test", &record, true, true);
         std::fs::copy(&archive, work.join("mvmctl-unit-test.tar.gz")).unwrap();
-
         let install_dir = tmp.path().join("install");
         std::fs::create_dir_all(&install_dir).unwrap();
         let current_exe = install_dir.join("mvmctl");
-        std::fs::write(&current_exe, b"#!/bin/sh\necho 'mvmctl 0.1.0'\n").unwrap();
+        let previous = "#!/bin/sh\necho 'mvmctl 0.1.0'\n";
+        std::fs::write(&current_exe, previous).unwrap();
         std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         if is_writable(&install_dir) {
-            // A privileged euid writes through 0555, so the sudo arm cannot be selected here.
             eprintln!("skipped: a 0555 directory is still writable for this user");
             return;
         }
 
-        let marker = tmp.path().join("sudo-called");
         let mut env = TestEnv::new();
         env.set("PATH", format!("{}:/usr/bin:/bin", bin.display()));
-        env.set("MVM_TEST_SUDO_MARKER", &marker);
-        env.set("MVM_TEST_INSTALL_DIR", &install_dir);
-
         let result = extract_and_install("unit-test", &work, &current_exe);
-
         std::fs::set_permissions(&install_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        result.expect("the sudo arm installs into a host-owned directory");
-        assert!(marker.is_file(), "the sudo arm must be invoked");
-        assert!(
-            std::fs::read_to_string(&current_exe)
-                .unwrap()
-                .contains("9.9.9")
+
+        let error = format!(
+            "{:#}",
+            result.expect_err("a host-owned directory is refused")
         );
-        assert!(install_dir.join("resources/config.toml").is_file());
+        assert!(error.contains("never elevates"), "{error}");
+        assert!(
+            error.contains(r#"MVM_INSTALL_DIR="$HOME/.local/bin""#),
+            "{error}"
+        );
+        assert!(!error.contains("sudo"), "{error}");
+        assert!(!marker.exists(), "nothing may be spawned");
+        assert_eq!(std::fs::read_to_string(&current_exe).unwrap(), previous);
+        assert!(!install_dir.join("resources").exists());
     }
 
     #[test]

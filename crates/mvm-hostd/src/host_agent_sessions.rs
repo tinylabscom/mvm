@@ -3,8 +3,8 @@
 //! On libkrun and HVF the process that owns a guest for its whole life is its
 //! per-VM supervisor, and that is where a session's idle timeout is enforced
 //! (`supervisor::lifecycle::session_expiry`). Firecracker and QEMU have no such process:
-//! the VMM is a third-party binary, Firecracker runs as root under `sudo`, and
-//! the `mvmctl` that started the session exits as soon as it is recorded. An
+//! the VMM is a third-party binary, and the `mvmctl` that started the session
+//! exits as soon as it is recorded. An
 //! expired session there was reaped only when someone next ran a `machine
 //! session` verb.
 //!
@@ -18,8 +18,7 @@
 //!   which is what the resident daemons exist to avoid.
 //!
 //! The host agent is keyless by design, so it cannot seal a session's audit
-//! chain, and stopping a Firecracker guest needs the `sudo` signal route the
-//! backend's stop path already takes. It therefore decides only *when*: once a
+//! chain, and stopping a guest belongs to the backend's stop path. It therefore decides only *when*: once a
 //! session it watches is idle past its timeout it runs `mvmctl machine session
 //! reap`, the same sweep a client runs, which claims the session, stops its VM
 //! through the backend's stop path and seals the chain. That mirrors how its
@@ -38,7 +37,7 @@ use mvm_vmm::host::aux_bin::{CliSpawn, HostProcess};
 
 /// How long the agent waits before running the sweep again for a session that
 /// is still running after it asked for one. A sweep that cannot stop the VM
-/// (no non-interactive `sudo`, say) would otherwise be retried on every poll.
+/// would otherwise be retried on every poll.
 const RESWEEP_AFTER: Duration = Duration::from_secs(30);
 
 /// Whether a session on a `kind` VM has its idle timeout enforced by the host

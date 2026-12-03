@@ -112,32 +112,9 @@ pub(crate) fn remove_transient_state_dir(staging_dir: &str) {
     match std::fs::remove_dir_all(staging_dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Left for the next convergence pass or manual cleanup.
         Err(e) => {
             tracing::debug!(error = %e, dir = staging_dir, "transient state dir cleanup failed");
-            // Firecracker is launched under sudo, so its console/hypervisor
-            // logs, API socket, and vsock UDS are root-owned. A normal
-            // `remove_dir_all` cannot delete them; fall back to the same
-            // privilege level on Linux. On other platforms the leak is logged
-            // and left for the next convergence pass / manual cleanup.
-            #[cfg(target_os = "linux")]
-            {
-                // Argv, not a shell: no shell startup file runs, and the
-                // helper seam strips what the child would otherwise inherit.
-                match mvm_runtime::shell::run_host("sudo", &["rm", "-rf", "--", staging_dir]) {
-                    Ok(output) if output.status.success() => {}
-                    Ok(output) => {
-                        tracing::debug!(
-                            status = ?output.status,
-                            stderr = %String::from_utf8_lossy(&output.stderr),
-                            dir = staging_dir,
-                            "privileged transient state dir cleanup failed"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, dir = staging_dir, "privileged transient state dir cleanup command failed");
-                    }
-                }
-            }
         }
     }
 }
@@ -645,5 +622,32 @@ mod tests {
         // Best-effort: an already-gone dir (or a boot that never created one) is
         // a clean no-op, never a panic.
         remove_transient_state_dir("/nonexistent/mvm/vms/never-created");
+    }
+
+    /// A state dir this user cannot clear is left behind and logged. Nothing is
+    /// run to delete it with more privilege.
+    #[cfg(unix)]
+    #[test]
+    fn remove_transient_state_dir_never_elevates_for_a_dir_it_cannot_clear() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("sudo-called");
+        let sudo = tmp.path().join("sudo");
+        std::fs::write(&sudo, format!("#!/bin/sh\n: > '{}'\n", marker.display())).expect("fake");
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let dir = tmp.path().join("vms").join("held-vm");
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        std::fs::write(dir.join("fc.log"), b"x").expect("write log");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("lock");
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("PATH", format!("{}:/usr/bin:/bin", tmp.path().display()));
+
+        remove_transient_state_dir(&dir.to_string_lossy());
+
+        // Root clears it regardless; either way nothing else may be run.
+        if dir.exists() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        }
+        assert!(!marker.exists(), "sudo must never run");
     }
 }

@@ -2079,6 +2079,89 @@ fn install_and_uninstall_refuse_while_another_run_holds_the_lock() {
     assert_eq!(host.snapshot(), before);
 }
 
+/// A `sudo` first on `PATH` that records that it was called.
+fn recording_sudo(host: &Host) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake_bin = host.root.join("fake-sudo");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let marker = host.root.join("sudo-called");
+    let sudo = fake_bin.join("sudo");
+    std::fs::write(
+        &sudo,
+        format!("#!/bin/sh\n: > \"{}\"\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (
+        format!("{}:{}", fake_bin.display(), test_tool_path()),
+        marker,
+    )
+}
+
+/// Run `command` with `locked` read-only, or `None` for a user (root) who can
+/// write it regardless.
+fn output_with_read_only(locked: &Path, command: &mut Command) -> Option<Output> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = locked.join(".probe");
+    let output = if std::fs::write(&probe, b"").is_ok() {
+        std::fs::remove_file(&probe).unwrap();
+        None
+    } else {
+        Some(command.output().unwrap())
+    };
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    output
+}
+
+#[test]
+fn install_sh_refuses_an_unwritable_install_dir_without_elevating() {
+    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
+    let host = Host::new();
+    std::fs::create_dir_all(host.bin()).unwrap();
+    std::fs::create_dir_all(host.lib()).unwrap();
+    let (path, sudo_called) = recording_sudo(&host);
+    let before = host.snapshot();
+
+    let mut command = host.installer(&base, "v1.0.0");
+    command.env("PATH", path);
+    let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
+        return;
+    };
+
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("never elevates"), "{message}");
+    assert!(
+        message.contains(r#"MVM_INSTALL_DIR="$HOME/.local/bin""#),
+        "{message}"
+    );
+    assert!(!sudo_called.exists(), "sudo must never run: {message}");
+    assert_eq!(host.snapshot(), before);
+}
+
+#[test]
+fn uninstall_refuses_an_unwritable_install_dir_without_elevating() {
+    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
+    let host = Host::new();
+    host.install_ok(&base, "v1.0.0");
+    let (path, sudo_called) = recording_sudo(&host);
+    let before = host.snapshot();
+
+    let mut command = host.script("uninstall.sh");
+    command.env("PATH", path);
+    let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
+        return;
+    };
+
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("never elevates"), "{message}");
+    assert!(message.contains("Nothing was removed"), "{message}");
+    assert!(!sudo_called.exists(), "sudo must never run: {message}");
+    assert_eq!(host.snapshot(), before);
+}
+
 #[cfg(target_os = "macos")]
 fn fake_codesign(host: &Host) -> (String, PathBuf) {
     use std::os::unix::fs::PermissionsExt;

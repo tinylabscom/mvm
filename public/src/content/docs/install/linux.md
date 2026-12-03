@@ -25,7 +25,7 @@ You'll need:
   test -w /dev/kvm && echo "KVM accessible" || echo "KVM not accessible"
   ```
 
-  If `/dev/kvm` exists but is `root`-only, add yourself to the `kvm` group: `sudo usermod -aG kvm "$USER"` (re-login required).
+  If `/dev/kvm` exists but is `root`-only, an administrator adds your user to the `kvm` group once: `usermod -aG kvm <user>` (re-login required).
   Run `mvmctl` as that non-root user: Firecracker launch refuses an effective
   UID of 0. Do not use `sudo mvmctl` to work around `/dev/kvm` permissions.
 - **Rust 1.85+** if you build `mvmctl` from source.
@@ -104,7 +104,7 @@ See [Building MicroVM Images](/guides/building-microvm-images) for the user-faci
 
 ## Troubleshooting
 
-**"`/dev/kvm`: permission denied"** — your user isn't in the `kvm` group. `sudo usermod -aG kvm "$USER"` and start a new shell.
+**"`/dev/kvm`: permission denied"** — your user isn't in the `kvm` group. Have an administrator run `usermod -aG kvm <user>`, then log in again.
 
 **"refusing to launch Firecracker as root"** — run `mvmctl` as a non-root user with `/dev/kvm` access. Grant that user device access as described in Prerequisites; do not launch Firecracker with `sudo`.
 
