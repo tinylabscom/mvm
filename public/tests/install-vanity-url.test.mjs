@@ -39,5 +39,5 @@ test("site deploy verifies the installer through the production hostname", () =>
 
   assert.match(workflow, /Verify the production installer/);
   assert.match(workflow, /https:\/\/runmvm\.com\/install\.sh/);
-  assert.match(workflow, /scripts\/check-published-installer\.sh/);
+  assert.match(workflow, /public\/scripts\/check-live-site\.mjs installer "\$INSTALL_URL"/);
 });

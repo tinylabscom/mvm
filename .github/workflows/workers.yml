@@ -140,9 +140,9 @@ jobs:
       - name: Verify the deployment is cross-origin isolated
         env:
           DEPLOYMENT_URL: ${{ steps.deployment.outputs.deployment-url }}
-        run: ./scripts/check-site-isolation-headers.sh "$DEPLOYMENT_URL"
+        run: node public/scripts/check-live-site.mjs isolation "$DEPLOYMENT_URL"
 
       - name: Verify the production installer
         env:
           INSTALL_URL: https://runmvm.com/install.sh
-        run: sh ./scripts/check-published-installer.sh "$INSTALL_URL"
+        run: node public/scripts/check-live-site.mjs installer "$INSTALL_URL"
