@@ -29,7 +29,9 @@ use mvm_runtime::agent_session::{
 };
 use mvm_runtime::checkpoint::CheckpointStore;
 
-use crate::plan_admission::{AdmittedPlan, Clock, InMemoryNonceLedger, RunPosture};
+use crate::plan_admission::{
+    AdmittedPlan, Clock, InMemoryNonceLedger, LaunchSource, RunPosture, prepare_launch,
+};
 
 /// What a resume needs that the session record deliberately does not hold.
 ///
@@ -268,10 +270,9 @@ pub struct ResumedSession {
     pub resume_point: CheckpointMeta,
 }
 
-/// The posture a resume is admitted under.
+/// The posture a resume that does not boot is admitted under.
 ///
-/// `without_backend` because this function stops at an admitted plan and does
-/// not boot: there is no backend object to measure a declared grant against,
+/// `without_backend` because that resume stops at an admitted plan: there is no backend object to measure a declared grant against,
 /// and `RunPosture`'s own doc says guessing a tier from a label is the mistake
 /// that lets a mislabelled plan pick its own resource controls. `Dev` because
 /// the resume path has no way yet to carry a sealed-production request — when
@@ -306,7 +307,16 @@ pub fn resume_session(
     clock: &dyn Clock,
     ledger: &InMemoryNonceLedger,
 ) -> Result<ResumeOutcome> {
-    resume_session_as(sessions, checkpoints, req, false, clock, ledger)
+    resume_session_as(sessions, checkpoints, req, false, |record, _| {
+        crate::plan_admission::admit_for_run(
+            &synthesis_for_resume(record, req.material),
+            clock,
+            ledger,
+            req.host_signer_keys_dir,
+            None,
+            resume_posture(),
+        )
+    })
 }
 
 /// [`resume_session`], with whether the caller goes on to boot folded into the
@@ -321,8 +331,7 @@ fn resume_session_as(
     checkpoints: &CheckpointStore,
     req: &ResumeRequest<'_>,
     boot: bool,
-    clock: &dyn Clock,
-    ledger: &InMemoryNonceLedger,
+    admit: impl FnOnce(&AgentSessionRecord, &CheckpointMeta) -> Result<AdmittedPlan>,
 ) -> Result<ResumeOutcome> {
     let record = sessions.load(req.session_id)?;
     let claim = resume_claim(&record, req, boot);
@@ -371,15 +380,7 @@ fn resume_session_as(
     }
     mvm_runtime::checkpoint::verify_content(checkpoints, &parent)?;
 
-    let input = synthesis_for_resume(&record, req.material);
-    let admitted = crate::plan_admission::admit_for_run(
-        &input,
-        clock,
-        ledger,
-        req.host_signer_keys_dir,
-        None,
-        resume_posture(),
-    )?;
+    let admitted = admit(&record, &parent)?;
 
     // Only now: the transition. Everything above can refuse without having
     // moved the record.
@@ -413,33 +414,69 @@ fn resume_session_as(
 /// A params struct rather than six positional arguments: four of the fields are
 /// borrows and two of those are paths, which a positional call could transpose
 /// with nothing to catch it.
-pub struct ColdBootParams<'a> {
+struct ColdBootParams<'a> {
     /// The session being resumed. Supplies the VM identity and nothing else — a
     /// cold boot takes its shape from the resume point and the material.
-    pub record: &'a AgentSessionRecord,
+    record: &'a AgentSessionRecord,
     /// The resume point, already integrity-checked by the caller. Taken as a
     /// verified value rather than a digest so this cannot be reached with an
     /// unverified one.
-    pub parent: &'a CheckpointMeta,
+    parent: &'a CheckpointMeta,
     /// Where the resume point's blobs are read from.
-    pub checkpoints: &'a CheckpointStore,
+    checkpoints: &'a CheckpointStore,
     /// The workload half of the plan, so the launch config and the signed plan
     /// agree on size.
-    pub material: &'a ResumePlanMaterial,
+    material: &'a ResumePlanMaterial,
     /// The session's own state directory: the resume point's blobs are staged
     /// here and the boot reads them from here.
-    pub state_dir: &'a Path,
+    state_dir: &'a Path,
     /// Kernel this boot loads, or `None` for a backend carrying its own. When
     /// the material names a `kernel_sha256`, the plan pins the digest of the
     /// file at this path and the admitted-environment gate refuses a mismatch.
     /// On x86 Firecracker the VMM loads an ELF sibling extracted from this
     /// file, so the pin covers the source file rather than the bytes that
     /// execute; callers that need an execute-time pin must pin the ELF.
-    pub kernel_path: Option<&'a Path>,
+    kernel_path: Option<&'a Path>,
 }
 
-/// Build the launch config for a cold-tier resume: a fresh boot from the resume
-/// point's filesystem, under the session's own identity.
+/// The launch config of a cold-tier resume as admission sees it: the session's
+/// own identity and shape, booting the copy [`stage_cold_boot`] will make.
+/// Writes nothing, so a resume refused at admission or at a record fence has
+/// touched no state directory.
+fn cold_boot_shape(params: &ColdBootParams<'_>) -> Result<VmStartConfig> {
+    if !params
+        .parent
+        .content
+        .iter()
+        .any(|blob| blob.name == ROOTFS_BLOB)
+    {
+        anyhow::bail!(
+            "resume point {} names no {ROOTFS_BLOB} blob, so a cold boot has nothing to boot from",
+            params.parent.meta_digest
+        );
+    }
+    has_verity_pair(params.parent)?;
+
+    let memory_mib = u32::try_from(params.material.mem_mib).map_err(|_| {
+        anyhow::anyhow!(
+            "resume material asks for {} MiB, which does not fit the launch config's memory field",
+            params.material.mem_mib
+        )
+    })?;
+
+    Ok(VmStartConfig {
+        // The session id, which is also the admitted plan's `vm_name`, so the
+        // started VM and the plan that authorized it agree on identity.
+        name: params.record.session_id.as_str().to_string(),
+        rootfs_path: params.state_dir.join(ROOTFS_BLOB).display().to_string(),
+        kernel_path: params.kernel_path.map(|k| k.display().to_string()),
+        cpus: params.material.cpus,
+        memory_mib,
+        ..VmStartConfig::default()
+    })
+}
+
+/// Stage the resume point's filesystem for the boot `config` describes.
 ///
 /// Follows `fork_checkpoint`'s mechanism, which is the fs_quick branch — clone
 /// every blob of the parent's content manifest out of the checkpoint store into
@@ -452,41 +489,9 @@ pub struct ColdBootParams<'a> {
 /// of the same session would fail its integrity check against bytes the guest
 /// itself changed. The session boots from its own copy for the same reason a
 /// fork does.
-pub fn cold_boot_config(params: ColdBootParams<'_>) -> Result<VmStartConfig> {
-    if !params
-        .parent
-        .content
-        .iter()
-        .any(|blob| blob.name == ROOTFS_BLOB)
-    {
-        anyhow::bail!(
-            "resume point {} names no {ROOTFS_BLOB} blob, so a cold boot has nothing to boot from",
-            params.parent.meta_digest
-        );
-    }
-
-    let verity = has_verity_pair(params.parent)?;
+fn stage_cold_boot(params: &ColdBootParams<'_>, config: &mut VmStartConfig) -> Result<()> {
     stage_resume_point(params.checkpoints, params.parent, params.state_dir)?;
-
-    let memory_mib = u32::try_from(params.material.mem_mib).map_err(|_| {
-        anyhow::anyhow!(
-            "resume material asks for {} MiB, which does not fit the launch config's memory field",
-            params.material.mem_mib
-        )
-    })?;
-
-    let mut config = VmStartConfig {
-        // The session id, which is also the admitted plan's `vm_name`, so the
-        // started VM and the plan that authorized it agree on identity.
-        name: params.record.session_id.as_str().to_string(),
-        rootfs_path: params.state_dir.join(ROOTFS_BLOB).display().to_string(),
-        kernel_path: params.kernel_path.map(|k| k.display().to_string()),
-        cpus: params.material.cpus,
-        memory_mib,
-        ..VmStartConfig::default()
-    };
-
-    if verity {
+    if has_verity_pair(params.parent)? {
         config.verity_path = Some(
             params
                 .state_dir
@@ -496,13 +501,7 @@ pub fn cold_boot_config(params: ColdBootParams<'_>) -> Result<VmStartConfig> {
         );
         config.roothash = Some(read_roothash(params.state_dir)?);
     }
-
-    // A runtime-lean rootfs needs the guest agent from the overlay, and the
-    // initramfs that mounts it. Both resolve for the current host package
-    // version, matching the fresh-run path.
-    crate::run::attach_guest_runtime(&mut config, &params.material.backend_name)?;
-
-    Ok(config)
+    Ok(())
 }
 
 /// True when the resume point carries a complete dm-verity sidecar set.
@@ -700,6 +699,31 @@ pub fn resume_and_boot(
     clock: &dyn Clock,
     ledger: &InMemoryNonceLedger,
 ) -> Result<BootedSession> {
+    resume_and_boot_attaching(
+        sessions,
+        checkpoints,
+        req,
+        clock,
+        ledger,
+        crate::run::attach_guest_runtime_selection,
+    )
+}
+
+/// [`resume_and_boot`] with the runtime selection as a parameter. Selection
+/// only: what it returns is verified by the shared preparation.
+fn resume_and_boot_attaching(
+    sessions: &AgentSessionStore,
+    checkpoints: &CheckpointStore,
+    req: &ResumeBootRequest<'_>,
+    clock: &dyn Clock,
+    ledger: &InMemoryNonceLedger,
+    attach: impl FnOnce(
+        &mut VmStartConfig,
+        &str,
+    ) -> Result<
+        Option<std::sync::Arc<mvm_build::guest_runtime::evidence::VerifiedReleaseRuntime>>,
+    >,
+) -> Result<BootedSession> {
     // Before anything that can move the record or sign a plan: a tier this path
     // cannot serve must cost nothing.
     //
@@ -713,9 +737,71 @@ pub fn resume_and_boot(
         require_cold_tier(&record)?;
     }
 
-    let resumed = match resume_session_as(sessions, checkpoints, req.resume, true, clock, ledger)? {
-        ResumeOutcome::Resumed(resumed) => *resumed,
-        ResumeOutcome::Replayed(replayed) => return Err(boot_replay_refusal(&replayed)),
+    let material = req.resume.material;
+    let mut prepared = None;
+    let mut recorded = None;
+    let outcome = resume_session_as(sessions, checkpoints, req.resume, true, |record, parent| {
+        let shape = cold_boot_shape(&ColdBootParams {
+            record,
+            parent,
+            checkpoints,
+            material,
+            state_dir: req.state_dir,
+            kernel_path: req.kernel_path,
+        })?;
+        // The runtime is selected and verified before admission, so the signed
+        // plan pins the identity of the one that boots.
+        let launch = prepare_launch(
+            LaunchSource::SessionResume {
+                backend_kind: req.backend.kind(),
+            },
+            shape,
+            |config| attach(config, &material.backend_name),
+            |config, verified| {
+                let admitted = crate::plan_admission::admit_for_run(
+                    &synthesis_for_resume(record, material),
+                    clock,
+                    ledger,
+                    req.resume.host_signer_keys_dir,
+                    None,
+                    RunPosture::on_backend(Variant::Dev, req.backend.kind())
+                        .with_runtime(Some(config))
+                        .with_verified_runtime(verified),
+                )?;
+                crate::audit::durability::record_admission(
+                    req.emitter,
+                    admitted.plan(),
+                    admitted.signer_id(),
+                    crate::audit::durability::AuditDurability::BestEffort,
+                )?;
+                recorded = Some(admitted.plan().clone());
+                Ok(admitted)
+            },
+        )?;
+        prepared = Some((launch.config, launch.verified_runtime));
+        Ok(launch.admission)
+    });
+    // A recorded admission that never reaches the shared boot tail still has to
+    // be terminated in the chain.
+    let fail_recorded = |stage: &str, error: &anyhow::Error| {
+        if let (Some(emitter), Some(plan)) = (req.emitter, recorded.as_ref())
+            && let Err(audit) =
+                emitter.emit_failed(plan, stage, crate::plan_admission::audited_reason(error))
+        {
+            tracing::warn!(error = %audit, "audit emit_failed failed (non-fatal)");
+        }
+    };
+    let resumed = match outcome {
+        Ok(ResumeOutcome::Resumed(resumed)) => *resumed,
+        Ok(ResumeOutcome::Replayed(replayed)) => {
+            let error = boot_replay_refusal(&replayed);
+            fail_recorded("session-transition", &error);
+            return Err(error);
+        }
+        Err(error) => {
+            fail_recorded("session-transition", &error);
+            return Err(error);
+        }
     };
 
     // The record moved before this point. Log the transition in the chain now,
@@ -725,26 +811,34 @@ pub fn resume_and_boot(
         emit_session_resumed(emitter, &resumed.record, &resumed.admitted);
     }
 
-    let config = cold_boot_config(ColdBootParams {
-        record: &resumed.record,
-        parent: &resumed.resume_point,
-        checkpoints,
-        material: req.resume.material,
-        state_dir: req.state_dir,
-        kernel_path: req.kernel_path,
-    })?;
+    let (mut config, verified_runtime) =
+        prepared.context("resume admitted without a prepared boot")?;
+    stage_cold_boot(
+        &ColdBootParams {
+            record: &resumed.record,
+            parent: &resumed.resume_point,
+            checkpoints,
+            material,
+            state_dir: req.state_dir,
+            kernel_path: req.kernel_path,
+        },
+        &mut config,
+    )
+    .inspect_err(|error| fail_recorded("resume-staging", error))?;
 
     // The shared post-admission tail, not a second admission: the plan
-    // `resume_session` signed is the one this boots under, so there is exactly
-    // one signed authority for this residency.
-    let started =
-        crate::plan_admission::start_admitted(crate::plan_admission::StartAdmittedParams {
+    // admitted above is the one this boots under, so there is exactly one
+    // signed authority for this residency.
+    let started = crate::plan_admission::start_admitted_with_verified_release(
+        crate::plan_admission::StartAdmittedParams {
             backend: req.backend,
             admitted: resumed.admitted,
             config,
             emitter: req.emitter,
             assurance: None,
-        })?;
+        },
+        verified_runtime.as_deref(),
+    )?;
 
     Ok(BootedSession {
         record: resumed.record,
@@ -765,6 +859,13 @@ mod tests {
     use mvm_runtime::checkpoint::{CaptureFsQuickParams, CheckpointStore, capture_fs_quick};
     use std::path::Path;
     use tempfile::TempDir;
+
+    /// The config a cold-tier resume boots, with its resume point staged.
+    fn cold_boot_config(params: ColdBootParams<'_>) -> anyhow::Result<VmStartConfig> {
+        let mut config = cold_boot_shape(&params)?;
+        stage_cold_boot(&params, &mut config)?;
+        Ok(config)
+    }
 
     /// A well-formed approval head, distinguished by its repeated byte.
     fn head_of(byte: &str) -> ApprovalHead {
@@ -1711,6 +1812,197 @@ mod tests {
             booted.record.generation,
             rec.generation + 1,
             "the booted record must be the new generation"
+        );
+    }
+
+    fn audited(fx: &Fixture) -> (crate::audit::emitter::AuditEmitter, std::path::PathBuf) {
+        let dir = fx.tmp.path().join("audit");
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[29u8; 32]);
+        let emitter = crate::audit::emitter::AuditEmitter::with_dir(signer, &dir).unwrap();
+        (emitter, dir.join("local.jsonl"))
+    }
+
+    fn chain_events(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                line["entry"]["event"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// A booting resume of a cold-tier session on the mock backend, with
+    /// `attach` standing in for the runtime cache.
+    fn boot_with(
+        fx: &Fixture,
+        req: &ResumeRequest<'_>,
+        kernel: &Path,
+        emitter: Option<&crate::audit::emitter::AuditEmitter>,
+        attach: impl FnOnce(
+            &mut VmStartConfig,
+            &str,
+        ) -> anyhow::Result<
+            Option<std::sync::Arc<mvm_build::guest_runtime::evidence::VerifiedReleaseRuntime>>,
+        >,
+    ) -> anyhow::Result<BootedSession> {
+        resume_and_boot_attaching(
+            &fx.sessions,
+            &fx.checkpoints,
+            &ResumeBootRequest {
+                resume: req,
+                backend: &mvm_runtime::AnyBackend::from_hypervisor("mock"),
+                state_dir: &fx.tmp.path().join("state"),
+                kernel_path: Some(kernel),
+                emitter,
+            },
+            &crate::plan_admission::SystemClock,
+            &crate::plan_admission::InMemoryNonceLedger::new(),
+            attach,
+        )
+    }
+
+    fn release_fixture(
+        root: &Path,
+    ) -> mvm_build::guest_runtime::evidence::VerifiedReleaseRuntimeFixture {
+        mvm_build::guest_runtime::evidence::verified_release_runtime_fixture(
+            root,
+            mvm_core::arch::GuestArch::host(),
+            mvm_runtime::runtime_evidence::MIN_GUEST_RPC_PROTOCOL_VERSION,
+            mvm_runtime::runtime_evidence::GUEST_RPC_PROTOCOL_VERSION,
+        )
+    }
+
+    fn select_release(
+        fixture: mvm_build::guest_runtime::evidence::VerifiedReleaseRuntimeFixture,
+    ) -> impl FnOnce(
+        &mut VmStartConfig,
+        &str,
+    ) -> anyhow::Result<
+        Option<std::sync::Arc<mvm_build::guest_runtime::evidence::VerifiedReleaseRuntime>>,
+    > {
+        move |config, _| {
+            config.runtime_release_proof = Some(fixture.release.proof().clone());
+            config.runtime_overlay_path = Some(fixture.overlay.display().to_string());
+            config.runtime_overlay_verity_path = Some(fixture.overlay_verity.display().to_string());
+            config.runtime_overlay_roothash = Some(fixture.overlay_roothash.clone());
+            config.runtime_overlay_version = Some(fixture.release.proof().version.clone());
+            config.initrd_path = Some(fixture.initramfs.display().to_string());
+            Ok(Some(fixture.release))
+        }
+    }
+
+    /// The signed plan pins the release that boots, so the shared tail accepts
+    /// it. The mock backend cannot consume a verified release, which is the
+    /// first refusal past every admission check.
+    #[test]
+    fn a_booting_resume_on_a_signed_release_pins_and_records_its_runtime() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let runtime = tempfile::tempdir().unwrap();
+        let fixture = release_fixture(runtime.path());
+        let archive = fixture.release.proof().archive_sha256.clone();
+        let (emitter, chain) = audited(&fx);
+
+        let error = boot_with(
+            &fx,
+            &fx.request(&rec, &m),
+            &kernel,
+            Some(&emitter),
+            select_release(fixture),
+        )
+        .expect_err("the mock backend refuses a verified release at dispatch");
+
+        assert!(
+            format!("{error:#}").contains("cannot consume a verified release runtime"),
+            "{error:#}"
+        );
+        let text = std::fs::read_to_string(&chain).unwrap();
+        let admitted = text
+            .lines()
+            .find(|line| line.contains("\"plan.admitted\""))
+            .expect("the admission is recorded");
+        assert!(admitted.contains(&archive), "{admitted}");
+    }
+
+    #[test]
+    fn a_signed_release_resume_without_an_audit_chain_leaves_the_session_parked() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let runtime = tempfile::tempdir().unwrap();
+
+        let error = boot_with(
+            &fx,
+            &fx.request(&rec, &m),
+            &kernel,
+            None,
+            select_release(release_fixture(runtime.path())),
+        )
+        .expect_err("a release runtime cannot boot unrecorded");
+
+        assert!(format!("{error:#}").contains("audit"), "{error:#}");
+        assert_still_parked(&fx, &rec);
+    }
+
+    #[test]
+    fn a_booting_resume_records_one_admission_before_the_transition() {
+        let (_env, _home) = isolated_host_with_runtime_overlay();
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let (emitter, chain) = audited(&fx);
+
+        boot_with(
+            &fx,
+            &fx.request(&rec, &m),
+            &kernel,
+            Some(&emitter),
+            crate::run::attach_guest_runtime_selection,
+        )
+        .expect("cold-tier resume boots");
+
+        let events = chain_events(&chain);
+        let at = |event: &str| events.iter().position(|seen| seen == event);
+        assert_eq!(
+            events.iter().filter(|e| *e == "plan.admitted").count(),
+            1,
+            "{events:?}"
+        );
+        assert!(at("plan.admitted") < at("session.resumed"), "{events:?}");
+        assert!(at("session.resumed") < at("plan.launched"), "{events:?}");
+    }
+
+    #[test]
+    fn a_booting_resume_the_record_fences_refuse_terminates_its_admission() {
+        let (_env, _home) = isolated_host_with_runtime_overlay();
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let (emitter, chain) = audited(&fx);
+        let moved = head_of("ef");
+        let req = ResumeRequest {
+            current_approval_head: Some(&moved),
+            ..fx.request(&rec, &m)
+        };
+
+        boot_with(
+            &fx,
+            &req,
+            &kernel,
+            Some(&emitter),
+            crate::run::attach_guest_runtime_selection,
+        )
+        .expect_err("a moved approval head refuses the transition");
+
+        let events = chain_events(&chain);
+        assert!(events.iter().any(|e| e == "plan.admitted"), "{events:?}");
+        assert!(events.iter().any(|e| e == "plan.failed"), "{events:?}");
+        assert!(!events.iter().any(|e| e == "plan.launched"), "{events:?}");
+        assert_still_parked(&fx, &rec);
+        assert!(
+            !fx.tmp.path().join("state").exists(),
+            "a refused resume stages nothing"
         );
     }
 

@@ -275,6 +275,9 @@ pub(crate) enum LaunchSource<'a> {
     PortableEntrypoint {
         backend_kind: mvm_core::vm_backend::BackendKind,
     },
+    SessionResume {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
 }
 
 /// An ordinary entrypoint prepared through attachment, runtime verification and admission.

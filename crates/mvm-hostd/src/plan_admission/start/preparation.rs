@@ -38,7 +38,8 @@ pub(crate) fn prepare_launch<A>(
         | LaunchSource::FilesystemFork { backend_kind }
         | LaunchSource::CliCold { backend_kind }
         | LaunchSource::Entrypoint { backend_kind }
-        | LaunchSource::PortableEntrypoint { backend_kind } => {
+        | LaunchSource::PortableEntrypoint { backend_kind }
+        | LaunchSource::SessionResume { backend_kind } => {
             tracing::trace!(
                 backend = backend_kind.as_str(),
                 "preparing selected cold source"
