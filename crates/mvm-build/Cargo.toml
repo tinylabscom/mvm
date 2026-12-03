@@ -94,13 +94,6 @@ name = "verify-release-archive-signature"
 path = "examples/verify-release-archive-signature.rs"
 required-features = ["manifest-verify"]
 
-# Drives the production download ladder against a staged release. `release.yml`
-# runs it over its own artifacts before publishing them.
-[[example]]
-name = "download-release-artifact"
-path = "examples/download-release-artifact.rs"
-required-features = ["manifest-verify"]
-
 [dev-dependencies]
 mvm-core = { workspace = true, features = ["test-support"] }
 # The sidecar resolver proves an artifact's libc from its `DT_NEEDED`, so a
