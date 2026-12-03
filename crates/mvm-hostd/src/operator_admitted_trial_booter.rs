@@ -697,7 +697,6 @@ impl OperatorConfiguredTrialBooter {
             plane,
             now_unix_ms: campaign_now_unix_ms,
             runtime_tier: self.config.admission_tier.runtime_tier(),
-            attestation_verifier: None,
         })
     }
 

@@ -23,8 +23,7 @@ use mvm_contract::assurance::{
 use mvm_contract::protocol::agent_capability::CapabilityDescriptor;
 
 use crate::audit::assurance::{
-    AssuranceAuditSink, AssuranceLedger, AttestationRecord, LedgerRefs, PlanIdentity, ProbeRecord,
-    SessionIdentity,
+    AssuranceAuditSink, AssuranceLedger, LedgerRefs, PlanIdentity, ProbeRecord, SessionIdentity,
 };
 use crate::egress_broker::{EgressRequest, EgressVerdict, decide_egress};
 use mvm_core::policy::network_policy::NetworkPolicy;
@@ -434,41 +433,6 @@ impl HostAssuranceV1Handler {
             (Arc::clone(sink), session.identity.clone())
         };
         AssuranceLedger::new(sink.as_ref(), &plan_identity).record_cleanup(identity)
-    }
-
-    /// Sign attestation evidence after the trusted runtime verifier has
-    /// accepted a quote for the exact open session.
-    pub(crate) fn record_verified_attestation(
-        &self,
-        workload_session_id: &str,
-        binding: &MvmBinding,
-        identity: &SessionIdentity,
-        attestation: &AttestationRecord<'_>,
-    ) -> anyhow::Result<LedgerRefs> {
-        let (sink, plan_identity) = {
-            let sessions = self
-                .sessions
-                .lock()
-                .expect("assurance session map is not poisoned");
-            let session = sessions
-                .get(workload_session_id)
-                .ok_or_else(|| anyhow::anyhow!("the assurance session is not open"))?;
-            if &session.binding != binding
-                || session.binding.session_id != identity.session_id
-                || session.session.campaign_id != identity.campaign_id
-                || session.trial_id != identity.trial_id
-                || session.source_digest != identity.source_digest
-            {
-                anyhow::bail!("attestation identity does not match the open session");
-            }
-            let sink = session
-                .sink
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("assurance audit recording is unavailable"))?;
-            (Arc::clone(sink), session.identity.clone())
-        };
-        AssuranceLedger::new(sink.as_ref(), &plan_identity)
-            .record_attestation(identity, attestation)
     }
 
     /// Close a session, dropping its nonce ledger and recorded results.

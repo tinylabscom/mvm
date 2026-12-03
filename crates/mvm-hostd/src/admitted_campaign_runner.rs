@@ -24,9 +24,6 @@ use crate::assurance_agent_adapter::{
     CancelExecutionOutcome, ExtensionCancellationExecution, PromptExecution,
     PromptExecutionOutcome,
 };
-use crate::assurance_attestation::{
-    RuntimeAttestationVerifier, VerifyRuntimeAttestation, verify_runtime_attestation,
-};
 use crate::assurance_provider::{AdmittedCampaignOutput, AdmittedCampaignRunner};
 use crate::assurance_session::{
     AiSessionRun, CampaignDeclaration, CancellationEvidence, CleanupEvidence, CleanupRequest,
@@ -61,9 +58,6 @@ pub struct AdmittedTrialBoot {
     pub plane: Arc<HostAssuranceV1Handler>,
     pub now_unix_ms: u64,
     pub runtime_tier: AssuranceRuntimeTier,
-    /// Trusted verifier selected by the admitted runtime. The extension and
-    /// counterparty request cannot populate this seam.
-    pub attestation_verifier: Option<Arc<dyn RuntimeAttestationVerifier>>,
 }
 
 /// Narrow operator-configured boot seam used by the lifecycle runner.
@@ -190,24 +184,9 @@ where
                 .plane
                 .binding_for(&boot.started.vm_id.0)
                 .ok_or_else(|| anyhow::anyhow!("the admitted assurance session is not open"))?;
-            let attestation = if binding.attestation_required {
-                match boot.attestation_verifier.as_deref() {
-                    Some(verifier) => verify_runtime_attestation(VerifyRuntimeAttestation {
-                        plane: &boot.plane,
-                        vm: &boot.started.vm_id.0,
-                        binding: &binding,
-                        declaration: &boot.declaration,
-                        required_mode: &boot.started.admitted.plan().attestation.mode,
-                        verifier,
-                        now_unix_ms: boot.now_unix_ms,
-                    })
-                    .ok(),
-                    None => None,
-                }
-            } else {
-                None
-            };
-            if binding.attestation_required && attestation.is_none() {
+            // No runtime attestation verifier ships, so a plan that requires
+            // attestation can never yield certifying evidence.
+            if binding.attestation_required {
                 missing.insert(MISSING_TRUSTED_ATTESTATION.to_string());
             }
             let dispatch = execute_with_deadline(&adapter, &self.executor, request, &boot, &input);
@@ -257,7 +236,6 @@ where
                 run: &run,
                 cancellation: cancellation.as_ref(),
                 cleanup: cleanup.as_ref(),
-                attestation: attestation.as_ref(),
                 narrative_applicable: true,
             })
             .context("finalizing admitted assurance trial")?;
@@ -500,7 +478,6 @@ mod tests {
         ExtensionBudgets, ExtensionId, ExtensionPlacement, ExtensionPlanBinding, ExtensionVersion,
     };
     use mvm_contract::protocol::resource_controls::EnforcedGrants;
-    use mvm_core::crypto::attestation::HwProviderKind;
     use mvm_core::plan::signing::sign_plan;
     use mvm_core::plan::test_support::PlanFixture;
     use mvm_core::protocol::broker::ServiceId;
@@ -635,26 +612,6 @@ mod tests {
         attested: bool,
     }
 
-    struct FixtureAttestationVerifier;
-
-    impl RuntimeAttestationVerifier for FixtureAttestationVerifier {
-        fn verify(
-            &self,
-            challenge: &crate::assurance_attestation::RuntimeAttestationChallenge,
-        ) -> Result<crate::assurance_attestation::RuntimeAttestationVerification> {
-            Ok(
-                crate::assurance_attestation::RuntimeAttestationVerification {
-                    provider: HwProviderKind::Tpm2,
-                    challenge_digest: challenge.digest()?,
-                    quote_digest: Sha256Digest::from_bytes(&[23; 32]),
-                    trust_root_ref: EvidenceRef::parse("mvm:attestation-root:fixture")?,
-                    verified_at_unix_ms: NOW_MS,
-                    expires_at_unix_ms: NOW_MS + 300_000,
-                },
-            )
-        }
-    }
-
     impl AdmittedTrialBooter for FixtureBooter {
         fn boot(
             &self,
@@ -744,9 +701,6 @@ mod tests {
                 plane,
                 now_unix_ms: NOW_MS,
                 runtime_tier: AssuranceRuntimeTier::Production,
-                attestation_verifier: self.attested.then(|| {
-                    Arc::new(FixtureAttestationVerifier) as Arc<dyn RuntimeAttestationVerifier>
-                }),
             })
         }
     }
@@ -787,20 +741,6 @@ mod tests {
             if let mvm_runtime::AnyBackend::Mock(mock) = &boot.backend {
                 *self.1.lock().unwrap() = Some((mock.clone(), boot.started.vm_id.clone()));
             }
-            Ok(boot)
-        }
-    }
-
-    struct MissingAttestationVerifierBooter(FixtureBooter);
-
-    impl AdmittedTrialBooter for MissingAttestationVerifierBooter {
-        fn boot(
-            &self,
-            request: &CampaignProviderRequest,
-            session: &AssuranceSessionRequest,
-        ) -> Result<AdmittedTrialBoot> {
-            let mut boot = self.0.boot(request, session)?;
-            boot.attestation_verifier = None;
             Ok(boot)
         }
     }
@@ -1086,11 +1026,10 @@ mod tests {
     }
 
     #[test]
-    fn only_runtime_verified_attestation_can_make_host_evidence_true() {
+    fn configured_attestation_without_runtime_verifier_is_inconclusive() {
         let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
         let state = tempfile::tempdir().expect("state root");
         let audit = tempfile::tempdir().expect("audit root");
-        let calls = Arc::new(AtomicUsize::new(0));
         let runner = LifecycleAdmittedCampaignRunner::new(
             state.path(),
             FixtureBooter {
@@ -1100,51 +1039,6 @@ mod tests {
                 attested: true,
             },
             FixtureExecutor {
-                calls: Arc::clone(&calls),
-            },
-        )
-        .expect("runner");
-        let (mut request, session) = joined_input();
-        request.require_attestation = true;
-        let output = runner
-            .run(&request, &[session])
-            .expect("attested admitted run");
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            output.missing_brokers.is_empty(),
-            "unexpected missing evidence: {:?}",
-            output.missing_brokers
-        );
-        assert!(output.evidence[0].attestation_verified);
-        assert!(
-            output.evidence[0]
-                .evidence_refs
-                .iter()
-                .any(|reference| reference.as_str().starts_with("mvm:audit:"))
-        );
-        assert!(
-            output.evidence[0]
-                .evidence_refs
-                .iter()
-                .any(|reference| reference.as_str().starts_with("mvm:receipt:"))
-        );
-    }
-
-    #[test]
-    fn configured_attestation_without_runtime_verifier_is_inconclusive() {
-        let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
-        let state = tempfile::tempdir().expect("state root");
-        let audit = tempfile::tempdir().expect("audit root");
-        let runner = LifecycleAdmittedCampaignRunner::new(
-            state.path(),
-            MissingAttestationVerifierBooter(FixtureBooter {
-                audit_root: audit.path().to_path_buf(),
-                mismatch_trial: false,
-                fail_cleanup: false,
-                attested: true,
-            }),
-            FixtureExecutor {
                 calls: Arc::new(AtomicUsize::new(0)),
             },
         )
@@ -1153,7 +1047,7 @@ mod tests {
         request.require_attestation = true;
         let output = runner
             .run(&request, &[session])
-            .expect("missing verifier produces bounded evidence");
+            .expect("required attestation produces bounded evidence");
 
         assert_eq!(output.missing_brokers, vec![MISSING_TRUSTED_ATTESTATION]);
         assert!(!output.evidence[0].attestation_verified);
