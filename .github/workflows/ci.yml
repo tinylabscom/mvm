@@ -385,9 +385,7 @@ jobs:
                      scripts/run-gcp-kvm-test.sh \
                      scripts/run-gcp-kvm-test-remote.sh \
                      scripts/run-gcp-kvm-test.test.sh \
-                     scripts/run-cve-2026-80521-gcp.sh \
                      scripts/run-cve-2026-80521-gcp-remote.sh \
-                     scripts/run-cve-2026-80521-gcp.test.sh \
                      scripts/measure-fips-cast.sh \
                      scripts/measure-fips-cast-al2023.sh \
                      scripts/check-hvf-oci-allow-host-smoke.sh \
@@ -436,7 +434,6 @@ jobs:
       - name: Disposable GCP KVM controller tests
         run: |
           bash scripts/run-gcp-kvm-test.test.sh
-          bash scripts/run-cve-2026-80521-gcp.test.sh
       - name: HVF OCI smoke harness tests
         run: bash scripts/test-hvf-oci-allow-host-smoke.sh
 

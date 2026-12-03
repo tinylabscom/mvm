@@ -426,7 +426,7 @@ e2e WHAT="" *ARGS:
         : "${1:?$usage}"
         ./scripts/run-gcp-kvm-test.sh -- "$@"
         ;;
-      cve-3655-gcp) ./scripts/run-cve-2026-80521-gcp.sh "$@" ;;
+      cve-3655-gcp) ./scripts/run-gcp-kvm-test.sh --run-name cve-3655 --run-as-root "$@" -- bash scripts/run-cve-2026-80521-gcp-remote.sh ;;
       *)
         echo "unknown e2e lane: $what" >&2
         echo "$usage" >&2

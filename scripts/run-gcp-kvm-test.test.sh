@@ -127,7 +127,6 @@ grep -Fq '| sha256sum -c -' "$remote_runner"
 grep -Fq 'runuser -u "$run_user" -- env' "$remote_runner"
 # shellcheck disable=SC2016 # Literal source fragments under test.
 grep -Fq 'runuser -u "$run_user" -- test -w /dev/kvm' "$remote_runner"
-grep -Fq -- '--run-as-root' "$repo_root/scripts/run-cve-2026-80521-gcp.sh"
 grep -Fq 'crates/mvm-core/firecracker.lock' "$remote_runner"
 grep -Fq 'MVM_FIRECRACKER_BIN=/usr/local/bin/firecracker' "$remote_runner"
 # shellcheck disable=SC2016 # Literal source fragments under test.
@@ -185,6 +184,23 @@ fi
   echo 'failed source recovery left usable Git metadata' >&2
   exit 1
 }
+
+# The pinned CVE-2026-80521 witness is a `just e2e` arm over this runner: root
+# on the disposable host, running only the reviewed remote bootstrap.
+cve_arm='cve-3655-gcp) ./scripts/run-gcp-kvm-test.sh --run-name cve-3655 --run-as-root "$@" -- bash scripts/run-cve-2026-80521-gcp-remote.sh ;;'
+grep -Fq -- "$cve_arm" "$repo_root/Justfile"
+PATH="$fake_bin:$PATH" MVM_CVE_FAKE_LOG="$scratch/cve.log" \
+  bash "$repo_root/scripts/run-gcp-kvm-test.sh" --run-name cve-3655 --run-as-root \
+    --project test-project --evidence-dir "$scratch/cve-evidence" \
+    -- bash scripts/run-cve-2026-80521-gcp-remote.sh >"$scratch/cve.out" 2>&1
+grep -Fq 'mvm-command.argv /tmp/mvm-source.sha root' "$scratch/cve.log"
+grep -Fxq 'scripts/run-cve-2026-80521-gcp-remote.sh' "$scratch/cve.log.argv"
+cve_remote="$repo_root/scripts/run-cve-2026-80521-gcp-remote.sh"
+grep -Fq 'cargo test -p mvm-conformance --test conformance --features bdd' "$cve_remote"
+if grep -Fq -- '--test-threads' "$cve_remote"; then
+  echo "Cucumber runner must not receive Rust test-harness arguments" >&2
+  exit 1
+fi
 
 # The live recipe must prefetch the verified release kernel, never compile a
 # workload kernel on the disposable KVM witness.
