@@ -258,8 +258,6 @@ fn run_model_config(args: ModelConfigArgs) -> Result<()> {
 
 fn run_model_build(_args: ModelBuildArgs) -> Result<()> {
     // Thin stub: the full build pipeline lives in `mvmctl machine build`.
-    // Wiring NixMicrovmBuilder end-to-end here would require a running builder
-    // VM, which is a larger slice. Delegate with a clear message.
     crate::ui::info(
         "Use `mvmctl machine build` to build a microVM artifact.\n\
          `mvmctl artifact model-build` is reserved for a future slice that \

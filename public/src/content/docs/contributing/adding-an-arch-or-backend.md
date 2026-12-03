@@ -71,11 +71,11 @@ The practical trap this avoids: an x86 `bzImage` (`arch/x86/boot/bzImage`) is th
 real-mode setup code *plus* a compressed payload — exactly the wrapper these VMMs
 don't unwrap. An x86 backend needs the uncompressed ELF `vmlinux`, not the
 `bzImage`. The Nix image build is where this bites (it once copied
-`${kernel}/bzImage` to a file *named* `vmlinux`), so `sniff_kernel_format`
-(`crates/mvm-runtime/src/artifacts/builders/nix.rs`) detects a stray bzImage by
-its setup-header magic `HdrS` at offset `0x202` and classifies it `Raw`.
-`Raw` isn't in any direct-boot backend's `kernel_formats`, so `ArtifactValidator`
-rejects it with a clear format error at build time — instead of the kernel
+`${kernel}/bzImage` to a file *named* `vmlinux`), so `KernelFormat::sniff_magic`
+(`crates/mvm-core/src/kernel_format.rs`) detects a stray bzImage by its
+setup-header magic `HdrS` at offset `0x202` and classifies it `Raw`. `Raw` isn't
+in any direct-boot backend's `kernel_formats`, so `ArtifactValidator` rejects an
+artifact that declares it with a clear format error — instead of the kernel
 panicking before userspace at boot.
 
 If mvm ever genuinely needs to *read* a setup header — extract a kernel version
