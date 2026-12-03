@@ -90,10 +90,10 @@ pub(crate) fn filesystem_space(path: &str) -> Result<(u64, u64)> {
     // SAFETY: statvfs returned 0, so it initialised the struct.
     let st = unsafe { st.assume_init() };
     #[allow(clippy::unnecessary_cast)] // field widths differ per platform
-    let block = st.f_frsize as u64;
+    let (blocks, available, block) = (st.f_blocks as u64, st.f_bavail as u64, st.f_frsize as u64);
     Ok((
-        (st.f_blocks as u64).saturating_mul(block),
-        (st.f_bavail as u64).saturating_mul(block),
+        blocks.saturating_mul(block),
+        available.saturating_mul(block),
     ))
 }
 
