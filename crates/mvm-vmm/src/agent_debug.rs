@@ -65,7 +65,9 @@ fn open_at(path: &Path) -> Option<File> {
 
 fn line_at(path: &Path, tag: &str, message: impl std::fmt::Display) {
     if let Some(mut file) = open_at(path) {
-        let _ = writeln!(file, "[{tag}] {message}");
+        // One write per line: several processes append here, and a formatted
+        // write issued in pieces interleaves with theirs.
+        let _ = file.write_all(format!("[{tag}] {message}\n").as_bytes());
     }
 }
 
