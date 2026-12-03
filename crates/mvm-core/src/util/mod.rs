@@ -4,6 +4,8 @@ pub mod atomic_io;
 pub mod curl;
 pub mod glob;
 pub mod idle_metrics;
+#[cfg(feature = "host-state")]
+pub mod tar_gz;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_env;
 pub mod time;

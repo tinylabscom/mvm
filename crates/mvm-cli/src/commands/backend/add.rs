@@ -154,18 +154,8 @@ fn fetch_verified_release(
     let archive_path = tmp.path().join(&archive_name);
     crate::update::verify_checksum(&install.tag, &archive_name, &archive_path)?;
     crate::update::verify_signature(&install.tag, &archive_name, &archive_path)?;
-    let output = run_host(
-        "tar",
-        &[
-            "xzf",
-            archive_path.to_str().context("archive path is not UTF-8")?,
-            "-C",
-            tmp.path().to_str().context("temp dir is not UTF-8")?,
-        ],
-    )?;
-    if !output.status.success() {
-        bail!("failed to extract the verified archive");
-    }
+    mvm_core::util::tar_gz::unpack(&archive_path, tmp.path())
+        .context("failed to extract the verified archive")?;
     Ok(tmp)
 }
 
