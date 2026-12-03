@@ -386,6 +386,8 @@ jobs:
                      scripts/run-cve-2026-80521-gcp.sh \
                      scripts/run-cve-2026-80521-gcp-remote.sh \
                      scripts/run-cve-2026-80521-gcp.test.sh \
+                     scripts/measure-fips-cast.sh \
+                     scripts/measure-fips-cast-al2023.sh \
                      scripts/check-hvf-oci-allow-host-smoke.sh \
                      scripts/test-hvf-oci-allow-host-smoke.sh \
                      scripts/installer-compat/*.sh \
@@ -428,6 +430,7 @@ jobs:
           python3 scripts/test_density_rss.py
           python3 -m unittest scripts.test_density_idle scripts.test_density_timings
           python3 scripts/test_merge_queue_watch.py
+          python3 scripts/test_fips_cast_helper.py
           bash scripts/check-no-ssh.test.sh
 
       - name: Disposable GCP KVM controller tests

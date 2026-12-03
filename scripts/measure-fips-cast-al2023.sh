@@ -11,9 +11,9 @@
 # the same guest, so the delta the budgets use cancels any nesting overhead
 # that remains.
 #
-# Runs directly on any x86_64 Linux host with read-write /dev/kvm,
-# qemu-system-x86_64, qemu-img, python3, curl, tar and sha256sum; it installs
-# nothing on the host:
+# Runs from a git checkout, directly on any x86_64 Linux host with read-write
+# /dev/kvm, qemu-system-x86_64, qemu-img, python3, curl, git and sha256sum;
+# it installs nothing on the host:
 #   scripts/measure-fips-cast-al2023.sh [RESULTS_DIR]
 # RESULTS_DIR (or FIPS_CAST_RESULTS_DIR) defaults to a fresh temporary
 # directory, printed at the end. The pinned image is cached under
@@ -21,16 +21,17 @@
 # reused while its digest matches.
 #
 # The guest runs the measurement from cloud-init at first boot. Its seed,
-# the checkout and the returned results all cross one loopback-bound HTTP
-# helper this script starts, which the guest reaches through qemu's
-# user-mode network; nothing on the host ever logs into the guest. Every
-# file this script creates lives in one temporary directory that its exit
-# trap removes, and it stops only the processes it started.
+# the checkout (committed HEAD) and the returned results all cross
+# scripts/fips_cast_helper.py, which qemu runs once per guest HTTP
+# connection on that connection's stdio: the host opens no listening socket,
+# and nothing on the host ever logs into the guest. Every file this script
+# creates lives in one temporary directory that its exit trap removes, and
+# it stops only the process it started.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-for tool in qemu-system-x86_64 qemu-img python3 curl tar sha256sum; do
+for tool in qemu-system-x86_64 qemu-img python3 curl git sha256sum; do
   command -v "$tool" >/dev/null || {
     echo "error: $tool is required on this host" >&2
     exit 1
@@ -58,18 +59,15 @@ al2023_url="https://cdn.amazonlinux.com/al2023/os-images/${al2023_version}/kvm/$
 
 work="$(mktemp -d /var/tmp/fips-cast-al2023.XXXXXX)"
 qemu_pid=""
-server_pid=""
 # Invoked indirectly by the EXIT trap installed below.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
   status=$?
   trap - EXIT
-  for pid in "$qemu_pid" "$server_pid"; do
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  if [[ -n "$qemu_pid" ]] && kill -0 "$qemu_pid" 2>/dev/null; then
+    kill "$qemu_pid" 2>/dev/null || true
+    wait "$qemu_pid" 2>/dev/null || true
+  fi
   rm -rf -- "$work"
   exit "$status"
 }
@@ -93,10 +91,9 @@ fi
 echo ">> preparing the guest overlay, the checkout and the cloud-init seed"
 qemu-img create -q -f qcow2 -b "$image" -F qcow2 "$work/overlay.qcow2" 30G
 mkdir "$work/serve" "$work/upload"
-# .mvm-test holds the host bootstrap's toolchain state, which the guest
-# rebuilds for itself.
-tar --exclude=./.mvm-test -czf "$work/serve/source.tar.gz" .
-git rev-parse HEAD >"$work/serve/source.sha" 2>/dev/null || echo unknown >"$work/serve/source.sha"
+# Tracked files only, at the commit the evidence names.
+git archive --format=tar.gz -o "$work/serve/source.tar.gz" HEAD
+git rev-parse HEAD >"$work/serve/source.sha"
 cp "$work/serve/source.sha" "$results/fips-cast-source.sha"
 
 # The whole measurement runs unattended at first boot; the guest powers off
@@ -129,66 +126,19 @@ measure() {
 (measure) 2>&1 | tee "$out/fips-cast-guest.log"
 echo "${PIPESTATUS[0]}" >"$out/exit-status"
 tar -cf /root/results.tar -C "$out" .
-curl -fsS -T /root/results.tar "$base/results.tar"
+curl -fsS -H 'Expect:' -T /root/results.tar "$base/results.tar"
 GUEST
 
-# Loopback-only helper: serves the seed and the checkout under a random
-# path prefix and accepts exactly one upload, the results tar. qemu's
-# user-mode network forwards the guest's 10.0.2.2 to the host's loopback.
-token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-# shellcheck disable=SC2016
-server_py='
-import http.server, os, sys
-root, upload, token, port_file = sys.argv[1:5]
-prefix = "/" + token + "/"
-
-class Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=root, **kwargs)
-
-    def do_GET(self):
-        if not self.path.startswith(prefix):
-            self.send_error(404)
-            return
-        self.path = self.path[len(prefix) - 1:]
-        super().do_GET()
-
-    def do_PUT(self):
-        if self.path != prefix + "results.tar":
-            self.send_error(403)
-            return
-        length = int(self.headers["Content-Length"])
-        part = os.path.join(upload, "results.tar.part")
-        body = self.rfile.read(length)
-        if len(body) != length:
-            self.send_error(400)
-            return
-        with open(part, "wb") as f:
-            f.write(body)
-        os.replace(part, os.path.join(upload, "results.tar"))
-        self.send_response(201)
-        self.end_headers()
-
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-with open(port_file + ".tmp", "w") as f:
-    f.write(str(server.server_address[1]))
-os.replace(port_file + ".tmp", port_file)
-server.serve_forever()
-'
-python3 -c "$server_py" "$work/serve" "$work/upload" "$token" "$work/port" \
-  >"$work/server.log" 2>&1 &
-server_pid=$!
-for _ in $(seq 1 50); do
-  [[ -s "$work/port" ]] && break
-  kill -0 "$server_pid" 2>/dev/null || {
-    echo "error: the HTTP helper exited; its log follows" >&2
-    cat "$work/server.log" >&2 || true
-    exit 1
-  }
-  sleep 0.2
-done
-[[ -s "$work/port" ]] || { echo "error: the HTTP helper never bound a port" >&2; exit 1; }
-base="http://10.0.2.2:$(cat "$work/port")/$token"
+# The guest reaches the helper at a fixed address inside qemu's user-mode
+# network; qemu parses the guestfwd command with commas as separators.
+python="$(command -v python3)"
+helper="$PWD/scripts/fips_cast_helper.py"
+if [[ "$python$helper$work" == *[,[:space:]]* ]]; then
+  echo "error: the python3, checkout and work paths must not contain commas or spaces" >&2
+  exit 1
+fi
+helper_addr=10.0.2.100
+base="http://$helper_addr"
 
 cat >"$work/serve/meta-data" <<EOF
 instance-id: fips-cast-al2023
@@ -215,12 +165,12 @@ EOF
 
 echo ">> booting the nested AL2023 guest"
 # NoCloud-net reads its seed URL from the SMBIOS serial. The user-mode
-# network is outbound only: nothing on the host listens beyond the helper.
+# network is outbound only; its one inbound path is the helper.
 qemu-system-x86_64 \
   -machine pc,accel=kvm -cpu host -smp 4 -m 8192 \
   -drive file="$work/overlay.qcow2",if=virtio,format=qcow2 \
   -smbios "type=1,serial=ds=nocloud-net;s=$base/" \
-  -netdev user,id=net0 \
+  -netdev "user,id=net0,guestfwd=tcp:$helper_addr:80-cmd:$python $helper serve $work" \
   -device virtio-net-pci,netdev=net0 \
   -display none -serial file:"$work/console.log" &
 qemu_pid=$!
@@ -245,10 +195,7 @@ if [[ ! -f "$work/upload/results.tar" ]]; then
   tail -100 "$work/console.log" >&2 || true
   exit 1
 fi
-mkdir "$work/out"
-tar -xf "$work/upload/results.tar" -C "$work/out"
-cp "$work/out"/fips-cast-* "$results/"
-guest_status="$(cat "$work/out/exit-status")"
+guest_status="$("$python" "$helper" unpack "$work/upload/results.tar" "$results")"
 if [[ "$guest_status" != 0 ]]; then
   echo "error: the guest measurement exited $guest_status; see $results/fips-cast-guest.log" >&2
   exit 1

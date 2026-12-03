@@ -176,13 +176,16 @@ gone. If automatic cleanup reports a failure, use that same printed delete
 command immediately; never leave a retained or uncertain instance billable.
 
 **FIPS startup-cost measurement.** `scripts/measure-fips-cast-al2023.sh
-[RESULTS_DIR]` runs directly on an existing x86_64 Linux host with read-write
-`/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `python3` and `curl`; it
-installs nothing on the host. It boots the pinned, digest-verified official
-Amazon Linux 2023 KVM image (cached and reused while the digest matches) as a
-nested guest that runs the module probe from cloud-init at first boot and
-returns its samples to a loopback-bound helper the script starts, so the
-evidence comes from a real AL2023 kernel and userspace. Everything it creates
+[RESULTS_DIR]` runs from a git checkout directly on an existing x86_64 Linux
+host with read-write `/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `python3`,
+`git` and `curl`; it installs nothing on the host. It boots the pinned,
+digest-verified official Amazon Linux 2023 KVM image (cached and reused while
+the digest matches) as a nested guest that measures the committed `HEAD` from
+cloud-init at first boot, so the evidence comes from a real AL2023 kernel and
+userspace. The guest's only path to the host is `scripts/fips_cast_helper.py`,
+which qemu runs per guest connection on that connection's stdio, so the host
+opens no listening socket; the helper accepts one size-capped results upload
+and copies out only the expected regular files. Everything it creates
 lives in one temporary directory its exit trap removes. Running it needs the
 same explicit operator authorization as any other use of a shared host.
 
