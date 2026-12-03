@@ -415,13 +415,14 @@ It was removed from the root exclusions on 2026-12-02.
 
 Source: the 42 declarations in `crates/mvm-vmm/src/host/mod.rs` at the source
 pin. On 2026-12-02 it declares 45: `actor_identity`, `file_memo` and
-`retained_spawn` were added later and have no destination in this table.
+`retained_spawn` were added later and have no destination in this table. The
+snapshot-upper module the pin declared has since been deleted as uncalled.
 
 | Destination | Roots |
 | --- | --- |
 | VMM backend support | `aux_bin` lookup/probe half, `boot_images`, `helper_contract`, `helper_exit`, `process_exit`, `process_identity`, `process_liveness`, `process_usage`, `uds_peer`, `runtime_meta` codec/store, `workload_wait`, `observability_target` PID readers |
 | VMM backend-specific mechanisms | `codesign`, `fc_cgroup`, `fc_kernel`, `hvf_control_transport`, `hvf_stop`, `hvf_supervisor`, `snapshot_publish` |
-| Runtime orchestration | `drive_file`, `egress_shared`, `snapshot_upper`, `broker_services_spawn`, `host_agent_spawn`, `vm_helpers`; these are launch/cleanup clients, not the service servers |
+| Runtime orchestration | `drive_file`, `egress_shared`, `broker_services_spawn`, `host_agent_spawn`, `vm_helpers`; these are launch/cleanup clients, not the service servers |
 | Runtime environment implementation, consumed through existing build contracts | `linux_env` |
 | Shared host-only support / build preparation | `ui` renderer/activity below all host callers; cold/rebuild consent and `aux_bin` source-build policy in build preparation |
 | Audit owner | `audit_substrate` |

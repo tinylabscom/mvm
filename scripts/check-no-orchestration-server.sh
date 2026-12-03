@@ -95,7 +95,6 @@ candidates=$(rg \
   --glob '!**/fuzz/**' \
   --glob '!crates/mvm-build/src/egress_proxy/**' \
   --glob '!crates/mvm-cli/src/commands/vm/display.rs' \
-  --glob '!crates/mvm-cli/src/metrics_server.rs' \
   --glob '!crates/mvm-cli/src/template_cmd.rs' \
   --glob '!crates/deps/libkrun-sys/src/native_gateway.rs' \
   --glob '!crates/mvm-runtime/src/mock_guest_agent.rs' \

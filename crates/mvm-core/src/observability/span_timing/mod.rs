@@ -23,13 +23,11 @@
 //! be for instrumenting a per-item inner loop.
 
 mod histogram;
-mod prometheus;
 mod registry;
 
 use std::fmt::Write as _;
 
 pub use histogram::LogHistogram;
-pub use prometheus::{escape_label_value, prometheus_exposition};
 pub use registry::{SpanKey, SpanProfile, SpanReport, SpanSample, SpanTimings, global};
 
 /// Environment variable enabling profiling and selecting the report format.
