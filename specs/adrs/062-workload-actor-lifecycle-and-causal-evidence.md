@@ -15,8 +15,9 @@ ADR-110.
 **Related issues:** #5097 (distributed host interface), #4622 (shared mailbox
 daemon and its key-custody decision D1), #5510 (density), #5121 and the
 factory-edge presentation merged in #5396.
-**Tracked in:** #5544 (design, decisions and phases); first issues #5538,
-#5539 and #5543, and the #5544 checklist. Nothing here may be described as shipped,
+**Tracked in:** #5544 (design, decisions and phases) and its checklist. Of the
+first issues, #5538 is open, #5539 is closed as completed, and #5543's remaining
+scope moved through #5756 into #5686. Nothing here may be described as shipped,
 and no ADR-001 claim changes, until the evidence listed at the end exists.
 **Continuation design:** [#4622](https://github.com/tinylabscom/mvm/issues/4622)
 and sections 4.1 and 4.2. Neither accepts a mailbox protocol amendment or
@@ -136,6 +137,27 @@ parent lacks is refused, an over-bound message is refused rather than truncated,
 a response survives a host crash between accept and acknowledgement, and the
 exchange is in the chain-signed log with no payload bytes.
 
+Related mechanisms are also on main, none of which qualifies anything in this
+ADR:
+
+- A per-workload epoch gate and ledger (`mvm-core`
+  `host_interface/epoch_gate.rs` and `host_interface/workload.rs`).
+- Host-held liveness deadlines for units whose admitted topology declares a
+  period (`mvm-hostd` `liveness.rs`). Expiry fences the epoch and writes
+  `liveness.epoch_replaced`; it starts no successor.
+- A plan-bound egress audit sink (`mvm-hostd`
+  `audit/bound_sink.rs`) whose health record reports `host_record_incomplete`
+  after a failed write.
+- A `stage` label on `host.flow.denied` and `dns.refused` refusals
+  (`mvm-hostd` `supervisor/audit/denial_stage.rs`).
+- A `session.sealed` entry with an RFC 6962 root per admitted run (`mvm-hostd`
+  `audit/session.rs`). It is per plan session, not per epoch, and a crashed
+  session stays unsealed.
+- Topology admission through `mvmctl topology admit` (#6076; `mvm-client`
+  `topology.rs`).
+- Fixed audit reasons for launch failures in place of error text (#6131;
+  `mvm-hostd` `plan_admission/containment_recheck.rs`).
+
 ### 1. Identity: workload, epoch, recipe
 
 Three identifiers, each with one job:
@@ -216,6 +238,9 @@ Residency is independent of the authority states in #5097 (`Pending`, `Active`,
 | Running | Working set plus VMM | Delivery, timer, launch |
 | Idle | Working set after free-page reporting | The workload blocks |
 | Parked | No guest RAM or vCPU; retained recipe/state and bounded host bookkeeping | Blocked in receive with no pending timer, past a grace period |
+
+"Parked" here describes one actor. It is not `ResidencyKind::Parked` in
+`mvm-core`'s `residency.rs`, which is a standby-pool policy.
 
 Rules:
 
@@ -553,7 +578,9 @@ an evidence archive (ADR-110).
 - Every signed or encrypted record names its algorithms, as the mailbox
   envelope's `EncryptionContext` and signature fields already do. Plans, audit
   records, checkpoint metadata and trace records gain the same fields, so an old
-  record verifies under the algorithm it was written with.
+  record verifies under the algorithm it was written with. On main the topology
+  envelope (`mvm-contract` `plan/topology/signing.rs`) also names its signature
+  algorithm; the hybrid suites its types declare are not implemented.
 - Two tracks, not ranked against each other:
   - **Authenticity:** hybrid Ed25519 + ML-DSA-65 for long-lived artifacts, audit
     and epoch seals and evidence archives first, then plans and packs, because
@@ -587,10 +614,18 @@ exclusive mailbox. A **resolver** maps a function address to one worker:
 ### 9. Density budget
 
 Everything above must fit one per-resident-VM host budget covering the VMM,
-mailbox, trace collection, keys and buffers. The figures are set from the
-#5510 baseline wave and pinned in the perf budget registry; the proposal to
-test is 10 MiB host memory and 0.05% of a core idle per resident VM. Specific
-rules:
+mailbox, trace collection, keys and buffers. The figures are to be set from the
+#5510 baseline wave and then pinned in the perf budget registry
+(`xtask/src/perf.rs`), which has no such per-resident-VM budget yet; the
+proposal to test is 10 MiB host memory and 0.05% of a core idle per resident VM.
+
+Current code is per VM where the rules below ask for sharing: a telemetry
+collector worker owns one VM's session (`mvm-hostd`
+`telemetry_collector/mod.rs`), a granted launch serves its mailbox from its own
+host process (`mailbox_process.rs`), and each VM has its own
+`mvm-network-endpoint`.
+
+Specific rules:
 
 - One trace collector per host, not per VM.
 - One keyless mailbox scheduler is shared across tenants within a single
@@ -690,10 +725,12 @@ the subsequent ADR-057 §11 amendment and #4622; the inbox/outbox API model
 was clarified on 2026-11-16.
 
 1. One durable execution epoch per workload, shared by the plan, the host
-   interface and the mailbox. Today's node-wide host-interface epoch becomes
-   per workload. Locally the host issues it; in managed mode `mvmd` does, and an
-   offline lease delegates a range. The policy epoch, node boot ID, telemetry
-   producer epoch and placement generation stay separate.
+   interface and the mailbox. The host-interface epoch, node-wide when this was
+   decided, becomes per workload; on main, admission gates it per workload
+   (`mvm-hostd` `plan_admission/host_gates.rs`). Locally the host issues it; in
+   managed mode `mvmd` does, and an offline lease delegates a range. The policy
+   epoch, node boot ID, telemetry producer epoch and placement generation stay
+   separate.
 2. Under `--prod`, three consecutive audit-write failures stop the workload. In
    development the workload keeps running and its epoch is sealed as host
    record incomplete. The threshold is revisited once measured.
@@ -769,8 +806,8 @@ owning issue's design discussion.
 **Refines:** [Host interface and distributed execution](../contracts/host-interface-distributed-execution.md).
 **Complements:** [ADR-001](001-microvm-security-posture.md) and
 [ADR-057](057-mailbox-semantics-and-threat-model.md).
-**Related proposal:** [ADR-062](062-workload-actor-lifecycle-and-causal-evidence.md),
-including its rebuild outbox (§4.2). It is not accepted or implemented by this
+**Related proposal:** the sections above in this ADR, including the rebuild
+outbox (section 4.2 there). That proposal is not accepted or implemented by this
 decision.
 
 This document records architectural choices, not implementation progress or
@@ -825,6 +862,10 @@ Use one shared host controller with bounded per-workload state, rather than
 a general networking process or thread per VM. Retain narrowly scoped
 per-workload custody helpers where the backend requires them; sharing does
 not remove key isolation or lifecycle obligations.
+
+Current code does not have this shape: the network endpoint, the mailbox holder
+(`mvm-hostd` `mailbox_process.rs`) and the telemetry collector worker are each
+per VM.
 
 The non-root networking worker is separate from lifecycle authority and
 long-lived key custody. It carries authorized ciphertext; it cannot authorize
