@@ -16,7 +16,7 @@ Python and TypeScript expose current runtime and declaration surfaces. Rust expo
 
 ## Builder VM
 
-The builder VM keeps Linux-specific build work in a controlled Linux environment. It is shared across worktrees by design and should not be forked per feature branch.
+The builder VM keeps Linux-specific build work in a controlled Linux environment. Its state and Nix store live under `MVM_HOME`, so each contributor worktree that sources `scripts/dev-env.sh` has its own.
 
 ## Runtime supervisor
 

@@ -90,8 +90,8 @@ From a source checkout, with Python 3 and the image prepared and pinned as above
 python3 scripts/smoke-local-demo.py --image "$MVM_DEMO_IMAGE"
 ```
 
-This is an opt-in **live** test. Run it inside the project builder VM on Linux,
-or as an explicit native HVF lifecycle test on a supported Mac. It uses the
+This is an opt-in **live** test. Run it on the host: Linux with `/dev/kvm`, or a
+supported Mac as an explicit native HVF lifecycle test. It uses the
 installed `mvmctl`; `--mvmctl` can select a particular built binary.
 Python is needed only for this contributor witness, not for the demo itself.
 
