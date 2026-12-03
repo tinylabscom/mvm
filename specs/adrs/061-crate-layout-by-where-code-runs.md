@@ -463,7 +463,7 @@ Source: `crates/mvm-hostd/src/lib.rs`, including private and test roots.
 | Egress | `egress_broker`, `rate_limit`, `keyholder`, `vm_lifetime`, `workload_env` |
 | Admission | `admission_budget`, `plan_admission`, `extension_admission`, `caller_identity`, `host_signer` |
 | Broker | `broker`, `stream`, `host_agent_idle`, `host_agent_sessions`, `display`, `drive`, `health_probe` |
-| Supervisor composition | `admitted_campaign_runner`, `assurance_agent_adapter`, `assurance_attestation`, `assurance_provider`, `assurance_session`, `operator_admitted_trial_booter`, `extension_controller`, `containment`, `mailbox_custody`, `mailbox_launch`, `mailbox_process`, `mailbox_service`, `prelaunch`, `run`, `session_resume`, `supervisor` |
+| Supervisor composition | `admitted_campaign_runner`, `assurance_agent_adapter`, `assurance_provider`, `assurance_session`, `operator_admitted_trial_booter`, `extension_controller`, `containment`, `mailbox_custody`, `mailbox_launch`, `mailbox_process`, `mailbox_service`, `prelaunch`, `run`, `session_resume`, `supervisor` |
 | Shared host-only support below all roles | `blocking`, `framing`, `panic_hook`, `parent_death`, `jailer`, root `read_launch_config` |
 | Split collector mechanism from launch composition | `telemetry_collector`: shared worker/sink with egress; per-backend construction and registration ownership with supervisor/runtime |
 | Test-only support | `test_fixtures` |
@@ -709,7 +709,7 @@ member:
 
 - `audit_signer ↔ host_signer` (2 references one way, 1 back).
 - `{admitted_campaign_runner, assurance_agent_adapter,
-  assurance_attestation, assurance_session, audit, broker, display, drive,
+  assurance_session, audit, broker, display, drive,
   mailbox_custody, mailbox_launch, mailbox_process, mailbox_service,
   operator_admitted_trial_booter, plan_admission, run, stream, supervisor,
   telemetry_collector}`.
