@@ -365,6 +365,22 @@ impl HostBudgetPermit {
         })
     }
 
+    /// Hand a spent hold back to `Prepared`. Only for a dispatch whose backend
+    /// proved that nothing ran, so the same admission may dispatch again.
+    pub(crate) fn return_unused_dispatch(&self) -> Result<()> {
+        if matches!(self.mode, PermitMode::UnboundedOrdinary { .. }) {
+            return Ok(());
+        }
+        self.mutate(|record| {
+            ensure!(
+                record.phase == Phase::Dispatching,
+                "only an unused dispatch can be returned"
+            );
+            record.phase = Phase::Prepared;
+            Ok(())
+        })
+    }
+
     /// Persist the legacy charge while retaining the authoritative hold.
     pub fn record_started(&self, vm_name: &str) -> Result<()> {
         validate_name(vm_name)?;

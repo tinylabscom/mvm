@@ -135,6 +135,13 @@ impl Clock for FixedClock {
 
 // ---- grants: the ceiling, and what the tier can actually enforce ----
 
+/// Configure a host memory budget in the isolated home already in effect.
+pub(super) fn configure_host_budget(memory_mib: u64) {
+    let mut cfg = mvm_core::user_config::load(None);
+    cfg.host_budget_memory_mib = Some(memory_mib);
+    mvm_core::user_config::save(&cfg, None).expect("writing the host budget");
+}
+
 /// Isolate `MVM_HOME` and write an operator config carrying `ceiling`.
 ///
 /// Admission reads the ceiling from host config rather than from a

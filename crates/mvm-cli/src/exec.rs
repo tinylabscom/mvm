@@ -471,16 +471,6 @@ fn run_inner(
         writable_images: &mut disk_images,
         preloaded: preloaded.as_ref(),
     };
-    if let Some(permit) = &host_budget {
-        let plan = mvm_core::plan::plan_from_admitted_json(
-            start_config
-                .plan_json
-                .as_deref()
-                .context("admitted transient plan missing")?,
-        )?;
-        permit.mark_dispatching_for(&plan, &vm_name)?;
-    }
-    mvm_core::launch_trace::lap("gate.host_budget_mark");
     let booted = boot_transient_vm(
         vm_name,
         template_acceleration,
@@ -1429,6 +1419,63 @@ mod tests {
             sdk_host_services: Vec::new(),
             declared_libc: mvm_contract::guest_libc::GuestLibc::Unknown,
         }
+    }
+
+    /// A cold run on a host with a configured budget spends its one hold once.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_cold_run_under_a_host_budget_marks_its_hold_once() {
+        let mut env = TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        env.remove("MVM_RESIDENCY");
+        let mut cfg = mvm_core::user_config::load(None);
+        cfg.host_budget_memory_mib = Some(4096);
+        mvm_core::user_config::save(&cfg, None).unwrap();
+        let kernel = home.path().join("vmlinux");
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&rootfs, b"mock rootfs").unwrap();
+        let name = "budget-cold";
+        let req = ExecRequest {
+            name: Some(name.into()),
+            image: ImageSource::Prebuilt {
+                kernel_path: kernel.display().to_string(),
+                rootfs_path: rootfs.display().to_string(),
+                initrd_path: None,
+                label: "budget".into(),
+                unpacked_oci_root: None,
+            },
+            target: ExecTarget::Inline {
+                argv: vec!["/bin/true".into()],
+            },
+            hypervisor: Some("mock".into()),
+            ..baked_entrypoint_request()
+        };
+        let sink = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let admit = |inputs: AdmitInputs<'_>| {
+            let rootfs = inputs.rootfs.to_path_buf();
+            let admitted = mvm_client::entrypoint::EntrypointAdmission::builder("mock")
+                .build()?
+                .admit(inputs)?;
+            *sink.borrow_mut() = Some(mvm_client::admission::CliAdmission::new_for_rootfs(
+                admitted.context,
+                &rootfs,
+            ));
+            Ok(mvm_client::admission::CliColdAdmissionResult {
+                admission: std::rc::Rc::clone(&sink),
+                substrate: admitted.substrate,
+            })
+        };
+        let owner = std::cell::RefCell::new(None);
+        // The mock serves no guest agent here, so the run ends at the readiness
+        // wait, which is past both the dispatch mark and the recorded charge.
+        let error = run_captured_started(req, &admit, &owner, None, std::time::Instant::now())
+            .expect_err("no guest agent answers");
+        assert!(
+            format!("{error:#}").contains("guest agent did not become reachable"),
+            "{error:#}"
+        );
     }
 
     #[test]

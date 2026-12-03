@@ -177,6 +177,21 @@ impl AdmittedPlan {
         self.host_budget.mark_dispatching_for(&self.plan, vm_name)
     }
 
+    /// Spend this one-use admission and its host hold for `vm_name`, at the
+    /// effect boundary. A refused hold leaves the admission unspent.
+    fn spend_dispatch(&mut self, vm_name: &str) -> Result<()> {
+        self.mark_host_budget_dispatching(vm_name)?;
+        self.dispatched = true;
+        Ok(())
+    }
+
+    /// Take back a spend after the backend proved that nothing ran.
+    fn return_unused_dispatch(&mut self) -> Result<()> {
+        self.host_budget.return_unused_dispatch()?;
+        self.dispatched = false;
+        Ok(())
+    }
+
     /// Settle the host hold after this admission's launch of `vm_name` failed.
     pub fn settle_failed_host_budget_launch(&self, vm_name: &str) -> Result<()> {
         self.host_budget.settle_failed_launch(vm_name)
