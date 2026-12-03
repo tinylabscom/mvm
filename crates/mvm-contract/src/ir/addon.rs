@@ -102,31 +102,3 @@ pub enum AddonRef {
     /// rejects any workload that includes a local-path use.
     Local { path: String },
 }
-
-/// Threat-tier label on the *consumer* (App). Recorded in the plan
-/// alongside each addon's `[security].trust_tier`; no scheduler consumes
-/// either today.
-///
-/// Defaults to `Untrusted` (most protective). Workloads that run only
-/// first-party reviewed code can opt into `Trusted` for finer packing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ThreatTier {
-    /// Runs user-provided / sandboxed code. Default. Forces strictest
-    /// scheduler isolation against High-trust addons.
-    #[default]
-    Untrusted,
-    /// First-party app code reviewed by the workload owner. Allows
-    /// finer packing in mvmd's scheduler matrix.
-    Trusted,
-}
-
-impl ThreatTier {
-    /// Whether this is the default variant. Used by `App`'s
-    /// `skip_serializing_if` so legacy IR (no threat_tier) stays
-    /// byte-identical after this field was added.
-    pub fn is_default(&self) -> bool {
-        matches!(self, Self::Untrusted)
-    }
-}

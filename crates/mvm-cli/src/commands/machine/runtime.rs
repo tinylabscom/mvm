@@ -1253,7 +1253,6 @@ mod network_surface_tests {
                     rootfs_size_mb: 512,
                 },
                 dependencies: None,
-                threat_tier: Default::default(),
                 addons: Default::default(),
                 hooks: Default::default(),
                 files: Default::default(),

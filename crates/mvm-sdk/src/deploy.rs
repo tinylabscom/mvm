@@ -63,8 +63,6 @@ pub struct MvmdSpec {
     pub resources: ResourcesSpec,
     /// Per-app network policy.
     pub network: Option<NetworkSpec>,
-    /// Threat tier (consumer side). Recorded in the plan; no scheduler consumes it today.
-    pub threat_tier: String,
     /// Lifecycle-hook content hashes (per-phase). mvmd verifies these
     /// match the values folded into the rootfs verity hash so a
     /// tampered hook bundle fails dm-verity at boot.
@@ -486,11 +484,6 @@ pub fn build_mvmd_spec(workload: &Workload) -> Result<MvmdSpec, DeployError> {
             })
             .collect(),
     });
-    let threat_tier = match app.threat_tier {
-        crate::ir::ThreatTier::Untrusted => "untrusted",
-        crate::ir::ThreatTier::Trusted => "trusted",
-    }
-    .to_string();
     let lifecycle = LifecycleSpec {
         before_build_hash: hook_phase_hash(&app.hooks.before_build),
         before_start_hash: hook_phase_hash(&app.hooks.before_start),
@@ -504,7 +497,6 @@ pub fn build_mvmd_spec(workload: &Workload) -> Result<MvmdSpec, DeployError> {
         secret_refs,
         resources,
         network,
-        threat_tier,
         lifecycle,
     })
 }
@@ -744,7 +736,6 @@ mod tests {
                 },
                 dependencies: Some(Dependencies::None),
                 health_check: None,
-                threat_tier: Default::default(),
                 addons: vec![],
                 hooks: Hooks::default(),
                 files: vec![],
@@ -778,7 +769,6 @@ mod tests {
         assert_eq!(n.ports.len(), 1);
         assert_eq!(n.ports[0].guest, 8080);
         assert_eq!(n.ports[0].proto, "tcp");
-        assert_eq!(spec.threat_tier, "untrusted");
         assert_eq!(spec.lifecycle, LifecycleSpec::default());
     }
 

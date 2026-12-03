@@ -45,9 +45,6 @@ struct LaunchPlan<'a> {
     mounts: serde_json::Value,
     network: serde_json::Value,
     source: &'a SourcePlan,
-    /// Composer's threat tier. Recorded in the plan; no scheduler
-    /// consumes it today.
-    threat_tier: serde_json::Value,
     /// Addon-uses passed through from the IR. v1 carries the raw
     /// AddonUse list (name, alias, tier, ref, sha256, params); the
     /// manifest-expanded fields (exports, persistent_storage_gb,
@@ -127,7 +124,6 @@ pub fn build_launch_json(workload: &Workload, source: &SourcePlan) -> Result<Str
         mounts: serde_json::to_value(&app.mounts)?,
         network: serde_json::to_value(&app.network)?,
         source,
-        threat_tier: serde_json::to_value(app.threat_tier)?,
         addons: serde_json::to_value(&app.addons)?,
         mesh: serde_json::json!({
             "enabled": mesh_enabled,
@@ -174,7 +170,6 @@ mod tests {
                 },
                 dependencies: None,
                 health_check: None,
-                threat_tier: Default::default(),
                 addons: vec![],
                 hooks: Default::default(),
                 files: vec![],
@@ -227,6 +222,7 @@ mod tests {
         assert_eq!(v["source"]["kind"], "local_path");
         assert_eq!(v["source"]["subdir"], "src");
         assert_eq!(v["source"]["file_count"], 0);
+        assert!(v.get("threat_tier").is_none(), "{s}");
     }
 
     #[test]
