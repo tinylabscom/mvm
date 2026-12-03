@@ -933,6 +933,35 @@ mod tests {
     }
 
     #[test]
+    fn over_bound_actor_frames_are_refused_whole_never_truncated() {
+        // Trailing whitespace is valid JSON, so a decoder that cut either frame
+        // back to its bound would accept the oversized one.
+        let mut frame = serde_json::to_vec(&request()).unwrap();
+        frame.resize(MAX_ACTOR_REQUEST_BYTES, b' ');
+        assert_eq!(ActorRequest::decode(&frame).unwrap(), request());
+        frame.push(b' ');
+        assert_eq!(
+            ActorRequest::decode(&frame),
+            Err(ActorContractError::RequestTooLarge)
+        );
+
+        let response = ActorResponse {
+            version: ActorProtocolVersion::V1,
+            outcome: ActorOutcome::Refused {
+                code: ActorRefusalCode::Capacity,
+            },
+        };
+        let mut frame = serde_json::to_vec(&response).unwrap();
+        frame.resize(MAX_ACTOR_RESPONSE_BYTES, b' ');
+        assert_eq!(ActorResponse::decode(&frame).unwrap(), response);
+        frame.push(b' ');
+        assert_eq!(
+            ActorResponse::decode(&frame),
+            Err(ActorContractError::ResponseTooLarge)
+        );
+    }
+
+    #[test]
     fn handle_uses_only_token_and_canonical_mailbox() {
         use crate::protocol::mailbox::{AuthorizationDomainId, MailboxId, PrincipalId};
         let handle = ActorHandle {

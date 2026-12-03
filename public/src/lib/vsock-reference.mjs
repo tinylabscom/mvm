@@ -101,11 +101,6 @@ export const families = {
       ]],
     ],
   },
-  legacy_builder: {
-    sources: [
-      ["crates/mvm-agentd/src/builder_agent.rs", ["HostVmRequest", "HostVmResponse"]],
-    ],
-  },
   addon: {
     sources: [
       ["crates/mvm-agentd/src/addon_vsock_bridge.rs", ["PeerHeader"]],

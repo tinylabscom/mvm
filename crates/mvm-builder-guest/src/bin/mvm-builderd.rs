@@ -45,7 +45,7 @@ mod linux {
     use std::process::ExitCode;
 
     // AF_VSOCK constants and FFI are inlined rather than pulled through a
-    // dep, mirroring `mvm-host-vm-init` and `mvm-builder-agent` (the
+    // dep, mirroring `mvm-host-vm-init` (the
     // builder bins keep their dep tree tiny for the musl cross-compile).
     const AF_VSOCK: i32 = 40;
     const SOCK_STREAM: i32 = 1;

@@ -49,9 +49,8 @@ is not an authorization input. The browser/WASM tier has no hardware vsock.
 | `BuilderDispatch` | 21471 | Host dispatches; builder sends logs/result | Builder-tier only; length-prefixed JSON |
 | `BuilderdControl` | 21473 | Host requests; resident builder replies | Builder-tier only; length-prefixed JSON, exact protocol v1 |
 
-Additional channels outside that registry are the legacy builder agent
-(21470 by default), nested-workload forwarder (21472), configured addon ports,
-and control-requested Unix-socket forwards. Their distinct formats are below.
+Additional channels outside that registry are the nested-workload forwarder
+(21472), configured addon ports, and control-requested Unix-socket forwards. Their distinct formats are below.
 Independent typed services do not share one application queue merely because
 they share a virtio-vsock device.
 Registering `Mailbox` does not bind it for every workload: the launch path
@@ -498,21 +497,6 @@ artifact/store-path results precede terminal `completed`, `failed` or
 completion or proof of an artifact.
 
 <VsockTypes family="builderd" />
-
-### Legacy builder agent: 21470
-
-The identically named `HostVmRequest` / `HostVmResponse` in **mvm-agentd**
-are a different protocol: **newline-delimited JSON**, not the length-prefixed
-dispatch wire. Requests are externally tagged `Build` and `Ping`;
-responses are `Ok`, `Err`, `Log` and `Pong`. A build client consumes logs
-until its terminal result.
-
-A Linux listener/client exists; non-Linux builds are unsupported and the
-owning build mode/admission policy still decides whether the path is usable.
-Do not recommend this legacy channel as a replacement for resident builder
-control, or infer a 256 KiB length-prefix bound for its line-based parser.
-
-<VsockTypes family="legacy_builder" />
 
 ## Auxiliary preludes and raw streams
 

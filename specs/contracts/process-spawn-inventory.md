@@ -50,13 +50,11 @@ The scanner is independent of `check-helper-env-hygiene`, and the two agree: eve
 <!-- inventory:begin -->
 | Crate | Module (under `src/` unless a crate root file) | Sites | Class | Purpose | Authority | Linked | Traced | Guard | Disposition |
 |---|---|--:|---|---|---|:-:|:-:|---|---|
-| mvm-agentd | `src/bin/mvm-builder-agent.rs` | 1 | builder job | run a builder job's command | builder VM | CHS | - | RAW_SITES (builder) | guest-side |
 | mvm-agentd | `src/bin/mvm-guest-agent/health.rs` | 1 | guest workload | workload health check via /bin/sh | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/bin/mvm-guest-agent/interactive.rs` | 2 | guest workload | detached workload process and its exit reporter | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/bin/mvm-oci-entrypoint.rs` | 1 | guest workload | exec the OCI image entrypoint | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/bin/mvm-runner.rs` | 1 | guest workload | start the language runtime for a workload | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/bin/mvm-seccomp-apply.rs` | 1 | guest workload | exec the workload under its seccomp filter | guest | CHS | - | RAW_SITES (guest) | guest-side |
-| mvm-agentd | `src/builder_agent.rs` | 1 | builder job | run a builder job's command | builder VM | CHS | - | RAW_SITES (builder) | guest-side |
 | mvm-agentd | `src/console.rs` | 3 | guest workload | dev-image PTY console: openpty, fork, execve of the shell | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/crng_reseed/helper.rs` | 1 | guest helper | re-exec self as the entropy-reseed helper | guest | CHS | - | RAW_SITES (guest) | guest-side |
 | mvm-agentd | `src/entrypoint.rs` | 1 | guest workload | run the declared entrypoint | guest | CHS | - | RAW_SITES (guest) | guest-side |
@@ -147,11 +145,11 @@ The scanner is independent of `check-helper-env-hygiene`, and the two agree: eve
 | mvm-vmm | `src/host/network_endpoint_spawn/owned.rs` | 1 | helper bin | spawn an owned network endpoint | library: caller's process (CLI, daemon, embedder) | CH | - | `helper_command` env scrub and fd hygiene; check-single-network-path | required-host-primitive |
 | mvm-vmm | `src/host/shell/exec.rs` | 6 | shell script | run_in_vm / run_host: bash -c and direct program exec for every ShellEnvironment caller | library: caller's process (CLI, daemon, embedder) | CH | - | `helper_command` env scrub and fd hygiene | open-review |
 
-Totals: 183 production sites in 96 files.
+Totals: 181 production sites in 94 files.
 
 | Crate | Sites |
 |---|--:|
-| mvm-agentd | 27 |
+| mvm-agentd | 25 |
 | mvm-build | 26 |
 | mvm-builder-guest | 32 |
 | mvm-cli | 28 |
@@ -172,7 +170,7 @@ Totals: 183 production sites in 96 files.
 | embedder-refused | 11 | 8 |
 | embedder-refused-by-caller | 8 | 1 |
 | fixed-argv-utility | 9 | 5 |
-| guest-side | 60 | 27 |
+| guest-side | 58 | 25 |
 | open-review | 12 | 3 |
 | required-host-primitive | 38 | 22 |
 | test-only | 4 | 2 |
@@ -203,7 +201,7 @@ Still open-review, and the concrete missing piece:
 | `mvm-vmm/src/host/linux_env.rs` | `NativeEnv::{run, run_visible, run_capture}` run `bash -c <script>` for every `LinuxEnv` caller. Same gap as `shell/exec.rs`: callers are audited and tested, the wrapper is not constrained. |
 | `mvm-vmm/src/host/shell/exec.rs` | `run_in_vm*`/`run_on_vm*` hand a caller-built script to `bash -c` (host bash on native Linux and for custom VM names); `run_host` runs a caller-named program but has CLI callers only. Every library caller was read (see the shell-wrapper caller audit) and the unquoted ones fixed, but the seam itself still accepts any string, so nothing stops a new caller interpolating raw. Missing: a gate or typed command form that makes unquoted interpolation into these scripts unrepresentable, and a wall-clock bound (builds are long-running, so the bound has to be per caller). |
 
-By construct: `Command::new` 57, `helper_command` 115, `helper_command_with` 3, `openpty` 2, `raw:execve` 1, `raw:execvpe` 1, `raw:fork` 2, `scrub_command` 1, `wrap_checked` 1.
+By construct: `Command::new` 55, `helper_command` 115, `helper_command_with` 3, `openpty` 2, `raw:execve` 1, `raw:execvpe` 1, `raw:fork` 2, `scrub_command` 1, `wrap_checked` 1.
 <!-- inventory:end -->
 
 Linked and Traced are host-side facts about the crate and the call graph. A `guest` or `builder VM` row is crate-linked into the host closure (so `CHS`), but its binary only ever runs inside the microVM; the host never calls it. Read those rows by Authority.
