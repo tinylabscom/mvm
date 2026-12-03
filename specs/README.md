@@ -20,9 +20,6 @@ issue and read only what it links.
    otherwise link it with `Part of #N`. An issue may only close once every
    checkbox in its body and comments is checked.
 
-`python3 scripts/task-context.py <issue>` generates a read-only briefing from those
-sources. The briefing is disposable output, never another work ledger.
-
 ## What belongs here
 
 `check-spec-hygiene` fails on any tracked path under `specs/` that is not
