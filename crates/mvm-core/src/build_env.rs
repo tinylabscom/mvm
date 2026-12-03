@@ -1,9 +1,5 @@
 use anyhow::Result;
 
-use crate::instance::InstanceNet;
-use crate::pool::{BuildRevision, PoolSpec};
-use crate::tenant::{TenantConfig, TenantNet};
-
 /// Minimal shell execution abstraction used by dev-mode builds.
 ///
 /// This trait provides just shell execution and logging — enough for
@@ -42,35 +38,4 @@ pub trait ShellEnvironment: Send + Sync {
         let stdout = self.shell_exec_stdout(script)?;
         Ok((stdout, String::new()))
     }
-}
-
-/// Full build environment for orchestrated pool builds.
-///
-/// Extends [`ShellEnvironment`] with tenant/pool/network operations needed
-/// by the pool build pipeline (ephemeral FC builder VMs, artifact recording).
-/// mvm-build depends on mvm-core only. At runtime, the orchestrator provides
-/// a concrete implementation that delegates to the runtime modules.
-pub trait BuildEnvironment: ShellEnvironment {
-    /// Load a pool spec from the filesystem.
-    fn load_pool_spec(&self, tenant_id: &str, pool_id: &str) -> Result<PoolSpec>;
-
-    /// Load a tenant config from the filesystem.
-    fn load_tenant_config(&self, tenant_id: &str) -> Result<TenantConfig>;
-
-    /// Ensure the tenant network bridge is up.
-    fn ensure_bridge(&self, net: &TenantNet) -> Result<()>;
-
-    /// Create and attach a TAP device for a VM.
-    fn setup_tap(&self, net: &InstanceNet, bridge_name: &str) -> Result<()>;
-
-    /// Remove a TAP device.
-    fn teardown_tap(&self, tap_dev: &str) -> Result<()>;
-
-    /// Record a build revision and update the current symlink.
-    fn record_revision(
-        &self,
-        tenant_id: &str,
-        pool_id: &str,
-        revision: &BuildRevision,
-    ) -> Result<()>;
 }

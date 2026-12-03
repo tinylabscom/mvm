@@ -2,8 +2,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tenant::tenant_pools_dir;
-
 // ============================================================================
 // Role-based VM type
 // ============================================================================
@@ -345,16 +343,6 @@ pub struct DesiredCounts {
     pub sleeping: u32,
 }
 
-/// A completed build revision with artifact locations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuildRevision {
-    pub revision_hash: String,
-    pub flake_ref: String,
-    pub flake_lock_hash: String,
-    pub artifact_paths: ArtifactPaths,
-    pub built_at: String,
-}
-
 /// Artifact file sizes in bytes for build reporting and size tracking.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactSizes {
@@ -408,27 +396,9 @@ pub struct ArtifactPaths {
     pub sizes: Option<ArtifactSizes>,
 }
 
-// --- Filesystem paths ---
-
-pub fn pool_dir(tenant_id: &str, pool_id: &str) -> String {
-    format!("{}/{}", tenant_pools_dir(tenant_id), pool_id)
-}
-
-pub fn pool_artifacts_dir(tenant_id: &str, pool_id: &str) -> String {
-    format!("{}/artifacts", pool_dir(tenant_id, pool_id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_pool_dir_path() {
-        assert_eq!(
-            pool_dir("acme", "workers"),
-            "/var/lib/mvm/tenants/acme/pools/workers"
-        );
-    }
 
     #[test]
     fn test_pool_config_roundtrip() {

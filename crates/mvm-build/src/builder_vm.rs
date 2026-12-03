@@ -23,10 +23,8 @@
 //! "no OCI" non-goal does not apply to the builder: OCI is
 //! deliberately acceptable here.
 
-use mvm_vmm::host::shell::shell_quote;
 use std::path::{Path, PathBuf};
 
-use mvm_core::build_env::ShellEnvironment;
 use serde::{Deserialize, Serialize};
 
 use crate::guest_libc::GuestLibc;
@@ -1213,73 +1211,12 @@ mod vm_backend_for_builder_tests {
 }
 
 /// Resolve the host architecture's matching Linux system for flake
-/// attribute construction. Mirrors `mvm-build/src/backend/host.rs`'s
-/// `resolve_build_attribute_host`'s system selection.
+/// attribute construction.
 pub fn host_system_linux() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "aarch64-linux"
     } else {
         "x86_64-linux"
-    }
-}
-
-/// Best-effort sidecar emission: query `passthru.mvm` against the
-/// already-built flake/attr and write it to
-/// `<build_dir>/mvm-meta.json` so the consumer in
-/// `mvm_runtime::vm::runtime_meta::from_sidecar` can populate
-/// `accessible` for the console gate.
-///
-/// Failure modes (all log+continue, never fail the build):
-/// - Flake doesn't surface `passthru.mvm` (older mkGuest, third-
-///   party flakes): query returns non-zero → log warning
-/// - `nix` not on PATH: query errors → log warning
-/// - JSON shape doesn't match `GuestSidecar` (drift between
-///   mkGuest and our wire type): parse error → log warning
-/// - Disk write fails: log warning
-///
-/// The consumer side defaults `accessible: true` when the
-/// sidecar is missing, so a logged warning here is the only
-/// user-visible signal — the build still succeeds.
-///
-/// `dev_override` and `impure_flag` are passed through verbatim to
-/// the underlying invocation so the dev path's `mvm` flake
-/// override (which requires `--impure`) is honored. The mvmd /
-/// orchestrated path passes empty strings.
-pub fn emit_sidecar_via_passthru_query(
-    env: &dyn ShellEnvironment,
-    attr: &str,
-    build_dir: &str,
-    dev_override: &str,
-    impure_flag: &str,
-) {
-    let passthru_attr = format!("{}.passthru.mvm", attr);
-    let cmd = format!(
-        "nix eval --json {}{}{}",
-        shell_quote(&passthru_attr),
-        impure_flag,
-        dev_override,
-    );
-    let json = match env.shell_exec_stdout(&cmd) {
-        Ok(s) => s,
-        Err(e) => {
-            env.log_warn(&format!(
-                "sidecar: nix eval passthru.mvm failed (console gate stays accessible-by-default): {e}"
-            ));
-            return;
-        }
-    };
-    let sidecar: GuestSidecar = match serde_json::from_str(json.trim()) {
-        Ok(s) => s,
-        Err(e) => {
-            env.log_warn(&format!(
-                "sidecar: passthru.mvm shape doesn't match GuestSidecar (mkGuest drift?): {e}"
-            ));
-            return;
-        }
-    };
-    match sidecar.write_to_dir(Path::new(build_dir)) {
-        Ok(path) => env.log_info(&format!("Wrote sidecar: {}", path.display())),
-        Err(e) => env.log_warn(&format!("sidecar: write failed: {e}")),
     }
 }
 

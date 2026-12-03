@@ -66,14 +66,3 @@ impl TenantNet {
         }
     }
 }
-
-/// Filesystem paths for tenant state.
-pub const TENANT_BASE: &str = "/var/lib/mvm/tenants";
-
-pub fn tenant_dir(id: &str) -> String {
-    format!("{}/{}", TENANT_BASE, id)
-}
-
-pub fn tenant_pools_dir(id: &str) -> String {
-    format!("{}/pools", tenant_dir(id))
-}

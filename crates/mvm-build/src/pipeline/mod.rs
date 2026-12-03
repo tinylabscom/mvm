@@ -1,10 +1,9 @@
-//! Build pipeline — Nix-based image builds for pools and dev mode.
+//! Build pipeline — Nix-based image builds for dev mode.
 
 pub mod build;
 pub use crate::build_cache;
 pub mod dev_build;
 pub mod frozen;
-pub mod orchestrator;
 
 /// Whether a build should produce a dev-shape or prod-shape image.
 ///
