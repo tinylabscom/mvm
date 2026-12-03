@@ -78,10 +78,10 @@ not a production or latency test.
   printf 'Evidence directory: %s\n' "$evidence"
   mvmctl --version >version.txt
 
-  printf '[env]\ndeny = ["MVM_EXPERIMENT_BLOCKED"]\n' >deny.toml
+  printf '[env]\ndeny = ["EXPERIMENT_BLOCKED"]\n' >deny.toml
   mvmctl machine run --name evidence-refusal --profile dev --image alpine \
     --no-detect --cpus 1 --memory 256M --timeout 30 --policy "$evidence/deny.toml" \
-    --env MVM_EXPERIMENT_BLOCKED=synthetic --json \
+    --env EXPERIMENT_BLOCKED=synthetic --json \
     --receipt "$evidence/refusal.receipt.json" -- /bin/true \
     >refusal.json 2>refusal.stderr && rc=0 || rc=$?
   printf '%s\n' "$rc" >refusal.status
@@ -115,7 +115,7 @@ MVM_HOME="$evidence/home" mvmctl trust audit show "$plan_id" --kind 'plan.*'
 
 | Question | Completed run | Expected refusal |
 | --- | --- | --- |
-| Admitted? | Look for `plan.admitted` in the verified session. | `refusal.stderr` must name the denied `MVM_EXPERIMENT_BLOCKED` variable. An unrelated nonzero exit is not a policy refusal. |
+| Admitted? | Look for `plan.admitted` in the verified session. | `refusal.stderr` must name the denied `EXPERIMENT_BLOCKED` variable. An unrelated nonzero exit is not a policy refusal. |
 | Ready? | Check that `readiness.status` is `0` and `control_plane` is `ready` in `readiness.json`. That witnesses live guest-agent readiness, not application readiness. If the probe misses the guest, mark readiness unknown. | Not reached for this pre-launch refusal. |
 | Result? | Match the guest exit code in `success.json` with the verified receipt. | No guest result or execution receipt is expected. The CLI exit status is not a guest exit code. |
 | Stopped? | A verified `exited` seal records that the host stopped the VM. `machines-after.json` is a separate check for anything still listed. A missing seal is not proof of stop. | Not applicable: this invocation was refused before launch. |
