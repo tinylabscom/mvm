@@ -925,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn docs_ledger_runs_only_the_ledger_scenario_and_is_required() {
+    fn docs_ledger_runs_the_docs_contract_scenarios_and_is_required() {
         let ci = ci_workflow();
         let lane = job_block(&ci, "docs-ledger");
         assert!(lane.contains("needs: [scope]"));
@@ -933,8 +933,13 @@ mod tests {
             job_if(lane),
             "needs.scope.outputs.docs_ledger == 'true' && github.event_name != 'merge_group'"
         );
-        let run = step_run(lane, "Run the docs coverage ledger scenario");
-        assert!(run.contains("--name 'documented website commands do not lose their coverage'"));
+        let run = step_run(lane, "Run the docs contract scenarios");
+        assert!(run.contains(
+            "--name 'documented website commands do not lose their coverage\
+             |every documented example parses against the real CLI\
+             |README\
+             |mvmctl --help lists the documented top-level verbs'"
+        ));
         assert!(!run.contains("embed-host-bins"));
         let aggregate = job_block(&ci, "test");
         assert!(aggregate.contains("LEDGER_RESULT: ${{ needs.docs-ledger.result }}"));
@@ -1042,6 +1047,12 @@ mod tests {
             ("docs/README.md", false, false),
             ("public/src/pages/index.astro", false, false),
             ("crates/mvm-core/src/lib.rs", false, true),
+            ("features/suites/s0_cli/verbs.feature", false, true),
+            (
+                "features/suites/s8_readme_contract/readme_examples.toml",
+                false,
+                true,
+            ),
         ];
         for event in ["pull_request", "merge_group", "push", "workflow_dispatch"] {
             for failure in ["", "fetch", "merge-base", "diff", "base-ref"] {
@@ -1100,6 +1111,8 @@ mod tests {
                         "README.md"
                             | "examples/new/config.toml"
                             | "public/src/content/docs/guides/new.mdx"
+                            | "features/suites/s0_cli/verbs.feature"
+                            | "features/suites/s8_readme_contract/readme_examples.toml"
                     ) || path.contains("with newline");
                     assert!(
                         outputs.contains(&format!("docs_ledger={}", all || ledger)),
