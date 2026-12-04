@@ -47,7 +47,7 @@ fn fake_mvmctl(version: &str, run_body: &str) -> String {
 fn fake_mvmctl_with(version: &str, prelude: &str, run_body: &str) -> String {
     // The run body expects `--`; cleanup's `machine stop --all` must not enter it.
     format!(
-        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'mvmctl {version}' ;;\n  machine) shift 2\n    [ \"$1\" != --all ] || exit 0\n{prelude}\n{run_body}\n    ;;\nesac"
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'mvmctl {version}' ;;\n  machine) [ \"$2\" != ps ] || {{ echo '[]'; exit 0; }}\n    shift 2\n    [ \"$1\" != --all ] || exit 0\n{prelude}\n{run_body}\n    ;;\nesac"
     )
 }
 
@@ -184,8 +184,8 @@ fn a_failed_preparation_step_fails_before_the_first_command() {
 fn cold_first_boot_runs_before_any_image_pull() {
     let smoke = Smoke::new();
     let mvmctl = fake_mvmctl("1.2.3", ECHO_TOKEN).replace(
-        "  machine) shift 2",
-        "  image) [ \"$3\" != alpine ] || { echo 'premature alpine pull' >&2; exit 1; } ;;\n  machine) shift 2",
+        "  machine)",
+        "  image) [ \"$3\" != alpine ] || { echo 'premature alpine pull' >&2; exit 1; } ;;\n  machine)",
     );
     let installer = stand_in_installer(smoke.dir.path(), &mvmctl, 0);
 

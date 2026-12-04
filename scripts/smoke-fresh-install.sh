@@ -640,13 +640,13 @@ if [ -n "$TOOL_ATTEMPTS" ]; then
 fi
 
 TOKEN="mvm-fresh-install-$(date +%s)-$$"
-set --
+first_run_name=""
 if [ -n "$TOOL_ATTEMPTS" ]; then
-  set -- --name smoke-first
+  first_run_name="smoke-first"
 fi
-section "first command (mvmctl machine run $* --image $IMAGE -- echo $TOKEN </dev/null)"
+section "first command (mvmctl machine run${first_run_name:+ --name $first_run_name} --image $IMAGE -- echo $TOKEN </dev/null)"
 boot_and_expect "first command" "$RUN_BUDGET" "$TOKEN" run \
-  mvmctl machine run "$@" --image "$IMAGE" -- echo "$TOKEN"
+  mvmctl machine run ${first_run_name:+--name "$first_run_name"} --image "$IMAGE" -- echo "$TOKEN"
 RUN_ELAPSED="$STEP_ELAPSED"
 if [ -n "$TOOL_ATTEMPTS" ]; then
   check_no_build_tools launch
