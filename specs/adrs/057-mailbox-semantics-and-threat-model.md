@@ -567,7 +567,8 @@ Security never downgrades to satisfy latency.
 
 ## Proposed amendment: Call, Cast and Reply service decisions
 
-**Status:** Proposed. Nothing in this section is accepted, wire-visible, or
+**Status:** D2 to D5 and D7 are accepted, and D1 and D6 as noted under each
+(2026-12-04). Nothing else here is accepted, wire-visible, or
 implementable as a decision until a maintainer accepts it here, one item at a
 time. It adds no claim to ADR-001 and promotes nothing. Sections 1-15 above
 stay authoritative where they speak; D7 only restates them.
@@ -583,6 +584,11 @@ are the open ones. Each gives the options, a recommendation, and what the
 choice blocks. D7 is the exception: it is recorded as decided.
 
 ### D1. Envelope: build on V1 now, or wait for V3
+
+**Accepted 2026-12-04: option 3, with one exception.** Supervision messages
+between the host and a controller (failure reports and orders) use the current
+envelope until V3 exists: the host writes one and reads the other. Application
+send paths wait for V3.
 
 Question: does the Call/Cast/Reply service ship on the current V1 envelope, or
 wait for the V3 profile that adds endpoint encryption?
@@ -614,6 +620,8 @@ this. The conversation core and the quota ledger do not.
 
 ### D2. Guest wire: sibling request or extended outbox frame
 
+**Accepted 2026-12-04: the recommendation below.**
+
 Question: how does a guest ask for a Call, Cast or Reply?
 
 Options:
@@ -630,6 +638,8 @@ that knows only the outbox frame fails closed instead of misreading new fields.
 Blocks: the guest-to-host and host-to-guest slices.
 
 ### D3. Refusal names and the advisory rule
+
+**Accepted 2026-12-04: the four names and the advisory rule.**
 
 Question: what refusals does a caller see, and what may it conclude from a
 timeout?
@@ -679,18 +689,24 @@ Options:
 3. Resolve as Unavailable by default; carry into the journal only by explicit
    opt-in in both the conversation and the signed workload plan.
 
-Recommendation: option 3, which is the preference the maintainer recorded on
-#5126. Durability alone is not sufficient reason to transfer: a durable
-mailbox says the message survives, not that its sender agreed to have a
-pending wait outlive the epoch. Requiring both the conversation and the signed
-plan keeps the decision in signed authority. A pending Call is never revived
-as a wait by transfer (ADR-062 keeps this separate from recovering a committed
-outcome). Until accepted, the behavior is option 1.
+**Accepted 2026-12-04: option 3.** A carried call may run twice and may fail
+the next epoch the way it failed the last, so opting in states that the work is
+safe to repeat, and section 7's attempt limits apply to it.
+
+It is the preference the maintainer recorded on #5126. Durability alone is not
+sufficient reason to transfer: a durable mailbox says the message survives, not
+that its sender agreed to have a pending wait outlive the epoch. Requiring both
+the conversation and the signed plan keeps the decision in signed authority. A
+pending Call is never revived as a wait by transfer (ADR-062 keeps this
+separate from recovering a committed outcome). Until it is built, the behavior
+is option 1.
 
 Blocks: the epoch-end handling in the conversation core, and the transfer
 work in #4622. The default (Unavailable) needs no new storage and can proceed.
 
 ### D5. Quotas and admission
+
+**Accepted 2026-12-04: option 3.** The limit values are still open.
 
 Question: where are max_outstanding_calls, max_messages_per_minute and
 max_queue_contribution_bytes enforced?
@@ -726,6 +742,10 @@ acceptance. The limit values themselves are not decided here.
 
 ### D6. Audit entries
 
+**Accepted 2026-12-04: the minimum below.** Every accepted Call, Cast and
+Reply and every terminal disposition of a Call is a chain-signed entry.
+Refusals are recorded too and may be aggregated.
+
 Undecided. This records the questions and the minimum, not an answer.
 
 Open questions:
@@ -756,7 +776,7 @@ adapter is stale and is superseded by this paragraph.
 
 ### What each decision unblocks
 
-| Slice | D1 | D2 | D3 | D4 | D5 | D6 |
+| Slice (columns accepted 2026-12-04) | D1 | D2 | D3 | D4 | D5 | D6 |
 | --- | --- | --- | --- | --- | --- | --- |
 | Conversation core (open as a PR) | no | no | outcome docs only | default only | no | no |
 | Quota ledger | no | no | names | no | yes | no |
@@ -767,6 +787,180 @@ adapter is stale and is superseded by this paragraph.
 
 "Yes" means the slice cannot be built as final until the decision is accepted.
 D7 blocks nothing; it is settled.
+
+## Proposed amendment: the V3 envelope (in design)
+
+**Status:** Proposed, opened 2026-12-04. Nothing here is implemented or
+wire-visible. It builds on endpoint-encrypted values with service-visible
+admission metadata (profile A, recorded on #5544) and the suite recorded on
+#5255 (HPKE with X25519, HKDF-SHA256 and AES-256-GCM), which still needs its
+library review.
+
+### Who can read a message
+
+Decided in design on 2026-12-04. A body is encrypted once under a fresh message
+key, and that key is locked separately for each reader named in the signed
+header.
+
+- **Live pairs.** The readers are the active VM and its standby. Each makes its
+  own key pair at boot, proves possession, and is enrolled against its admitted
+  plan; a sender refuses an unsigned or missing key. A key is replaced at every
+  boot and after a stated age or message count. The signed plan grants the
+  standby the ability to read up front; delivery to it still waits for
+  promotion (ADR-064 section 5).
+- **Replacements.** A VM booted later cannot open older messages. A sender keeps
+  an unacknowledged message and adds a lock for the replacement; if the sender
+  is gone, the message is reported unavailable. Adding a lock is not permission
+  to deliver a message ADR-057 D4 resolves as unavailable.
+- **Durable mailboxes.** A mailbox that asks for messages to survive while no
+  recipient VM is running also names a key keeper as a reader. The keeper
+  releases a message key to the next admitted VM. It can read every message of
+  that mailbox, so no mailbox gets one unless its signed plan asks. A mailbox
+  without a keeper reports unavailable instead.
+
+This protects bodies from storage, scheduling and relay services. It is not
+confidentiality from a compromised host on ordinary hardware, which can read
+guest memory and, where it signs enrollment, substitute a key (section 11).
+
+### Key keeper custody
+
+Decided in design on 2026-12-04. The keeper sits behind a narrow interface that
+does two things: hold a durable mailbox's private key, and release one message
+key to one checked consumer.
+
+- **Default.** A small host process per durable mailbox, started on demand,
+  holding only that mailbox's key from MVM's protected key directory. Whoever
+  controls the host can obtain the key. It is not the scheduler, the
+  destination authority or a host or tenant key daemon (section 11).
+- **Hardware, opt-in.** A signed plan may require that the private key never
+  appears in host memory: a TPM, a secure element or a separate device. A host
+  that cannot meet it refuses; it never falls back to the default. Hardware
+  that only protects the stored key and releases it into memory does not meet
+  the requirement. A device used during failover must be reachable within the
+  recovery bound.
+- **Both.** A message key is released only to a VM whose admitted plan, current boot and
+  grant were checked and whose epoch the gate of ADR-064 section 5 holds
+  current, and every release and refusal is a chain-signed
+  entry. While the keeper is unavailable, durable messages wait.
+
+Each reader entry names its own algorithm, because hardware may not support the
+default curve.
+
+### Message layout
+
+Approved in design on 2026-12-04. The core and the reader locks are signed
+separately.
+
+| Part | Contents | Visible to | Signed by |
+| --- | --- | --- | --- |
+| Core | Version and algorithms; tenant; sender, its boot and epoch; destination mailbox; message and correlation IDs; kind and return route; ordering sequence; created and expiry times; capability and policy IDs; whether the work is safe to repeat; operation ID; priority class; required readers; fingerprint of the message key; padded size; commitment to the encrypted body | Host services | Sender, once |
+| Reader lock | One per reader: reader, key, algorithm, locked message key, and the core it belongs to | Host services; only that reader unlocks | Sender, or the keeper releasing to a later VM |
+| Body | Value, content type, causation and trace | Readers | Covered by the core |
+
+- A lock added later never alters or re-signs the core. It cannot change the
+  destination, expiry or permissions, and the receiver checks that its signer
+  was allowed to add it. A retry is the same message when the authenticated
+  core matches.
+- The body cipher does not itself bind one ciphertext to one key, so the core
+  carries a fingerprint of the message key and every reader checks it. Without
+  it a sender could show two readers different values.
+- The core names the readers it requires, and a message missing one of their
+  locks is refused at acceptance. The destination derives that set from its
+  versioned enrollment record, so a sender cannot omit the standby. While a
+  pair has no enrolled standby, a send is accepted for the readers there are
+  and its receipt says so. Each lock is cryptographically bound to its
+  core.
+- The core fixes no recipient epoch; delivery checks the current one.
+- The operation ID is optional, belongs to the sending mailbox and survives a
+  change of sender epoch, so a receiver can drop a promoted sender's repeat. A
+  message marked critical has its operation ID saved in the sender's state cell
+  before it is sent. Without that order, a sender that fails between sending
+  and saving may repeat.
+- Lifetime on one host is measured against the host's running clock and epoch
+  numbers, not the calendar alone. After a reboot, a message whose age cannot
+  be established is refused.
+- Priority is a signed class limited by the capability, with reserved queue
+  space, so supervision and alarms do not wait behind bulk traffic.
+- Readers per message, header size and body size are bounded.
+- Records and audit entries carry IDs, commitments and outcomes, never values or
+  keys. Who sends to whom, when and roughly how much stays visible.
+
+### Replies
+
+Decided in design on 2026-12-04.
+
+- A call carries a single-use reply permission bound to that call's core, and
+  the core names who may read the reply, including the caller's standby. It
+  grants no other send. One reply is accepted; an identical retry gets the same
+  receipt and a different second reply is refused.
+- A reply after the call's deadline is recorded as late and completes nothing.
+  A timeout is never evidence that the work did not happen.
+- A call carried to a promoted callee (D4) gets a fresh reply permission for the
+  same call, issued by the destination mailbox authority.
+- When the caller's epoch has ended, a reply to a call with a saved operation ID
+  is delivered to the promoted caller as the outcome of its predecessor's call,
+  marked as such. It completes no live wait, and the new caller decides whether
+  it still applies. A reply to any other call of an ended epoch is recorded and
+  refused. This is reading a committed outcome, which ADR-062 keeps apart from
+  reviving a wait.
+
+### Key holders per backend
+
+Decided in design on 2026-12-04. Under this envelope a VM's mailbox keys are
+held by a mailbox service inside the guest, under its own user; the application
+sends and receives through a local socket and never holds a key. A compromised
+application can misuse the mailbox while it runs but cannot copy the key. Apart from a key keeper a mailbox opted into, no host process holds
+application mailbox keys.
+
+| Backend | Where the key lives |
+| --- | --- |
+| Firecracker, HVF, libkrun, apple-container, QEMU (development only) | The guest mailbox service |
+| Wasm | The runtime, a host process: weaker, recorded as such, and refused by a mailbox that requires VM isolation |
+| A device with no operating system, once such a backend exists | In the VM; depends on that backend's isolation design |
+| A microcontroller task | The task, or hardware where the part has it: weaker, recorded as such |
+
+- A key is generated in the guest at each boot and never delivered by the host.
+- A standby or a VM restored from a snapshot generates its key only after fresh
+  randomness is confirmed, and never inherits one from the snapshot.
+- Losing the mailbox service fails the unit for mailbox purposes. There is no
+  plaintext fallback.
+- Enrollment is the approved form above: proof of possession, signed against the
+  admitted plan.
+
+Section 11's VM-scoped host holder remains the arrangement for the older
+envelope.
+
+### Units on two hosts
+
+Decided in design on 2026-12-04, for the pairs of ADR-064 section 15.
+
+- Each VM makes its own key; no private key crosses hosts. The signed topology
+  lists each host's public key, and a sender accepts an enrollment only from a
+  listed host and only for units placed there. A compromised host can still
+  enroll a false key for the units it hosts. Each host runs its own key keeper,
+  and a durable message locks for both. The link between hosts is encrypted.
+- A message marked critical or carrying an operation ID is accepted once both
+  hosts store it; others once one does. The receipt states how many hold it.
+- When the second host is unreachable, a send that needs both is refused as
+  unavailable. A signed topology may instead let a pair continue on one copy,
+  and each such receipt is marked.
+
+### Groups
+
+Decided in design on 2026-12-04 (ADR-064 section 16). Sending to a group is a
+sender helper, not a message kind with a shared mailbox. A send to every member
+encrypts the body once and signs one core per member, all sharing that body and
+its commitments. Each core names its destination, the group and the membership
+version, and carries its own locks, sequence and capability; each member has
+its own delivery, acknowledgement and retries. It is one-way: a call goes to one member.
+Group size is bounded by the reader limit.
+
+### Still open
+
+Which hardware is supported first and with which algorithm; the exact encoding
+and signing transcripts of the layout above; a receiver's authority after
+restart or promotion, apart from the immutable acceptance record; test vectors,
+parser fuzzing, independent review and measured cost.
 
 ## Threat model
 
