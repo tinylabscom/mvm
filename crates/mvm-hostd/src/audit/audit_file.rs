@@ -2879,7 +2879,9 @@ mod tests {
                 .await
                 .expect_err("an empty predecessor cannot authorize a continuation");
             assert!(
-                error.to_string().contains("retired but carries no sealing record"),
+                error
+                    .to_string()
+                    .contains("retired but carries no sealing record"),
                 "{error}"
             );
             assert!(!dir.path().join("local.jsonl").exists());
