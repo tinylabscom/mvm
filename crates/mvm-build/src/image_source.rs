@@ -156,13 +156,12 @@ pub enum ImageSourceError {
 ///
 /// This repository no longer carries image sources, so a build that only an
 /// image checkout can perform has nothing to fall back on. The refusal says
-/// where the sources went and both ways to select them, instead of leaving the
+/// where the sources went and how to select them, instead of leaving the
 /// caller to discover a missing flake. `what` names the image asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
     "{what} is built from an mvm-images checkout, and none is selected: image construction \
-     lives in mvm-images. Set ${MVM_IMAGES_DIR_ENV} to an mvm-images checkout, or clone \
-     tinylabscom/mvm-images beside this mvm checkout so it is found as a sibling"
+     lives in mvm-images. Set ${MVM_IMAGES_DIR_ENV} to a tinylabscom/mvm-images checkout"
 )]
 pub struct ImageConstructionRefused {
     what: String,
@@ -181,8 +180,7 @@ pub enum ImageSource {
     /// The set the checked-in image lock pins, admitted only after its manifest
     /// verifies.
     Released,
-    /// A local image checkout, named explicitly or found beside the mvm
-    /// checkout a contributor build was compiled from.
+    /// A local image checkout, named explicitly with [`MVM_IMAGES_DIR_ENV`].
     LocalCheckout(LocalImageCheckout),
 }
 
