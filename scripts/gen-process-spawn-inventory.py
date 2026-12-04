@@ -400,7 +400,7 @@ A = {
     "mvm-cli/src/doctor/mod.rs": ("host probe", "probe the explicit Firecracker override with --version"),
     "mvm-cli/src/doctor/toolchain.rs": ("host probe", "`<tool> --version` probes in doctor"),
     "mvm-cli/src/host_binaries/payload_build.rs": ("toolchain", "cargo zigbuild of the embedded host binaries (refusal is in host_binaries/source.rs)"),
-    "mvm-cli/src/update.rs": ("mvmctl self re-exec", "`--version` smoke test and `bootstrap` of the freshly installed mvmctl"),
+    "mvm-cli/src/update.rs": ("mvmctl self re-exec", "`--version` smoke test of the freshly installed mvmctl"),
     # dev only
     "mvm-conformance/src/lib.rs": ("test harness", "prepare the mvmctl CLI command and sibling-helper search path for conformance runs"),
     "mvm-conformance/src/vmm_reaper.rs": ("test harness", "ps / kill / sudo to reap leaked VMMs in conformance runs"),
