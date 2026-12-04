@@ -123,6 +123,19 @@ impl HostBudgetPermit {
         })
     }
 
+    /// A hold that reads no host budget, for tests that mint an admission
+    /// without a host of their own: a budget another test configured must not
+    /// decide whether this one can be built.
+    #[cfg(test)]
+    pub(crate) fn unbounded_for_test(charge: MachineCharge) -> Self {
+        Self {
+            home: PathBuf::from(mvm_core::config::mvm_home()),
+            id: uuid::Uuid::new_v4().to_string(),
+            drop_policy: DropPolicy::Retain,
+            mode: PermitMode::UnboundedOrdinary { charge },
+        }
+    }
+
     /// Reserve the host's configured capacity before deriving an actor plan.
     pub fn reserve(vm_name: &str, charge: MachineCharge) -> Result<Self> {
         let home = PathBuf::from(mvm_core::config::mvm_home());

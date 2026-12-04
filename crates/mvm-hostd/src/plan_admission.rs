@@ -312,15 +312,12 @@ impl AdmittedPlan {
         signer_id: String,
         signed: SignedExecutionPlan,
     ) -> Self {
-        let host_budget = crate::admission_budget::HostBudgetPermit::reserve_ordinary(
-            &plan.workload.0,
+        let host_budget = crate::admission_budget::HostBudgetPermit::unbounded_for_test(
             crate::admission_budget::charge_for(
                 plan.resources.mem_mib,
                 plan.grants.as_ref().unwrap_or(&Default::default()),
             ),
-        )
-        .expect("test host capacity");
-        host_budget.bind_plan(&plan).expect("test plan binding");
+        );
         Self {
             host_budget: std::sync::Arc::new(host_budget),
             plan_id: plan.plan_id.clone(),
