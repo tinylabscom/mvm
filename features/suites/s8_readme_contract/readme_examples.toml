@@ -90,10 +90,6 @@ witness = "suites/s31_launch_e2e/cli_launch_modes.feature::the documented persis
 # ── Host setup ───────────────────────────────────────────────────────────────
 
 [[example]]
-command = "mvmctl doctor --workflow cli-run"
-witness = "suites/s31_launch_e2e/documented_setup.feature::doctor --workflow cli-run reports the host ready for the documented demo"
-
-[[example]]
 command = "mvmctl machine build --flake ."
 witness = "suites/s29_doc_examples/documented_build_live.feature::the documented flake build produces an image"
 

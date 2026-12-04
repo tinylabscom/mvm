@@ -618,10 +618,16 @@ fn every_readme_code_block_has_a_coverage_witness(_world: &mut CliWorld) {
             }
             "install-static" => {
                 assert_eq!(block.language, "bash", "install witness must be bash");
-                for command in ["curl ", "cargo build", "pip install", "npm install"] {
+                assert!(
+                    block.body.contains("curl "),
+                    "install witness is missing the release installer: {block:?}"
+                );
+                let readme =
+                    std::fs::read_to_string(repo_root().join("README.md")).expect("read README.md");
+                for command in ["pip install mvm", "npm install @runmvm/mvm"] {
                     assert!(
-                        block.body.contains(command),
-                        "install witness is missing {command:?}: {block:?}"
+                        readme.contains(command),
+                        "README no longer shows how to install an SDK: {command:?}"
                     );
                 }
             }

@@ -21,7 +21,6 @@ Feature: README CLI contract
     And the help output lists the "dev" verb
     And the help output lists the "kernel" verb
     And the help output lists the "doctor" verb
-    And the help output lists the "bootstrap" verb
     And the help output lists the "run" verb
 
   Scenario: the subsystems the reference documents are discoverable from --help

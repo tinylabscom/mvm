@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::Command as ClapCommand;
+use clap::error::ErrorKind;
 use cucumber::then;
 use mvm_conformance::doc_examples::{
     DocExample, ExampleSource, Tier, TierPolicy, doc_examples, documentation_files, is_elided,
@@ -233,10 +234,17 @@ fn parse_example(command: &ClapCommand, example: &DocExample) -> Result<Vec<Stri
     let mut argv = vec!["mvmctl".to_string()];
     argv.extend(example.argv.iter().cloned());
 
-    let matches = command
-        .clone()
-        .try_get_matches_from(argv)
-        .map_err(|error| error.to_string())?;
+    let matches = match command.clone().try_get_matches_from(argv) {
+        Ok(matches) => matches,
+        // clap reports a successful `--version` as an error. Only the bare form:
+        // it short-circuits parsing, so anything beside it would go unchecked.
+        Err(error)
+            if error.kind() == ErrorKind::DisplayVersion && example.argv == ["--version"] =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
 
     let mut path = Vec::new();
     let mut cursor = &matches;
