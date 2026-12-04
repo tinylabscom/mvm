@@ -964,12 +964,8 @@ fn audit_prove(tenant: &str, selector: &str, json: bool) -> Result<()> {
     // the leaves the proof is built over, so indices can't drift.
     let leaves = mvm_client::audit::chain::merkle::read_leaves(&dir, tenant, &signer.verifying)
         .with_context(|| format!("reading the verified audit chain for tenant '{tenant}'"))?;
-    let index = resolve_selector(&leaves, selector)?;
-    let proof = build_inclusion_proof(&leaves, index)
-        .map_err(|e| anyhow::anyhow!("building inclusion proof for leaf {index}: {e}"))?;
-
-    // Pair the proof with the currently-published signed root, if any, so a
-    // downstream `verify-inclusion` has both halves of the membership check.
+    // A published root covers only the entries that existed when it was signed,
+    // and every command appends to the chain, so prove against that prefix.
     let root_path = mvm_core::config::audit_root_path(tenant);
     let signed_root: Option<SignedAuditRoot> = if root_path.exists() {
         let raw = std::fs::read_to_string(&root_path)
@@ -981,6 +977,22 @@ fn audit_prove(tenant: &str, selector: &str, json: bool) -> Result<()> {
     } else {
         None
     };
+    let covered = match &signed_root {
+        Some(root) => covered_leaves(&leaves, root)?,
+        None => &leaves[..],
+    };
+    let index = resolve_selector(covered, selector).map_err(|e| {
+        match resolve_selector(&leaves, selector) {
+            Ok(newer) if newer >= covered.len() => anyhow::anyhow!(
+                "line {newer} is newer than the published root, which covers {} entries; \
+                 run `mvmctl trust audit publish-root` again",
+                covered.len()
+            ),
+            _ => e,
+        }
+    })?;
+    let proof = build_inclusion_proof(covered, index)
+        .map_err(|e| anyhow::anyhow!("building inclusion proof for leaf {index}: {e}"))?;
 
     if json {
         let out = serde_json::json!({ "proof": proof, "signed_root": signed_root });
@@ -1001,6 +1013,22 @@ fn audit_prove(tenant: &str, selector: &str, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The chain lines a published root signed over.
+fn covered_leaves<'a>(leaves: &'a [String], root: &SignedAuditRoot) -> Result<&'a [String]> {
+    usize::try_from(root.tree_size)
+        .ok()
+        .and_then(|size| leaves.get(..size))
+        .filter(|prefix| hex::encode(mvm_contract::merkle::merkle_root(prefix)) == root.root_hash)
+        .with_context(|| {
+            format!(
+                "the audit chain ({} entries) does not match the published root over {} entries; \
+                 run `mvmctl trust audit verify`",
+                leaves.len(),
+                root.tree_size
+            )
+        })
 }
 
 /// Resolve a `prove` selector to a 0-based leaf index over `leaves`.
