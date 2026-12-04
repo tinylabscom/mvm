@@ -17,15 +17,6 @@ pub const FC_VERSION_DEFAULT: &str = match option_env!("MVM_FC_VERSION") {
     None => "v1.17.0",
 };
 
-/// The `firecracker-ci/<version>/` prefix whose generic kernel and Ubuntu rootfs
-/// the fleet builder and `download_assets` fetch.
-///
-/// Pinned apart from [`FC_VERSION_DEFAULT`] because the public bucket stopped
-/// publishing per-release prefixes after v1.15: deriving it from the binary
-/// version sent every lookup to an empty listing once the binary moved past
-/// that. These are stock guest images, not tied to the VMM's version.
-pub const FC_CI_ASSETS_VERSION: &str = "v1.15";
-
 /// The boot image release the CLI expects: the tag pinned by
 /// `crates/mvm-core/images.lock`, overridable at build time via `MVM_BOOT_IMAGE_TAG`.
 ///

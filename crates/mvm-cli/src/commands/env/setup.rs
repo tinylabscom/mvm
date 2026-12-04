@@ -8,13 +8,12 @@ use anyhow::Result;
 
 use crate::ui;
 
-use mvm_client::firecracker_setup::config;
 use mvm_client::firecracker_setup::firecracker;
 use mvm_client::firecracker_setup::shell;
 
 /// True when this host provisions Firecracker as its workload backend, so
-/// `bootstrap` should install it, fetch its kernel/rootfs assets, and lay
-/// down the jailer/seccomp security baseline. Firecracker only runs on
+/// `bootstrap` should install it and lay down the jailer/seccomp security
+/// baseline. Firecracker only runs on
 /// Linux KVM (see the workspace root docs' backend split); on macOS the
 /// workload backend is libkrun/HVF and none of this step applies —
 /// running it there previously crashed at the first Firecracker probe,
@@ -31,10 +30,9 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         return Ok(());
     }
 
-    // Firecracker asset pipeline (kernel + rootfs + security baseline). The
-    // builder-VM sizing args are inert until direct-launch is wired up for
+    // The builder-VM sizing args are inert until direct-launch is wired up for
     // the no-KVM Linux path.
-    let total = 4;
+    let total = 2;
 
     // Step 1: Firecracker (+ jailer from same release tarball)
     if !force && firecracker::is_installed()? {
@@ -44,35 +42,8 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         firecracker::install()?;
     }
 
-    // Step 2: Assets (kernel + squashfs)
-    if !force && firecracker::has_base_assets()? {
-        ui::step(
-            2,
-            total,
-            "Kernel and rootfs already present \u{2014} skipping.",
-        );
-    } else {
-        ui::step(2, total, "Downloading kernel and rootfs...");
-        firecracker::download_assets()?;
-    }
-
-    if firecracker::has_squashfs()? && !firecracker::validate_rootfs_squashfs()? {
-        ui::warn("Downloaded rootfs is corrupted. Re-downloading...");
-        shell::run_in_vm(&format!(
-            "rm -f {dir}/ubuntu-*.squashfs.upstream",
-            dir = config::MICROVM_DIR,
-        ))?;
-        firecracker::download_assets()?;
-    }
-
-    // Step 3: Rootfs
-    ui::step(3, total, "Preparing root filesystem...");
-    firecracker::prepare_rootfs()?;
-
-    firecracker::write_state()?;
-
-    // Step 4: Security hardening
-    ui::step(4, total, "Setting up security baseline...");
+    // Step 2: Security hardening
+    ui::step(2, total, "Setting up security baseline...");
     setup_security_baseline()?;
 
     Ok(())

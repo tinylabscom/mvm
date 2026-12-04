@@ -8,14 +8,6 @@ use serde::{Deserialize, Serialize};
 /// hostname `mvm-dev` are deliberately *not* this constant — they exist
 /// on every host regardless of whether a builder VM is running.
 pub const VM_NAME: &str = "mvm-builder";
-/// Firecracker assets root. `~` expands against whichever shell
-/// runs the script — on Linux+KVM that's the host user; on macOS
-/// 26+ it's the Apple Container dev VM's user (commands route
-/// through the guest-agent vsock channel). On hosts where neither
-/// applies, the Firecracker backend isn't available — every script
-/// that would write here fails at the binary-invocation step.
-pub const MICROVM_DIR: &str = "~/microvm";
-
 /// Per-VM network + filesystem identity, derived from a slot index.
 #[derive(Debug, Clone)]
 pub struct VmSlot {
