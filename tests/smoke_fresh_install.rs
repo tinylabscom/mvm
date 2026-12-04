@@ -157,8 +157,8 @@ fn combined(output: &Output) -> String {
 fn a_failed_preparation_step_fails_before_the_first_command() {
     let smoke = Smoke::new();
     let mvmctl = fake_mvmctl("1.2.3", ECHO_TOKEN).replace(
-        "  machine) shift 2",
-        "  image) echo 'registry unreachable' >&2; exit 1 ;;\n  machine) shift 2",
+        "  machine)",
+        "  image) echo 'registry unreachable' >&2; exit 1 ;;\n  machine)",
     );
     let installer = stand_in_installer(smoke.dir.path(), &mvmctl, 0);
 
