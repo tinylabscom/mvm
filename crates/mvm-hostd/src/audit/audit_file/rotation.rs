@@ -54,9 +54,9 @@ impl FileAuditSigner {
     /// Seal the active segment and open its successor. Assumes the chain lock
     /// is held.
     ///
-    /// Ordering is seal (fsynced) → rename → continue. A crash anywhere in that
-    /// sequence leaves a state [`Self::recover_active`] can finish, and never
-    /// leaves a sealed segment that nothing points at.
+    /// Ordering is seal (fsynced) → rename → continue. A missing or zero-byte
+    /// successor can be recovered after authenticating its predecessor. A torn
+    /// nonempty continuation fails closed rather than guessing its contents.
     pub(super) fn rotate(
         &self,
         active: &Path,
@@ -118,12 +118,12 @@ impl FileAuditSigner {
         match std::fs::symlink_metadata(&sealed_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Ok(_) => {
-                return Err(AuditError::Io(format!(
+                return Err(AuditError::BeforeAppend(format!(
                     "refusing to overwrite existing audit segment {}",
                     sealed_path.display()
                 )));
             }
-            Err(error) => return Err(AuditError::Io(error.to_string())),
+            Err(error) => return Err(AuditError::BeforeAppend(error.to_string())),
         }
         std::fs::rename(active, &sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
         self.write_continuation(active, tenant, sealed, tip)?;

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::audit::audit_file::FileAuditSigner;
+use crate::audit::audit_file::{FileAuditSigner, RotationPolicy};
 use crate::audit::signer::{AuditError, AuditSigner, CapturingAuditSigner, PlanAuditEntry};
 
 fn context() -> AuditContext {
@@ -497,6 +497,38 @@ fn malformed_and_truncated_journal_tails_mark_incomplete_without_a_write_streak(
         assert_eq!(sink.health().write_failures, 1);
         assert!(sink.health().host_record_incomplete());
     }
+}
+
+#[test]
+fn existing_rotation_destination_refuses_without_counting_a_write_failure() {
+    let dir = crate::audit::test_fixtures::AuditDir::new();
+    let runtime = runtime();
+    let journal = dir.path().join("audit.jsonl");
+    let signer =
+        FileAuditSigner::open_file(ed25519_dalek::SigningKey::from_bytes(&[11; 32]), &journal)
+            .unwrap()
+            .with_rotation(RotationPolicy::at_bytes(1));
+    let sink = BoundRecorder::builder(
+        recorder(Arc::new(signer)),
+        runtime.handle().clone(),
+        context(),
+    )
+    .health_file(dir.path().join("health.json"))
+    .build()
+    .unwrap();
+    let occupied = dir
+        .path()
+        .join(mvm_core::config::audit_segment_file_name("audit", 1));
+    std::fs::write(&occupied, b"not the segment to overwrite").unwrap();
+
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    assert_eq!(
+        std::fs::read(&occupied).unwrap(),
+        b"not the segment to overwrite"
+    );
+    assert_eq!(sink.health().consecutive_write_failures, 0);
+    assert_eq!(sink.health().write_failures, 1);
+    assert!(sink.health().host_record_incomplete());
 }
 
 #[test]
