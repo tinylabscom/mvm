@@ -46,6 +46,9 @@ pub struct OwnedClientBoot {
 #[cfg(test)]
 thread_local! {
     static TRAP_OWNED_PREPARATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stands in for a runtime that can prove neither stop nor child-free,
+    /// which no test can build without a native child.
+    static TRAP_OWNED_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl OwnedClientBoot {
@@ -207,9 +210,9 @@ impl OwnedClientBoot {
             })
     }
 
-    /// Settle the host hold of a boot that failed. Only for a caller holding the
+    /// Settle the host hold of a failed boot. Only for a caller holding the
     /// original owner's stop or child-free proof.
-    fn settle_failed_budget(&self) {
+    fn settle_proven_stopped_hold(&self) {
         let Some(resources) = self.ordinary_budget_resources() else {
             return;
         };
@@ -219,7 +222,11 @@ impl OwnedClientBoot {
             .admitted
             .settle_failed_host_budget_launch(name)
         {
-            tracing::warn!(vm = %name, %error, "failed boot's host hold unsettled; retaining capacity");
+            tracing::warn!(
+                vm = %name,
+                %error,
+                "boot proven stopped, but its host budget hold was not settled; it stays counted"
+            );
         }
     }
 
@@ -244,6 +251,8 @@ impl OwnedClientBoot {
     }
 
     pub(crate) fn quiesce(&mut self) -> Result<()> {
+        #[cfg(test)]
+        anyhow::ensure!(!TRAP_OWNED_RELEASE.get(), "runtime refused to stop");
         if let Some(group) = self.custody.as_mut()
             && let Some(runtime) = group.runtime.as_mut()
         {
@@ -262,6 +271,10 @@ impl OwnedClientBoot {
     }
 
     fn release_native_if_child_free(&mut self) -> bool {
+        #[cfg(test)]
+        if TRAP_OWNED_RELEASE.get() {
+            return false;
+        }
         if let Some(group) = self.custody.as_mut()
             && let Some(runtime) = group.runtime.take()
             && let Err(runtime) = runtime.release_if_child_free()
@@ -276,7 +289,7 @@ impl OwnedClientBoot {
         if !self.release_native_if_child_free() {
             return Err(self);
         }
-        self.settle_failed_budget();
+        self.settle_proven_stopped_hold();
         drop(self.custody.take());
         Ok(())
     }
@@ -334,7 +347,7 @@ impl OwnedBootFailure {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(owner) = &owner {
-            owner.settle_failed_budget();
+            owner.settle_proven_stopped_hold();
         }
         Ok(())
     }
@@ -358,7 +371,7 @@ impl OwnedBootFailure {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(owner) = &owner {
-            owner.settle_failed_budget();
+            owner.settle_proven_stopped_hold();
         }
         drop(owner);
         Ok(self.error.take().expect("original error consumed once"))
@@ -1492,6 +1505,30 @@ mod tests {
             }
         }
         assert!(held.is_empty(), "{held:#?}");
+    }
+
+    #[test]
+    fn a_runtime_that_refuses_release_keeps_the_spent_hold_counted() {
+        let releases: [(&str, Release); 3] = [
+            ("drop", drop),
+            ("released error", |failure| {
+                assert!(failure.into_released_error().is_err());
+            }),
+            ("retried stop", |mut failure| {
+                assert!(failure.retry_stop().is_err());
+            }),
+        ];
+        for (how, release) in releases {
+            let (home, _env) = budgeted_host();
+            let failure = failed_after_spend(home.path(), "owned-first");
+            TRAP_OWNED_RELEASE.set(true);
+            release(failure);
+            TRAP_OWNED_RELEASE.set(false);
+            assert!(
+                admit_whole_budget(home.path(), "owned-next").is_err(),
+                "{how}: an unproven stop must stay counted"
+            );
+        }
     }
 
     #[test]

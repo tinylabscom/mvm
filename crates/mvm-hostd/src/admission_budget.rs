@@ -4,12 +4,15 @@
 //! charges before reserving capacity. Its short ledger lock is released before
 //! boot. Charges use configured maxima, never current balloon usage.
 //!
-//! Possibly dispatched holds survive launcher death. A failed `vm_full` fork is
-//! settled by `HostBudgetPermit::settle_failed_launch`, which releases an
+//! Possibly dispatched holds survive launcher death. A failed `vm_full` fork,
+//! and a failed owned native boot once its owner has proven stop or child-free,
+//! are settled by `HostBudgetPermit::settle_failed_launch`, which releases an
 //! ordinary hold only when no PID marker leaves its machine possibly running,
-//! the ledger's own liveness rule. Other launch kinds do not call it yet: a
-//! cold transient that fails after spending its hold, and every fs_quick fork,
-//! still leave a `Dispatching` hold that nothing retires. Ordinary running
+//! the ledger's own liveness rule. A spend whose backend proved nothing ran is
+//! handed back to `Prepared`. Other launch kinds settle nothing yet: a cold
+//! transient or shared-tail start that fails after spending its hold, a warm
+//! claim refused for any reason but a lost reservation, and every fs_quick
+//! fork still leave a `Dispatching` hold that nothing retires. Ordinary running
 //! holds can reconcile only against their persisted original process
 //! identity; coordinated holds require explicit terminal reconciliation.
 //! The older `committed` queries are diagnostic legacy-record projections,
