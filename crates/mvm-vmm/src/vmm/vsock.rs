@@ -460,10 +460,23 @@ struct PendingHandoff {
     stream: UnixStream,
     bindings: VsockHostBindings,
     deadline: std::time::Instant,
+    started: std::time::Instant,
+    /// Device-loop polls that have advanced this handoff, for the trace.
+    polls: u32,
     prepared: std::sync::mpsc::Receiver<Result<Box<dyn Write + Send>, String>>,
     sink: Option<Box<dyn Write + Send>>,
     detached: Option<std::sync::mpsc::SyncSender<bool>>,
     sealed: std::sync::mpsc::Receiver<bool>,
+}
+
+impl PendingHandoff {
+    fn mark(&self, phase: &str) {
+        crate::agent_debug::phase(
+            "handoff",
+            self.started,
+            format_args!("phase={phase} polls={}", self.polls),
+        );
+    }
 }
 
 impl VirtioVsock {
@@ -1041,6 +1054,7 @@ impl VirtioVsock {
                     Err(error) => return Err(error),
                 };
                 stream.set_nonblocking(true)?;
+                crate::agent_debug::phase("handoff", now, "phase=request_accepted");
                 self.incoming_handoff = Some(IncomingHandoff {
                     stream,
                     bytes: Vec::new(),
@@ -1085,6 +1099,7 @@ impl VirtioVsock {
 
     fn begin_protected_handoff(&mut self, stream: UnixStream, line: &[u8]) -> std::io::Result<()> {
         use crate::hvf_handoff::{CaptureControl, CapturePreparation};
+        let started = std::time::Instant::now();
         let (child, bindings) = self.validate_handoff(line)?;
         if child.admitted_plan.is_none() {
             return Err(std::io::Error::other(
@@ -1113,21 +1128,26 @@ impl VirtioVsock {
                 sealed,
             }))
             .map_err(|_| std::io::Error::other("capture owner unavailable"))?;
-        self.pending_handoff = Some(PendingHandoff {
+        let pending = PendingHandoff {
             stream,
             bindings,
             deadline: std::time::Instant::now() + crate::hvf_handoff::CAPTURE_HANDOFF_TIMEOUT,
+            started,
+            polls: 0,
             prepared: receiver,
             sink: None,
             detached: Some(detached),
             sealed: ready,
-        });
+        };
+        pending.mark("prepare_sent");
+        self.pending_handoff = Some(pending);
         Ok(())
     }
 
     fn advance_protected_handoff(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let mut pending = self.pending_handoff.take().expect("pending handoff");
+        pending.polls = pending.polls.saturating_add(1);
         let result = (|| -> std::io::Result<bool> {
             if std::time::Instant::now() >= pending.deadline
                 || self
@@ -1142,7 +1162,10 @@ impl VirtioVsock {
             if pending.detached.is_some() {
                 if pending.sink.is_none() {
                     match pending.prepared.try_recv() {
-                        Ok(Ok(sink)) => pending.sink = Some(sink),
+                        Ok(Ok(sink)) => {
+                            pending.sink = Some(sink);
+                            pending.mark("producer_received");
+                        }
                         Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                             return Err(std::io::Error::other("capture preparation failed"));
                         }
@@ -1160,11 +1183,12 @@ impl VirtioVsock {
                         detached: pending.detached.take().expect("detach acknowledgement"),
                     })
                     .map_err(|_| std::io::Error::other("UART handoff unavailable"))?;
+                pending.mark("uart_sent");
                 return Ok(false);
             }
             match pending.sealed.try_recv() {
                 Err(TryRecvError::Empty) => return Ok(false),
-                Ok(true) => {}
+                Ok(true) => pending.mark("sealed_received"),
                 _ => return Err(std::io::Error::other("parent capture finalization failed")),
             }
             let fence = Arc::clone(&control.fence);
@@ -1181,6 +1205,7 @@ impl VirtioVsock {
             // in the configuration a later ordinary pause would restore.
             self.host_runtime = VsockHostRuntimeConfig::default();
             self.rebind_host_channels(&pending.bindings, irq)?;
+            pending.mark("rebound");
             if let Some(stop) = self.handoff_stop {
                 self.capture_workload_exit(stop);
             }
@@ -1198,6 +1223,7 @@ impl VirtioVsock {
                 .stream
                 .write_all(crate::hvf_handoff::HANDOFF_ACCEPTED)?;
             fence.release_after_ack()?;
+            pending.mark("acked");
             Ok(true)
         })();
         match result {
@@ -3418,6 +3444,8 @@ mod tests {
             stream,
             bindings: VsockHostBindings::default(),
             deadline: std::time::Instant::now() + crate::hvf_handoff::CAPTURE_HANDOFF_TIMEOUT,
+            started: std::time::Instant::now(),
+            polls: 0,
             prepared: producer,
             sink: None,
             detached: Some(detached),

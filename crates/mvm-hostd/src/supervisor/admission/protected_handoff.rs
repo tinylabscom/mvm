@@ -103,6 +103,11 @@ fn transfer(
     request: &CapturePreparation,
     pid_file: &std::path::Path,
 ) -> Result<super::claimed_child::ClaimedChildBounds> {
+    let started = std::time::Instant::now();
+    let mark = |phase| {
+        mvm_vmm::agent_debug::phase("capture-handoff", started, format_args!("phase={phase}"));
+    };
+    mark("prepare_received");
     let json = request
         .child
         .admitted_plan
@@ -116,6 +121,7 @@ fn transfer(
         authority: CaptureAuthority::Admitted(&plan),
         redaction: &plan.redaction,
     })?;
+    mark("child_owner_started");
     if request.prepared.try_send(Ok(Box::new(producer))).is_err() {
         let _ = child.finish();
         anyhow::bail!("capture preparation canceled");
@@ -124,13 +130,18 @@ fn transfer(
         let _ = child.finish();
         anyhow::bail!("parent UART did not detach");
     }
+    mark("uart_detached");
     let parent = owner
         .replace(child)
         .context("parent capture owner missing")?;
     if !parent.finish() {
         anyhow::bail!("parent capture finalization incomplete");
     }
-    super::claimed_child::arm_for_claimed_child_preserving_evidence(&request.child, pid_file)
+    mark("parent_finished");
+    let bounds =
+        super::claimed_child::arm_for_claimed_child_preserving_evidence(&request.child, pid_file)?;
+    mark("child_armed");
+    Ok(bounds)
 }
 
 #[cfg(test)]

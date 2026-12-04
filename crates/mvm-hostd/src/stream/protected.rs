@@ -100,6 +100,8 @@ impl CaptureOwner {
             }
             CaptureAuthority::OperationalLiveOnly => (None, StreamRetention::Ephemeral, None),
         };
+        let started = Instant::now();
+        let mark = |phase| trace_phase(started, phase);
         mvm_core::naming::validate_vm_name(vm)?;
         let keys = config::mvm_keys_dir();
         let state_dir = config::vm_state_dir(vm);
@@ -121,6 +123,7 @@ impl CaptureOwner {
         // Claim live ownership before installing storage or publishing routing.
         let server = serve_stream(&config::vm_stream_socket(vm), Arc::clone(&broker))
             .context("claim protected console owner")?;
+        mark("stream_claimed");
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("protected capture clock")?
@@ -147,6 +150,7 @@ impl CaptureOwner {
                 .context("durable capture needs audit authority")?;
             let mut retention = ManagedRetention::new(&root, vm, tenant, authority)?;
             retention.maintain(authority, &broker)?;
+            mark("retention_maintained");
             let writer = build_writer_with_policy(
                 vm,
                 &active,
@@ -154,6 +158,7 @@ impl CaptureOwner {
                 tenant,
                 &keys,
             )?;
+            mark("writer_built");
             record_opening(
                 plan.as_ref()
                     .context("durable capture needs admitted authority")?,
@@ -206,6 +211,7 @@ impl CaptureOwner {
                 state.run();
             })
             .context("start protected console owner")?;
+        mark("owner_started");
         Ok((
             Self {
                 worker: Some(worker),
@@ -281,6 +287,7 @@ pub(super) fn record_opening(
     seed: &TranscriptManifest,
 ) -> Result<()> {
     use mvm_core::transcript::evidence;
+    let started = Instant::now();
     let mut entry =
         crate::supervisor::audit::signer::for_plan(plan, evidence::TRANSCRIPT_OPENED_EVENT, []);
     entry.labels = evidence::opening_labels(seed)?;
@@ -291,6 +298,7 @@ pub(super) fn record_opening(
         "a capture opening must not be written inside an audit batch"
     );
     emitter.emit_entry_for_evidence(&entry, EvidenceReceipt::Omitted)?;
+    trace_phase(started, "opening_appended");
     // The emit above synced the segment; verification syncs the directory.
     // Visibility alone must not expose a producer whose opening is lost after
     // a crash.
@@ -298,7 +306,12 @@ pub(super) fn record_opening(
     // claim, so it confirms the append just made rather than re-walking the
     // whole chain, whose cost grows with every launch the host has run.
     evidence::authenticate_appended_opening(emitter.audit_dir(), &emitter.verifying_key(), seed)?;
+    trace_phase(started, "opening_verified");
     Ok(())
+}
+
+fn trace_phase(started: Instant, phase: &str) {
+    mvm_vmm::agent_debug::phase("capture-owner", started, format_args!("phase={phase}"));
 }
 
 impl Worker {
@@ -356,9 +369,12 @@ impl Worker {
                 deadline = Instant::now() + self.period;
             }
         }
+        let started = Instant::now();
         self.account_loss();
         self.seal_active();
+        trace_phase(started, "sealed");
         self.server.stop();
+        trace_phase(started, "server_stopped");
     }
 
     fn account_loss(&mut self) {
