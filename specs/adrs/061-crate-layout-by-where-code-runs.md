@@ -494,7 +494,7 @@ Within `supervisor/`:
 
 | Source group | Destination |
 | --- | --- |
-| Audit chain/file/checkpoint/dedup/mirror/recorder/signer/transcript primitives | Audit |
+| Audit chain/file/checkpoint/mirror/recorder/signer/transcript primitives | Audit |
 | DNS/gateway/ICMP/secret event adapters | Their egress producer, consuming audit downward |
 | `datapath`, `endpoint`, `inspection`, `egress` | Egress |
 | Caller identity verification/replay, opaque admitted caller capability, restored-plan verification, `keystore` policy | Admission; preserve private fields and checked construction |

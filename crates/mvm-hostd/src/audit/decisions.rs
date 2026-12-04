@@ -14,9 +14,8 @@
 //! ```
 //!
 //! Files are named by the decision's content-address, so the store is
-//! idempotent: writing the same record twice lands at the same path. The
-//! store can be deleted and rebuilt by replaying verified `decision_record`
-//! events from `tenant.jsonl`.
+//! idempotent: writing the same record twice lands at the same path. Nothing
+//! rebuilds the store from the log.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -76,9 +75,9 @@ impl DecisionStore {
         let path = self.path_for(&id);
         if !path.exists() {
             let bytes = serde_json::to_vec_pretty(record).context("serializing decision record")?;
-            // The chain-signed `decision_record` event is authoritative and
-            // this content-addressed file can be rebuilt from it. Publish the
-            // cache atomically without extending admission's durability wait.
+            // The chain-signed `decision_record` event is authoritative.
+            // Publish the cache atomically without extending admission's
+            // durability wait; a file torn by a crash makes `list` fail.
             write_atomic_unsynced(&path, &bytes).context("writing decision record")?;
         }
         Ok(id)
