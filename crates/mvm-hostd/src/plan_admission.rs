@@ -130,8 +130,9 @@ pub use start::{
     start_entrypoint, start_fs_quick_fork, start_owned_entrypoint, start_persistent,
 };
 pub(crate) use start::{
-    LaunchSource, admit_synthesized_with_verified_release, prepare_launch,
-    start_admitted_with_verified_release, start_operator_trial_with_verified_release,
+    LaunchSource, admit_synthesized_recording, admit_synthesized_with_verified_release,
+    prepare_launch, start_admitted_with_verified_release,
+    start_operator_trial_with_verified_release,
 };
 pub use topology_binding::{
     CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE, topology_refusal_reason,

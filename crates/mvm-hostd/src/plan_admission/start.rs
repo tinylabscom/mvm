@@ -734,6 +734,7 @@ fn start_admitted_with_finalization(
     let fork = matches!(finalization, StartFinalization::FsQuickFork);
     let entrypoint = matches!(finalization, StartFinalization::Entrypoint);
     let operator_trial = matches!(finalization, StartFinalization::OperatorTrial);
+    let immediate = matches!(finalization, StartFinalization::Immediate);
     let backend = params.backend;
     let mut admitted = params.admitted;
     anyhow::ensure!(
@@ -890,7 +891,7 @@ fn start_admitted_with_finalization(
     // bridge stash below replaces it with the signed envelope, which reads as
     // the same plan.
     if let Err(err) = crate::seal_gate::persist_sealed_plan(&vm_name, admitted.plan()) {
-        if (persistent || entrypoint)
+        if (persistent || entrypoint || immediate)
             && let Some(emitter) = params.emitter
             && let Err(e) = emitter.emit_failed(
                 admitted.plan(),
@@ -1465,7 +1466,16 @@ pub(crate) fn admit_synthesized_with_verified_release(
     let posture = RunPosture::on_backend(params.variant, backend.kind())
         .with_runtime(Some(&params.config))
         .with_verified_runtime(verified_runtime);
+    admit_synthesized_recording(params, posture, verified_runtime)
+}
 
+/// Synthesize, admit under `posture`, and put the admission or its refusal on
+/// the chain, at the durability the caller states.
+pub(crate) fn admit_synthesized_recording(
+    params: &AdmitAndStartParams<'_>,
+    posture: RunPosture<'_>,
+    verified_runtime: Option<&mvm_runtime::runtime_evidence::VerifiedRuntimeSet>,
+) -> Result<AdmittedPlan> {
     // Synthesize the plan up-front so a refusal can be recorded with the
     // plan context if admission fails. Synthesis failures have no plan to
     // anchor to; they propagate without a chain entry.

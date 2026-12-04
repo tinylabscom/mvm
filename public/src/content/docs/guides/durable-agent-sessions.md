@@ -61,7 +61,12 @@ these explicitly so the new admission is bound to the workload you intend.
 session when you intend to start one; a parked or resident tier that still
 holds state refuses a cold boot rather than discarding it. If the admitted
 plan pins a kernel digest, `--boot` also needs `--kernel <path>` so the file
-can be checked against that digest.
+can be checked against that digest, and `--image-sha256` must be the digest of
+the resume point's rootfs, because that is what boots.
+
+The admission, or its refusal, is written to the audit chain under the dev
+tier's best-effort durability: a chain write that fails is reported, and does not
+by itself refuse the resume.
 
 A cold-tier resume stages the retained filesystem into a fresh boot and grants
 fresh authority from that newly signed plan. It is not a same-identity

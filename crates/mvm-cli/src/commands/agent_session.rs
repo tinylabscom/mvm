@@ -736,6 +736,7 @@ fn resume_record(
     args: &ResumeArgs,
 ) -> Result<ResumeOutcome> {
     let inputs = ResumeInputs::parse(sessions, args)?;
+    let emitter = host_audit_emitter()?;
     // The nonce ledger is per-invocation, so it refuses a replay within one
     // command and not across two. That is the same posture every other CLI
     // admission path runs under.
@@ -743,6 +744,7 @@ fn resume_record(
         sessions,
         checkpoints,
         &inputs.request(),
+        Some(&emitter),
         &SystemClock,
         &InMemoryNonceLedger::new(),
     )
