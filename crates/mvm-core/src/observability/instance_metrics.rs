@@ -80,8 +80,7 @@ struct Entry {
 /// Process-global per-VM metrics registry.
 ///
 /// `register` claims the slot; `update` mutates the values atomically
-/// (whole-snapshot replace, since the supervisor sampler computes
-/// the values together); `unregister` drops the slot when the VM
+/// (whole-snapshot replace); `unregister` drops the slot when the VM
 /// goes away. The registry uses `BTreeMap` so the snapshot order is
 /// deterministic — the Prometheus exposition output is stable
 /// across calls, which simplifies golden tests and consumer
@@ -143,9 +142,8 @@ impl InstanceMetricsRegistry {
 
     /// Atomically update only the AI egress counters on an existing entry.
     ///
-    /// This leaves CPU, memory, network, and disk samples untouched, so the
-    /// substitution endpoint and the supervisor sampler can both contribute
-    /// to the same VM's exposition without racing on the full value snapshot.
+    /// This leaves CPU, memory, network, and disk values untouched, so an AI
+    /// counter update does not race a full value snapshot.
     /// Returns `false` if the instance is not registered.
     pub fn update_ai_counters(
         &self,

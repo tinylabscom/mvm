@@ -6,7 +6,6 @@ pub mod active_signer;
 pub mod assurance;
 pub mod audit_checkpoint;
 pub mod audit_client;
-pub mod audit_dedup;
 pub mod audit_file;
 pub mod audit_mirror;
 pub mod audit_recorder;

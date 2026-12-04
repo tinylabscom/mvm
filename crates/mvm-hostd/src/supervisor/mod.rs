@@ -33,7 +33,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-pub use audit::audit_dedup::{Decision, DedupKey, RetryStormSummary, RetryStormSuppressor};
 pub use audit::audit_file::{
     ChainCheckpoint, FileAuditSigner, IncrementalVerification, RotationPolicy, SegmentWalk,
     VerifyError, verify_audit_chain, verify_audit_chain_entries, verify_audit_chain_incremental,
@@ -59,4 +58,3 @@ pub use lifecycle::balloon::{
     PsiPressureSource, SysinfoPressureSource, TickOutcome, default_pressure_source,
 };
 pub use lifecycle::balloon_runtime::{BalloonRuntimeConfig, run_balloon_loop, run_one_tick};
-pub use telemetry::instance_sampler::{OsSources, Sample, SampleTarget, Sources, sample_once};
