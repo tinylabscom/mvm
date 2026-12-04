@@ -262,9 +262,9 @@ and cite #4100 for the direction, never the reverse.
   `a_download_mode_host_refuses_an_unprepared_sidecar`). Before dispatch,
   the CLI's `resolve_launch_image_source` calls
   `ensure_release_pieces_prepared` for both the explicit OCI image and
-  default-image branches. This establishes that those branches can prepare
-  the release guest runtime in source; it does not establish that other
-  launch prerequisites are available on every installed path. A release
+  default-image branches. Those branches call release-runtime preparation in
+  source; availability of all launch prerequisites still needs an installed
+  witness for each path. A release
   published before the archive existed is a different binary and keeps
   booting its own pinned set's copies.
   `mvmctl image dev ensure` without a selected checkout installs the pinned
