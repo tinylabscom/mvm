@@ -803,7 +803,7 @@ key, and that key is locked separately for each reader named in the signed
 header.
 
 - **Live pairs.** The readers are the active VM and its standby. Each makes its
-  own key pair at boot, proves possession, and is enrolled against its admitted
+  own key pair at boot, shows possession of it, and is enrolled against its admitted
   plan; a sender refuses an unsigned or missing key. A key is replaced at every
   boot and after a stated age or message count. The signed plan grants the
   standby the ability to read up front; delivery to it still waits for

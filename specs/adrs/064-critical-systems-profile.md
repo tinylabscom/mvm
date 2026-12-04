@@ -607,7 +607,7 @@ Rules the sequence relies on:
   epoch current. The promotion order names the fenced epoch and the standby
   epoch, and a stale order is refused.
 - **The failed copy is gone before promotion.** After fencing, the host destroys
-  the failed VM and its helper processes and confirms the exit, so it holds no
+  the failed VM and its helper processes and waits until they have exited, so it holds no
   volume, connection or shared core. If the exit cannot be
   confirmed, the host retries for a short stated time. It then promotes only if
   the standby shares no exclusive core and no writable volume with the failed VM
@@ -635,7 +635,7 @@ Rules the sequence relies on:
   no such limit.
 - **Boot.** Booting a topology, first or after a host reboot, has the host boot
   the controller pair under either setting, and the controller boots and
-  confirms the workers, with the topology's roles and fresh, higher epochs.
+  checks the workers, with the topology's roles and fresh, higher epochs.
 - **Detection needs a process of ours beside the VM.** Firecracker and QEMU are
   to gain one, as libkrun and HVF have, and Wasm a unit timer. Losing that
   process is a failure of its unit. Browser-hosted runs are outside this.
@@ -996,7 +996,7 @@ witness may be, and how a sealed mailbox follows a unit to the second host
 
 Decided in design on 2026-12-04; nothing here exists. The programming model is
 Erlang's (processes with their own mailboxes, monitors, process groups and
-supervisor trees); the guarantees underneath are MVM's. A unit, usually a
+supervisor trees); the delivery and safety rules underneath are MVM's. A unit, usually a
 primary and standby pair, stands where Erlang has a process.
 
 **Trees.** A topology declares a tree. Each unit has at most one supervisor, a
@@ -1038,7 +1038,7 @@ different member may run again. Named groups need no resolver of the kind
 ADR-062 section 8 proposes; whether pools that scale from zero still do is open.
 
 **Where this differs from Erlang:** delivery keeps ADR-057's acceptance and
-storage guarantees; a promoted caller can read its predecessor's reply (ADR-057,
+storage rules; a promoted caller can read its predecessor's reply (ADR-057,
 replies); a partition across hosts is settled by leases (section 15); and a
 promoted standby stays current. Moving work back to a preferred machine is
 opt-in, because it is a second interruption.
