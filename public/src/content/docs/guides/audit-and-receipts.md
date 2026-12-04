@@ -369,6 +369,16 @@ standby, or `mode=cold` with a `cold_reason` of `no_standby_ready`, `named`,
 An admission writes its burst of entries and syncs them once before the boot
 proceeds.
 
+For a sealed production or signed-release workload with no network endpoint
+(no secrets, outbound grant, or ingress), the host also appends a plan- and
+epoch-bound `audit.journal.ready` record after final launch checks and before
+the cold boot or warm claim. If that append fails, the workload does not boot.
+Native workloads with a network endpoint use its serving bound sink to probe
+the journal before the endpoint reports ready. Portable backends also get
+the host append rather than relying on that native endpoint decision.
+Development admission remains best-effort. Neither readiness probe proves
+that later writes will succeed or that an audit failure will stop the VM.
+
 This is deliberately not "fsync every entry". Measured on 1 KiB appends:
 
 | Host                       | Append only | Append + fsync |

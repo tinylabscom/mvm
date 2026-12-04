@@ -29,6 +29,9 @@ use mvm_core::vm_backend::{StandbyClaim, StandbyError, StandbyHandle, VmId, VmSt
 use mvm_runtime::AnyBackend;
 use mvm_runtime::vm::instance_snapshot::MachineLifecycleLock;
 
+mod audit_readiness;
+use audit_readiness::require_no_endpoint_journal;
+
 /// Dispatch an already admitted entrypoint on its original native channel.
 ///
 /// The caller supplies slots inside its original custody group. The runtime
@@ -44,6 +47,7 @@ pub fn start_owned_entrypoint(
     admitted: &mut AdmittedPlan,
     config: &mut VmStartConfig,
     verified_runtime: Option<&mvm_runtime::runtime_evidence::VerifiedRuntimeSet>,
+    emitter: Option<&crate::audit::emitter::AuditEmitter>,
     built_runtime: &mut Option<super::PreparedBuiltPackRuntime>,
     runtime: &mut Option<mvm_runtime::workload_runner::runner::OwnedRuntimeLaunch>,
 ) -> Result<()> {
@@ -100,6 +104,7 @@ pub fn start_owned_entrypoint(
     if super::persists_plan_before_start(backend.name()) {
         super::stash_plan_for_bridge(config)?;
     }
+    require_no_endpoint_journal(admitted, config, backend.kind(), emitter)?;
     // The one-use authority is spent before the first native side effect.
     admitted
         .spend_dispatch(&config.name)
@@ -605,6 +610,7 @@ pub fn claim_cli_transient(
     admitted: AdmittedPlan,
     config: VmStartConfig,
     verified_runtime: Option<&mvm_runtime::runtime_evidence::VerifiedRuntimeSet>,
+    emitter: Option<&crate::audit::emitter::AuditEmitter>,
     ctx: &mvm_runtime::workload_runner::ClaimContext<'_>,
     handle: &StandbyHandle,
 ) -> Result<WarmClaimDispatch> {
@@ -684,6 +690,7 @@ pub fn claim_cli_transient(
         audit_context,
         network_policy,
     };
+    require_no_endpoint_journal(&admitted, &config, backend.kind(), emitter)?;
     // No plan JSON can create this authority: only admission owns this value.
     // Spend it before the runner can fork or resume the child.
     admitted
@@ -926,6 +933,15 @@ fn start_admitted_with_finalization(
     }
     // Actor launches run one last caller gate after every shared admission
     // check and before the budget marks dispatch.
+    require_no_endpoint_journal(&admitted, &config, backend.kind(), params.emitter).map_err(
+        |error| {
+            if cli_transient {
+                CliStartFailure::Unrecorded(error).into()
+            } else {
+                error
+            }
+        },
+    )?;
     before_dispatch()?;
     // Spent before the backend starts, so an admission that reached dispatch
     // can never authorize another launch, whatever the start's outcome.

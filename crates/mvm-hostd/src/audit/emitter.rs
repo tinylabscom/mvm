@@ -931,7 +931,36 @@ impl AuditEmitter {
         self.emit_entry(&entry)
     }
 
+    /// Append an authorizing record with its barrier under the chain lock.
+    /// An enclosing batch cannot defer this record past the effect it permits.
+    pub(crate) fn emit_required_durable<E>(
+        &self,
+        plan: &ExecutionPlan,
+        event: &str,
+        extras: E,
+    ) -> Result<()>
+    where
+        E: IntoIterator<Item = (String, String)>,
+    {
+        let scope = AtomicSyncBatch::begin(Arc::clone(&self.atomic_sync_state))?;
+        let entry = for_plan(plan, event, extras);
+        self.emit_entry_with(&entry, true)?;
+        for signer in &self.signers {
+            signer
+                .sync_chain_directory(&plan.tenant.0)
+                .context("required audit chain directory sync failed")?;
+        }
+        scope
+            .close(Vec::new())
+            .sync()
+            .context("syncing required audit publications")
+    }
+
     pub(crate) fn emit_entry(&self, entry: &PlanAuditEntry) -> Result<()> {
+        self.emit_entry_with(entry, false)
+    }
+
+    fn emit_entry_with(&self, entry: &PlanAuditEntry, required: bool) -> Result<()> {
         // Callers may be synchronous (the CLI) or already inside an async
         // runtime (an in-process `MvmClient` consumer). Building + blocking
         // on a runtime from an async worker thread panics, so when a runtime
@@ -941,12 +970,12 @@ impl AuditEmitter {
         if tokio::runtime::Handle::try_current().is_ok() {
             return std::thread::scope(|scope| {
                 scope
-                    .spawn(|| self.emit_entry_blocking(entry))
+                    .spawn(|| self.emit_entry_blocking_with(entry, required))
                     .join()
                     .map_err(|_| anyhow::anyhow!("audit emit thread panicked"))?
             });
         }
-        self.emit_entry_blocking(entry)
+        self.emit_entry_blocking_with(entry, required)
     }
 
     /// Run `f` with every barrier fsync on this emitter's chains held back,
@@ -1049,8 +1078,8 @@ impl AuditEmitter {
             .expect("runtime is set on the line above or by the caller that raced us"))
     }
 
-    fn emit_entry_blocking(&self, entry: &PlanAuditEntry) -> Result<()> {
-        self.sign_entry_blocking(entry)?;
+    fn emit_entry_blocking_with(&self, entry: &PlanAuditEntry, required: bool) -> Result<()> {
+        self.sign_entry_blocking_with(entry, required)?;
         let t_r = std::time::Instant::now();
         self.emit_receipt_for_entry(entry);
         tracing::debug!(ms = t_r.elapsed().as_secs_f64() * 1000.0, "emit: receipt");
@@ -1062,6 +1091,10 @@ impl AuditEmitter {
     /// Split out so an evidence-bearing caller can pair the same signing with
     /// a fail-closed receipt rather than the best-effort one below.
     fn sign_entry_blocking(&self, entry: &PlanAuditEntry) -> Result<()> {
+        self.sign_entry_blocking_with(entry, false)
+    }
+
+    fn sign_entry_blocking_with(&self, entry: &PlanAuditEntry, required: bool) -> Result<()> {
         let t0 = std::time::Instant::now();
         let rt = self.runtime()?;
         let t_rt = std::time::Instant::now();
@@ -1071,8 +1104,12 @@ impl AuditEmitter {
         );
         for (i, signer) in self.signers.iter().enumerate() {
             let t_s = std::time::Instant::now();
-            rt.block_on(signer.sign_and_emit(entry))
-                .with_context(|| format!("signing-and-emitting audit event {}", entry.event))?;
+            if required {
+                rt.block_on(signer.sign_and_emit_required(entry))
+            } else {
+                rt.block_on(signer.sign_and_emit(entry))
+            }
+            .with_context(|| format!("signing-and-emitting audit event {}", entry.event))?;
             tracing::debug!(
                 signer = i,
                 ms = t_s.elapsed().as_secs_f64() * 1000.0,
@@ -1282,6 +1319,49 @@ mod tests {
             .tenant(tenant)
             .plan_id(plan_id)
             .build()
+    }
+
+    #[test]
+    fn required_append_refuses_when_its_chain_directory_cannot_sync() {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let emitter =
+            AuditEmitter::with_dir(SigningKey::from_bytes(&[44; 32]), dir.path()).unwrap();
+        let fault = crate::audit::audit_file::write_faults::Guard::arm(
+            crate::audit::audit_file::write_faults::Boundary::RequiredDirectorySync,
+        );
+        let error = emitter
+            .emit_required_durable(
+                &fixture_plan("local", "required-directory-sync"),
+                "audit.journal.ready",
+                [],
+            )
+            .expect_err("a journal without durable directory entry cannot authorize boot");
+        assert!(fault.consumed());
+        assert!(format!("{error:#}").contains("directory sync"), "{error:#}");
+    }
+
+    #[test]
+    fn required_append_cannot_borrow_another_emitters_open_batch() {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let key = SigningKey::from_bytes(&[44; 32]);
+        let signer = Arc::new(FileAuditSigner::open(key.clone(), dir.path()).unwrap());
+        let required =
+            AuditEmitter::with_primary_signer(key.clone(), dir.path(), signer.clone()).unwrap();
+        let other = AuditEmitter::with_primary_signer(key, dir.path(), signer).unwrap();
+        let fault = crate::audit::audit_file::write_faults::Guard::arm(
+            crate::audit::audit_file::write_faults::Boundary::Sync,
+        );
+        let error = other
+            .batched(|| {
+                required.emit_required_durable(
+                    &fixture_plan("local", "shared-signer-readiness"),
+                    "audit.journal.ready",
+                    [],
+                )
+            })
+            .expect_err("another emitter's batch must not defer the required entry");
+        assert!(fault.consumed(), "the required file barrier was skipped");
+        assert!(format!("{error:#}").contains("fsync"), "{error:#}");
     }
 
     #[test]

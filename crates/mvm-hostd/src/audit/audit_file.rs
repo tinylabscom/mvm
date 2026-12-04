@@ -57,6 +57,10 @@ pub(crate) mod write_faults {
     pub(crate) enum Boundary {
         PartialAppend,
         Sync,
+        RotationSegmentSync,
+        RotationDirectorySync,
+        RequiredDirectorySync,
+        AuditAncestorSync,
     }
     thread_local! { static STATE: Cell<Option<(Boundary, bool)>> = const { Cell::new(None) }; }
     pub(crate) struct Guard(Option<(Boundary, bool)>);
@@ -388,6 +392,43 @@ impl FileAuditSigner {
 }
 
 impl FileAuditSigner {
+    /// Commit the pathname that locates an already-synced required entry.
+    pub(crate) fn sync_chain_directory(&self, tenant: &str) -> Result<(), AuditError> {
+        let path = self.tenant_path(tenant);
+        let parent = path
+            .parent()
+            .ok_or_else(|| AuditError::Io("audit chain has no parent directory".into()))?;
+        #[cfg(test)]
+        if write_faults::take(write_faults::Boundary::RequiredDirectorySync) {
+            return Err(AuditError::Io(
+                "injected required directory sync failure".into(),
+            ));
+        }
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| AuditError::Io(format!("syncing {}: {e}", parent.display())))?;
+        // A required file barrier and audit-directory sync do not commit the
+        // audit directory's own name. Sync every resolved ancestor, even on
+        // retry after a failed barrier left the directory physically present.
+        // Best-effort callers never require read access to these ancestors.
+        let resolved = std::fs::canonicalize(parent)
+            .map_err(|e| AuditError::Io(format!("resolving {}: {e}", parent.display())))?;
+        let mut ancestor = resolved.parent();
+        while let Some(dir) = ancestor {
+            #[cfg(test)]
+            if write_faults::take(write_faults::Boundary::AuditAncestorSync) {
+                return Err(AuditError::Io(
+                    "injected audit ancestor directory sync failure".into(),
+                ));
+            }
+            std::fs::File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| AuditError::Io(format!("syncing {}: {e}", dir.display())))?;
+            ancestor = dir.parent();
+        }
+        Ok(())
+    }
+
     /// fsync every file still carrying deferred entries.
     ///
     /// A deferred entry is already written; this is what makes it survive the
@@ -517,7 +558,16 @@ impl FileAuditSigner {
         // cursor cache stays a fast-path hint; restoration here is the source
         // of truth.
         let prev_hash = self.restore_cursor(path)?;
-        self.write_signed(path, entry, prev_hash, sync_policy_for(&entry.event))
+        self.write_signed(path, entry, prev_hash, sync_policy_for(&entry.event), false)
+    }
+
+    fn append_locked_required(
+        &self,
+        path: &Path,
+        entry: &PlanAuditEntry,
+    ) -> Result<[u8; 32], AuditError> {
+        let prev_hash = self.restore_cursor(path)?;
+        self.write_signed(path, entry, prev_hash, SyncPolicy::Barrier, true)
     }
 
     /// Atomic primary-chain recovery publication. The lifecycle caller must
@@ -580,6 +630,7 @@ impl FileAuditSigner {
         entry: &PlanAuditEntry,
         prev_hash: [u8; 32],
         sync: SyncPolicy,
+        required: bool,
     ) -> Result<[u8; 32], AuditError> {
         let envelope = seal(entry.clone(), prev_hash, &self.signing_key).map_err(|e| match e {
             mvm_contract::verify::SealError::Serialize(err) => AuditError::Io(err.to_string()),
@@ -632,7 +683,9 @@ impl FileAuditSigner {
         // and its flush checked, before that action. It relaxes only *how many
         // times* the same file is synced to get there.
         let sync = match sync {
-            SyncPolicy::Barrier if self.batching.load(Ordering::SeqCst) => SyncPolicy::Deferred,
+            SyncPolicy::Barrier if self.batching.load(Ordering::SeqCst) && !required => {
+                SyncPolicy::Deferred
+            }
             other => other,
         };
         match sync {
@@ -727,16 +780,51 @@ impl FileAuditSigner {
             mvm_core::audit_verify::segment::sealed_labels(seq, entries),
         );
         let tip = self.append_locked(active, &seal_entry)?;
-
-        let sealed_path =
-            active.with_file_name(mvm_core::config::audit_segment_file_name(&base, seq));
-        std::fs::rename(active, &sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
+        // Another process can hold a batch against this active pathname. Sync
+        // its actual inode before renaming it: that process might otherwise
+        // reopen the successor and mistake its sync for this segment's.
+        #[cfg(test)]
+        if write_faults::take(write_faults::Boundary::RotationSegmentSync) {
+            return Err(AuditError::Io(
+                "injected rotated segment sync failure".into(),
+            ));
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(active)
+            .and_then(|file| file.sync_data())
+            .map_err(|e| AuditError::Io(e.to_string()))?;
         self.pending_sync
             .lock()
             .expect("pending_sync poisoned")
             .remove(active);
 
-        self.write_continuation(active, tenant, &sealed, tip)
+        let sealed_path =
+            active.with_file_name(mvm_core::config::audit_segment_file_name(&base, seq));
+        std::fs::rename(active, &sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
+        self.write_continuation(active, tenant, &sealed, tip)?;
+        OpenOptions::new()
+            .append(true)
+            .open(active)
+            .and_then(|file| file.sync_data())
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        self.pending_sync
+            .lock()
+            .expect("pending_sync poisoned")
+            .remove(active);
+        #[cfg(test)]
+        if write_faults::take(write_faults::Boundary::RotationDirectorySync) {
+            return Err(AuditError::Io(
+                "injected rotation directory sync failure".into(),
+            ));
+        }
+        std::fs::File::open(
+            active
+                .parent()
+                .ok_or_else(|| AuditError::Io("audit segment has no parent".into()))?,
+        )
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| AuditError::Io(e.to_string()))
     }
 
     /// Open a fresh active segment continuing `sealed`.
@@ -757,7 +845,7 @@ impl FileAuditSigner {
         // Always a barrier, because everything appended after this depends on
         // it being the file's first line, so it must not be able to arrive
         // second.
-        self.write_signed(active, &entry, tip, SyncPolicy::Barrier)
+        self.write_signed(active, &entry, tip, SyncPolicy::Barrier, false)
             .map(|_| ())
     }
 
@@ -890,7 +978,7 @@ impl FileAuditSigner {
         // Barrier: the record must be durable before the files it explains stop
         // existing.
         let prev = self.restore_cursor(&active)?;
-        self.write_signed(&active, &entry, prev, SyncPolicy::Barrier)?;
+        self.write_signed(&active, &entry, prev, SyncPolicy::Barrier, false)?;
 
         for seq in floor..=through {
             let path = dir.join(mvm_core::config::audit_segment_file_name(&base, seq));
@@ -929,6 +1017,39 @@ impl FileAuditSigner {
     ) -> Result<(), AuditError> {
         let live = std::fs::metadata(active).map(|m| m.len()).unwrap_or(0);
         if live > 0 {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .open(active)
+                .map_err(|e| AuditError::Io(e.to_string()))?;
+            let mut window = CURSOR_TAIL_WINDOW.min(live);
+            loop {
+                let tail = read_tail(&mut file, live, window)?;
+                match last_line(&tail, window >= live) {
+                    TailScan::Line(line) => {
+                        let envelope: SignedEnvelope = serde_json::from_slice(line)
+                            .map_err(|e| AuditError::Io(e.to_string()))?;
+                        if mvm_core::audit_verify::segment::sealed_from_entry(&envelope.entry)
+                            .is_some()
+                        {
+                            return Err(AuditError::Io(
+                                "active audit segment ends in an unfinished seal".into(),
+                            ));
+                        }
+                        break;
+                    }
+                    TailScan::Empty => {
+                        return Err(AuditError::Io(
+                            "nonempty active audit segment has no signed records".into(),
+                        ));
+                    }
+                    TailScan::Truncated => {
+                        return Err(AuditError::TruncatedTail {
+                            path: active.display().to_string(),
+                        });
+                    }
+                    TailScan::NeedMore => window = (window * 4).min(live),
+                }
+            }
             return Ok(());
         }
         let base = Self::segment_base(active);
@@ -937,10 +1058,25 @@ impl FileAuditSigner {
             // No sealed segments: this really is a fresh genesis chain.
             return Ok(());
         };
-        let content =
-            std::fs::read_to_string(&sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
-        let Some(last) = content.lines().rfind(|l| !l.is_empty()) else {
-            return Ok(());
+        // Recovery is exceptional: verify the whole surviving segment set,
+        // including the seal's attachment to its preceding record. Use the
+        // same bytes for verification and for the successor's tip.
+        let history = mvm_core::audit_verify::set::read_verified_history(
+            dir,
+            &base,
+            &self.signing_key.verifying_key(),
+        )
+        .map_err(|e| AuditError::Io(format!("verifying predecessor history: {e}")))?;
+        let predecessor = history
+            .segments
+            .iter()
+            .find(|segment| segment.path == sealed_path)
+            .ok_or_else(|| AuditError::Io("verified predecessor segment disappeared".into()))?;
+        let Some(last) = predecessor.content.lines().rfind(|l| !l.is_empty()) else {
+            return Err(AuditError::Io(format!(
+                "newest audit segment {} is empty; refusing to continue",
+                sealed_path.display()
+            )));
         };
         let envelope: SignedEnvelope =
             serde_json::from_str(last).map_err(|e| AuditError::Io(e.to_string()))?;
@@ -961,6 +1097,12 @@ impl FileAuditSigner {
                 "audit segment {} seals segment {} but is filed as {seq}",
                 sealed_path.display(),
                 sealed.segment
+            )));
+        }
+        if envelope.entry.tenant != *tenant {
+            return Err(AuditError::Io(format!(
+                "audit segment {} belongs to a different tenant",
+                sealed_path.display()
             )));
         }
         self.write_continuation(active, tenant, &sealed, hash_line(last.as_bytes()))
@@ -992,9 +1134,19 @@ pub(crate) fn highest_sealed_segment(
     Ok(best)
 }
 
-#[async_trait]
-impl AuditSigner for FileAuditSigner {
-    async fn sign_and_emit(&self, entry: &PlanAuditEntry) -> Result<(), AuditError> {
+impl FileAuditSigner {
+    pub(crate) async fn sign_and_emit_required(
+        &self,
+        entry: &PlanAuditEntry,
+    ) -> Result<(), AuditError> {
+        self.sign_and_emit_with(entry, true).await
+    }
+
+    async fn sign_and_emit_with(
+        &self,
+        entry: &PlanAuditEntry,
+        required: bool,
+    ) -> Result<(), AuditError> {
         let tenant = entry.tenant.0.clone();
         let path = self.tenant_path(&tenant);
         let cursor_key = self
@@ -1028,13 +1180,24 @@ impl AuditSigner for FileAuditSigner {
             self.rotate(&path, &entry.tenant)?;
         }
 
-        let new_hash = self.append_locked(&path, entry)?;
+        let new_hash = if required {
+            self.append_locked_required(&path, entry)?
+        } else {
+            self.append_locked(&path, entry)?
+        };
         self.cursors
             .lock()
             .expect("cursors poisoned")
             .insert(cursor_key, new_hash);
         Ok(())
         // `_lock` drop releases the flock here.
+    }
+}
+
+#[async_trait]
+impl AuditSigner for FileAuditSigner {
+    async fn sign_and_emit(&self, entry: &PlanAuditEntry) -> Result<(), AuditError> {
+        self.sign_and_emit_with(entry, false).await
     }
 }
 
@@ -2510,6 +2673,50 @@ mod tests {
         use super::*;
 
         #[test]
+        fn first_use_requires_a_durable_parent_even_on_retry() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let root = tempfile::tempdir().unwrap();
+            let audit_dir = root.path().join("intermediate/audit");
+            let key = fresh_key();
+
+            for _ in 0..2 {
+                let signer = FileAuditSigner::open(key.clone(), &audit_dir).unwrap();
+                let fault = write_faults::Guard::arm(write_faults::Boundary::AuditAncestorSync);
+                assert!(
+                    signer.sync_chain_directory("local").is_err(),
+                    "an uncommitted audit directory cannot be used"
+                );
+                assert!(fault.consumed());
+            }
+            assert!(audit_dir.is_dir(), "retry must see the existing path");
+            FileAuditSigner::open(key, &audit_dir)
+                .unwrap()
+                .sync_chain_directory("local")
+                .unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn best_effort_signer_can_live_beneath_a_traverse_only_ancestor() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let root = tempfile::tempdir().unwrap();
+            let traverse = root.path().join("traverse");
+            let audit_dir = traverse.join("audit");
+            std::fs::create_dir(&traverse).unwrap();
+            std::fs::create_dir(&audit_dir).unwrap();
+            std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let opened = FileAuditSigner::open(fresh_key(), &audit_dir);
+            let required = opened
+                .as_ref()
+                .map(|signer| signer.sync_chain_directory("local"));
+            std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(opened.is_ok(), "best-effort signer must still open");
+            assert!(matches!(required, Ok(Err(_))), "required sync must refuse");
+        }
+
+        #[test]
         fn a_batch_writes_every_record_and_leaves_none_unsynced() {
             let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
             let dir = tempfile::tempdir().expect("tempdir");
@@ -2563,6 +2770,326 @@ mod tests {
             signer.end_batch().expect("flush");
 
             verify_audit_chain(&path, &verifying).expect("a batched chain must verify");
+        }
+
+        #[tokio::test]
+        async fn rotation_syncs_the_sealed_predecessor_before_batch_flush() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let signer = FileAuditSigner::open(fresh_key(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            let active = dir.path().join("local.jsonl");
+            let sealed = dir
+                .path()
+                .join(mvm_core::config::audit_segment_file_name("local", 1));
+
+            signer.begin_batch();
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .unwrap();
+            assert!(sealed.exists(), "the fixture must have rotated");
+            assert!(active.exists(), "rotation must open a successor");
+            let owed = signer.pending_sync.lock().unwrap().clone();
+            assert!(
+                !owed.contains(&sealed),
+                "the predecessor must be synced before the chain lock is released"
+            );
+            assert!(owed.contains(&active), "successor was not synced");
+            signer.end_batch().unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_failed_predecessor_sync_refuses_rotation_before_rename() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let signer = FileAuditSigner::open(fresh_key(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer.begin_batch();
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationSegmentSync);
+            let error = signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("failed predecessor sync must refuse the handoff");
+            assert!(fault.consumed());
+            assert!(
+                error.to_string().contains("rotated segment sync"),
+                "{error}"
+            );
+            assert!(
+                !dir.path()
+                    .join(mvm_core::config::audit_segment_file_name("local", 1))
+                    .exists()
+            );
+            signer.end_batch().unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_sealed_active_file_after_failed_rotation_refuses_later_append() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            let signer = FileAuditSigner::open(key.clone(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationSegmentSync);
+            signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("rotation did not durably seal the predecessor");
+            assert!(fault.consumed());
+            drop(fault);
+
+            let retry = FileAuditSigner::open(key, dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("an active file ending in a seal cannot accept another entry");
+        }
+
+        #[tokio::test]
+        async fn an_empty_sealed_predecessor_cannot_seed_a_new_active_chain() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path()
+                    .join(mvm_core::config::audit_segment_file_name("local", 1)),
+                b"",
+            )
+            .unwrap();
+            let signer = FileAuditSigner::open(fresh_key(), dir.path()).unwrap();
+            let error = signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("an empty predecessor cannot authorize a continuation");
+            assert!(
+                error.to_string().contains("retired but carries no sealing record"),
+                "{error}"
+            );
+            assert!(!dir.path().join("local.jsonl").exists());
+        }
+
+        #[tokio::test]
+        async fn a_failed_directory_sync_refuses_rotation() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let signer = FileAuditSigner::open(fresh_key(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            let error = signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("failed directory sync must refuse the handoff");
+            assert!(fault.consumed());
+            assert!(
+                error.to_string().contains("rotation directory sync"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn interrupted_rotation_recovers_an_authenticated_seal() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            let signer = FileAuditSigner::open(key.clone(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("rotation did not finish");
+            assert!(fault.consumed());
+            drop(fault);
+            std::fs::remove_file(dir.path().join("local.jsonl")).unwrap();
+
+            let retry = FileAuditSigner::open(key, dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect("the intact predecessor permits recovery");
+            assert!(dir.path().join("local.jsonl").exists());
+        }
+
+        #[tokio::test]
+        async fn blank_active_segment_cannot_restart_a_sealed_chain_at_genesis() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            let signer = FileAuditSigner::open(key.clone(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("rotation did not finish");
+            assert!(fault.consumed());
+            drop(fault);
+            let active = dir.path().join("local.jsonl");
+            std::fs::write(&active, b"\n").unwrap();
+
+            let retry = FileAuditSigner::open(key, dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit_required(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("blank active file must not restart the chain");
+            assert_eq!(std::fs::read(&active).unwrap(), b"\n");
+        }
+
+        #[tokio::test]
+        async fn interrupted_rotation_refuses_a_tampered_predecessor_seal() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            let signer = FileAuditSigner::open(key.clone(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("rotation did not finish");
+            assert!(fault.consumed());
+            drop(fault);
+            std::fs::remove_file(dir.path().join("local.jsonl")).unwrap();
+
+            let sealed = dir
+                .path()
+                .join(mvm_core::config::audit_segment_file_name("local", 1));
+            let content = std::fs::read_to_string(&sealed).unwrap();
+            let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+            let mut last: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+            let signature = last["signature"].as_str().unwrap();
+            let replacement = if signature.starts_with('A') { "B" } else { "A" };
+            last["signature"] = format!("{replacement}{}", &signature[1..]).into();
+            *lines.last_mut().unwrap() = last.to_string();
+            std::fs::write(&sealed, format!("{}\n", lines.join("\n"))).unwrap();
+
+            let retry = FileAuditSigner::open(key, dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("a forged seal cannot seed a signed continuation");
+            assert!(!dir.path().join("local.jsonl").exists());
+        }
+
+        #[tokio::test]
+        async fn interrupted_rotation_refuses_a_valid_seal_from_another_history() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let left = tempfile::tempdir().unwrap();
+            let right = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            for (dir, event) in [(&left, "plan.admitted"), (&right, "plan.verified")] {
+                let signer = FileAuditSigner::open(key.clone(), dir.path())
+                    .unwrap()
+                    .with_rotation(RotationPolicy::at_bytes(1));
+                signer
+                    .sign_and_emit(&make_entry("local", event))
+                    .await
+                    .unwrap();
+                let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+                signer
+                    .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                    .await
+                    .expect_err("rotation did not finish");
+                assert!(fault.consumed());
+                drop(fault);
+                std::fs::remove_file(dir.path().join("local.jsonl")).unwrap();
+            }
+            let sealed_name = mvm_core::config::audit_segment_file_name("local", 1);
+            let left_path = left.path().join(&sealed_name);
+            let left_content = std::fs::read_to_string(&left_path).unwrap();
+            let right_content = std::fs::read_to_string(right.path().join(sealed_name)).unwrap();
+            let mut lines: Vec<&str> = left_content.lines().collect();
+            *lines.last_mut().unwrap() = right_content.lines().last().unwrap();
+            std::fs::write(&left_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+            let retry = FileAuditSigner::open(key, left.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("a seal from a different segment cannot authorize recovery");
+            assert!(!left.path().join("local.jsonl").exists());
+        }
+
+        #[tokio::test]
+        async fn interrupted_rotation_refuses_another_tenants_valid_segment() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let key = fresh_key();
+            let signer = FileAuditSigner::open(key.clone(), dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("other", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("other", "audit.journal.ready"))
+                .await
+                .expect_err("rotation did not finish");
+            assert!(fault.consumed());
+            drop(fault);
+            std::fs::rename(
+                dir.path()
+                    .join(mvm_core::config::audit_segment_file_name("other", 1)),
+                dir.path()
+                    .join(mvm_core::config::audit_segment_file_name("local", 1)),
+            )
+            .unwrap();
+
+            let retry = FileAuditSigner::open(key, dir.path())
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("local", "audit.journal.ready"))
+                .await
+                .expect_err("another tenant's seal cannot seed this chain");
+            assert!(!dir.path().join("local.jsonl").exists());
         }
 
         #[test]
