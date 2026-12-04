@@ -395,6 +395,49 @@ fn replacements_cannot_use_the_room_containment_needs() {
 }
 
 #[test]
+fn a_standby_or_fence_cannot_grow_a_known_entry_into_the_byte_reserve() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkloadStore::open(home.path()).unwrap();
+    let limit = (MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES) as usize;
+    let mut canonical = CanonicalLedger {
+        sequence: 5,
+        ..Default::default()
+    };
+    let len = |c: &CanonicalLedger| serde_json::to_vec(c).unwrap().len();
+    canonical.workloads.replace("known").unwrap();
+    let mut n = 0;
+    // Measure in chunks: serializing after every entry would be quadratic.
+    while len(&canonical) + 100 * 300 < limit {
+        for _ in 0..100 {
+            canonical.workloads.replace(&format!("{n:0>256}")).unwrap();
+            n += 1;
+        }
+    }
+    // One last name sized to land the ledger exactly on the reduced limit.
+    let mut probe = canonical.clone();
+    probe.workloads.replace("z").unwrap();
+    let last = "z".repeat(limit - len(&probe) + 1);
+    canonical.workloads.replace(&last).unwrap();
+    assert_eq!(len(&canonical), limit);
+    let dir = canonical_dir_at(home.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(LEDGER_FILE),
+        serde_json::to_vec(&canonical).unwrap(),
+    )
+    .unwrap();
+
+    let before = ledger_bytes(home.path());
+    for change in [admit_standby("known", 2), fence("known", 2)] {
+        let error = store.commit(&change).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+    }
+    assert_eq!(ledger_bytes(home.path()), before);
+    assert!(store.commit(&replace("known", 2)).is_ok());
+    assert!(store.commit(&quarantine("fresh")).is_ok());
+}
+
+#[test]
 fn a_full_ledger_refuses_new_entries_but_still_quarantines_known_ones() {
     let home = tempfile::tempdir().unwrap();
     let store = WorkloadStore::open(home.path()).unwrap();

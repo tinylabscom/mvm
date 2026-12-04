@@ -396,7 +396,13 @@ impl WorkloadStore {
             }
         }
         bump_sequence(&mut canonical)?;
-        let limit = if known || contains {
+        // A standby or a fence grows even a known entry, so neither may use the reserve.
+        let may_use_reserve = match change {
+            WorkloadChange::Quarantine { .. } => true,
+            WorkloadChange::Replace { .. } | WorkloadChange::Promote { .. } => known,
+            WorkloadChange::AdmitStandby { .. } | WorkloadChange::Fence { .. } => false,
+        };
+        let limit = if may_use_reserve {
             MAX_LEDGER_BYTES
         } else {
             MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES
