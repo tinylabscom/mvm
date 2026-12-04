@@ -309,8 +309,8 @@ pub(crate) const NOT_IN_LINT_LANE: &[(&str, &str)] = &[
     ),
     (
         "check-diff-coverage",
-        "needs lcov files from a coverage run of the test suite; run it with \
-         `just check diff-coverage`. No workflow runs it",
+        "needs lcov files from a coverage run of the test suite; coverage.yml \
+         runs it report-only",
     ),
     (
         "check-binary-size",
@@ -516,10 +516,7 @@ mod tests {
             .collect();
         let invariant = justfile_invariant_steps();
         for (gate, reason) in NOT_IN_LINT_LANE {
-            if matches!(
-                *gate,
-                "check-all" | "check-agent-notes" | "check-diff-coverage"
-            ) {
+            if matches!(*gate, "check-all" | "check-agent-notes") {
                 continue;
             }
             assert!(
