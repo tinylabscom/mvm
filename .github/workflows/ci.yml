@@ -431,6 +431,11 @@ jobs:
           python3 -m unittest scripts.test_density_idle scripts.test_density_timings
           python3 scripts/test_merge_queue_watch.py
           python3 scripts/test_fips_cast_helper.py
+          python3 nix/tests/test_native_runtime.py
+          python3 nix/packaging/homebrew/test_homebrew.py
+          python3 examples/yocto/test_check_output.py
+          python3 examples/yocto/test_write_inputs.py
+          python3 tests/test_native_gpu_witness.py
           bash scripts/check-no-ssh.test.sh
 
       - name: Disposable GCP KVM controller tests
