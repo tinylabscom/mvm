@@ -58,7 +58,7 @@ Roles (from CLAUDE.md, cross-checked against the table): host CLI `mvmctl`; host
 ### 1.4 Targets and features
 
 - Targets: macOS 26+ Apple Silicon HVF (default); macOS 13-25 libkrun (explicit); Linux KVM Firecracker (default builder); QEMU (opt-in); `apple-container` (opt-in); wasm tier. Builder auto-detect: Apple Silicon macOS -> hvf, Linux+KVM -> firecracker, else qemu (CLAUDE.md "Builder backend selection").
-- Cargo features per package: see the `features` array of `cargo metadata` above; notable gates are `embed-host-bins`, `manifest-verify`, `release-channel`, `libkrun-sys`, `libkrun-live`, `hvf-live-validation`, `wasm-backend`, `trusted-apfs`, `test-support`, `bdd` (mvm-conformance).
+- Cargo features per package: see the `features` array of `cargo metadata` above; notable gates are `embed-host-bins`, `manifest-verify`, `release-channel`, `libkrun-sys`, `hvf-live-validation`, `wasm-backend`, `trusted-apfs`, `test-support`, `bdd` (mvm-conformance).
 
 ### 1.5 Security invariants
 
@@ -251,7 +251,7 @@ Selectors come from `BACKEND_DESCRIPTORS` in `crates/mvm-runtime/src/catalog.rs`
 |---|---|---|---|---|---|---|
 | `firecracker` | 1 | Linux with `/dev/kvm`, x86_64 and aarch64 | default builder on Linux+KVM; persistent builder refuses it | yes (workload default) | none |
 | `hvf` (`hypervisor`) | 2 | macOS 26+ Apple Silicon | default builder on Apple Silicon macOS | yes on macOS 26+ | `hvf-live-validation` for the live lane only |
-| `libkrun` (`krun`) | 2 | macOS 13-25 Apple Silicon (preview); builds on Linux/KVM only via explicit `--builder libkrun` | explicit only, never auto-detected, never a fallback | no | `libkrun-sys`, `libkrun-live`, `builder-libkrun` (default in `mvm-build`) |
+| `libkrun` (`krun`) | 2 | macOS 13-25 Apple Silicon (preview); builds on Linux/KVM only via explicit `--builder libkrun` | explicit only, never auto-detected, never a fallback | no | `libkrun-sys`, `builder-libkrun` (default in `mvm-build`) |
 | `qemu` | 2 | any host; Linux without `/dev/kvm` runs TCG | auto-detect answer for every host that is neither Apple Silicon nor Linux+KVM | no | none |
 | `apple-container` (`container`) | 2 | macOS Apple Silicon, HVF runner with Apple's container kernel | none | never (opt-in) | none |
 | `wasm` | 3 | host `wasmtime`, claim-free, no guest network | none | never | `wasm-backend` |
@@ -274,7 +274,7 @@ Host/architecture lanes CI actually builds or smokes (from `strategy.matrix` in 
 
 Not covered by any matrix row: libkrun, QEMU, `apple-container`, `web-linux` and `wasm` as workload backends have no per-backend platform lane here; they run inside the generic workspace shards or feature-gated tests. Whether that is deliberate is not decided in this document.
 
-Cargo features: 90 non-default features across 17 of the 28 packages (`cargo metadata --no-deps --format-version 1 --offline`). Defaults: `mvm-contract` -> `protocol`; `mvm-build` -> `builder-libkrun`; `mvm-client` -> `manifest-verify`; `mvmctl` -> `mvm-cli/manifest-verify`. The root `mvmctl` package re-exposes `attestation-tpm2 dev embed-host-bins host hostd-transport hvf-live-validation libkrun-live libkrun-sys native-caller-identity release-artifact-bootstrap release-channel template-registry-s3 test-support trusted-apfs user`. Feature-conditional behaviour that changes a supported combination: `embed-host-bins` (release/CI builds always on), `manifest-verify` (without it self-update and image verification cannot run), `release-channel`, `contributor-bootstrap` (source-checkout bootstrap), `trusted-apfs`, `custom-dns`, `ebpf-telemetry`, `network-perf`.
+Cargo features: 87 non-default features across 17 of the 28 packages (`cargo metadata --no-deps --format-version 1 --offline`). Defaults: `mvm-contract` -> `protocol`; `mvm-build` -> `builder-libkrun`; `mvm-client` -> `manifest-verify`; `mvmctl` -> `mvm-cli/manifest-verify`. The root `mvmctl` package re-exposes `attestation-tpm2 dev embed-host-bins host hostd-transport hvf-live-validation libkrun-sys native-caller-identity release-artifact-bootstrap release-channel template-registry-s3 test-support trusted-apfs user`. Feature-conditional behaviour that changes a supported combination: `embed-host-bins` (release/CI builds always on), `manifest-verify` (without it self-update and image verification cannot run), `release-channel`, `contributor-bootstrap` (source-checkout bootstrap), `trusted-apfs`, `custom-dns`, `ebpf-telemetry`, `network-perf`.
 
 ### 3.6 Live compatibility layers
 

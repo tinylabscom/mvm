@@ -539,8 +539,6 @@ INFO Signing binary with hypervisor entitlement...
 
 On macOS 14+ the ad-hoc signature is accepted by Gatekeeper without an extra prompt.
 
-To pre-sign in CI (skip the re-spawn entirely), set `MVM_SIGNED=1` once the binary on disk already carries the hypervisor entitlement — the wrapper trusts the env var and skips the codesign probe.
-
 If the signing step itself fails, check that the Xcode command-line tools are installed:
 
 ```bash

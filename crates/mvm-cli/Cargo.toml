@@ -136,15 +136,6 @@ fips = ["mvm-core/fips", "mvm-contract/fips", "mvm-hostd/fips"]
 # libkrun headers. Builds that run the native libkrun path can enable it
 # on hosts where libkrunfw is installed.
 libkrun-sys = ["libkrun-sys/libkrun-sys"]
-# Opt-in lane for the interaction-latency gate's live libkrun probe
-# test + its boot orchestration. Off by default so `cargo test
-# --workspace` on stock CI stays VM-free (hosted macOS runners lack
-# Hypervisor.framework nested virt for a libkrun guest). Enabled on a dev
-# host / self-hosted macOS runner with the slp/krun Homebrew trio
-# installed and an `mvm-libkrun-supervisor` available on the launch path.
-# Pure test/codegate marker — mvm-cli spawns the supervisor as a
-# subprocess and does not link libkrun itself.
-libkrun-live = []
 # Release-only acceleration: let an installed binary place a signed builder
 # pack from its own `mvm` release ahead of the builder image the image lock
 # pins, and fetch published packs with `mvmctl pack`. The signed image set
