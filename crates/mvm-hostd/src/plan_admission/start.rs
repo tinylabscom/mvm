@@ -104,10 +104,17 @@ pub fn start_owned_entrypoint(
     admitted
         .spend_dispatch(&config.name)
         .context(super::HostBudgetRefused)?;
+    // Taking the images cannot create a child, so a failure hands the hold back.
+    // The admission itself stays spent.
     let images = built_runtime
         .as_mut()
-        .context("owned native image preparation missing")?
-        .take_boot_images()?;
+        .context("owned native image preparation missing")
+        .and_then(|built| built.take_boot_images())
+        .inspect_err(|_| {
+            if let Err(error) = admitted.host_budget.return_unused_dispatch() {
+                tracing::warn!(%error, "unused host hold not returned; retaining capacity");
+            }
+        })?;
     *runtime = Some(backend.prepare_owned_launch_with_verified_runtime(
         config,
         images,

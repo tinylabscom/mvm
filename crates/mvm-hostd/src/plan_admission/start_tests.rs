@@ -745,49 +745,68 @@ fn owned_entrypoint_refuses_a_mock_without_spending_or_losing_admission() {
     assert_eq!(started.vm_id.0, "owned-refuses-mock");
 }
 
-/// The owned native tail spends the host hold with the admission, so the
-/// charge the client records after activation has a hold to land on. Image
-/// preparation is absent here, which fails just past the spend and before any
-/// native effect.
-#[test]
-fn owned_entrypoint_under_a_host_budget_spends_the_hold_at_dispatch() {
-    let (_env, _home) = host_with_ceiling(Default::default());
-    configure_host_budget(4096);
-    let dir = tempfile::tempdir().unwrap();
-    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
-    let mut config = VmStartConfig {
-        name: "owned-budget".into(),
+fn owned_hvf_admission(name: &str, keys: &std::path::Path) -> (VmStartConfig, AdmittedPlan) {
+    let config = VmStartConfig {
+        name: name.into(),
         rootfs_path: "/store/rootfs.ext4".into(),
         ..Default::default()
     };
-    let mut admitted = admit_for_run(
-        &fixture_input(&config.name),
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
+    let admitted = admit_for_run(
+        &fixture_input(name),
         &SystemClock,
         &InMemoryNonceLedger::new(),
-        Some(dir.path()),
+        Some(keys),
         None,
         RunPosture::on_backend(Variant::Dev, backend.kind()),
     )
     .expect("hvf admission");
+    (config, admitted)
+}
+
+fn start_owned_without_images(
+    config: &mut VmStartConfig,
+    admitted: &mut AdmittedPlan,
+) -> anyhow::Error {
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
     let (mut built, mut runtime) = (None, None);
-    let error = start_owned_entrypoint(
-        &backend,
-        &mut admitted,
-        &mut config,
-        None,
-        &mut built,
-        &mut runtime,
-    )
-    .expect_err("no native images were prepared");
+    let error = start_owned_entrypoint(&backend, admitted, config, None, &mut built, &mut runtime)
+        .expect_err("no native images were prepared");
+    assert!(runtime.is_none(), "{error:#}");
+    error
+}
+
+/// The owned native tail spends the host hold before native preparation, so the
+/// charge the client records after activation has a hold to land on.
+#[test]
+fn owned_entrypoint_spends_the_host_hold_before_native_preparation() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    configure_host_budget(256);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, mut admitted) = owned_hvf_admission("owned-budget", dir.path());
+    configure_host_budget(1);
+    let error = start_owned_without_images(&mut config, &mut admitted);
+    assert!(
+        error.downcast_ref::<super::HostBudgetRefused>().is_some(),
+        "{error:#}"
+    );
+}
+
+/// A failure before any child can exist hands the hold back, and the spent
+/// admission releases it like any other unused hold.
+#[test]
+fn owned_entrypoint_without_images_holds_no_host_budget() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    configure_host_budget(256);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, mut admitted) = owned_hvf_admission("owned-budget", dir.path());
+    let error = start_owned_without_images(&mut config, &mut admitted);
     assert!(
         error.to_string().contains("image preparation missing"),
         "{error:#}"
     );
-    assert!(runtime.is_none());
-    admitted
-        .host_budget_permit()
-        .record_started(&config.name)
-        .expect("dispatch spent the host hold");
+    drop(admitted);
+    owned_hvf_admission("owned-next", dir.path());
 }
 
 #[test]

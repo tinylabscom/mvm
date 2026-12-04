@@ -173,7 +173,7 @@ pub struct AdmittedPlan {
 
 impl AdmittedPlan {
     /// Spend the host hold before invoking any backend start.
-    pub fn mark_host_budget_dispatching(&self, vm_name: &str) -> Result<()> {
+    fn mark_host_budget_dispatching(&self, vm_name: &str) -> Result<()> {
         self.host_budget.mark_dispatching_for(&self.plan, vm_name)
     }
 

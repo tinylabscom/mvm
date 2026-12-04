@@ -193,9 +193,10 @@ impl OwnedClientBoot {
         self.with_original(|_, runtime| runtime.complete())
     }
 
-    pub fn stop(&mut self) -> Result<()> {
-        let budget = self
-            .custody
+    /// The resources whose host hold this owner settles itself: a launch with
+    /// managed leases leaves its hold to their owner.
+    fn ordinary_budget_resources(&self) -> Option<&ClientBootResources> {
+        self.custody
             .as_ref()
             .and_then(|group| group.resources.as_ref())
             .filter(|resources| {
@@ -204,6 +205,27 @@ impl OwnedClientBoot {
                     .as_ref()
                     .is_none_or(|volumes| volumes.lease_keys().is_empty())
             })
+    }
+
+    /// Settle the host hold of a boot that failed. Only for a caller holding the
+    /// original owner's stop or child-free proof.
+    fn settle_failed_budget(&self) {
+        let Some(resources) = self.ordinary_budget_resources() else {
+            return;
+        };
+        let name = &resources.config.name;
+        if let Err(error) = resources
+            .admission
+            .admitted
+            .settle_failed_host_budget_launch(name)
+        {
+            tracing::warn!(vm = %name, %error, "failed boot's host hold unsettled; retaining capacity");
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        let budget = self
+            .ordinary_budget_resources()
             .map(|resources| resources.admission.admitted.host_budget_permit());
         if let Some(budget) = budget {
             return budget
@@ -254,6 +276,7 @@ impl OwnedClientBoot {
         if !self.release_native_if_child_free() {
             return Err(self);
         }
+        self.settle_failed_budget();
         drop(self.custody.take());
         Ok(())
     }
@@ -305,12 +328,14 @@ impl OwnedBootFailure {
             owner.quiesce()?;
         }
         self.flush_pending_failure()?;
-        drop(
-            self.owner
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
-        );
+        let owner = self
+            .owner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(owner) = &owner {
+            owner.settle_failed_budget();
+        }
         Ok(())
     }
 
@@ -327,12 +352,15 @@ impl OwnedBootFailure {
         if self.flush_pending_failure().is_err() {
             return Err(self);
         }
-        drop(
-            self.owner
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
-        );
+        let owner = self
+            .owner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(owner) = &owner {
+            owner.settle_failed_budget();
+        }
+        drop(owner);
         Ok(self.error.take().expect("original error consumed once"))
     }
 
@@ -1351,6 +1379,133 @@ mod tests {
             .expect("the installed bundle alone is a distinct selection");
         require_portable_without_installed_bundle(true, None)
             .expect("portable assets without an installed bundle may proceed");
+    }
+
+    const BUDGET_MIB: u32 = 512;
+
+    /// An isolated host whose whole memory budget one owned HVF launch takes.
+    fn budgeted_host() -> (tempfile::TempDir, mvm_core::util::test_env::TestEnv) {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let mut cfg = mvm_core::user_config::load(None);
+        cfg.host_budget_memory_mib = Some(u64::from(BUDGET_MIB));
+        mvm_core::user_config::save(&cfg, None).unwrap();
+        (home, env)
+    }
+
+    fn admit_whole_budget(
+        home: &std::path::Path,
+        name: &str,
+    ) -> Result<crate::admission::AdmissionContext> {
+        let rootfs = home.join(format!("{name}.ext4"));
+        std::fs::write(&rootfs, name).unwrap();
+        let ledger = mvm_hostd::plan_admission::InMemoryNonceLedger::new();
+        let keys = home.join("keys");
+        let audit = home.join("audit");
+        crate::admission::admit_plan_for_boot(crate::admission::AdmitPlanForBootParams {
+            vm_name: name,
+            mem_mib: u64::from(BUDGET_MIB),
+            backend_name: "hvf",
+            backend_kind: Some(mvm_core::vm_backend::BackendKind::Hvf),
+            keys_dir: Some(&keys),
+            audit_dir: Some(&audit),
+            ..crate::admission::admit_plan_tests::pinning_params(&rootfs, &ledger)
+        })
+    }
+
+    fn owned_resources(home: &std::path::Path, name: &str) -> ClientBootResources {
+        let admission = admit_whole_budget(home, name).expect("first launch fits");
+        ClientBootResources {
+            backend: AnyBackend::from_hypervisor("hvf"),
+            config: VmStartConfig {
+                name: name.into(),
+                rootfs_path: home.join(format!("{name}.ext4")).display().to_string(),
+                ..Default::default()
+            },
+            admission,
+            _volumes: None,
+            built_runtime: None,
+            verified_runtime: None,
+        }
+    }
+
+    /// A failure past the spend with no native child, as a refused native
+    /// preparation leaves it.
+    fn failed_after_spend(home: &std::path::Path, name: &str) -> OwnedBootFailure {
+        let resources = owned_resources(home, name);
+        resources
+            .admission
+            .admitted
+            .host_budget_permit()
+            .mark_dispatching_for(resources.admission.admitted.plan(), name)
+            .expect("spend the hold");
+        OwnedClientBoot {
+            custody: Some(Box::new(ClientCustody {
+                resources: Some(resources),
+                runtime: None,
+            })),
+        }
+        .failure(anyhow::anyhow!("native preparation failed"))
+    }
+
+    #[test]
+    fn a_failed_owned_boot_frees_its_whole_host_budget_when_dropped() {
+        let (home, _env) = budgeted_host();
+        let failure = match OwnedClientBoot::start(owned_resources(home.path(), "owned-first")) {
+            Ok(_) => panic!("no native images were prepared"),
+            Err(failure) => failure,
+        };
+        assert!(
+            failure
+                .error()
+                .to_string()
+                .contains("image preparation missing"),
+            "{:#}",
+            failure.error()
+        );
+        drop(failure);
+        admit_whole_budget(home.path(), "owned-next")
+            .map(drop)
+            .expect("the budget is free again");
+    }
+
+    type Release = fn(OwnedBootFailure);
+
+    #[test]
+    fn every_child_free_release_of_a_failed_boot_settles_its_spent_hold() {
+        let releases: [(&str, Release); 3] = [
+            ("drop", drop),
+            ("released error", |failure| {
+                failure.into_released_error().expect("no child to keep");
+            }),
+            ("retried stop", |mut failure| {
+                failure.retry_stop().expect("no child to stop");
+            }),
+        ];
+        let mut held = Vec::new();
+        for (how, release) in releases {
+            let (home, _env) = budgeted_host();
+            release(failed_after_spend(home.path(), "owned-first"));
+            if let Err(error) = admit_whole_budget(home.path(), "owned-next") {
+                held.push(format!("{how}: {error:#}"));
+            }
+        }
+        assert!(held.is_empty(), "{held:#?}");
+    }
+
+    #[test]
+    fn a_failed_boot_whose_machine_may_still_run_keeps_its_charge() {
+        let (home, _env) = budgeted_host();
+        let failure = failed_after_spend(home.path(), "owned-first");
+        let state = mvm_core::config::vm_state_dir("owned-first");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("libkrun.pid"), std::process::id().to_string()).unwrap();
+        drop(failure);
+        assert!(
+            admit_whole_budget(home.path(), "owned-next").is_err(),
+            "a possibly live machine must stay counted"
+        );
     }
 
     #[test]
