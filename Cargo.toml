@@ -273,6 +273,7 @@ flate2 = "1"
 hex = "0.4"
 tar = { version = "0.4", default-features = false }
 xattr = "1"
+zstd = { version = "0.13", default-features = false, features = ["thin"] }
 # Read-only ext4 walker (deps bitflags + crc only). Replaces hand-rolled
 # raw-byte ext4 poking in the Stage 0 validators with a real inode lookup
 # (`fs.exists("/sbin/mvm-host-vm-init")`). `std` enables `load_from_path`.

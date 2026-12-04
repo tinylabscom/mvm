@@ -55,7 +55,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 tar.workspace = true
-flate2.workspace = true
 hex.workspace = true
 # Decodes OTLP exporter header values, which the OpenTelemetry environment
 # convention percent-encodes (the observability module's exporter config).
@@ -74,15 +73,16 @@ tracing = { workspace = true, features = ["attributes"] }
 # span-timing and OTLP layers) with this. Host-only: guest binaries emit
 # through the `tracing` facade and never install a subscriber.
 tracing-subscriber.workspace = true
+zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["process", "signal", "ptrace"] }
 
 [build-dependencies]
-flate2.workspace = true
 hex.workspace = true
 toml.workspace = true
 sha2.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 mvm-hostd = { workspace = true, features = ["test-support"] }

@@ -37,7 +37,7 @@ fn the_compressed_payload_extracts_original_elf_binaries() {
             "{}: expected a real ELF binary",
             bin.name
         );
-        compressed += bin.gzip.len();
+        compressed += bin.compressed.len();
         extracted += bytes.len();
     }
     assert!(

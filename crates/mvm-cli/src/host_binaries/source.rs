@@ -14,7 +14,7 @@
 //! compiled in.
 
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +37,7 @@ pub struct PayloadBinary {
 
 enum PayloadBytes {
     CompiledIn {
-        gzip: Cow<'static, [u8]>,
+        compressed: Cow<'static, [u8]>,
         len: usize,
     },
     Stored(PathBuf),
@@ -46,24 +46,22 @@ enum PayloadBytes {
 impl PayloadBinary {
     #[cfg(test)]
     pub(crate) fn compiled_in(name: &str, sha256_hex: &str, bytes: &[u8]) -> Self {
-        use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(bytes).unwrap();
-        Self::compiled_gzip(name, sha256_hex, encoder.finish().unwrap(), bytes.len())
+        let compressed = zstd::bulk::compress(bytes, 1).unwrap();
+        Self::compiled_compressed(name, sha256_hex, compressed, bytes.len())
     }
 
     #[cfg(test)]
-    pub(crate) fn compiled_gzip(
+    pub(crate) fn compiled_compressed(
         name: &str,
         sha256_hex: &str,
-        gzip: impl Into<Cow<'static, [u8]>>,
+        compressed: impl Into<Cow<'static, [u8]>>,
         len: usize,
     ) -> Self {
         Self {
             name: name.to_string(),
             sha256_hex: sha256_hex.to_string(),
             bytes: PayloadBytes::CompiledIn {
-                gzip: gzip.into(),
+                compressed: compressed.into(),
                 len,
             },
         }
@@ -72,16 +70,20 @@ impl PayloadBinary {
     /// The original ELF bytes. Only read or decode when extraction needs them.
     pub(crate) fn contents(&self) -> io::Result<Vec<u8>> {
         match &self.bytes {
-            PayloadBytes::CompiledIn { gzip, len } => {
-                let mut decoder = flate2::bufread::GzDecoder::new(gzip.as_ref());
-                let mut bytes = vec![0; *len];
-                decoder.read_exact(&mut bytes)?;
-                // Read through the trailer to validate the CRC and require
-                // exactly one member of the declared length.
-                if decoder.read(&mut [0])? != 0 || !decoder.get_ref().is_empty() {
+            PayloadBytes::CompiledIn { compressed, len } => {
+                // The bulk decoder bounds output by `len`, but accepts multiple
+                // frames. Require exactly one before checking the original ELF.
+                if zstd::zstd_safe::find_frame_compressed_size(compressed) != Ok(compressed.len()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "invalid embedded gzip length",
+                        "invalid embedded zstd frame",
+                    ));
+                }
+                let bytes = zstd::bulk::decompress(compressed, *len)?;
+                if bytes.len() != *len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid embedded zstd length",
                     ));
                 }
                 Ok(bytes)
@@ -108,7 +110,7 @@ impl PayloadSource for CompiledIn {
                 name: bin.name.to_string(),
                 sha256_hex: bin.sha256_hex.to_string(),
                 bytes: PayloadBytes::CompiledIn {
-                    gzip: Cow::Borrowed(bin.gzip),
+                    compressed: Cow::Borrowed(bin.compressed),
                     len: bin.len,
                 },
             })
@@ -716,21 +718,24 @@ mod tests {
     }
 
     #[test]
-    fn compiled_payload_requires_one_complete_member_of_the_declared_size() {
+    fn compiled_payload_requires_one_complete_frame_of_the_declared_size() {
         let valid = PayloadBinary::compiled_in("init", "", b"INIT");
-        let PayloadBytes::CompiledIn { gzip, .. } = valid.bytes else {
+        let PayloadBytes::CompiledIn { compressed, .. } = valid.bytes else {
             panic!("expected compiled fixture");
         };
-        let mut trailing = gzip.to_vec();
+        let mut trailing = compressed.to_vec();
         trailing.push(0);
+        let mut concatenated = compressed.to_vec();
+        concatenated.extend(zstd::bulk::compress(b"", 1).unwrap());
         for (bytes, len) in [
-            (gzip.to_vec(), 3),
-            (gzip.to_vec(), 5),
-            (gzip[..gzip.len() - 1].to_vec(), 4),
+            (compressed.to_vec(), 3),
+            (compressed.to_vec(), 5),
+            (compressed[..compressed.len() - 1].to_vec(), 4),
             (trailing, 4),
+            (concatenated, 4),
         ] {
             assert!(
-                PayloadBinary::compiled_gzip("init", "", bytes, len)
+                PayloadBinary::compiled_compressed("init", "", bytes, len)
                     .contents()
                     .is_err()
             );

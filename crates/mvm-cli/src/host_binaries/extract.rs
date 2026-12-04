@@ -213,10 +213,10 @@ mod tests {
             0o755
         );
 
-        let broken = [PayloadBinary::compiled_gzip(
+        let broken = [PayloadBinary::compiled_compressed(
             "init",
             &digest,
-            b"not gzip".as_slice(),
+            b"not zstd".as_slice(),
             4,
         )];
         assert_eq!(extract_payload(&broken, cache.path()).unwrap(), dir);
