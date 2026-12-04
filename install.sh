@@ -264,6 +264,46 @@ bootstrap_cosign() {
 
 # --- Versioned install -------------------------------------------------------
 
+# $1 quoted as one shell word, for a command the user is asked to run.
+shell_word() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Whether $1, or the nearest existing ancestor it would be created under, is a
+# directory this user can write.
+can_write_dir() {
+  probe="$1"
+  while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do
+    probe="$(dirname "$probe")"
+  done
+  [ -d "$probe" ] && [ -w "$probe" ]
+}
+
+# Refuse, creating nothing, an install this user cannot write, and name the
+# same install into directories they own. A `~/.local` that was just refused is
+# not suggested again.
+require_writable_install() {
+  refused=""
+  base='$HOME/.local'
+  for dir in "$INSTALL_DIR" "$LIB_DIR"; do
+    if ! can_write_dir "$dir"; then
+      refused="$dir"
+      case "$dir/" in
+        "${HOME:-}/.local/"*) base='$HOME/.mvm-install' ;;
+      esac
+    fi
+  done
+  [ -n "$refused" ] || return 0
+  keep=""
+  [ -z "${MVM_VERSION:-}" ] || keep="MVM_VERSION=$(shell_word "$MVM_VERSION") "
+  [ -z "$BACKEND_REQUESTED" ] \
+    || keep="${keep}MVM_INSTALL_BACKEND=$(shell_word "$BACKEND_REQUESTED") "
+  die "$refused is not a directory this user can write, and the installer never elevates. Nothing was created. Install into directories you own:
+  curl -fsSL https://runmvm.com/install.sh | ${keep}MVM_INSTALL_DIR=\"$base/bin\" MVM_INSTALL_LIB_DIR=\"$base/lib/mvm\" sh
+then put $base/bin first on PATH:
+  export PATH=\"$base/bin:\$PATH\""
+}
+
 LOCK=""
 STAGE=""
 PREVIOUS=""
@@ -542,13 +582,7 @@ prepare_dirs() {
   if [ ! -e "$LIB_DIR" ] && [ ! -L "$LIB_DIR" ]; then
     LIB_CREATED=1
   fi
-  mkdir -p "$INSTALL_DIR" "$LIB_DIR" 2>/dev/null || true
-  # `mkdir -p` on an existing dir returns 0 regardless of ownership, so it
-  # can't double as a writability probe.
-  if [ ! -d "$INSTALL_DIR" ] || [ ! -w "$INSTALL_DIR" ] \
-    || [ ! -d "$LIB_DIR" ] || [ ! -w "$LIB_DIR" ]; then
-    die "$INSTALL_DIR or $LIB_DIR is not a directory this user can write, and the installer never elevates. Install into directories you own: curl -fsSL https://runmvm.com/install.sh | MVM_INSTALL_DIR=\"\$HOME/.local/bin\" MVM_INSTALL_LIB_DIR=\"\$HOME/.local/lib/mvm\" sh"
-  fi
+  mkdir -p "$INSTALL_DIR" "$LIB_DIR" || die "could not create $INSTALL_DIR and $LIB_DIR"
   # Link targets are absolute, so resolve both directories once.
   LIB_DIR="$(cd "$LIB_DIR" && pwd -P)"
   INSTALL_DIR_PHYSICAL="$(cd "$INSTALL_DIR" && pwd -P)"
@@ -1132,6 +1166,74 @@ uninstall_run() {
   fi
 }
 
+uninstall_install_files() {
+  for name in $LINKS; do
+    uninstall_run rm -f "$INSTALL_DIR/$name"
+  done
+  if [ "$HAS_CURRENT" = "1" ]; then
+    uninstall_run rm -f "$LIB_DIR/current"
+  fi
+  for name in $RELEASES; do
+    uninstall_run rm -rf "${LIB_DIR:?}/$name"
+  done
+  for name in $UNVERSIONED; do
+    uninstall_run rm -rf "${INSTALL_DIR:?}/$name"
+  done
+  if [ "$LIB_OURS" = "1" ]; then
+    uninstall_run rm -f "$LIB_DIR/$LIB_MARKER"
+  fi
+  if [ "$DRY_RUN" != "1" ]; then
+    if [ -n "$LOCK" ]; then
+      rmdir "$LOCK" 2>/dev/null || true
+      LOCK=""
+    fi
+    if [ "$LIB_OURS" = "1" ]; then
+      rmdir "$LIB_DIR" 2>/dev/null \
+        || warn "left $LIB_DIR in place: it holds files install.sh did not create"
+    fi
+  fi
+  if [ "$FOUND_INSTALL" = "1" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+      say "Would remove mvmctl from $INSTALL_DIR and $LIB_DIR."
+    else
+      say "Removed mvmctl from $INSTALL_DIR and $LIB_DIR."
+    fi
+  fi
+}
+
+uninstall_state_dir() {
+  [ -e "$STATE_DIR" ] || return 0
+  if [ "$PURGE" = "1" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+      say "would remove $STATE_PATH"
+    else
+      uninstall_remove_state
+    fi
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    say "Would keep $STATE_DIR (pass --purge to remove it)."
+    return 0
+  fi
+  refusal="$(uninstall_state_refusal)"
+  if [ -n "$refusal" ]; then
+    say "Kept $STATE_DIR: $refusal."
+    return 0
+  fi
+  answer=""
+  if [ -t 0 ]; then
+    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
+    read -r answer || answer=""
+  elif [ -t 1 ] && ( exec </dev/tty ) 2>/dev/null; then
+    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
+    read -r answer </dev/tty || answer=""
+  fi
+  case "$answer" in
+    y|Y|yes|YES) uninstall_remove_state ;;
+    *) say "Kept $STATE_DIR. Remove it with: install.sh uninstall --purge" ;;
+  esac
+}
+
 uninstall_main() {
   PURGE=0
   DRY_RUN=0
@@ -1248,12 +1350,14 @@ uninstall_main() {
   if [ "$FOUND_INSTALL" = "0" ] && { [ "$PURGE" != "1" ] || [ ! -e "$STATE_DIR" ]; }; then
     die "no mvmctl installation found in $INSTALL_DIR or $LIB_DIR. Set MVM_INSTALL_DIR and MVM_INSTALL_LIB_DIR to where it was installed."
   fi
-  if [ "$DRY_RUN" != "1" ] \
-    && { { [ "$LIB_OURS" = "1" ] && [ ! -w "$LIB_DIR" ]; } \
-      || { [ -n "$LINKS$UNVERSIONED" ] && [ ! -w "$INSTALL_DIR" ]; }; }; then
-    die "$INSTALL_DIR or $LIB_DIR is not writable by this user, and the installer never elevates. Whoever owns them has to remove this install (see: ls -ld \"$INSTALL_DIR\" \"$LIB_DIR\"). Nothing was removed."
+  # Removing the install takes write access to it. Without that, the user's own
+  # daemons and state are still handled and the rest is left to its owner.
+  BLOCKED=0
+  if { [ "$LIB_OURS" = "1" ] && [ ! -w "$LIB_DIR" ]; } \
+    || { [ -n "$LINKS$UNVERSIONED" ] && [ ! -w "$INSTALL_DIR" ]; }; then
+    BLOCKED=1
   fi
-  if [ "$LIB_OURS" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+  if [ "$LIB_OURS" = "1" ] && [ "$DRY_RUN" != "1" ] && [ "$BLOCKED" = "0" ]; then
     if ! mkdir "$LIB_DIR/.install.lock" 2>/dev/null; then
       die "an install or uninstall is in progress (remove $LIB_DIR/.install.lock if none is)"
     fi
@@ -1297,69 +1401,18 @@ uninstall_main() {
       die "refusing to uninstall. Nothing was removed."
     fi
   fi
-
-  for name in $LINKS; do
-    uninstall_run rm -f "$INSTALL_DIR/$name"
-  done
-  if [ "$HAS_CURRENT" = "1" ]; then
-    uninstall_run rm -f "$LIB_DIR/current"
-  fi
-  for name in $RELEASES; do
-    uninstall_run rm -rf "${LIB_DIR:?}/$name"
-  done
-  for name in $UNVERSIONED; do
-    uninstall_run rm -rf "${INSTALL_DIR:?}/$name"
-  done
-  if [ "$LIB_OURS" = "1" ]; then
-    uninstall_run rm -f "$LIB_DIR/$LIB_MARKER"
-  fi
-  if [ "$DRY_RUN" != "1" ]; then
-    if [ -n "$LOCK" ]; then
-      rmdir "$LOCK" 2>/dev/null || true
-      LOCK=""
-    fi
-    if [ "$LIB_OURS" = "1" ]; then
-      rmdir "$LIB_DIR" 2>/dev/null \
-        || warn "left $LIB_DIR in place: it holds files install.sh did not create"
-    fi
-  fi
-  if [ "$FOUND_INSTALL" = "1" ]; then
-    if [ "$DRY_RUN" = "1" ]; then
-      say "Would remove mvmctl from $INSTALL_DIR and $LIB_DIR."
-    else
-      say "Removed mvmctl from $INSTALL_DIR and $LIB_DIR."
-    fi
-  fi
-  [ -e "$STATE_DIR" ] || return 0
-  if [ "$PURGE" = "1" ]; then
-    if [ "$DRY_RUN" = "1" ]; then
-      say "would remove $STATE_PATH"
-    else
-      uninstall_remove_state
-    fi
-    return 0
-  fi
+  [ "$BLOCKED" = "1" ] || uninstall_install_files
+  uninstall_state_dir
+  [ "$BLOCKED" = "1" ] || return 0
+  blocked="$INSTALL_DIR or $LIB_DIR is not writable by this user, and the installer never elevates"
+  admin="curl -fsSL https://runmvm.com/install.sh | MVM_INSTALL_DIR=$(shell_word "$INSTALL_DIR") MVM_INSTALL_LIB_DIR=$(shell_word "$LIB_DIR") sh -s -- uninstall"
   if [ "$DRY_RUN" = "1" ]; then
-    say "Would keep $STATE_DIR (pass --purge to remove it)."
+    warn "removing the install would be refused: $blocked. Stop any machines still running from it, then have an administrator run:
+  $admin"
     return 0
   fi
-  refusal="$(uninstall_state_refusal)"
-  if [ -n "$refusal" ]; then
-    say "Kept $STATE_DIR: $refusal."
-    return 0
-  fi
-  answer=""
-  if [ -t 0 ]; then
-    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
-    read -r answer || answer=""
-  elif [ -t 1 ] && ( exec </dev/tty ) 2>/dev/null; then
-    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
-    read -r answer </dev/tty || answer=""
-  fi
-  case "$answer" in
-    y|Y|yes|YES) uninstall_remove_state ;;
-    *) say "Kept $STATE_DIR. Remove it with: install.sh uninstall --purge" ;;
-  esac
+  die "$blocked, so the install is still there. Stop any machines still running from it, then have an administrator run:
+  $admin"
 }
 
 if [ "${1:-}" = "uninstall" ]; then
@@ -1397,6 +1450,7 @@ ARCHIVE="mvmctl-${TARGET}.tar.gz"
 if [ -n "$MACOS_MAJOR" ] && [ "$MACOS_MAJOR" -lt 26 ]; then
   die "$UNSUPPORTED_HOST"
 fi
+require_writable_install
 
 # An explicit pin wins. Otherwise install the newest stable release; the baked
 # release is the fallback for a host that cannot reach the releases API (rate

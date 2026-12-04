@@ -13,10 +13,6 @@ const SOURCE_HELPER_BASE_URL_ENV: &str = "MVM_SOURCE_HELPER_BASE_URL";
 const SOURCE_HELPER_COMMIT_MARKER: &str = ".mvm-host-helpers-source-commit";
 const RELEASE_HOST_BINS: &[&str] = &["mvm-hvf-supervisor", "mvm-network-endpoint"];
 
-/// The installer variables that put mvmctl in directories this user owns.
-const USER_INSTALL_ENV: &str =
-    r#"MVM_INSTALL_DIR="$HOME/.local/bin" MVM_INSTALL_LIB_DIR="$HOME/.local/lib/mvm""#;
-
 /// Current version compiled into the binary (from Cargo.toml).
 pub(crate) fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -338,10 +334,34 @@ pub(crate) fn is_writable(path: &Path) -> bool {
         .is_ok()
 }
 
-/// The installer run that leaves this user with an install they can write.
-/// `extra_env` is empty or ends in a space.
-fn user_install_command(extra_env: &str) -> String {
-    format!("curl -fsSL https://runmvm.com/install.sh | {extra_env}{USER_INSTALL_ENV} sh")
+/// The installer run that leaves this user with an install they can write, and
+/// the PATH change that makes it the one that runs. `extra_env` is empty or
+/// ends in a space. A `~/.local` that was just refused is not suggested again.
+fn user_install_advice(refused: Option<&Path>, extra_env: &str) -> String {
+    let under_local = refused.is_some_and(|dir| {
+        mvm_core::config::user_home_dir_strict().is_ok_and(|home| {
+            let local = home.join(".local");
+            dir.starts_with(&local)
+                || local
+                    .canonicalize()
+                    .is_ok_and(|resolved| dir.starts_with(resolved))
+        })
+    });
+    let base = if under_local {
+        "$HOME/.mvm-install"
+    } else {
+        "$HOME/.local"
+    };
+    format!(
+        "curl -fsSL https://runmvm.com/install.sh | {extra_env}MVM_INSTALL_DIR=\"{base}/bin\" \
+         MVM_INSTALL_LIB_DIR=\"{base}/lib/mvm\" sh\n\n{}",
+        path_first_advice(base),
+    )
+}
+
+/// An older mvmctl earlier on PATH would otherwise keep running.
+fn path_first_advice(base: &str) -> String {
+    format!("then put {base}/bin first on PATH:\n\n  export PATH=\"{base}/bin:$PATH\"")
 }
 
 /// Refuse a directory this user cannot write. `mvmctl` never elevates, so the
@@ -350,9 +370,9 @@ pub(crate) fn require_writable(dir: &Path, extra_env: &str) -> Result<()> {
     anyhow::ensure!(
         is_writable(dir),
         "{} is not writable by this user, and mvmctl never elevates. Nothing was changed. \
-         Install a copy you own instead:\n\n  {}\n\nthen put $HOME/.local/bin first on PATH.",
+         Install a copy you own instead:\n\n  {}",
         dir.display(),
-        user_install_command(extra_env),
+        user_install_advice(Some(dir), extra_env),
     );
     Ok(())
 }
@@ -402,10 +422,18 @@ fn smoke_test_binary(bin: &Path) -> Result<()> {
 /// from two versions under one version's name.
 fn refuse_versioned_install(current_exe: &Path) -> Result<()> {
     if let Some(lib) = crate::install_layout::versioned_lib_dir_of(current_exe) {
+        let upgrade = if is_writable(&lib) {
+            format!(
+                "curl -fsSL https://runmvm.com/install.sh | sh\n\n{}",
+                path_first_advice("$HOME/.local"),
+            )
+        } else {
+            user_install_advice(Some(&lib), "")
+        };
         anyhow::bail!(
             "this mvmctl was installed by install.sh into {}, which upgrades mvmctl \
              and its host binaries together and can roll back. Upgrade by re-running \
-             the installer: curl -fsSL https://runmvm.com/install.sh | sh",
+             the installer:\n\n  {upgrade}",
             lib.display()
         );
     }
@@ -463,9 +491,9 @@ fn package_install_refusal(install: &crate::install_layout::PackageInstall) -> S
         "this mvmctl was installed from {origin} (marker: {marker}). Replacing it here \
          would leave the package database describing files that are no longer on disk. \
          To upgrade, {upgrade}. To upgrade without administrator rights, install a copy you \
-         own instead: {own}",
+         own instead:\n\n  {own}",
         marker = install.marker.display(),
-        own = user_install_command(""),
+        own = user_install_advice(None, ""),
     )
 }
 
@@ -558,11 +586,12 @@ pub(crate) fn prepare_release_host_binaries() -> Result<()> {
     let install_dir = current_exe
         .parent()
         .context("the running mvmctl has no parent directory")?;
-    anyhow::ensure!(
-        is_writable(install_dir),
-        "cannot install published host helpers beside {}",
-        current_exe.display()
-    );
+    require_writable(install_dir, "").with_context(|| {
+        format!(
+            "cannot install published host helpers beside {}",
+            current_exe.display()
+        )
+    })?;
     let target = detect_target()?;
     let tmp = tempfile::tempdir().context("create host-helper download directory")?;
     if let Some(commit) = source_helper_commit()? {
@@ -1021,6 +1050,15 @@ pub fn update(check_only: bool, force: bool, skip_verify: bool) -> Result<()> {
         return Ok(());
     }
 
+    install_release(&latest_tag, current_exe, skip_verify)
+}
+
+/// Download, verify and install the release at `latest_tag` over `current_exe`.
+fn install_release(
+    latest_tag: &str,
+    current_exe: std::path::PathBuf,
+    skip_verify: bool,
+) -> Result<()> {
     let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
     // Refused here as well, before a download or a staged guest runtime.
     writable_install_dir(&current_exe)?;
@@ -1030,12 +1068,12 @@ pub fn update(check_only: bool, force: bool, skip_verify: bool) -> Result<()> {
 
     let tmp_dir = tempfile::tempdir().context("Failed to create temporary directory")?;
 
-    download_release(&latest_tag, target, tmp_dir.path())?;
+    download_release(latest_tag, target, tmp_dir.path())?;
     let archive_name = format!("mvmctl-{}.tar.gz", target);
     let archive_path = tmp_dir.path().join(&archive_name);
-    verify_checksum(&latest_tag, &archive_name, &archive_path)?;
+    verify_checksum(latest_tag, &archive_name, &archive_path)?;
     verify_signature_if_required(skip_verify, || {
-        verify_signature(&latest_tag, &archive_name, &archive_path)
+        verify_signature(latest_tag, &archive_name, &archive_path)
     })?;
     // The CLI and its guest runtime are one release. The runtime is acquired
     // first, under its own signature whatever `--skip-verify` says, so a
@@ -1043,7 +1081,7 @@ pub fn update(check_only: bool, force: bool, skip_verify: bool) -> Result<()> {
     // MVM_SKIP_COSIGN_VERIFY set it is not verified and this passes; the
     // bootstrap below then refuses to install it and the update ends with a
     // warning.
-    crate::release_guest_runtime::stage_for_update(&latest_tag)?;
+    crate::release_guest_runtime::stage_for_update(latest_tag)?;
     extract_and_install(target, tmp_dir.path(), &current_exe)?;
 
     ui::success(&format!("\nSuccessfully updated to {}!", latest_tag));
@@ -1386,6 +1424,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("install.sh"), "{error}");
+        assert!(error.contains("first on PATH"), "{error}");
     }
 
     #[test]
@@ -1448,6 +1487,7 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("sudo"), "{error}");
+        assert!(error.contains("first on PATH"), "{error}");
     }
 
     #[test]
@@ -2421,6 +2461,55 @@ mod tests {
             !current_exe.with_extension("old").exists(),
             "a failed extract must not have touched the installed binary"
         );
+    }
+
+    /// The refusal comes before the release is fetched: nothing listens at the
+    /// download URL, so a later refusal would report the download instead.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_install_is_refused_before_anything_is_downloaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("mvmctl");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        if is_writable(tmp.path()) {
+            eprintln!("skipped: a 0555 directory is still writable for this user");
+            return;
+        }
+        let mut env = TestEnv::new();
+        env.set("MVM_UPDATE_DOWNLOAD_URL", "http://127.0.0.1:1");
+        let result = install_release("v9.9.9", exe, true);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = format!("{:#}", result.expect_err("a host-owned install is refused"));
+        assert!(error.contains("never elevates"), "{error}");
+    }
+
+    #[test]
+    fn the_suggested_install_is_never_the_directory_just_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.set("HOME", home.path());
+        for (refused, base) in [
+            (None, ".local"),
+            (Some(std::path::PathBuf::from("/usr/local/bin")), ".local"),
+            (Some(home.path().join(".local/bin")), ".mvm-install"),
+            (
+                Some(home.path().join(".local/lib/mvm/1-v9.9.9")),
+                ".mvm-install",
+            ),
+        ] {
+            let advice = user_install_advice(refused.as_deref(), "");
+            assert!(
+                advice.contains(&format!(r#"MVM_INSTALL_DIR="$HOME/{base}/bin""#)),
+                "{advice}"
+            );
+            assert!(
+                advice.contains(&format!(r#"export PATH="$HOME/{base}/bin:$PATH""#)),
+                "{advice}"
+            );
+        }
     }
 
     /// `mvmctl` never elevates: an install directory the user cannot write is

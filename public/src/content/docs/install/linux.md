@@ -6,8 +6,7 @@ description: "mvm on Linux is the Tier 1 production target — Firecracker + KVM
 Linux is mvm's Tier 1 target. Verified boot (dm-verity rootfs + kernel-cmdline
 roothash) applies to Firecracker/KVM cold boots. mvm launches Firecracker
 directly — it does **not** wrap it in the Firecracker jailer, and it passes no
-`--seccomp-filter`, so Firecracker runs with its built-in default filter rather
-than a mvm-supplied "strict" tier. Do not infer a snapshot-clone latency
+`--seccomp-filter`, so Firecracker runs with its built-in default filter. Do not infer a snapshot-clone latency
 guarantee either: recovery tiers are backend-specific and are reported by
 `mvmctl doctor`.
 The non-root VMM and NIC-less guest reduce exposure; neither replaces host

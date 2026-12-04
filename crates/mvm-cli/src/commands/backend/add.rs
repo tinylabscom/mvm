@@ -56,7 +56,15 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         );
     }
 
-    let install = managed_install()?;
+    add_to_install(row, host.target, &managed_install()?)
+}
+
+/// Place `row`'s components into `install` from its own release archive.
+fn add_to_install(
+    row: &BackendComponentSet,
+    target: &'static str,
+    install: &ManagedInstall,
+) -> Result<()> {
     if component_files_present(row, std::slice::from_ref(&install.release_dir)) {
         println!(
             "{} is already installed ({}).",
@@ -66,10 +74,10 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    require_writable_install(row, &install)?;
+    require_writable_install(row, install)?;
 
-    let extracted = fetch_verified_release(&install, host.target)?;
-    let archive_root = extracted.path().join(format!("mvmctl-{}", host.target));
+    let extracted = fetch_verified_release(install, target)?;
+    let archive_root = extracted.path().join(format!("mvmctl-{target}"));
     for file in row.files {
         let source = archive_root.join(file.path);
         if !source.exists() {
@@ -94,10 +102,10 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         .iter()
         .filter(|file| file.kind == ComponentKind::Binary)
     {
-        link_into_install_dir(&install, file.path)
+        link_into_install_dir(install, file.path)
             .with_context(|| format!("linking {}", file.path))?;
     }
-    sign_placed_binaries(row, &install)?;
+    sign_placed_binaries(row, install)?;
 
     println!(
         "Installed backend component: {} (from the verified {} archive).",
@@ -394,20 +402,23 @@ mod tests {
         );
     }
 
+    /// Refused before the release is fetched: nothing listens at the download
+    /// URL, so a later refusal would report the download instead.
     #[test]
-    fn a_non_writable_install_refuses_with_the_command_that_stages_the_backend() {
+    fn an_unwritable_install_is_refused_before_the_release_is_fetched() {
         use std::os::unix::fs::PermissionsExt;
         // HVF links a binary, so the PATH directory is written too.
         let row = row_for(BackendKind::Hvf);
         let (_root, install) = fake_install();
-        require_writable_install(row, &install).expect("a writable install is accepted");
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("MVM_UPDATE_DOWNLOAD_URL", "http://127.0.0.1:1");
         for locked in [&install.release_dir, &install.install_dir] {
             std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
             if crate::update::is_writable(locked) {
                 eprintln!("skipped: a 0555 directory is still writable for this user");
                 return;
             }
-            let result = require_writable_install(row, &install);
+            let result = add_to_install(row, "unit-test", &install);
             std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
             let error = format!("{:#}", result.expect_err("a host-owned install is refused"));
             assert!(error.contains(&locked.display().to_string()), "{error}");

@@ -2115,30 +2115,102 @@ fn output_with_read_only(locked: &Path, command: &mut Command) -> Option<Output>
 }
 
 #[test]
-fn install_and_uninstall_refuse_an_unwritable_install_dir_without_elevating() {
-    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0"), &Release::new("v2.0.0")]);
+fn install_sh_refuses_an_unwritable_install_before_any_download_and_creates_nothing() {
+    // Nothing listens here: a refusal that came after a download would report
+    // the download instead.
+    const NOWHERE: &str = "http://127.0.0.1:1";
     let host = Host::new();
-    host.install_ok(&base, "v1.0.0");
     let (path, sudo_called) = recording_sudo(&host);
-    let before = host.snapshot();
-
-    for (mut command, expected) in [
-        (
-            host.installer(&base, "v2.0.0"),
-            r#"MVM_INSTALL_DIR="$HOME/.local/bin""#,
-        ),
-        (host.script("uninstall.sh"), "Nothing was removed"),
-    ] {
-        command.env("PATH", &path);
-        let Some(output) = output_with_read_only(&host.bin(), &mut command) else {
+    let local = host.home().join(".local");
+    // (the locked directory, MVM_INSTALL_DIR, the base the message suggests)
+    let cases = [
+        (host.bin(), host.bin(), "$HOME/.local"),
+        (host.root.join("lib"), host.bin(), "$HOME/.local"),
+        (local.join("bin"), local.join("bin"), "$HOME/.mvm-install"),
+    ];
+    for (locked, install_dir, suggested) in cases {
+        std::fs::create_dir_all(&locked).unwrap();
+        let before = host.snapshot();
+        let mut command = host.installer_base(NOWHERE);
+        command
+            .env("PATH", &path)
+            .env("MVM_INSTALL_DIR", &install_dir)
+            .env("MVM_VERSION", "v1.0.0")
+            .args(["--backend", "qemu"]);
+        let Some(output) = output_with_read_only(&locked, &mut command) else {
             return;
         };
+
         assert!(!output.status.success());
         let message = stderr(&output);
-        assert!(message.contains("never elevates"), "{message}");
-        assert!(message.contains(expected), "{message}");
+        for expected in [
+            "never elevates".to_owned(),
+            "MVM_VERSION='v1.0.0' ".to_owned(),
+            "MVM_INSTALL_BACKEND='qemu' ".to_owned(),
+            format!(r#"MVM_INSTALL_DIR="{suggested}/bin""#),
+            format!(r#"MVM_INSTALL_LIB_DIR="{suggested}/lib/mvm""#),
+            format!(r#"export PATH="{suggested}/bin:$PATH""#),
+        ] {
+            assert!(message.contains(&expected), "{expected} in: {message}");
+        }
         assert!(!sudo_called.exists(), "sudo must never run: {message}");
+        assert_eq!(host.snapshot(), before, "a refusal creates nothing");
+        std::fs::remove_dir_all(&locked).unwrap();
+    }
+}
+
+#[test]
+fn uninstall_of_an_install_it_cannot_remove_does_the_users_part_and_names_the_rest() {
+    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
+    for locked_lib in [false, true] {
+        let host = Host::new();
+        host.install_ok(&base, "v1.0.0");
+        std::fs::create_dir_all(host.mvm_home()).unwrap();
+        let (path, sudo_called) = recording_sudo(&host);
+        let log = host.root.join("invocations");
+        let locked = if locked_lib { host.lib() } else { host.bin() };
+        let admin = format!(
+            "MVM_INSTALL_DIR='{}' MVM_INSTALL_LIB_DIR='{}' sh -s -- uninstall",
+            host.bin().display(),
+            host.lib().display()
+        );
+
+        let before = host.snapshot();
+        let mut dry_run = host.script("uninstall.sh");
+        dry_run.env("PATH", &path).args(["--dry-run", "--purge"]);
+        let Some(output) = output_with_read_only(&locked, &mut dry_run) else {
+            return;
+        };
+        let said = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(said.contains("would be refused"), "{said}");
+        assert!(said.contains(&admin), "{said}");
+        assert!(!said.contains("would run: rm"), "{said}");
         assert_eq!(host.snapshot(), before);
+
+        let installed = host.install_snapshot();
+        let mut uninstall = host.script("uninstall.sh");
+        uninstall
+            .env("PATH", &path)
+            .env("MVM_TEST_INVOCATION_LOG", &log)
+            .arg("--purge");
+        let output = output_with_read_only(&locked, &mut uninstall).unwrap();
+
+        assert!(!output.status.success(), "the install is still there");
+        let message = stderr(&output);
+        assert!(message.contains("never elevates"), "{message}");
+        assert!(message.contains("Stop any machines"), "{message}");
+        assert!(message.contains(&admin), "{message}");
+        assert!(!message.contains("sudo "), "{message}");
+        assert!(!sudo_called.exists(), "sudo must never run: {message}");
+        let invoked = std::fs::read_to_string(&log).unwrap();
+        assert!(invoked.contains("env uninstall --quiesce"), "{invoked}");
+        assert!(
+            !host.mvm_home().exists(),
+            "--purge removes the user's state"
+        );
+        let mut after = host.install_snapshot();
+        after.retain(|path| path != &log.display().to_string());
+        assert_eq!(after, installed, "the install is left whole");
     }
 }
 

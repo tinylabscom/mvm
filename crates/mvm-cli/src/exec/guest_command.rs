@@ -112,9 +112,13 @@ pub(crate) fn remove_transient_state_dir(staging_dir: &str) {
     match std::fs::remove_dir_all(staging_dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        // Left for the next convergence pass or manual cleanup.
+        // Files another user owns, left by an older root-launched VMM, stay.
         Err(e) => {
-            tracing::debug!(error = %e, dir = staging_dir, "transient state dir cleanup failed");
+            tracing::warn!(
+                error = %e,
+                dir = staging_dir,
+                "transient state dir left behind; its owner has to remove it"
+            );
         }
     }
 }

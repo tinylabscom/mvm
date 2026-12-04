@@ -134,6 +134,10 @@ curl -fsSL https://runmvm.com/install.sh | sh -s -- uninstall --purge
 ```
 
 Pass the same `MVM_INSTALL_DIR` / `MVM_INSTALL_LIB_DIR` you installed with.
+If you cannot write those directories, the uninstaller still stops your own
+host-agent daemons (and, with `--purge`, removes your state), leaves the install
+in place, prints the command their owner or an administrator runs, and exits
+nonzero. Stop any machines running from that install before it is run.
 Homebrew and `cargo install` installs are removed with their own tools.
 
 ## Install Model

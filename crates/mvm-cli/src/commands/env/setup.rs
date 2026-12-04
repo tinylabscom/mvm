@@ -1,8 +1,7 @@
 //! Setup helpers used by `bootstrap`. The standalone `mvmctl setup`
 //! verb is gone — `bootstrap` runs the full flow idempotently, so the
-//! separate subcommand was redundant. The helpers below
-//! (`run_setup_steps`, `setup_security_baseline`) remain and are
-//! imported by `bootstrap.rs`.
+//! separate subcommand was redundant. `bootstrap.rs` imports
+//! `run_setup_steps`.
 
 use anyhow::Result;
 
@@ -13,8 +12,8 @@ use mvm_client::firecracker_setup::firecracker;
 use mvm_client::firecracker_setup::shell;
 
 /// True when this host provisions Firecracker as its workload backend, so
-/// `bootstrap` should install it, fetch its kernel/rootfs assets, and lay
-/// down the jailer/seccomp security baseline. Firecracker only runs on
+/// `bootstrap` should install it, fetch its kernel/rootfs assets and report
+/// on the jailer. Firecracker only runs on
 /// Linux KVM (see the workspace root docs' backend split); on macOS the
 /// workload backend is libkrun/HVF and none of this step applies —
 /// running it there previously crashed at the first Firecracker probe,
@@ -31,7 +30,7 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         return Ok(());
     }
 
-    // Firecracker asset pipeline (kernel + squashfs + security baseline). The
+    // Firecracker asset pipeline (kernel + squashfs + jailer check). The
     // builder-VM sizing args are inert until direct-launch is wired up for
     // the no-KVM Linux path.
     let total = 3;
@@ -65,31 +64,21 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         firecracker::download_assets()?;
     }
 
-    // Step 3: Security hardening
-    ui::step(3, total, "Setting up security baseline...");
-    setup_security_baseline()?;
+    // Step 3: Jailer
+    ui::step(3, total, "Checking the jailer...");
+    report_jailer();
 
     Ok(())
 }
 
-/// Deploy the baseline security artifact (the seccomp profile) and report on
-/// the jailer.
-///
-/// Idempotent.
-pub(super) fn setup_security_baseline() -> Result<()> {
-    use mvm_client::firecracker_setup::{jailer, seccomp};
+/// Report whether the jailer is there (installed by `firecracker::install`).
+fn report_jailer() {
+    use mvm_client::firecracker_setup::jailer;
 
-    // Deploy strict seccomp filter profile
-    seccomp::ensure_strict_profile()?;
-    ui::info("  Seccomp strict profile deployed.");
-
-    // Report jailer status (installed by firecracker::install() above)
     match jailer::jailer_available() {
         Ok(true) => ui::info("  Jailer binary available."),
         _ => ui::warn("  Jailer binary not found (may not be in this Firecracker release)."),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
