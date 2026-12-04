@@ -543,8 +543,10 @@ plan's unit and epoch or is refused:
 - A pause on HVF leaves the supervisor running, so a paused unit that misses
   its deadline is fenced like any other silent unit.
 
-Expiry fences and reports, and that is all it does. The expired epoch is
-replaced in the workload ledger, every gate refuses it from then on, and one
+Expiry fences and reports, and that is all it does. In the workload ledger the
+expired epoch is fenced where the unit holds a standby, which makes no other
+epoch current, and replaced otherwise, or when the ledger will not take the
+fence, which drops the standby. Every gate refuses it from then on, and one
 `liveness.epoch_replaced` entry is written. The fenced guest is left running
 with nothing it sends accepted. No standby is promoted and no successor is
 started: failover does not exist yet.

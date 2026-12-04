@@ -5,11 +5,13 @@
 //! the epoch gate decides it, resets the deadline to one period from now. A
 //! pass the host runs on a timer, [`LivenessDeadlines::expire`], fences every
 //! unit whose deadline has passed, and [`LivenessDeadlines::expire_unit`] does
-//! the same for one unit, for the host process that owns it: it commits a replacement of the watched
-//! epoch to the workload ledger, the record the gate reads, so every service
-//! that asks the gate refuses that epoch from then on, and writes
-//! `liveness.epoch_replaced` to the tenant's chain. Expiry fences and reports;
-//! it starts, promotes and selects nothing.
+//! the same for one unit, for the host process that owns it. It commits to the
+//! workload ledger, the record the gate reads, so every service that asks the
+//! gate refuses the watched epoch from then on: a fence for a unit holding a
+//! standby, which keeps the standby and makes no other epoch current, and a
+//! replacement of the epoch otherwise, or when the ledger will not take the
+//! fence. It then writes `liveness.epoch_replaced` to the tenant's chain.
+//! Expiry fences and reports; it starts, promotes and selects nothing.
 //!
 //! The deadlines live in one file per tenant under `<mvm_home>/liveness`,
 //! as absolute times, so a restarted host process keeps every deadline that
@@ -46,7 +48,7 @@ use mvm_contract::timestamp::UtcTimestamp;
 use mvm_core::atomic_io::{self, FileLock};
 use mvm_core::host_interface::Denial;
 use mvm_core::host_interface::epoch_gate::CommandGate;
-use mvm_core::host_interface::workload::WorkloadChange;
+use mvm_core::host_interface::workload::{WorkloadChange, WorkloadLedger};
 use mvm_core::plan::{TenantId, WorkloadId};
 use mvm_core::protocol::lifecycle_audit::{LifecycleEvent, LifecycleLabel, LifecycleLabels};
 use mvm_core::time::Clock;
@@ -90,14 +92,16 @@ pub struct LivenessCaller<'a> {
     pub epoch: ExecutionEpoch,
 }
 
-/// A deadline that passed and the replacement that fenced it.
+/// A deadline that passed and the epoch it fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expiry {
     pub tenant: TenantId,
     pub unit: WorkloadId,
     /// The epoch the deadline watched, refused by the gate from now on.
     pub fenced: ExecutionEpoch,
-    /// The unit's current epoch in the ledger after the fence.
+    /// The unit's current epoch in the ledger after the commit. It equals
+    /// [`Self::fenced`] where the unit holds a standby: no other epoch became
+    /// current.
     pub current: ExecutionEpoch,
 }
 
@@ -108,7 +112,7 @@ pub struct UnitPass {
     pub expired: Option<Expiry>,
     /// When the next pass is due: the unit's stored deadline, or one period
     /// from now while no deadline is armed. `None` once the caller's epoch can
-    /// never act again (replaced or quarantined) or the admitted topology
+    /// never act again (fenced, replaced or quarantined) or the admitted topology
     /// declares no period for the unit, so there is nothing left to watch.
     pub next: Option<UtcTimestamp>,
 }
@@ -323,7 +327,8 @@ impl LivenessDeadlines<'_> {
             store(&path, &deadlines)?;
         }
         let now = self.clock.now();
-        let gate = CommandGate::load_at(home).context("loading the epoch gate's record")?;
+        let record = WorkloadLedger::load_at(home).context("loading the epoch gate's record")?;
+        let gate = CommandGate::new(record.clone());
         let overdue: Vec<String> = deadlines
             .iter()
             .filter(|(unit, d)| only.is_none_or(|o| o == unit.as_str()) && d.has_passed(now))
@@ -341,17 +346,13 @@ impl LivenessDeadlines<'_> {
                         },
                     );
                     store(&path, &deadlines)?;
-                    authority
-                        .commit(&WorkloadChange::Replace {
-                            workload: unit.clone(),
-                            from_epoch: watched.epoch,
-                        })
-                        .with_context(|| format!("fencing unit {unit}"))?
-                        .entry
-                        .epoch
+                    let has_standby = record.entry(&unit).standby.is_some();
+                    commit_expiry(authority, &unit, watched.epoch, has_standby)?
                 }
                 // Fenced by an earlier pass that stopped before its report.
-                Err(Denial::StaleEpoch { .. }) if watched.state == State::Fencing => {
+                Err(Denial::StaleEpoch { .. } | Denial::EpochFenced(_))
+                    if watched.state == State::Fencing =>
+                {
                     gate.current(&unit)
                 }
                 // Replaced by someone else; the new epoch arms its own deadline.
@@ -523,6 +524,38 @@ impl LivenessSignals<'_> {
             )),
         }
     }
+}
+
+/// Commit what makes the gate refuse `epoch`, and return the unit's current
+/// epoch afterwards. A unit holding a standby is fenced, which promotes nobody.
+/// If the ledger will not take the fence, the unit is replaced like any other,
+/// dropping the standby: a silent unit must not stay current.
+fn commit_expiry(
+    authority: &dyn WorkloadAuthority,
+    unit: &str,
+    epoch: ExecutionEpoch,
+    has_standby: bool,
+) -> Result<ExecutionEpoch> {
+    if has_standby {
+        match authority.commit(&WorkloadChange::Fence {
+            workload: unit.to_string(),
+            from_epoch: epoch,
+        }) {
+            Ok(commit) => return Ok(commit.entry.epoch),
+            Err(e) => tracing::warn!(
+                unit,
+                error = %format!("{e:#}"),
+                "the fence was not committed; replacing the unit, which drops its standby"
+            ),
+        }
+    }
+    let commit = authority
+        .commit(&WorkloadChange::Replace {
+            workload: unit.to_string(),
+            from_epoch: epoch,
+        })
+        .with_context(|| format!("fencing unit {unit}"))?;
+    Ok(commit.entry.epoch)
 }
 
 /// The liveness period `topology` declares for `unit`, if any.
