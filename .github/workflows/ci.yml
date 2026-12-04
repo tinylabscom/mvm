@@ -375,9 +375,8 @@ jobs:
                      scripts/check-no-authority.test.sh \
                      scripts/cargo.sh \
                      scripts/e2e-phase-timings.sh \
+                     scripts/dev-env.sh \
                      scripts/dev-run-guard.test.sh \
-                     scripts/cargo-target-dir-guard.sh \
-                     scripts/cargo-target-dir-guard.test.sh \
                      scripts/prune-targets.sh \
                      scripts/prune-targets.test.sh \
                      scripts/prune-worktrees.sh \

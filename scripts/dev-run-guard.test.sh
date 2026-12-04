@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Gate tests for the mvm_run blind-retry guard in scripts/dev-env.sh.
+# Gate tests for scripts/dev-env.sh: the mvm_run blind-retry guard, and the
+# CARGO_TARGET_DIR claim scripts/cargo.sh takes from it.
 #
 # The guard exists to stop one specific failure: re-issuing an identical
 # command right after it failed, which transcript analysis showed in 30% of
@@ -129,8 +130,61 @@ else
     failures=$((failures + 1))
 fi
 
+# --- the CARGO_TARGET_DIR claim scripts/cargo.sh takes ------------------
+#
+# Keeping a target dir inherited from another source tree makes cargo type-check
+# this one against foreign artifacts; reclaiming a deliberate override inside
+# the tree throws away a real choice. cargo.sh claims only this variable, and
+# only when something exported it.
+ROOT="$PWD"
+
+# claim <KEEP> [<CARGO_TARGET_DIR>] — prints "<target>|<other env touched>".
+claim() {
+    local keep="$1"
+    shift
+    # shellcheck disable=SC2016 # the inner bash expands these.
+    env -u CARGO_TARGET_DIR -u MVM_HOME -u CARGO_HOME -u CARGO_BUILD_JOBS \
+        MVM_DEV_ENV_KEEP_INHERITED="${keep}" ${1+CARGO_TARGET_DIR="$1"} bash -c '
+        set -euo pipefail
+        _mvm_claim_target_only=1
+        source scripts/dev-env.sh
+        printf "%s|%s" "${CARGO_TARGET_DIR-UNSET}" \
+            "${MVM_HOME-}${CARGO_HOME-}${CARGO_BUILD_JOBS-}$(type -t mvm_run || true)"
+    ' 2>"${TMP}/claim.err"
+}
+
+# check_claim <description> <want target> <want warning, or empty> <keep> [<inherited>]
+check_claim() {
+    local desc="$1" want="$2" warning="$3" got err
+    shift 3
+    got="$(claim "$@")"
+    err="$(cat "${TMP}/claim.err")"
+    if [ "${got}" = "${want}|" ] &&
+        { { [ -z "${warning}" ] && [ -z "${err}" ]; } ||
+          { [ -n "${warning}" ] && [[ "${err}" == *"dev-env: ${warning}"* ]]; }; }; then
+        printf 'ok   %s\n' "${desc}"
+        ok=$((ok + 1))
+    else
+        printf 'FAIL %s\n     want %s| warning=%s\n     got  %s stderr=%s\n' \
+            "${desc}" "${want}" "${warning}" "${got}" "${err}"
+        failures=$((failures + 1))
+    fi
+}
+
+check_claim "unset CARGO_TARGET_DIR stays unset and silent" UNSET "" ""
+check_claim "target dir inside the worktree is honored" \
+    "${ROOT}/target" "" "" "${ROOT}/target"
+check_claim "worktree dev-env target dir is honored" \
+    "${ROOT}/.mvm-test/target" "" "" "${ROOT}/.mvm-test/target"
+for foreign in /some/other/worktree/target /some/other/.target-shared .target-relative; do
+    check_claim "foreign target dir ${foreign} is reclaimed, loudly" \
+        "${ROOT}/target" "CARGO_TARGET_DIR pointed outside" "" "${foreign}"
+done
+check_claim "MVM_DEV_ENV_KEEP_INHERITED=1 keeps the inherited value, loudly" \
+    /some/other/target "keeping inherited CARGO_TARGET_DIR" 1 /some/other/target
+
 if [ "${failures}" -gt 0 ]; then
     printf '%d gate test(s) failed\n' "${failures}" >&2
     exit 1
 fi
-printf 'all dev-run-guard tests passed (%d checks)\n' "${ok}"
+printf 'all dev-env guard tests passed (%d checks)\n' "${ok}"
