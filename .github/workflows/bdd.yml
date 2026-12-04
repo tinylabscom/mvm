@@ -133,7 +133,8 @@ jobs:
       - name: Prepare and verify the live host helpers
         run: |
           cargo build --locked -p mvm-hostd \
-            --bin mvm-host-agent --bin mvm-signer-helper --bin mvm-network-endpoint
+            --bin mvm-host-agent --bin mvm-signer-helper --bin mvm-network-endpoint \
+            --bin mvm-policy-coordinator
           "${CARGO_TARGET_DIR:-target}/debug/mvm-network-endpoint" --contract-version
       - name: Run the PS-11 live witness
         run: just e2e live-ci ps11_live

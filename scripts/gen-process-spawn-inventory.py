@@ -338,7 +338,7 @@ A = {
     "mvm-vmm/src/driver/qemu.rs": ("hypervisor", "launch QEMU"),
     "mvm-vmm/src/driver/qemu_process.rs": ("mvmctl self re-exec", "start `mvmctl __qemu-vsock-bridge`"),
     "mvm-vmm/src/fc/fetch.rs": ("network fetch", "curl of the pinned Firecracker release, then tar of the digest-checked archive"),
-    "mvm-vmm/src/fc/idle_pool.rs": ("process control", "setsid-detached idle standby holder"),
+    "mvm-vmm/src/fc/idle_pool.rs": ("helper bin", "spawn the idle Firecracker reaper, a mode of mvm-policy-coordinator, in its own session"),
     "mvm-build/src/builder_egress_process.rs": ("mvmctl self re-exec", "start `mvmctl __builder-egress-supervisor`"),
     "mvm-build/src/builder_vm_bootstrap.rs": ("mvmctl self re-exec", "run the bootstrap helper to prepare the builder image"),
     "mvm-build/src/builder_vm_image.rs": ("storage tool", "host mkfs of the builder store image"),

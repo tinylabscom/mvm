@@ -93,7 +93,8 @@ jobs:
               --bin mvm-hvf-supervisor
           else
             cargo zigbuild --release --target "${BUILD_TARGET}" -p mvm-hostd \
-              --bin mvm-network-endpoint
+              --bin mvm-network-endpoint \
+              --bin mvm-policy-coordinator
           fi
       - name: Package commit-addressed helpers
         env:
@@ -113,6 +114,9 @@ jobs:
               --producer-adhoc \
               --payload "dist/${name}" \
               --report "dist/${name}-producer-signing.json"
+          fi
+          if [[ "${BUILD_TARGET}" != *apple-darwin ]]; then
+            cp "helper-source/target/${BUILD_TARGET}/release/mvm-policy-coordinator" "dist/${name}/"
           fi
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           if [[ "${BUILD_TARGET}" == *apple-darwin ]]; then
