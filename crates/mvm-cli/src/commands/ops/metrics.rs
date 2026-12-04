@@ -35,10 +35,7 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
         // explicitly when the VM isn't registered so callers can
         // tell "VM gone" from "VM idle, all zeros."
         let Some((labels, values)) = per_vm.get(id) else {
-            bail!(
-                "instance {:?} is not registered with the metrics sampler",
-                id
-            );
+            bail!("instance {:?} is not registered for per-VM metrics", id);
         };
         if args.json {
             #[derive(serde::Serialize)]

@@ -67,6 +67,8 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
         }
     }
 
+    problems.extend(package_list_problems(workspace, &registry));
+
     // The component table grows the same surface: its Binary components are
     // per-VM host binaries, its data files ship in the release staging step,
     // and the generated components.tsv must be staged for install.sh to read.
@@ -87,6 +89,59 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
         released.len()
     );
     Ok(())
+}
+
+/// The package recipes that name each host binary they install, and the text
+/// that opens and closes that list.
+const PACKAGE_LISTS: &[(&str, &str, char)] = &[
+    ("nix/packaging/aur/render-packages.py", "HOST_BINS = (", ')'),
+    (
+        "nix/packaging/homebrew/mvmctl.rb.tmpl",
+        "hostbins = %w[",
+        ']',
+    ),
+    ("nix/packaging/homebrew/test-install.rb", "names = %w[", ']'),
+];
+
+/// Drift between the registry and the package recipes: a package must install
+/// every binary every platform ships, and name nothing the registry does not.
+fn package_list_problems(workspace: &Path, registry: &[(String, String)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (file, open, close) in PACKAGE_LISTS {
+        let src = match std::fs::read_to_string(workspace.join(file)) {
+            Ok(src) => src,
+            Err(error) => {
+                problems.push(format!("read {file}: {error}"));
+                continue;
+            }
+        };
+        let listed = listed_binaries(&src, open, *close);
+        for (name, scope) in registry {
+            if scope == "Always" && !listed.contains(name.as_str()) {
+                problems.push(format!("{file} never installs `{name}`"));
+            }
+        }
+        for name in listed {
+            if !registry.iter().any(|(known, _)| known == name) {
+                problems.push(format!(
+                    "{file} installs `{name}`, which is not in PER_VM_HOST_BINARIES"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The `mvm-` names in the list that `open` starts and `close` ends.
+fn listed_binaries<'a>(src: &'a str, open: &str, close: char) -> BTreeSet<&'a str> {
+    src.split_once(open)
+        .and_then(|(_, rest)| rest.split_once(close))
+        .map(|(list, _)| {
+            list.split(|c: char| c.is_whitespace() || c == '"' || c == ',')
+                .filter(|name| name.starts_with("mvm-"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn included_in_standard_release(_scope: &str) -> bool {
@@ -272,6 +327,31 @@ pub const PER_VM_HOST_BINARIES: &[PerVmBinary] = &[
                 ("mvm-hvf-supervisor".to_string(), "MacOsAarch64".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_package_list_that_misses_or_invents_a_binary_is_reported() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (file, open, close) in PACKAGE_LISTS {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                format!("{open} mvmctl \"mvm-broker\", mvm-old {close}"),
+            )
+            .unwrap();
+        }
+        let registry = [
+            ("mvm-broker".to_string(), "Always".to_string()),
+            ("mvm-policy-coordinator".to_string(), "Always".to_string()),
+            ("mvm-hvf-supervisor".to_string(), "MacOsAarch64".to_string()),
+        ];
+
+        let problems = package_list_problems(dir.path(), &registry);
+
+        assert_eq!(problems.len(), 2 * PACKAGE_LISTS.len(), "{problems:?}");
+        assert!(problems[0].contains("never installs `mvm-policy-coordinator`"));
+        assert!(problems[1].contains("installs `mvm-old`"));
     }
 
     #[test]

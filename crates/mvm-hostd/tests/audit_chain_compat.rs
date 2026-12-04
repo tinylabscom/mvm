@@ -21,10 +21,6 @@ fn legacy_modules_and_flattened_exports_keep_concrete_identities() {
         TypeId::of::<supervisor::audit::bound_sink::BoundRecorder>()
     );
     assert_eq!(
-        TypeId::of::<audit::audit_dedup::RetryStormSuppressor>(),
-        TypeId::of::<supervisor::RetryStormSuppressor>()
-    );
-    assert_eq!(
         TypeId::of::<audit::transcript_sink::TranscriptCaptureSink>(),
         TypeId::of::<supervisor::audit::transcript_sink::TranscriptCaptureSink>()
     );

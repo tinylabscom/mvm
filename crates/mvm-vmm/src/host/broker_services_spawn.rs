@@ -625,6 +625,19 @@ fn spawn_broker_with_routes(
     })
 }
 
+/// Start `command`'s child in its own session, so it survives this process.
+pub(crate) fn detach_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the pre_exec closure runs in the forked child and only calls
+    // setsid, which is async-signal-safe and has no preconditions.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
 /// Spawn `bin` detached (`setsid`), write `cfg` JSON to its stdin then close it
 /// (EOF), and hand back the child. The shared core of the audit-signer + broker
 /// spawns and the owner-only policy coordinator so the detach/pipe moat cannot
@@ -643,17 +656,7 @@ pub fn spawn_detached_with_config(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Detach into its own session so it survives this `mvmctl` process.
-    // SAFETY: the pre_exec closure runs in the forked child and only calls setsid,
-    // which is async-signal-safe.
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            // SAFETY: post-fork, pre-exec; setsid has no preconditions.
-            libc::setsid();
-            Ok(())
-        });
-    }
+    detach_session(&mut cmd);
     super::process_exit::require_owned_child_custody()?;
     let mut child = cmd
         .spawn()

@@ -1,8 +1,7 @@
 //! Per-subsystem audit producers and compatibility paths to the audit-owned chain.
 
 pub use crate::audit::{
-    audit_checkpoint, audit_dedup, audit_file, audit_mirror, audit_recorder, bound_sink, signer,
-    transcript_sink,
+    audit_checkpoint, audit_file, audit_mirror, audit_recorder, bound_sink, signer, transcript_sink,
 };
 
 pub mod denial_stage;

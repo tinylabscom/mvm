@@ -3,8 +3,8 @@
 //! Submodules:
 //!   - `manifest` — compile-time list of embedded binaries,
 //!     mirrored in `nix/lib/mvm-host-binaries.nix`.
-//!   - `embedded` — `include_bytes!`'d payload + SHA-256 hashes
-//!     produced by `build.rs`.
+//!   - `embedded` — gzip-compressed payload and the original binaries'
+//!     SHA-256 hashes produced by `build.rs`.
 //!   - `source` — where the payload comes from: compiled in, or built from
 //!     the source checkout into the content store when it was not.
 //!   - `extract` — race-safe extraction to

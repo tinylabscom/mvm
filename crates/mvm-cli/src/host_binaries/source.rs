@@ -14,7 +14,7 @@
 //! compiled in.
 
 use std::borrow::Cow;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,28 +36,57 @@ pub struct PayloadBinary {
 }
 
 enum PayloadBytes {
-    CompiledIn(&'static [u8]),
+    CompiledIn {
+        gzip: Cow<'static, [u8]>,
+        len: usize,
+    },
     Stored(PathBuf),
 }
 
 impl PayloadBinary {
-    /// A compiled-in binary with the digest it claims, which a test may make
-    /// disagree with its bytes.
     #[cfg(test)]
-    pub(crate) fn compiled_in(name: &str, sha256_hex: &str, bytes: &'static [u8]) -> Self {
+    pub(crate) fn compiled_in(name: &str, sha256_hex: &str, bytes: &[u8]) -> Self {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        Self::compiled_gzip(name, sha256_hex, encoder.finish().unwrap(), bytes.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_gzip(
+        name: &str,
+        sha256_hex: &str,
+        gzip: impl Into<Cow<'static, [u8]>>,
+        len: usize,
+    ) -> Self {
         Self {
             name: name.to_string(),
             sha256_hex: sha256_hex.to_string(),
-            bytes: PayloadBytes::CompiledIn(bytes),
+            bytes: PayloadBytes::CompiledIn {
+                gzip: gzip.into(),
+                len,
+            },
         }
     }
 
-    /// The binary's bytes. A stored binary is read on each call; callers
-    /// extract once and verify what they wrote.
-    pub(crate) fn contents(&self) -> io::Result<Cow<'static, [u8]>> {
+    /// The original ELF bytes. Only read or decode when extraction needs them.
+    pub(crate) fn contents(&self) -> io::Result<Vec<u8>> {
         match &self.bytes {
-            PayloadBytes::CompiledIn(bytes) => Ok(Cow::Borrowed(bytes)),
-            PayloadBytes::Stored(path) => std::fs::read(path).map(Cow::Owned),
+            PayloadBytes::CompiledIn { gzip, len } => {
+                let mut decoder = flate2::bufread::GzDecoder::new(gzip.as_ref());
+                let mut bytes = vec![0; *len];
+                decoder.read_exact(&mut bytes)?;
+                // Read through the trailer to validate the CRC and require
+                // exactly one member of the declared length.
+                if decoder.read(&mut [0])? != 0 || !decoder.get_ref().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid embedded gzip length",
+                    ));
+                }
+                Ok(bytes)
+            }
+            PayloadBytes::Stored(path) => std::fs::read(path),
         }
     }
 }
@@ -78,7 +107,10 @@ impl PayloadSource for CompiledIn {
             .map(|bin| PayloadBinary {
                 name: bin.name.to_string(),
                 sha256_hex: bin.sha256_hex.to_string(),
-                bytes: PayloadBytes::CompiledIn(bin.bytes),
+                bytes: PayloadBytes::CompiledIn {
+                    gzip: Cow::Borrowed(bin.gzip),
+                    len: bin.len,
+                },
             })
             .collect())
     }
@@ -575,7 +607,7 @@ mod tests {
             .collect();
         assert_eq!(names, manifest, "table order is part of the identity");
         for bin in payload {
-            assert_eq!(bin.contents().unwrap().as_ref(), fake_bytes(&bin.name));
+            assert_eq!(bin.contents().unwrap(), fake_bytes(&bin.name));
         }
     }
 
@@ -670,18 +702,37 @@ mod tests {
         let stored = scratch.source(&Journal::default()).load().unwrap();
 
         for bin in &stored {
-            let bytes: &'static [u8] = Box::leak(fake_bytes(&bin.name).into_boxed_slice());
-            let compiled = PayloadBinary {
-                name: bin.name.clone(),
-                sha256_hex: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)),
-                bytes: PayloadBytes::CompiledIn(bytes),
-            };
+            let bytes = fake_bytes(&bin.name);
+            let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            let compiled = PayloadBinary::compiled_in(&bin.name, &sha, &bytes);
             assert_eq!(compiled.sha256_hex, bin.sha256_hex, "{}", bin.name);
             assert_eq!(
                 compiled.contents().unwrap(),
                 bin.contents().unwrap(),
                 "{}",
                 bin.name
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_payload_requires_one_complete_member_of_the_declared_size() {
+        let valid = PayloadBinary::compiled_in("init", "", b"INIT");
+        let PayloadBytes::CompiledIn { gzip, .. } = valid.bytes else {
+            panic!("expected compiled fixture");
+        };
+        let mut trailing = gzip.to_vec();
+        trailing.push(0);
+        for (bytes, len) in [
+            (gzip.to_vec(), 3),
+            (gzip.to_vec(), 5),
+            (gzip[..gzip.len() - 1].to_vec(), 4),
+            (trailing, 4),
+        ] {
+            assert!(
+                PayloadBinary::compiled_gzip("init", "", bytes, len)
+                    .contents()
+                    .is_err()
             );
         }
     }
