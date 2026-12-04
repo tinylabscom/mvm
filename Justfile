@@ -115,10 +115,15 @@ build WHAT="" *ARGS:
 #       with --locked. A manifest change to any workspace crate they depend
 #       on silently stales them and only CI's Invariant lane noticed; run
 #       this before pushing a manifest change.
+#   diff-coverage      runs the tests under cargo-llvm-cov (`cargo install
+#       cargo-llvm-cov`) and fails when a production line changed since
+#       origin/main never ran, unless xtask/data/diff-coverage-excuses.toml
+#       excuses it. One platform's run reports another platform's files as
+#       UNMEASURED; pass each platform's lcov to `xtask check-diff-coverage`.
 #
 # `linux` and `gated` need `just setup toolchain`.
 
-# Type-check the workspace, or: gated, linux, embedded, ebpf, toolchain, fuzz-locks
+# Type-check the workspace, or: gated, linux, embedded, ebpf, toolchain, fuzz-locks, diff-coverage
 check WHAT="" TARGET="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -155,9 +160,15 @@ check WHAT="" TARGET="":
         [ "$fail" -eq 0 ] && echo "fuzz lockfiles resolve with --locked"
         exit "$fail"
         ;;
+      diff-coverage)
+        lcov="$(mktemp -d)/lcov.info"
+        ./scripts/cargo.sh llvm-cov nextest --workspace --exclude xtask --exclude mvm-conformance \
+          --lcov --output-path "$lcov"
+        ./scripts/cargo.sh run -p xtask -- check-diff-coverage --base origin/main --lcov "$lcov"
+        ;;
       *)
         echo "unknown check: $1" >&2
-        echo "usage: just check [gated|linux|embedded|ebpf|toolchain|fuzz-locks] [TARGET]" >&2
+        echo "usage: just check [gated|linux|embedded|ebpf|toolchain|fuzz-locks|diff-coverage] [TARGET]" >&2
         exit 1
         ;;
     esac

@@ -70,11 +70,9 @@ impl DoctorWorkflow {
     /// rendered report and the `all_ok` blocking decision.
     pub fn relevant_categories(self) -> &'static [&'static str] {
         match self {
-            // `cli-run` and the two SDK flows all rely on the full
-            // host + build tooling stack. The differentiator vs.
-            // "no flag" is mostly about the help surface and the
-            // intent telemetry; the category set is identical.
-            Self::CliRun | Self::PythonSdk | Self::TypescriptSdk => {
+            // A prebuilt image needs a working backend, not host Rust.
+            Self::CliRun => &["tools", "platform", "security", "disk"],
+            Self::PythonSdk | Self::TypescriptSdk => {
                 &["prerequisites", "tools", "platform", "security", "disk"]
             }
             // Prebuilt bundles do not require host rust or
@@ -229,11 +227,13 @@ struct DoctorReport {
 }
 
 pub fn run(json: bool, workflow: Option<DoctorWorkflow>) -> Result<()> {
-    // ── Prerequisites (user must install before bootstrap) ───────
-    let mut checks = vec![
-        toolchain::check_cmd("rustup", "prerequisites", &["--version"]),
-        toolchain::check_cmd("cargo", "prerequisites", &["--version"]),
-    ];
+    let mut checks = Vec::new();
+    if workflow.is_none_or(|workflow| workflow.relevant_categories().contains(&"prerequisites")) {
+        checks.extend([
+            toolchain::check_cmd("rustup", "prerequisites", &["--version"]),
+            toolchain::check_cmd("cargo", "prerequisites", &["--version"]),
+        ]);
+    }
 
     // ── Managed Tools (installed inside the dev VM) ──────────────
     //

@@ -104,7 +104,7 @@ The scanner is independent of `check-helper-env-hygiene`, and the two agree: eve
 | mvm-cli | `src/doctor/mod.rs` | 1 | host probe | probe the explicit Firecracker override with --version | CLI (`mvmctl`) | - | - | `helper_command` env scrub and fd hygiene | cli-only |
 | mvm-cli | `src/doctor/toolchain.rs` | 1 | host probe | `<tool> --version` probes in doctor | CLI (`mvmctl`) | - | - | `helper_command` env scrub and fd hygiene | cli-only |
 | mvm-cli | `src/host_binaries/payload_build.rs` | 2 | toolchain | cargo zigbuild of the embedded host binaries (refusal is in host_binaries/source.rs) | CLI (`mvmctl`) | - | - | `helper_command` env scrub and fd hygiene | cli-only |
-| mvm-cli | `src/update.rs` | 2 | mvmctl self re-exec | `--version` smoke test and `bootstrap` of the freshly installed mvmctl | CLI (`mvmctl`) | - | - | `helper_command` env scrub and fd hygiene | cli-only |
+| mvm-cli | `src/update.rs` | 1 | mvmctl self re-exec | `--version` smoke test of the freshly installed mvmctl | CLI (`mvmctl`) | - | - | `helper_command` env scrub and fd hygiene | cli-only |
 | mvm-client | `src/image_cache/trust.rs` | 1 | toolchain | cosign verify for production OCI policy | library: caller's process (CLI, daemon, embedder) | CH | C | `helper_command` env scrub and fd hygiene; check-no-cli-shellout | fixed-argv-utility |
 | mvm-client | `src/secret/source.rs` | 1 | password manager | run the user's configured secret-source CLI (op, etc.) to read a credential | library: caller's process (CLI, daemon, embedder) | CH | C | `helper_command` env scrub and fd hygiene; check-no-cli-shellout | bounded-user-adapter |
 | mvm-conformance | `src/lib.rs` | 1 | test harness | prepare the mvmctl CLI command and sibling-helper search path for conformance runs | dev harness, not shipped | - | - | `helper_command` env scrub and fd hygiene | test-only |
@@ -145,14 +145,14 @@ The scanner is independent of `check-helper-env-hygiene`, and the two agree: eve
 | mvm-vmm | `src/host/network_endpoint_spawn/owned.rs` | 1 | helper bin | spawn an owned network endpoint | library: caller's process (CLI, daemon, embedder) | CH | - | `helper_command` env scrub and fd hygiene; check-single-network-path | required-host-primitive |
 | mvm-vmm | `src/host/shell/exec.rs` | 6 | shell script | run_in_vm / run_host: bash -c and direct program exec for every ShellEnvironment caller | library: caller's process (CLI, daemon, embedder) | CH | - | `helper_command` env scrub and fd hygiene | open-review |
 
-Totals: 181 production sites in 94 files.
+Totals: 180 production sites in 94 files.
 
 | Crate | Sites |
 |---|--:|
 | mvm-agentd | 25 |
 | mvm-build | 26 |
 | mvm-builder-guest | 32 |
-| mvm-cli | 28 |
+| mvm-cli | 27 |
 | mvm-client | 2 |
 | mvm-conformance | 4 |
 | mvm-core | 14 |
@@ -166,7 +166,7 @@ Totals: 181 production sites in 94 files.
 |---|--:|--:|
 | bounded-fixed-argv-utility | 12 | 6 |
 | bounded-user-adapter | 1 | 1 |
-| cli-only | 28 | 21 |
+| cli-only | 27 | 21 |
 | embedder-refused | 11 | 8 |
 | embedder-refused-by-caller | 8 | 1 |
 | fixed-argv-utility | 9 | 5 |
@@ -201,7 +201,7 @@ Still open-review, and the concrete missing piece:
 | `mvm-vmm/src/host/linux_env.rs` | `NativeEnv::{run, run_visible, run_capture}` run `bash -c <script>` for every `LinuxEnv` caller. Same gap as `shell/exec.rs`: callers are audited and tested, the wrapper is not constrained. |
 | `mvm-vmm/src/host/shell/exec.rs` | `run_in_vm*`/`run_on_vm*` hand a caller-built script to `bash -c` (host bash on native Linux and for custom VM names); `run_host` runs a caller-named program but has CLI callers only. Every library caller was read (see the shell-wrapper caller audit) and the unquoted ones fixed, but the seam itself still accepts any string, so nothing stops a new caller interpolating raw. Missing: a gate or typed command form that makes unquoted interpolation into these scripts unrepresentable, and a wall-clock bound (builds are long-running, so the bound has to be per caller). |
 
-By construct: `Command::new` 55, `helper_command` 115, `helper_command_with` 3, `openpty` 2, `raw:execve` 1, `raw:execvpe` 1, `raw:fork` 2, `scrub_command` 1, `wrap_checked` 1.
+By construct: `Command::new` 55, `helper_command` 114, `helper_command_with` 3, `openpty` 2, `raw:execve` 1, `raw:execvpe` 1, `raw:fork` 2, `scrub_command` 1, `wrap_checked` 1.
 <!-- inventory:end -->
 
 Linked and Traced are host-side facts about the crate and the call graph. A `guest` or `builder VM` row is crate-linked into the host closure (so `CHS`), but its binary only ever runs inside the microVM; the host never calls it. Read those rows by Authority.

@@ -70,9 +70,10 @@ fn issue_summary_lines_include_every_failed_check() {
 // ---------------- Workflow scoping ----------------
 
 #[test]
-fn workflow_cli_run_includes_all_categories() {
+fn workflow_cli_run_checks_the_backend_but_not_host_rust() {
     let cats = DoctorWorkflow::CliRun.relevant_categories();
-    for expected in ["prerequisites", "tools", "platform", "security", "disk"] {
+    assert!(!cats.contains(&"prerequisites"));
+    for expected in ["tools", "platform", "security", "disk"] {
         assert!(
             cats.contains(&expected),
             "cli-run missing category {expected}"
@@ -81,19 +82,10 @@ fn workflow_cli_run_includes_all_categories() {
 }
 
 #[test]
-fn workflow_python_and_typescript_sdk_match_cli_run() {
-    // The SDK flows share the host requirements with `cli-run` —
-    // both ultimately call `mvmctl machine run` / `mvmctl machine build` under the
-    // hood. If this assertion ever drifts, that's a deliberate
-    // workflow-specific check change that needs review.
-    assert_eq!(
-        DoctorWorkflow::CliRun.relevant_categories(),
-        DoctorWorkflow::PythonSdk.relevant_categories()
-    );
-    assert_eq!(
-        DoctorWorkflow::CliRun.relevant_categories(),
-        DoctorWorkflow::TypescriptSdk.relevant_categories()
-    );
+fn workflow_python_and_typescript_sdk_keep_their_build_tool_checks() {
+    for workflow in [DoctorWorkflow::PythonSdk, DoctorWorkflow::TypescriptSdk] {
+        assert!(workflow.relevant_categories().contains(&"prerequisites"));
+    }
 }
 
 #[test]

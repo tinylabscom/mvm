@@ -315,6 +315,80 @@ class BootEvidenceTests(unittest.TestCase):
             self.assertIn("FAIL: the install exited 1", (out / "transcript.log").read_text())
         self.assertFalse(owned.exists())
 
+    def test_cold_first_smoke_rejects_prewarming_and_build_tool_use(self):
+        for phase, install_extra, run_extra, inventory, failure in (
+            ("clean", "", "", "[]", None),
+            ("prewarmed", 'mkdir -p "$HOME/.mvm/cache/oci"', "", "[]",
+             "first command would start with existing MVM state"),
+            ("install-tool", "cargo >/dev/null 2>&1 || :", "", "[]",
+             "cold-first install invoked a build tool"),
+            ("run-tool", "", "cargo >/dev/null 2>&1 || :", "[]",
+             "cold-first launch invoked a build tool"),
+            ("builder", "", 'mkdir -p "$HOME/.mvm/cache/builder-vm"', "[]",
+             "first command created a builder VM cache"),
+            ("leaked-machine", "", "", '[{"name":"smoke-first"}]',
+             "first command left a machine in the inventory"),
+        ):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir="/tmp") as temp:
+                installer = self.root / "cold-install.sh"
+                installer.write_text(f"""#!/bin/sh
+set -eu
+[ "${{MVM_SKIP_BOOTSTRAP:-}}" = 1 ]
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+cat > "$bin/cargo" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$bin/mvmctl" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1 ${{2:-}}" in
+  "--version ") echo "mvmctl 1.2.3" ;;
+  "bootstrap ") mkdir -p "$HOME/.mvm/cache/builder-vm" ;;
+  "image pull") [ -e "$HOME/ran" ] && [ "$3" != alpine ] ;;
+  "machine ps") [ "$*" = "machine ps --all --show-expired --json" ]; echo '{inventory}' ;;
+  "machine run")
+    if [ ! -e "$HOME/ran" ]; then
+      [ "$(pwd -P)" = "$HOME" ]
+      [ "$3 $4" = "--name smoke-first" ]
+      {run_extra or ':'}
+      touch "$HOME/ran"
+    fi
+    mkdir -p "$HOME/.mvm/cache/runtime-overlay"
+    touch "$HOME/.mvm/cache/runtime-overlay/overlay"
+    while [ "$1" != -- ]; do shift; done
+    shift
+    if [ "$1" = sh ]; then set -- $3; fi
+    while [ "$1" != echo ]; do shift; done
+    echo "${{2%;}}"
+    ;;
+  *) exit 9 ;;
+esac
+EOF
+chmod +x "$bin/mvmctl" "$bin/cargo"
+{install_extra}
+""")
+                out = self.root / phase
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith("MVM_") and k not in ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY")}
+                env.update(MVM_SMOKE_INSTALLER=str(installer), MVM_SMOKE_OUT=str(out),
+                           MVM_SMOKE_TEMP_PARENT=temp, MVM_SMOKE_COLD_FIRST="1")
+                result = subprocess.run(
+                    ["sh", str(Path(boot.__file__).parent / "smoke-fresh-install.sh"), TAG],
+                    env=env, capture_output=True, text=True, timeout=15)
+                transcript = (out / "transcript.log").read_text()
+                boots = (out / "boot-results.jsonl").read_text()
+                if failure is None:
+                    self.assertEqual(result.returncode, 0, transcript)
+                    self.assertIn("cold-first: no MVM cache or VM state before launch", transcript)
+                    self.assertIn("cold-first: machine inventory is empty after the command", transcript)
+                    self.assertEqual(len(boots.splitlines()), 4)
+                else:
+                    self.assertEqual(result.returncode, 1, transcript)
+                    self.assertIn(failure, transcript)
+                    self.assertEqual(boots, "")
+
     def test_requires_exact_four_successful_outcomes(self):
         path = self.records[0]
         original = json.loads(path.read_text())
