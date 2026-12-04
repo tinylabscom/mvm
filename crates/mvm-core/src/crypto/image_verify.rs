@@ -453,7 +453,7 @@ fn verify_signed_payload_with_signer(
 }
 
 /// Stream a file through SHA-256 and return the lowercase hex digest.
-#[tracing::instrument(name = "sha256_file.uncached", skip_all, fields(path = %path.display()))]
+#[cfg_attr(feature = "host-state", tracing::instrument(name = "sha256_file.uncached", skip_all, fields(path = %path.display())))]
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     sha256_reader(fs::File::open(path)?)
 }
@@ -534,7 +534,7 @@ pub enum DigestSource {
 }
 
 /// [`sha256_file_cached`], reporting whether the sidecar served the digest.
-#[tracing::instrument(name = "sha256_file.cached", skip_all, fields(path = %path.display()))]
+#[cfg_attr(feature = "host-state", tracing::instrument(name = "sha256_file.cached", skip_all, fields(path = %path.display())))]
 pub fn sha256_file_cached_report_source(path: &Path) -> io::Result<(String, DigestSource)> {
     sha256_file_cached_with_key(path, super::digest_cache::process_key())
 }

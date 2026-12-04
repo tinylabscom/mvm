@@ -69,19 +69,19 @@ const BUDGETS: &[ClosureBudget] = &[
         package: "mvm-builder-guest",
         target: "aarch64-unknown-linux-musl",
         features: "",
-        max: 85,
+        max: 81,
     },
     ClosureBudget {
         package: "mvm-agentd",
         target: "aarch64-unknown-linux-musl",
         features: "",
-        max: 81,
+        max: 78,
     },
     ClosureBudget {
         package: "mvm-host-services",
         target: "aarch64-unknown-linux-musl",
         features: "",
-        max: 82,
+        max: 79,
     },
 ];
 

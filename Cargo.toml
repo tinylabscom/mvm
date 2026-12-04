@@ -188,7 +188,7 @@ sha1-checked = { version = "0.10.0", default-features = false, features = ["std"
 # magnitude faster than SHA-256 on multi-hundred-MB kernels. Default
 # features (`std`) suffice for the streamed host-side hash; no rayon.
 blake3 = "1.8"
-zeroize = { version = "1", features = ["zeroize_derive"] }
+zeroize = "1"
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
@@ -264,14 +264,14 @@ percent-encoding = "2"
 # per-tenant DEK storage outside env vars or world-readable disk.
 keyring = "3"
 tempfile = "3"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "json", "env-filter"] }
-uuid = { version = "1", features = ["v4", "v5", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 # Archive handling and compiler parsers.
 flate2 = "1"
 hex = "0.4"
-tar = "0.4"
+tar = { version = "0.4", default-features = false }
 xattr = "1"
 # Read-only ext4 walker (deps bitflags + crc only). Replaces hand-rolled
 # raw-byte ext4 poking in the Stage 0 validators with a real inode lookup

@@ -68,7 +68,7 @@ toml_edit.workspace = true
 notify = { workspace = true, optional = true }
 notify-debouncer-mini = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
-tracing.workspace = true
+tracing = { workspace = true, features = ["attributes"] }
 # The observability module assembles the process-global subscriber (fmt,
 # span-timing and OTLP layers) with this. Host-only: guest binaries emit
 # through the `tracing` facade and never install a subscriber.
