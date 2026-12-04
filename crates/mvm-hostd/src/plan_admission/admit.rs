@@ -4,7 +4,7 @@
 use super::assurance_runtime::AssuranceRuntimeBinding;
 use super::extension_packs::{validate_extension_bindings, verify_extension_packs};
 use super::grant_validation::{admit_grants, enforce_mailbox_retention};
-use super::host_gates::admit_host_interface;
+use super::host_gates::{admit_host_interface, require_keystore_secrets};
 use super::registry_pack::verify_registry_pack_assets;
 use super::{
     AdmittedExtension, AdmittedPlan, Clock, ExtensionAdmissionContext, InMemoryNonceLedger,
@@ -313,7 +313,8 @@ struct VerifiedAdmission<'a> {
 
 /// The checks every admitted plan passes after its signature has verified,
 /// shared by the host-signed and externally-signed paths: content-address,
-/// ingress shape, validity window, replay protection, bundle re-verify.
+/// ingress shape, validity window, keystore secret presence, replay protection,
+/// bundle re-verify.
 ///
 /// The replay insert is deliberately last but one: every check that can
 /// refuse runs before the nonce is spent, so a refused plan can be corrected
@@ -364,6 +365,8 @@ fn finish_admission(parts: VerifiedAdmission<'_>) -> Result<AdmittedPlan> {
         }
         other => anyhow::anyhow!("plan validity error: {other}"),
     })?;
+
+    require_keystore_secrets(&verified)?;
 
     // The topology check needs an authenticated body and a live window, and
     // must refuse before the nonce below is spent.

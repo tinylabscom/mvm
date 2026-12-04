@@ -523,6 +523,6 @@ mod signed_plan_admission_tests;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod topology_binding_tests;

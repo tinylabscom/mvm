@@ -310,7 +310,8 @@ fn signed_environment_policy_refuses_missing_or_wider_actual_runtime() {
 #[test]
 fn direct_host_admission_enforces_signed_environment_slots() {
     use mvm_core::plan::bundle::BundleMember;
-    let (_env, _home) = host_with_ceiling(Default::default());
+    let (mut env, _home) = host_with_ceiling(Default::default());
+    store_secret(&mut env, "local", "agent-token");
     let dir = tempfile::tempdir().unwrap();
     let sk = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
     let arch = mvm_core::arch::GuestArch::host().to_string();
