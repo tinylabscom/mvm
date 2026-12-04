@@ -10,7 +10,7 @@ membership, network interfaces, firewall rules, systemd units,
 
 | Subdir | Purpose | When to run |
 |---|---|---|
-| [`permissions/`](permissions/) | One-shot privilege grants — `/dev/kvm` access, group membership. | Once per host, manually, with explicit sudo. |
+| [`permissions/`](permissions/) | One-shot privilege grants — `/dev/kvm` access, group membership. | Once per host, manually, by an administrator. |
 | [`hetzner/`](hetzner/) | Upkeep of the self-hosted KVM runner: per-job cleanup and the hourly disk sweep. | `job-cleanup.sh` from CI; the sweep is installed on the box once. |
 
 Every script in `ops/` MUST have a header listing:

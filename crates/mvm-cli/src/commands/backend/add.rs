@@ -10,14 +10,11 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::Args as ClapArgs;
 
-use mvm_vmm::host::shell::run_host;
-
 use super::layout::{ManagedInstall, managed_install};
 use crate::host_binaries::backend_components::{
     BackendComponentSet, ComponentKind, component_files_present, live_host, not_available_reason,
     row_for_name, viable_for,
 };
-use crate::ui;
 
 #[derive(ClapArgs, Debug, Clone)]
 pub(in crate::commands) struct Args {
@@ -59,7 +56,15 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         );
     }
 
-    let install = managed_install()?;
+    add_to_install(row, host.target, &managed_install()?)
+}
+
+/// Place `row`'s components into `install` from its own release archive.
+fn add_to_install(
+    row: &BackendComponentSet,
+    target: &'static str,
+    install: &ManagedInstall,
+) -> Result<()> {
     if component_files_present(row, std::slice::from_ref(&install.release_dir)) {
         println!(
             "{} is already installed ({}).",
@@ -69,8 +74,10 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let extracted = fetch_verified_release(&install, host.target)?;
-    let archive_root = extracted.path().join(format!("mvmctl-{}", host.target));
+    require_writable_install(row, install)?;
+
+    let extracted = fetch_verified_release(install, target)?;
+    let archive_root = extracted.path().join(format!("mvmctl-{target}"));
     for file in row.files {
         let source = archive_root.join(file.path);
         if !source.exists() {
@@ -82,16 +89,11 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         }
     }
 
-    let sudo = !crate::update::is_writable(&install.release_dir);
-    if sudo {
-        ui::warn("the install directory needs elevated permissions; using sudo");
-    }
     for file in row.files {
         place(
             &archive_root.join(file.path),
             &install.release_dir.join(file.path),
             file.kind,
-            sudo,
         )
         .with_context(|| format!("placing {}", file.path))?;
     }
@@ -100,10 +102,10 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         .iter()
         .filter(|file| file.kind == ComponentKind::Binary)
     {
-        link_into_install_dir(&install, file.path, sudo)
+        link_into_install_dir(install, file.path)
             .with_context(|| format!("linking {}", file.path))?;
     }
-    sign_placed_binaries(row, &install)?;
+    sign_placed_binaries(row, install)?;
 
     println!(
         "Installed backend component: {} (from the verified {} archive).",
@@ -116,6 +118,25 @@ pub(in crate::commands) fn run(args: Args) -> Result<()> {
         row.backend.as_str(),
         install.tag
     );
+    Ok(())
+}
+
+/// Refuse, before anything is downloaded, an install this user cannot write.
+/// The command named stages the backend into an install they own.
+fn require_writable_install(row: &BackendComponentSet, install: &ManagedInstall) -> Result<()> {
+    let env = format!(
+        "MVM_VERSION={} MVM_INSTALL_BACKEND={} ",
+        install.tag,
+        row.backend.as_str()
+    );
+    crate::update::require_writable(&install.release_dir, &env)?;
+    if row
+        .files
+        .iter()
+        .any(|file| file.kind == ComponentKind::Binary)
+    {
+        crate::update::require_writable(&install.install_dir, &env)?;
+    }
     Ok(())
 }
 
@@ -161,28 +182,7 @@ fn fetch_verified_release(
 
 /// Place one component file or directory at its path in the release
 /// directory, replacing what the path held.
-fn place(source: &Path, destination: &Path, kind: ComponentKind, sudo: bool) -> Result<()> {
-    if sudo {
-        let run = |args: &[&str]| -> Result<()> {
-            let output = run_host("sudo", args)?;
-            if !output.status.success() {
-                bail!("sudo {:?} failed", args);
-            }
-            Ok(())
-        };
-        run(&[
-            "rm",
-            "-rf",
-            destination.to_str().context("destination is not UTF-8")?,
-        ])?;
-        run(&[
-            "cp",
-            "-R",
-            source.to_str().context("source is not UTF-8")?,
-            destination.to_str().context("destination is not UTF-8")?,
-        ])?;
-        return Ok(());
-    }
+fn place(source: &Path, destination: &Path, kind: ComponentKind) -> Result<()> {
     match kind {
         ComponentKind::Directory => {
             if destination.exists() {
@@ -218,7 +218,7 @@ fn set_executable(_path: &Path) -> Result<()> {
 /// Link a placed binary into the PATH directory through `current`, the way
 /// install.sh's `link_release` does: staged link, then a single rename.
 #[cfg(unix)]
-fn link_into_install_dir(install: &ManagedInstall, name: &str, sudo: bool) -> Result<()> {
+fn link_into_install_dir(install: &ManagedInstall, name: &str) -> Result<()> {
     let target = install.lib_dir.join("current").join(name);
     let link = install.install_dir.join(name);
     let staged = install.install_dir.join(format!("{name}.mvm-backend-new"));
@@ -235,42 +235,6 @@ fn link_into_install_dir(install: &ManagedInstall, name: &str, sudo: bool) -> Re
             );
         }
     }
-    if sudo {
-        let run = |args: &[&str]| -> Result<()> {
-            let output = run_host("sudo", args)?;
-            if !output.status.success() {
-                bail!("sudo {:?} failed", args);
-            }
-            Ok(())
-        };
-        run(&[
-            "rm",
-            "-f",
-            staged.to_str().context("staged link path is not UTF-8")?,
-        ])?;
-        run(&[
-            "ln",
-            "-s",
-            target.to_str().context("link target is not UTF-8")?,
-            staged.to_str().context("staged link path is not UTF-8")?,
-        ])?;
-        // `mv` follows a destination that is a link to a directory, so the
-        // no-follow flag is required: `-T` on GNU and BusyBox, `-h` on BSD
-        // and macOS (same dance as install.sh's replace_link).
-        let staged_s = staged.to_str().context("staged link path is not UTF-8")?;
-        let link_s = link.to_str().context("link path is not UTF-8")?;
-        if run_host("sudo", &["mv", "-T", "-f", staged_s, link_s])
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-            || run_host("sudo", &["mv", "-h", "-f", staged_s, link_s])
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-        {
-            return Ok(());
-        }
-        run(&["rm", "-f", staged_s])?;
-        bail!("could not link {}", link.display());
-    }
     std::os::unix::fs::symlink(&target, &staged)
         .with_context(|| format!("creating {}", staged.display()))?;
     if let Err(error) = std::fs::rename(&staged, &link) {
@@ -283,7 +247,7 @@ fn link_into_install_dir(install: &ManagedInstall, name: &str, sudo: bool) -> Re
 /// install.sh installs exist only on unix; a component link cannot be made
 /// anywhere else.
 #[cfg(not(unix))]
-fn link_into_install_dir(_install: &ManagedInstall, name: &str, _sudo: bool) -> Result<()> {
+fn link_into_install_dir(_install: &ManagedInstall, name: &str) -> Result<()> {
     bail!("backend component {name} cannot be linked on this platform")
 }
 
@@ -355,7 +319,7 @@ mod tests {
         std::fs::write(source.join("nested/libkrunfw.5.dylib"), b"v1").unwrap();
 
         let destination = install.release_dir.join("lib");
-        place(&source, &destination, ComponentKind::Directory, false).unwrap();
+        place(&source, &destination, ComponentKind::Directory).unwrap();
         assert_eq!(
             std::fs::read(destination.join("nested/libkrunfw.5.dylib")).unwrap(),
             b"v1"
@@ -364,7 +328,7 @@ mod tests {
         // Re-placement replaces rather than merges: a file the new set drops
         // must not linger.
         std::fs::write(destination.join("stale.dylib"), b"old").unwrap();
-        place(&source, &destination, ComponentKind::Directory, false).unwrap();
+        place(&source, &destination, ComponentKind::Directory).unwrap();
         assert!(!destination.join("stale.dylib").exists());
     }
 
@@ -376,7 +340,7 @@ mod tests {
         std::fs::write(&source, b"#!/bin/sh\n").unwrap();
 
         let destination = install.release_dir.join("mvm-libkrun-supervisor");
-        place(&source, &destination, ComponentKind::Binary, false).unwrap();
+        place(&source, &destination, ComponentKind::Binary).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -394,14 +358,14 @@ mod tests {
     #[test]
     fn link_into_install_dir_points_through_current_and_is_idempotent() {
         let (_root, install) = fake_install();
-        link_into_install_dir(&install, "mvm-libkrun-supervisor", false).unwrap();
+        link_into_install_dir(&install, "mvm-libkrun-supervisor").unwrap();
         let link = install.install_dir.join("mvm-libkrun-supervisor");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             install.lib_dir.join("current/mvm-libkrun-supervisor")
         );
         // A second run recognises its own link.
-        link_into_install_dir(&install, "mvm-libkrun-supervisor", false).unwrap();
+        link_into_install_dir(&install, "mvm-libkrun-supervisor").unwrap();
     }
 
     #[test]
@@ -409,7 +373,7 @@ mod tests {
         let (_root, install) = fake_install();
         let link = install.install_dir.join("mvm-libkrun-supervisor");
         std::fs::write(&link, b"someone else's binary").unwrap();
-        let error = link_into_install_dir(&install, "mvm-libkrun-supervisor", false)
+        let error = link_into_install_dir(&install, "mvm-libkrun-supervisor")
             .expect_err("a regular file in the way is refused");
         assert!(format!("{error:#}").contains("did not create"), "{error:#}");
         assert_eq!(std::fs::read(&link).unwrap(), b"someone else's binary");
@@ -424,7 +388,7 @@ mod tests {
             &link,
         )
         .unwrap();
-        link_into_install_dir(&install, "mvm-libkrun-supervisor", false).unwrap();
+        link_into_install_dir(&install, "mvm-libkrun-supervisor").unwrap();
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
             install.lib_dir.join("current/mvm-libkrun-supervisor")
@@ -436,6 +400,34 @@ mod tests {
                 .join("mvm-libkrun-supervisor.mvm-backend-new")
                 .exists()
         );
+    }
+
+    /// Refused before the release is fetched: nothing listens at the download
+    /// URL, so a later refusal would report the download instead.
+    #[test]
+    fn an_unwritable_install_is_refused_before_the_release_is_fetched() {
+        use std::os::unix::fs::PermissionsExt;
+        // HVF links a binary, so the PATH directory is written too.
+        let row = row_for(BackendKind::Hvf);
+        let (_root, install) = fake_install();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("MVM_UPDATE_DOWNLOAD_URL", "http://127.0.0.1:1");
+        for locked in [&install.release_dir, &install.install_dir] {
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if crate::update::is_writable(locked) {
+                eprintln!("skipped: a 0555 directory is still writable for this user");
+                return;
+            }
+            let result = add_to_install(row, "unit-test", &install);
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let error = format!("{:#}", result.expect_err("a host-owned install is refused"));
+            assert!(error.contains(&locked.display().to_string()), "{error}");
+            assert!(
+                error.contains("MVM_VERSION=v9.9.9 MVM_INSTALL_BACKEND=hvf "),
+                "{error}"
+            );
+            assert!(!error.contains("sudo"), "{error}");
+        }
     }
 
     /// The no-op answers hold before any install-layout question: they are

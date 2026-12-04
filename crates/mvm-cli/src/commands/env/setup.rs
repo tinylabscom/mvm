@@ -1,20 +1,17 @@
 //! Setup helpers used by `bootstrap`. The standalone `mvmctl setup`
 //! verb is gone — `bootstrap` runs the full flow idempotently, so the
-//! separate subcommand was redundant. The helpers below
-//! (`run_setup_steps`, `setup_security_baseline`) remain and are
-//! imported by `bootstrap.rs`.
+//! separate subcommand was redundant. `bootstrap.rs` imports
+//! `run_setup_steps`.
 
 use anyhow::Result;
 
 use crate::ui;
 
 use mvm_client::firecracker_setup::firecracker;
-use mvm_client::firecracker_setup::shell;
 
 /// True when this host provisions Firecracker as its workload backend, so
-/// `bootstrap` should install it and lay down the jailer/seccomp security
-/// baseline. Firecracker only runs on
-/// Linux KVM (see the workspace root docs' backend split); on macOS the
+/// `bootstrap` should install it and report on the jailer. Firecracker only
+/// runs on Linux KVM (see the workspace root docs' backend split); on macOS the
 /// workload backend is libkrun/HVF and none of this step applies —
 /// running it there previously crashed at the first Firecracker probe,
 /// which shells through a VM that no longer exists on macOS 26+.
@@ -42,34 +39,21 @@ pub(super) fn run_setup_steps(force: bool, _builder_cpus: u32, _builder_mem: u32
         firecracker::install()?;
     }
 
-    // Step 2: Security hardening
-    ui::step(2, total, "Setting up security baseline...");
-    setup_security_baseline()?;
+    // Step 2: Jailer
+    ui::step(2, total, "Checking the jailer...");
+    report_jailer();
 
     Ok(())
 }
 
-/// Deploy baseline security artifacts (seccomp profile, audit directory).
-///
-/// Idempotent — each step checks before acting.
-pub(super) fn setup_security_baseline() -> Result<()> {
-    use mvm_client::firecracker_setup::{jailer, seccomp};
+/// Report whether the jailer is there (installed by `firecracker::install`).
+fn report_jailer() {
+    use mvm_client::firecracker_setup::jailer;
 
-    // Deploy strict seccomp filter profile
-    seccomp::ensure_strict_profile()?;
-    ui::info("  Seccomp strict profile deployed.");
-
-    // Create audit log directory structure
-    shell::run_in_vm("sudo mkdir -p /var/lib/mvm/tenants")?;
-    ui::info("  Audit log directory created.");
-
-    // Report jailer status (installed by firecracker::install() above)
     match jailer::jailer_available() {
         Ok(true) => ui::info("  Jailer binary available."),
         _ => ui::warn("  Jailer binary not found (may not be in this Firecracker release)."),
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -88,9 +72,8 @@ mod tests {
         assert!(!firecracker_provisioning_applies());
     }
 
-    // Firecracker is fetched over the network and `setup_security_baseline`
-    // mutates `/var/lib/mvm`, so this only runs for real off Linux, where
-    // the gate must make it a no-op. This is the exact call `mvmctl
+    // Firecracker is fetched over the network, so this only runs for real off
+    // Linux, where the gate must make it a no-op. This is the exact call `mvmctl
     // bootstrap` makes; before the platform gate it failed here on macOS
     // 26+ because the first Firecracker probe shelled through the removed
     // dev-VM path.

@@ -264,7 +264,46 @@ bootstrap_cosign() {
 
 # --- Versioned install -------------------------------------------------------
 
-SUDO=""
+# $1 quoted as one shell word, for a command the user is asked to run.
+shell_word() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Whether $1, or the nearest existing ancestor it would be created under, is a
+# directory this user can write.
+can_write_dir() {
+  probe="$1"
+  while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do
+    probe="$(dirname "$probe")"
+  done
+  [ -d "$probe" ] && [ -w "$probe" ]
+}
+
+# Refuse, creating nothing, an install this user cannot write, and name the
+# same install into directories they own. A `~/.local` that was just refused is
+# not suggested again.
+require_writable_install() {
+  refused=""
+  base='$HOME/.local'
+  for dir in "$INSTALL_DIR" "$LIB_DIR"; do
+    if ! can_write_dir "$dir"; then
+      refused="$dir"
+      case "$dir/" in
+        "${HOME:-}/.local/"*) base='$HOME/.mvm-install' ;;
+      esac
+    fi
+  done
+  [ -n "$refused" ] || return 0
+  keep=""
+  [ -z "${MVM_VERSION:-}" ] || keep="MVM_VERSION=$(shell_word "$MVM_VERSION") "
+  [ -z "$BACKEND_REQUESTED" ] \
+    || keep="${keep}MVM_INSTALL_BACKEND=$(shell_word "$BACKEND_REQUESTED") "
+  die "$refused is not a directory this user can write, and the installer never elevates. Nothing was created. Install into directories you own:
+  curl -fsSL https://runmvm.com/install.sh | ${keep}MVM_INSTALL_DIR=\"$base/bin\" MVM_INSTALL_LIB_DIR=\"$base/lib/mvm\" sh
+then put $base/bin first on PATH:
+  export PATH=\"$base/bin:\$PATH\""
+}
+
 LOCK=""
 STAGE=""
 PREVIOUS=""
@@ -331,11 +370,11 @@ is_listed() {
   return 1
 }
 
-# Write a marker. `tee` follows a symlink, so whatever sits at the path is
+# Write a marker. A redirect follows a symlink, so whatever sits at the path is
 # removed first and the file is always created fresh.
 write_file() {
-  $SUDO rm -f "$1"
-  printf '%s\n' "$2" | $SUDO tee "$1" >/dev/null
+  rm -f "$1"
+  printf '%s\n' "$2" >"$1"
 }
 
 # Point the link at `$2` to `$1` with a single rename, so a reader sees either
@@ -346,13 +385,13 @@ replace_link() {
   target="$1"
   link="$2"
   staged="$link.mvm-new.$$"
-  $SUDO rm -f "$staged"
-  $SUDO ln -s "$target" "$staged" || return 1
-  if $SUDO mv -T -f "$staged" "$link" 2>/dev/null \
-    || $SUDO mv -h -f "$staged" "$link" 2>/dev/null; then
+  rm -f "$staged"
+  ln -s "$target" "$staged" || return 1
+  if mv -T -f "$staged" "$link" 2>/dev/null \
+    || mv -h -f "$staged" "$link" 2>/dev/null; then
     return 0
   fi
-  $SUDO rm -f "$staged"
+  rm -f "$staged"
   return 1
 }
 
@@ -400,7 +439,7 @@ claim_release_dir() {
     seq=$((seq + 1))
   done
   CLAIMED="$LIB_DIR/$seq-$suffix"
-  $SUDO mkdir "$CLAIMED" || die "could not create $CLAIMED"
+  mkdir "$CLAIMED" || die "could not create $CLAIMED"
   write_file "$CLAIMED/$RELEASE_MARKER" "staging" || die "could not mark $CLAIMED"
 }
 
@@ -487,8 +526,8 @@ find_entitlement_profile() {
 adopt_resources_entitlement() {
   release_root="$1"
   profile_name="$2"
-  $SUDO mkdir -p "$release_root/assets" \
-    && $SUDO cp "$release_root/resources/$profile_name" "$release_root/assets/$profile_name"
+  mkdir -p "$release_root/assets" \
+    && cp "$release_root/resources/$profile_name" "$release_root/assets/$profile_name"
 }
 
 # The one entitlement profile install.sh carries a fallback copy of,
@@ -535,26 +574,15 @@ adopt_builtin_entitlement() {
   release_root="$1"
   profile_name="$2"
   content="$(builtin_entitlement_profile "$profile_name")" || return 1
-  $SUDO mkdir -p "$release_root/assets" || return 1
-  printf '%s\n' "$content" | $SUDO tee "$release_root/assets/$profile_name" >/dev/null
+  mkdir -p "$release_root/assets" || return 1
+  printf '%s\n' "$content" >"$release_root/assets/$profile_name"
 }
 
 prepare_dirs() {
   if [ ! -e "$LIB_DIR" ] && [ ! -L "$LIB_DIR" ]; then
     LIB_CREATED=1
   fi
-  mkdir -p "$INSTALL_DIR" "$LIB_DIR" 2>/dev/null || true
-  # `mkdir -p` on an existing dir returns 0 regardless of ownership, so it
-  # can't double as a writability probe — test -w directly, then sudo-mkdir
-  # only on the not-writable path (e.g. MVM_INSTALL_DIR=/usr/local/bin).
-  if [ -d "$INSTALL_DIR" ] && [ -w "$INSTALL_DIR" ] \
-    && [ -d "$LIB_DIR" ] && [ -w "$LIB_DIR" ]; then
-    SUDO=""
-  else
-    warn "$INSTALL_DIR or $LIB_DIR not writable — using sudo"
-    SUDO="sudo"
-    $SUDO mkdir -p "$INSTALL_DIR" "$LIB_DIR"
-  fi
+  mkdir -p "$INSTALL_DIR" "$LIB_DIR" || die "could not create $INSTALL_DIR and $LIB_DIR"
   # Link targets are absolute, so resolve both directories once.
   LIB_DIR="$(cd "$LIB_DIR" && pwd -P)"
   INSTALL_DIR_PHYSICAL="$(cd "$INSTALL_DIR" && pwd -P)"
@@ -569,7 +597,7 @@ prepare_dirs() {
 
 acquire_lock() {
   LOCK="$LIB_DIR/.install.lock"
-  if ! $SUDO mkdir "$LOCK" 2>/dev/null; then
+  if ! mkdir "$LOCK" 2>/dev/null; then
     LOCK=""
     die "another install or uninstall is in progress (remove $LIB_DIR/.install.lock if none is)"
   fi
@@ -582,7 +610,7 @@ acquire_lock() {
 remove_stale_temp_links() {
   for entry in "$LIB_DIR"/*.mvm-new.[0-9]* "$INSTALL_DIR"/*.mvm-new.[0-9]*; do
     if [ -L "$entry" ]; then
-      $SUDO rm -f "$entry"
+      rm -f "$entry"
     fi
   done
 }
@@ -603,8 +631,8 @@ adopt_unversioned_install() {
   esac
   for name in $ADOPTABLE; do
     entry="$INSTALL_DIR/$name"
-    $SUDO rm -rf "${adopted_dir:?}/$name"
-    $SUDO cp -Rp "$entry" "$adopted_dir/$name" \
+    rm -rf "${adopted_dir:?}/$name"
+    cp -Rp "$entry" "$adopted_dir/$name" \
       || die "could not preserve $entry"
     ADOPTED="$ADOPTED $name"
   done
@@ -620,9 +648,9 @@ adopt_unversioned_install() {
 stage_release() {
   claim_release_dir "$VERSION"
   STAGE="$CLAIMED"
-  $SUDO cp -R "$SRC/." "$STAGE/" || die "could not copy the release into $STAGE"
+  cp -R "$SRC/." "$STAGE/" || die "could not copy the release into $STAGE"
   for payload in $PRUNE_PAYLOADS; do
-    $SUDO rm -rf "${STAGE:?}/$payload"
+    rm -rf "${STAGE:?}/$payload"
   done
   [ -x "$STAGE/mvmctl" ] || die "release is missing an executable mvmctl"
 }
@@ -686,7 +714,7 @@ sign_release() {
         profile="$STAGE/assets/$profile_name"
         ;;
     esac
-    output="$($SUDO codesign --sign - --force --entitlements "$profile" "$STAGE/$name" 2>&1)" \
+    output="$(codesign --sign - --force --entitlements "$profile" "$STAGE/$name" 2>&1)" \
       || die "codesign failed for $STAGE/$name: $output"
     say "Codesigned: $name"
   done
@@ -708,7 +736,7 @@ link_release() {
       printf '%s' "$previous_target" > "$TMP/replaced-links/$name"
     elif [ -d "$link" ]; then
       is_listed "$name" "$ADOPTED" || die "refusing to replace $link"
-      $SUDO rm -rf "$link"
+      rm -rf "$link"
     elif [ ! -e "$link" ]; then
       CREATED_LINKS="$CREATED_LINKS $name"
     fi
@@ -725,12 +753,12 @@ unlink_dropped_entries() {
     name="${link##*/}"
     if [ "$(readlink "$link")" = "$LIB_DIR/current/$name" ] \
       && [ ! -e "$LIB_DIR/current/$name" ]; then
-      $SUDO rm -f "$link"
+      rm -f "$link"
     fi
   done
   for name in $ADOPTED; do
     if [ -e "$INSTALL_DIR/$name" ] && [ ! -L "$INSTALL_DIR/$name" ]; then
-      $SUDO rm -rf "${INSTALL_DIR:?}/$name"
+      rm -rf "${INSTALL_DIR:?}/$name"
     fi
   done
 }
@@ -751,7 +779,7 @@ prune_releases() {
       kept=$((kept + 1))
       continue
     fi
-    $SUDO rm -rf "${LIB_DIR:?}/$name"
+    rm -rf "${LIB_DIR:?}/$name"
   done
 }
 
@@ -761,7 +789,7 @@ rollback() {
       replace_link "$PREVIOUS" "$LIB_DIR/current" \
         || warn "could not restore $LIB_DIR/current -> $PREVIOUS"
     else
-      $SUDO rm -f "$LIB_DIR/current"
+      rm -f "$LIB_DIR/current"
     fi
   fi
   for recorded in "$TMP/replaced-links"/*; do
@@ -772,11 +800,11 @@ rollback() {
   done
   for name in $CREATED_LINKS; do
     if [ -L "$INSTALL_DIR/$name" ]; then
-      $SUDO rm -f "$INSTALL_DIR/$name"
+      rm -f "$INSTALL_DIR/$name"
     fi
   done
   if [ -n "$STAGE" ]; then
-    $SUDO rm -rf "$STAGE"
+    rm -rf "$STAGE"
   fi
   if [ -n "$PREVIOUS" ]; then
     warn "install failed — $INSTALL_DIR/mvmctl still runs the previous release ($PREVIOUS)"
@@ -789,13 +817,13 @@ finish() {
     rollback || true
   fi
   if [ -n "$LOCK" ]; then
-    $SUDO rmdir "$LOCK" 2>/dev/null || true
+    rmdir "$LOCK" 2>/dev/null || true
   fi
   # A first install that failed leaves no library directory behind.
   if [ "$COMMITTED" != "1" ] && [ "$LIB_CREATED" = "1" ] && [ -n "$LOCK" ] \
     && [ ! -L "$LIB_DIR/current" ] && [ -z "$(list_releases)" ]; then
-    $SUDO rm -f "$LIB_DIR/$LIB_MARKER"
-    $SUDO rmdir "$LIB_DIR" 2>/dev/null || true
+    rm -f "$LIB_DIR/$LIB_MARKER"
+    rmdir "$LIB_DIR" 2>/dev/null || true
   fi
   rm -rf "$TMP"
   exit "$status"
@@ -1132,7 +1160,7 @@ uninstall_remove_state() {
 
 uninstall_cleanup() {
   if [ -n "$LOCK" ]; then
-    $SUDO rmdir "$LOCK" 2>/dev/null || true
+    rmdir "$LOCK" 2>/dev/null || true
   fi
 }
 
@@ -1140,8 +1168,76 @@ uninstall_run() {
   if [ "$DRY_RUN" = "1" ]; then
     say "would run: $*"
   else
-    $SUDO "$@"
+    "$@"
   fi
+}
+
+uninstall_install_files() {
+  for name in $LINKS; do
+    uninstall_run rm -f "$INSTALL_DIR/$name"
+  done
+  if [ "$HAS_CURRENT" = "1" ]; then
+    uninstall_run rm -f "$LIB_DIR/current"
+  fi
+  for name in $RELEASES; do
+    uninstall_run rm -rf "${LIB_DIR:?}/$name"
+  done
+  for name in $UNVERSIONED; do
+    uninstall_run rm -rf "${INSTALL_DIR:?}/$name"
+  done
+  if [ "$LIB_OURS" = "1" ]; then
+    uninstall_run rm -f "$LIB_DIR/$LIB_MARKER"
+  fi
+  if [ "$DRY_RUN" != "1" ]; then
+    if [ -n "$LOCK" ]; then
+      rmdir "$LOCK" 2>/dev/null || true
+      LOCK=""
+    fi
+    if [ "$LIB_OURS" = "1" ]; then
+      rmdir "$LIB_DIR" 2>/dev/null \
+        || warn "left $LIB_DIR in place: it holds files install.sh did not create"
+    fi
+  fi
+  if [ "$FOUND_INSTALL" = "1" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+      say "Would remove mvmctl from $INSTALL_DIR and $LIB_DIR."
+    else
+      say "Removed mvmctl from $INSTALL_DIR and $LIB_DIR."
+    fi
+  fi
+}
+
+uninstall_state_dir() {
+  [ -e "$STATE_DIR" ] || return 0
+  if [ "$PURGE" = "1" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+      say "would remove $STATE_PATH"
+    else
+      uninstall_remove_state
+    fi
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    say "Would keep $STATE_DIR (pass --purge to remove it)."
+    return 0
+  fi
+  refusal="$(uninstall_state_refusal)"
+  if [ -n "$refusal" ]; then
+    say "Kept $STATE_DIR: $refusal."
+    return 0
+  fi
+  answer=""
+  if [ -t 0 ]; then
+    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
+    read -r answer || answer=""
+  elif [ -t 1 ] && ( exec </dev/tty ) 2>/dev/null; then
+    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
+    read -r answer </dev/tty || answer=""
+  fi
+  case "$answer" in
+    y|Y|yes|YES) uninstall_remove_state ;;
+    *) say "Kept $STATE_DIR. Remove it with: install.sh uninstall --purge" ;;
+  esac
 }
 
 uninstall_main() {
@@ -1205,7 +1301,6 @@ uninstall_main() {
       die "refusing --purge of $STATE_DIR: $refusal. Nothing was removed."
     fi
   fi
-  SUDO=""
   LOCK=""
   trap uninstall_cleanup EXIT
   trap 'exit 130' INT
@@ -1261,17 +1356,15 @@ uninstall_main() {
   if [ "$FOUND_INSTALL" = "0" ] && { [ "$PURGE" != "1" ] || [ ! -e "$STATE_DIR" ]; }; then
     die "no mvmctl installation found in $INSTALL_DIR or $LIB_DIR. Set MVM_INSTALL_DIR and MVM_INSTALL_LIB_DIR to where it was installed."
   fi
-  if [ "$LIB_OURS" = "1" ] && [ ! -w "$LIB_DIR" ]; then
-    SUDO="sudo"
+  # Removing the install takes write access to it. Without that, the user's own
+  # daemons and state are still handled and the rest is left to its owner.
+  BLOCKED=0
+  if { [ "$LIB_OURS" = "1" ] && [ ! -w "$LIB_DIR" ]; } \
+    || { [ -n "$LINKS$UNVERSIONED" ] && [ ! -w "$INSTALL_DIR" ]; }; then
+    BLOCKED=1
   fi
-  if [ -n "$LINKS$UNVERSIONED" ] && [ ! -w "$INSTALL_DIR" ]; then
-    SUDO="sudo"
-  fi
-  if [ -n "$SUDO" ] && [ "$DRY_RUN" != "1" ]; then
-    warn "$INSTALL_DIR or $LIB_DIR not writable — using sudo"
-  fi
-  if [ "$LIB_OURS" = "1" ] && [ "$DRY_RUN" != "1" ]; then
-    if ! $SUDO mkdir "$LIB_DIR/.install.lock" 2>/dev/null; then
+  if [ "$LIB_OURS" = "1" ] && [ "$DRY_RUN" != "1" ] && [ "$BLOCKED" = "0" ]; then
+    if ! mkdir "$LIB_DIR/.install.lock" 2>/dev/null; then
       die "an install or uninstall is in progress (remove $LIB_DIR/.install.lock if none is)"
     fi
     LOCK="$LIB_DIR/.install.lock"
@@ -1314,69 +1407,18 @@ uninstall_main() {
       die "refusing to uninstall. Nothing was removed."
     fi
   fi
-
-  for name in $LINKS; do
-    uninstall_run rm -f "$INSTALL_DIR/$name"
-  done
-  if [ "$HAS_CURRENT" = "1" ]; then
-    uninstall_run rm -f "$LIB_DIR/current"
-  fi
-  for name in $RELEASES; do
-    uninstall_run rm -rf "${LIB_DIR:?}/$name"
-  done
-  for name in $UNVERSIONED; do
-    uninstall_run rm -rf "${INSTALL_DIR:?}/$name"
-  done
-  if [ "$LIB_OURS" = "1" ]; then
-    uninstall_run rm -f "$LIB_DIR/$LIB_MARKER"
-  fi
-  if [ "$DRY_RUN" != "1" ]; then
-    if [ -n "$LOCK" ]; then
-      $SUDO rmdir "$LOCK" 2>/dev/null || true
-      LOCK=""
-    fi
-    if [ "$LIB_OURS" = "1" ]; then
-      $SUDO rmdir "$LIB_DIR" 2>/dev/null \
-        || warn "left $LIB_DIR in place: it holds files install.sh did not create"
-    fi
-  fi
-  if [ "$FOUND_INSTALL" = "1" ]; then
-    if [ "$DRY_RUN" = "1" ]; then
-      say "Would remove mvmctl from $INSTALL_DIR and $LIB_DIR."
-    else
-      say "Removed mvmctl from $INSTALL_DIR and $LIB_DIR."
-    fi
-  fi
-  [ -e "$STATE_DIR" ] || return 0
-  if [ "$PURGE" = "1" ]; then
-    if [ "$DRY_RUN" = "1" ]; then
-      say "would remove $STATE_PATH"
-    else
-      uninstall_remove_state
-    fi
-    return 0
-  fi
+  [ "$BLOCKED" = "1" ] || uninstall_install_files
+  uninstall_state_dir
+  [ "$BLOCKED" = "1" ] || return 0
+  blocked="$INSTALL_DIR or $LIB_DIR is not writable by this user, and the installer never elevates"
+  admin="curl -fsSL https://runmvm.com/install.sh | MVM_INSTALL_DIR=$(shell_word "$INSTALL_DIR") MVM_INSTALL_LIB_DIR=$(shell_word "$LIB_DIR") sh -s -- uninstall"
   if [ "$DRY_RUN" = "1" ]; then
-    say "Would keep $STATE_DIR (pass --purge to remove it)."
+    warn "removing the install would be refused: $blocked. Stop any machines still running from it, then have an administrator run:
+  $admin"
     return 0
   fi
-  refusal="$(uninstall_state_refusal)"
-  if [ -n "$refusal" ]; then
-    say "Kept $STATE_DIR: $refusal."
-    return 0
-  fi
-  answer=""
-  if [ -t 0 ]; then
-    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
-    read -r answer || answer=""
-  elif [ -t 1 ] && ( exec </dev/tty ) 2>/dev/null; then
-    printf '[mvm] Also remove %s (machines, images, keys, audit logs)? [y/N] ' "$STATE_DIR"
-    read -r answer </dev/tty || answer=""
-  fi
-  case "$answer" in
-    y|Y|yes|YES) uninstall_remove_state ;;
-    *) say "Kept $STATE_DIR. Remove it with: install.sh uninstall --purge" ;;
-  esac
+  die "$blocked, so the install is still there. Stop any machines still running from it, then have an administrator run:
+  $admin"
 }
 
 if [ "${1:-}" = "uninstall" ]; then
@@ -1414,6 +1456,7 @@ ARCHIVE="mvmctl-${TARGET}.tar.gz"
 if [ -n "$MACOS_MAJOR" ] && [ "$MACOS_MAJOR" -lt 26 ]; then
   die "$UNSUPPORTED_HOST"
 fi
+require_writable_install
 
 # An explicit pin wins. Otherwise install the newest stable release; the baked
 # release is the fallback for a host that cannot reach the releases API (rate

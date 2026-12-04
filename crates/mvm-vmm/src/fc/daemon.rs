@@ -911,7 +911,7 @@ mod tests {
             "root keeps its records owner-only"
         );
         // Every launch line creates its log files owner-only; only root's
-        // payload also narrows the identity record it writes under sudo.
+        // payload also narrows the identity record it writes.
         let as_user = launch_script(
             "/p/i",
             "/p/i/fc.socket",
