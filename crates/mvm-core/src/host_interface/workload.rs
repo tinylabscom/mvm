@@ -125,6 +125,23 @@ pub enum WorkloadChange {
         workload: String,
         from_epoch: ExecutionEpoch,
     },
+    /// Admit a standby only if the workload is still at `from_epoch`.
+    AdmitStandby {
+        workload: String,
+        from_epoch: ExecutionEpoch,
+        self_promotes: bool,
+    },
+    /// Fence only if the workload is still at `from_epoch`.
+    Fence {
+        workload: String,
+        from_epoch: ExecutionEpoch,
+    },
+    /// Make the standby current in place of the fenced epoch.
+    Promote {
+        workload: String,
+        fenced_epoch: ExecutionEpoch,
+        standby_epoch: ExecutionEpoch,
+    },
 }
 
 /// The durable result of a commit: its sequence and the workload's entry.
@@ -287,6 +304,22 @@ impl WorkloadLedger {
         super::epoch_gate::decide(
             workload,
             self.entry(workload),
+            epoch,
+            super::epoch_gate::EpochOperation::Act,
+        )
+        .map(drop)
+    }
+
+    /// [`Self::authorize`] for a retention commit, the one thing a quarantined
+    /// workload still does. Every other refusal stands.
+    pub fn authorize_retention(&self, workload: &str, epoch: ExecutionEpoch) -> Result<(), Denial> {
+        let entry = WorkloadEntry {
+            quarantined: false,
+            ..self.entry(workload)
+        };
+        super::epoch_gate::decide(
+            workload,
+            entry,
             epoch,
             super::epoch_gate::EpochOperation::Act,
         )
@@ -625,6 +658,38 @@ mod tests {
             serde_json::from_slice::<WorkloadChange>(&serde_json::to_vec(&q).unwrap()).unwrap(),
             q
         );
+        for (kind, change) in [
+            (
+                "admit_standby",
+                WorkloadChange::AdmitStandby {
+                    workload: "a".into(),
+                    from_epoch: e(1),
+                    self_promotes: true,
+                },
+            ),
+            (
+                "fence",
+                WorkloadChange::Fence {
+                    workload: "a".into(),
+                    from_epoch: e(1),
+                },
+            ),
+            (
+                "promote",
+                WorkloadChange::Promote {
+                    workload: "a".into(),
+                    fenced_epoch: e(1),
+                    standby_epoch: e(2),
+                },
+            ),
+        ] {
+            let json = serde_json::to_string(&change).unwrap();
+            assert!(json.contains(&format!(r#""kind":"{kind}""#)), "{json}");
+            assert_eq!(
+                serde_json::from_str::<WorkloadChange>(&json).unwrap(),
+                change
+            );
+        }
         let commit = WorkloadCommit {
             sequence: 7,
             entry: WorkloadEntry::default(),

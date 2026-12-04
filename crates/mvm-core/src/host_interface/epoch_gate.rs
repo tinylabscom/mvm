@@ -24,9 +24,13 @@ use super::{
 pub enum EpochOperation {
     /// Anything only the unit's running copy may do.
     Act,
+    /// Read the unit's state cells, as its running copy or its standby.
     ReadCell,
+    /// A standby reporting that it is alive.
     SignalStandbyLiveness,
+    /// A self-promoting standby being told how the current copy is supervised.
     ReceiveSupervisionReport,
+    /// A self-promoting standby ordering itself current after a fence.
     OrderOwnPromotion,
 }
 
@@ -63,8 +67,9 @@ impl CommandGate {
         self.admit_for(unit, epoch, EpochOperation::Act)
     }
 
-    /// May `epoch` do `op` for `unit`? Returns the unit's current epoch, which
-    /// is not the caller's when a standby is allowed.
+    /// May `epoch` do `op` for `unit`? The number returned is the unit's
+    /// current epoch, which is not the caller's when a standby is allowed: never
+    /// use it to bind the caller.
     pub fn admit_for(
         &self,
         unit: &str,
@@ -303,6 +308,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn after_a_replacement_the_old_epoch_is_stale_for_every_operation() {
+        use EpochOperation::*;
+        let mut ledger = replaced(&["a"]);
+        ledger.admit_standby("a", true).unwrap();
+        for fenced in [false, true] {
+            if fenced {
+                ledger.fence("a", epoch(2)).unwrap();
+            }
+            let gate = CommandGate::new(ledger.clone());
+            for op in [
+                Act,
+                ReadCell,
+                SignalStandbyLiveness,
+                ReceiveSupervisionReport,
+                OrderOwnPromotion,
+            ] {
+                assert_eq!(
+                    gate.admit_for("a", epoch(1), op),
+                    Err(Denial::StaleEpoch { got: 1, current: 2 }),
+                    "fenced {fenced} {op:?}"
+                );
+            }
+            let current = gate.admit_for("a", epoch(2), Act);
+            let standby = gate.admit_for("a", epoch(3), ReadCell);
+            assert_eq!(standby, Ok(epoch(2)), "fenced {fenced}");
+            assert_eq!(
+                current,
+                if fenced {
+                    Err(Denial::EpochFenced(2))
+                } else {
+                    Ok(epoch(2))
+                }
+            );
         }
     }
 
