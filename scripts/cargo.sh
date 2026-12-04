@@ -21,6 +21,13 @@ else
 fi
 toolchain_bin="$(dirname "${cargo_bin}")"
 
+# `just setup toolchain` installs zig outside PATH; point cargo-zigbuild at it.
+zig_pin="$(sed -n 's/^zig = "\([^"]*\)"$/\1/p' "${workspace_root}/Cargo.toml")"
+pinned_zig="${HOME}/.local/share/mvm/toolchains/zig/${zig_pin}/ziglang/zig"
+if [[ -z "${CARGO_ZIGBUILD_ZIG_PATH:-}" && -x "${pinned_zig}" ]]; then
+  export CARGO_ZIGBUILD_ZIG_PATH="${pinned_zig}"
+fi
+
 PATH="${toolchain_bin}:${PATH}" \
 RUSTUP_TOOLCHAIN="${toolchain}" \
 RUSTC="${rustc_bin}" \
