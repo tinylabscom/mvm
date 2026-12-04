@@ -41,7 +41,14 @@ class PayloadToolchainTests(unittest.TestCase):
             (tools / "cargo-zigbuild").write_text(
                 f'#!/bin/sh\nprintf "cargo-zigbuild {pins["cargo-zigbuild"]}\\n"\n'
             )
-            (tools / "cargo").write_text("#!/bin/sh\nexit 99\n")
+            (tools / "cargo-nextest").write_text("#!/bin/sh\nexit 99\n")
+            # An older nextest than the floor, as a stale distro or shell package is.
+            (tools / "cargo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = nextest ]; then echo "cargo-nextest 0.9.1 (old)"; exit 0; fi\n'
+                'if [ "$1" = install ]; then shift; printf "%s\\n" "$@" > "$HOME/cargo-args"; exit 0; fi\n'
+                "exit 99\n"
+            )
             for tool in tools.iterdir():
                 tool.chmod(0o755)
 
@@ -63,6 +70,10 @@ class PayloadToolchainTests(unittest.TestCase):
             self.assertEqual(
                 (home / "pip-args").read_text().splitlines(),
                 ["--quiet", "--upgrade", "--target", str(target), f"ziglang=={pins['zig']}"],
+            )
+            self.assertEqual(
+                (home / "cargo-args").read_text().splitlines(),
+                ["cargo-nextest", "--version", pins["nextest-min"], "--locked"],
             )
 
     @unittest.skipUnless(

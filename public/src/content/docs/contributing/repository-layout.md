@@ -139,7 +139,7 @@ release evidence in
 | Workload-author library | `lib/default.nix`, `lib/mk-guest.nix`, `lib/mkFunctionWorkload.nix`, `lib/native-runtime.py` (and its `.md`), `lib/factories/`, `profiles/`, `wrappers/` | `mkGuest` stays in mvm (ADR-054 rule 5). Checked by `nix/tests/` and `tests/nix_flake_structure.rs`; `mvm-cli` also embeds the oneshot wrappers. |
 | Guest and host package builds | `packages/`, `lib/mvm-host-binaries.nix`, `lib/crates-io.nix`, `lib/workspace-filter.nix`, `lib/static-crates-cargo-deps.nix` | See below. `packages/libkrunfw.nix` stays in mvm by decision (ADR-054). |
 | Release packaging | `packaging/` (`release/`, `homebrew/`, `aur/`, `nixpkgs/`), `prebuilt-release.nix` | `packaging/` is run by `release.yml`, `ci.yml`, `ci-main.yml`, `revocations.yml` and the distro and Homebrew workflows. `prebuilt-release.nix` is read by the root `flake.nix` and repinned by `release.yml` and `just release`. Signing and verification paths; do not move. |
-| Host operations | `ops/` (bootstrap, systemd, Hetzner runners, permissions) | Scripts that mutate host state live here by rule; `workspace-shard.yml` runs `ops/hetzner/job-cleanup.sh`. |
+| Host operations | `ops/` (Hetzner runner upkeep, permissions) | Scripts that mutate host state live here by rule; `workspace-shard.yml` runs `ops/hetzner/job-cleanup.sh`. |
 | Examples | `examples/` | `llm-agent`, held by `crates/mvm-cli/tests/agent_workload_example.rs`. |
 | Flake entry | `flake.nix`, `flake.lock` | The library flake that workload flakes import. |
 

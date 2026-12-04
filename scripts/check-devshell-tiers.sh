@@ -2,8 +2,8 @@
 set -eu
 
 # Evaluates the root flake's dev shells; it builds nothing. Run it inside the
-# project builder VM, or on a host that already has Nix: the merge-queue Nix
-# flake check lane runs it on its runner.
+# project builder VM, or on a host that already has Nix: the Nix flake check
+# lane runs it on its runner after the merge.
 workspace_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "${workspace_root}"
 
