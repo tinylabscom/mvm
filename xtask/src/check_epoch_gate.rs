@@ -64,6 +64,12 @@ const GATE: &[Entry] = &[
 
 const AGREEMENT: &[Entry] = &[
     (
+        "crates/mvm-core/src/host_interface/workload.rs",
+        "promote",
+        1,
+        "a promotion order names the standby the record holds; currency is decided by the gate above it",
+    ),
+    (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "validate_bounds",
         1,

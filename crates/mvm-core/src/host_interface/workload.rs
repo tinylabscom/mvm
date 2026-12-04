@@ -62,6 +62,29 @@ pub fn archive_path_at(home: &Path) -> PathBuf {
 pub struct WorkloadEntry {
     pub epoch: ExecutionEpoch,
     pub quarantined: bool,
+    /// The current epoch has been fenced, which a promotion requires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fenced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<Standby>,
+}
+
+/// The epoch admitted to succeed a unit's current one. It is not current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Standby {
+    pub epoch: ExecutionEpoch,
+    pub self_promotes: bool,
+}
+
+impl WorkloadEntry {
+    /// One above every epoch issued for the unit, so none is issued twice.
+    fn next_epoch(&self) -> Result<ExecutionEpoch, Denial> {
+        let highest = self.standby.map_or(self.epoch, |s| s.epoch.max(self.epoch));
+        highest
+            .checked_next()
+            .ok_or(Denial::EpochExhausted(highest.get()))
+    }
 }
 
 impl Default for WorkloadEntry {
@@ -69,6 +92,8 @@ impl Default for WorkloadEntry {
         Self {
             epoch: ExecutionEpoch::FIRST,
             quarantined: false,
+            fenced: false,
+            standby: None,
         }
     }
 }
@@ -178,17 +203,74 @@ impl WorkloadLedger {
         self.0.entry(workload.to_owned()).or_default().quarantined = true;
     }
 
-    /// Authorize a fresh start under a new epoch; the old epoch is dead. An
-    /// epoch at the maximum is refused and the entry is left unchanged.
+    /// Authorize a fresh start under a new epoch; the old epoch and any
+    /// standby are dead. An exhausted epoch space is refused and the entry is
+    /// left unchanged.
     pub fn replace(&mut self, workload: &str) -> Result<ExecutionEpoch, Denial> {
-        let current = self.entry(workload).epoch;
-        let next = current
-            .checked_next()
-            .ok_or(Denial::EpochExhausted(current.get()))?;
-        let e = self.0.entry(workload.to_owned()).or_default();
-        e.epoch = next;
-        e.quarantined = false;
+        let next = self.entry(workload).next_epoch()?;
+        self.0.insert(
+            workload.to_owned(),
+            WorkloadEntry {
+                epoch: next,
+                ..WorkloadEntry::default()
+            },
+        );
         Ok(next)
+    }
+
+    /// Number a standby for `workload`, discarding any earlier one. The current
+    /// epoch stays current.
+    pub fn admit_standby(
+        &mut self,
+        workload: &str,
+        self_promotes: bool,
+    ) -> Result<ExecutionEpoch, Denial> {
+        let epoch = self.entry(workload).next_epoch()?;
+        self.0.entry(workload.to_owned()).or_default().standby = Some(Standby {
+            epoch,
+            self_promotes,
+        });
+        Ok(epoch)
+    }
+
+    /// Fence the current epoch. Repeating it changes nothing, and it never
+    /// makes the standby current.
+    pub fn fence(&mut self, workload: &str, epoch: ExecutionEpoch) -> Result<(), Denial> {
+        super::epoch_gate::admit_at(self.entry(workload).epoch, epoch)?;
+        self.0.entry(workload.to_owned()).or_default().fenced = true;
+        Ok(())
+    }
+
+    /// Make the standby current. The order names both epochs, so one issued
+    /// against an earlier state of the unit is refused.
+    pub fn promote(
+        &mut self,
+        workload: &str,
+        fenced: ExecutionEpoch,
+        standby: ExecutionEpoch,
+    ) -> Result<ExecutionEpoch, Denial> {
+        let entry = self.entry(workload);
+        if entry.quarantined {
+            return Err(Denial::WorkloadQuarantined(workload.to_owned()));
+        }
+        super::epoch_gate::admit_at(entry.epoch, fenced)?;
+        if !entry.fenced {
+            return Err(Denial::NotFenced(fenced.get()));
+        }
+        if entry.standby.is_none_or(|s| s.epoch != standby) {
+            return Err(Denial::NoStandby {
+                unit: workload.to_owned(),
+                got: standby.get(),
+            });
+        }
+        self.0.insert(
+            workload.to_owned(),
+            WorkloadEntry {
+                epoch: standby,
+                ..WorkloadEntry::default()
+            },
+        );
+        Ok(standby)
     }
 
     /// Local launch gate: refuses a quarantined workload. It cannot check
@@ -305,6 +387,102 @@ mod tests {
         let before = l.clone();
         assert_eq!(l.replace("a"), Err(Denial::EpochExhausted(u64::MAX)));
         assert_eq!(l, before, "the old epoch stays current and contained");
+    }
+
+    fn e(n: u64) -> ExecutionEpoch {
+        ExecutionEpoch::new(n).unwrap()
+    }
+
+    #[test]
+    fn a_standby_is_numbered_above_the_current_epoch_and_leaves_it_current() {
+        let mut l = WorkloadLedger::default();
+        assert_eq!(l.admit_standby("a", false), Ok(e(2)));
+        assert_eq!(l.entry("a").epoch, e(1));
+        assert_eq!(
+            l.admit_standby("a", false),
+            Ok(e(3)),
+            "a number is never reissued"
+        );
+    }
+
+    #[test]
+    fn promotion_needs_a_fence_and_names_both_epochs() {
+        let mut l = WorkloadLedger::default();
+        l.admit_standby("a", false).unwrap();
+        assert_eq!(l.promote("a", e(1), e(2)), Err(Denial::NotFenced(1)));
+        l.fence("a", e(1)).unwrap();
+        l.fence("a", e(1)).unwrap();
+        assert_eq!(l.entry("a").epoch, e(1), "a fence promotes nobody");
+        assert_eq!(
+            l.promote("a", e(1), e(3)),
+            Err(Denial::NoStandby {
+                unit: "a".into(),
+                got: 3
+            })
+        );
+        assert_eq!(l.promote("a", e(1), e(2)), Ok(e(2)));
+        let entry = l.entry("a");
+        assert!(!entry.fenced && entry.standby.is_none());
+        assert_eq!(
+            l.promote("a", e(1), e(2)),
+            Err(Denial::StaleEpoch { got: 1, current: 2 })
+        );
+    }
+
+    #[test]
+    fn fencing_an_epoch_that_is_not_current_is_refused_and_records_nothing() {
+        let mut l = WorkloadLedger::default();
+        assert_eq!(
+            l.fence("a", e(2)),
+            Err(Denial::EpochNotPromoted { got: 2, current: 1 })
+        );
+        assert!(!l.knows("a"));
+    }
+
+    #[test]
+    fn replace_discards_the_standby_and_issues_a_number_above_it() {
+        let mut l = WorkloadLedger::default();
+        l.admit_standby("a", false).unwrap();
+        l.fence("a", e(1)).unwrap();
+        assert_eq!(l.replace("a"), Ok(e(3)));
+        let entry = l.entry("a");
+        assert!(!entry.fenced && entry.standby.is_none());
+    }
+
+    #[test]
+    fn a_quarantined_unit_is_not_promoted() {
+        let mut l = WorkloadLedger::default();
+        l.admit_standby("a", false).unwrap();
+        l.fence("a", e(1)).unwrap();
+        l.quarantine("a");
+        assert_eq!(
+            l.promote("a", e(1), e(2)),
+            Err(Denial::WorkloadQuarantined("a".into()))
+        );
+    }
+
+    #[test]
+    fn an_exhausted_epoch_space_refuses_and_changes_nothing() {
+        let mut l: WorkloadLedger = serde_json::from_str(&format!(
+            r#"{{"a":{{"epoch":1,"quarantined":false,"standby":{{"epoch":{},"self_promotes":false}}}}}}"#,
+            u64::MAX
+        ))
+        .unwrap();
+        let before = l.clone();
+        assert_eq!(l.replace("a"), Err(Denial::EpochExhausted(u64::MAX)));
+        assert_eq!(
+            l.admit_standby("a", false),
+            Err(Denial::EpochExhausted(u64::MAX))
+        );
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn a_ledger_without_the_new_fields_round_trips_unchanged() {
+        let old = r#"{"a":{"epoch":2,"quarantined":false}}"#;
+        let l: WorkloadLedger = serde_json::from_str(old).unwrap();
+        assert!(!l.entry("a").fenced && l.entry("a").standby.is_none());
+        assert_eq!(serde_json::to_string(&l).unwrap(), old);
     }
 
     fn write(path: &Path, bytes: &[u8]) {
