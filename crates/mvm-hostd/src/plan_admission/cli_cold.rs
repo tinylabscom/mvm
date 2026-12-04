@@ -264,6 +264,7 @@ pub fn claim_prepared_cli_cold<C>(
         admitted,
         config,
         verified_runtime.as_deref(),
+        Some(&emitter),
         ctx,
         handle,
     ) {

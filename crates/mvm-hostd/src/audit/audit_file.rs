@@ -49,6 +49,8 @@ use serde::{Deserialize, Serialize};
 use crate::audit::signer::{AuditError, AuditSigner, PlanAuditEntry, SignedEnvelope};
 use mvm_contract::verify::{hash_line, seal, signed_bytes_for};
 
+mod rotation;
+
 /// Test-only, thread-scoped syscall failures; never enabled by environment.
 #[cfg(test)]
 pub(crate) mod write_faults {
@@ -57,6 +59,10 @@ pub(crate) mod write_faults {
     pub(crate) enum Boundary {
         PartialAppend,
         Sync,
+        RotationSegmentSync,
+        RotationDirectorySync,
+        RequiredDirectorySync,
+        AuditAncestorSync,
     }
     thread_local! { static STATE: Cell<Option<(Boundary, bool)>> = const { Cell::new(None) }; }
     pub(crate) struct Guard(Option<(Boundary, bool)>);
@@ -387,7 +393,51 @@ impl FileAuditSigner {
     }
 }
 
+fn before_append(error: AuditError) -> AuditError {
+    match error {
+        AuditError::Io(reason) => AuditError::BeforeAppend(reason),
+        other => other,
+    }
+}
+
 impl FileAuditSigner {
+    /// Commit the pathname that locates an already-synced required entry.
+    pub(crate) fn sync_chain_directory(&self, tenant: &str) -> Result<(), AuditError> {
+        let path = self.tenant_path(tenant);
+        let parent = path
+            .parent()
+            .ok_or_else(|| AuditError::Io("audit chain has no parent directory".into()))?;
+        #[cfg(test)]
+        if write_faults::take(write_faults::Boundary::RequiredDirectorySync) {
+            return Err(AuditError::Io(
+                "injected required directory sync failure".into(),
+            ));
+        }
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| AuditError::Io(format!("syncing {}: {e}", parent.display())))?;
+        // A required file barrier and audit-directory sync do not commit the
+        // audit directory's own name. Sync every resolved ancestor, even on
+        // retry after a failed barrier left the directory physically present.
+        // Best-effort callers never require read access to these ancestors.
+        let resolved = std::fs::canonicalize(parent)
+            .map_err(|e| AuditError::Io(format!("resolving {}: {e}", parent.display())))?;
+        let mut ancestor = resolved.parent();
+        while let Some(dir) = ancestor {
+            #[cfg(test)]
+            if write_faults::take(write_faults::Boundary::AuditAncestorSync) {
+                return Err(AuditError::Io(
+                    "injected audit ancestor directory sync failure".into(),
+                ));
+            }
+            std::fs::File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| AuditError::Io(format!("syncing {}: {e}", dir.display())))?;
+            ancestor = dir.parent();
+        }
+        Ok(())
+    }
+
     /// fsync every file still carrying deferred entries.
     ///
     /// A deferred entry is already written; this is what makes it survive the
@@ -516,8 +566,17 @@ impl FileAuditSigner {
         // between our last in-memory snapshot and this call. The in-memory
         // cursor cache stays a fast-path hint; restoration here is the source
         // of truth.
-        let prev_hash = self.restore_cursor(path)?;
-        self.write_signed(path, entry, prev_hash, sync_policy_for(&entry.event))
+        let prev_hash = self.restore_cursor(path).map_err(before_append)?;
+        self.write_signed(path, entry, prev_hash, sync_policy_for(&entry.event), false)
+    }
+
+    fn append_locked_required(
+        &self,
+        path: &Path,
+        entry: &PlanAuditEntry,
+    ) -> Result<[u8; 32], AuditError> {
+        let prev_hash = self.restore_cursor(path).map_err(before_append)?;
+        self.write_signed(path, entry, prev_hash, SyncPolicy::Barrier, true)
     }
 
     /// Atomic primary-chain recovery publication. The lifecycle caller must
@@ -580,12 +639,16 @@ impl FileAuditSigner {
         entry: &PlanAuditEntry,
         prev_hash: [u8; 32],
         sync: SyncPolicy,
+        required: bool,
     ) -> Result<[u8; 32], AuditError> {
         let envelope = seal(entry.clone(), prev_hash, &self.signing_key).map_err(|e| match e {
-            mvm_contract::verify::SealError::Serialize(err) => AuditError::Io(err.to_string()),
+            mvm_contract::verify::SealError::Serialize(err) => {
+                AuditError::BeforeAppend(err.to_string())
+            }
             mvm_contract::verify::SealError::Sign(reason) => AuditError::Seal(reason),
         })?;
-        let line = serde_json::to_string(&envelope).map_err(|e| AuditError::Io(e.to_string()))?;
+        let line = serde_json::to_string(&envelope)
+            .map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         let new_hash = hash_line(line.as_bytes());
 
         let mut file = OpenOptions::new()
@@ -604,9 +667,9 @@ impl FileAuditSigner {
         // is the evidence that a tamper would have to defeat, so a crash must
         // not be able to produce a tamper's signature.
         //
-        // The fsync is what makes "the emitter returned Ok" mean the record
-        // survives the machine losing power, which is the property every
-        // admission decision downstream is assuming.
+        // A barrier fsync makes an authorizing record durable before the
+        // action it permits. Deferred records only reach that point at a later
+        // barrier or explicit flush; successful emission alone is not enough.
         let mut record = line.into_bytes();
         record.push(b'\n');
         #[cfg(test)]
@@ -632,7 +695,9 @@ impl FileAuditSigner {
         // and its flush checked, before that action. It relaxes only *how many
         // times* the same file is synced to get there.
         let sync = match sync {
-            SyncPolicy::Barrier if self.batching.load(Ordering::SeqCst) => SyncPolicy::Deferred,
+            SyncPolicy::Barrier if self.batching.load(Ordering::SeqCst) && !required => {
+                SyncPolicy::Deferred
+            }
             other => other,
         };
         match sync {
@@ -656,109 +721,6 @@ impl FileAuditSigner {
             }
         }
         Ok(new_hash)
-    }
-
-    /// A handoff record, which belongs to the chain's structure rather than to
-    /// any plan. Uses the same unbound sentinels every other non-plan-bound
-    /// event uses, so `plan_id == UNBOUND_PLAN_ID` keeps meaning exactly one
-    /// thing across the whole stream.
-    fn handoff_entry(
-        &self,
-        tenant: &mvm_core::plan::TenantId,
-        event: &str,
-        labels: std::collections::BTreeMap<String, String>,
-    ) -> PlanAuditEntry {
-        PlanAuditEntry {
-            timestamp: mvm_core::util::time::utc_timestamp_now(),
-            tenant: tenant.clone(),
-            plan_id: mvm_core::plan::PlanId(
-                crate::audit::audit_recorder::UNBOUND_PLAN_ID.to_string(),
-            ),
-            plan_version: 0,
-            bundle_id: None,
-            bundle_version: None,
-            image_name: crate::audit::audit_recorder::UNBOUND_IMAGE_NAME.to_string(),
-            image_sha256: crate::audit::audit_recorder::UNBOUND_IMAGE_SHA256.to_string(),
-            event: event.to_string(),
-            caller_commitment: None,
-            labels,
-        }
-    }
-
-    /// The sequence number of the segment currently in `active`.
-    ///
-    /// A file whose first line is a continuation says so itself; anything else
-    /// is the genesis segment. Read back off disk rather than cached so a
-    /// second writer's rotation is visible to this one.
-    fn active_segment_seq(active: &Path) -> Result<u64, AuditError> {
-        let content = std::fs::read_to_string(active).map_err(|e| AuditError::Io(e.to_string()))?;
-        let Some(first) = content.lines().find(|l| !l.is_empty()) else {
-            return Ok(1);
-        };
-        Ok(serde_json::from_str::<SignedEnvelope>(first)
-            .ok()
-            .and_then(|e| mvm_core::audit_verify::segment::continuation_from_entry(&e.entry))
-            .map_or(1, |c| c.segment))
-    }
-
-    /// Seal the active segment and open its successor. Assumes the chain lock
-    /// is held.
-    ///
-    /// Ordering is seal (fsynced) → rename → continue. A crash anywhere in that
-    /// sequence leaves a state [`Self::recover_active`] can finish, and never
-    /// leaves a sealed segment that nothing points at.
-    fn rotate(&self, active: &Path, tenant: &mvm_core::plan::TenantId) -> Result<(), AuditError> {
-        let seq = Self::active_segment_seq(active)?;
-        let base = Self::segment_base(active);
-        let content = std::fs::read_to_string(active).map_err(|e| AuditError::Io(e.to_string()))?;
-        // Counting this segment's own sealing record, which is about to be
-        // appended, so the number a successor cross-checks needs no adjustment
-        // at the reading end.
-        let entries = content.lines().filter(|l| !l.is_empty()).count() as u64 + 1;
-
-        let sealed = mvm_core::audit_verify::segment::Sealed {
-            segment: seq,
-            next_segment: seq + 1,
-            entries,
-        };
-        let seal_entry = self.handoff_entry(
-            tenant,
-            mvm_core::audit_verify::segment::CHAIN_SEALED,
-            mvm_core::audit_verify::segment::sealed_labels(seq, entries),
-        );
-        let tip = self.append_locked(active, &seal_entry)?;
-
-        let sealed_path =
-            active.with_file_name(mvm_core::config::audit_segment_file_name(&base, seq));
-        std::fs::rename(active, &sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
-        self.pending_sync
-            .lock()
-            .expect("pending_sync poisoned")
-            .remove(active);
-
-        self.write_continuation(active, tenant, &sealed, tip)
-    }
-
-    /// Open a fresh active segment continuing `sealed`.
-    fn write_continuation(
-        &self,
-        active: &Path,
-        tenant: &mvm_core::plan::TenantId,
-        sealed: &mvm_core::audit_verify::segment::Sealed,
-        tip: [u8; 32],
-    ) -> Result<(), AuditError> {
-        let entry = self.handoff_entry(
-            tenant,
-            mvm_core::audit_verify::segment::CHAIN_CONTINUED,
-            mvm_core::audit_verify::segment::continuation_labels(sealed, tip),
-        );
-        // The one append in this file that signs against a hash it did not read
-        // off the file being written: the seed is the *previous* segment's tip.
-        // Always a barrier, because everything appended after this depends on
-        // it being the file's first line, so it must not be able to arrive
-        // second.
-        self.write_signed(active, &entry, tip, SyncPolicy::Barrier)
-            .map(|_| ())
     }
 
     /// Preview evidence pins under the chain lock. This does not authorize a
@@ -890,7 +852,7 @@ impl FileAuditSigner {
         // Barrier: the record must be durable before the files it explains stop
         // existing.
         let prev = self.restore_cursor(&active)?;
-        self.write_signed(&active, &entry, prev, SyncPolicy::Barrier)?;
+        self.write_signed(&active, &entry, prev, SyncPolicy::Barrier, false)?;
 
         for seq in floor..=through {
             let path = dir.join(mvm_core::config::audit_segment_file_name(&base, seq));
@@ -911,90 +873,21 @@ impl FileAuditSigner {
             })?;
         Ok(pruned)
     }
+}
 
-    /// Finish an interrupted rotation.
-    ///
-    /// A crash between the rename and the continuation write leaves a sealed
-    /// segment and no active file. Without this, the next append would find an
-    /// absent file, seed from genesis, and start a fresh chain that claims to
-    /// be the beginning of history — silently orphaning every sealed segment
-    /// behind it, each of which still verifies perfectly alone. That is the one
-    /// failure mode of this design that would destroy evidence without anyone
-    /// getting an error, so it is repaired before any append rather than
-    /// detected afterwards.
-    fn recover_active(
+impl FileAuditSigner {
+    pub(crate) async fn sign_and_emit_required(
         &self,
-        active: &Path,
-        tenant: &mvm_core::plan::TenantId,
+        entry: &PlanAuditEntry,
     ) -> Result<(), AuditError> {
-        let live = std::fs::metadata(active).map(|m| m.len()).unwrap_or(0);
-        if live > 0 {
-            return Ok(());
-        }
-        let base = Self::segment_base(active);
-        let dir = active.parent().unwrap_or(Path::new("."));
-        let Some((seq, sealed_path)) = highest_sealed_segment(dir, &base)? else {
-            // No sealed segments: this really is a fresh genesis chain.
-            return Ok(());
-        };
-        let content =
-            std::fs::read_to_string(&sealed_path).map_err(|e| AuditError::Io(e.to_string()))?;
-        let Some(last) = content.lines().rfind(|l| !l.is_empty()) else {
-            return Ok(());
-        };
-        let envelope: SignedEnvelope =
-            serde_json::from_str(last).map_err(|e| AuditError::Io(e.to_string()))?;
-        let Some(sealed) = mvm_core::audit_verify::segment::sealed_from_entry(&envelope.entry)
-        else {
-            // The newest segment on disk does not end with a sealing record, so
-            // it was never retired. Refuse rather than guess: appending a
-            // continuation onto an unsealed predecessor would fabricate a
-            // handoff the writer never made.
-            return Err(AuditError::Io(format!(
-                "audit segment {} is the newest on disk but carries no sealing record; \
-                 refusing to continue a chain that was never sealed",
-                sealed_path.display()
-            )));
-        };
-        if sealed.segment != seq {
-            return Err(AuditError::Io(format!(
-                "audit segment {} seals segment {} but is filed as {seq}",
-                sealed_path.display(),
-                sealed.segment
-            )));
-        }
-        self.write_continuation(active, tenant, &sealed, hash_line(last.as_bytes()))
+        self.sign_and_emit_with(entry, true).await
     }
-}
 
-/// The highest-numbered sealed segment for `base` in `dir`, if any.
-pub(crate) fn highest_sealed_segment(
-    dir: &Path,
-    base: &str,
-) -> Result<Option<(u64, PathBuf)>, AuditError> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(AuditError::Io(e.to_string())),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| AuditError::Io(e.to_string()))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(seq) = mvm_core::config::audit_segment_seq(name, base) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(b, _)| seq > *b) {
-            best = Some((seq, entry.path()));
-        }
-    }
-    Ok(best)
-}
-
-#[async_trait]
-impl AuditSigner for FileAuditSigner {
-    async fn sign_and_emit(&self, entry: &PlanAuditEntry) -> Result<(), AuditError> {
+    async fn sign_and_emit_with(
+        &self,
+        entry: &PlanAuditEntry,
+        required: bool,
+    ) -> Result<(), AuditError> {
         let tenant = entry.tenant.0.clone();
         let path = self.tenant_path(&tenant);
         let cursor_key = self
@@ -1017,24 +910,39 @@ impl AuditSigner for FileAuditSigner {
             } else {
                 mvm_core::config::create_private_dir_resolved(parent)
             };
-            prepared.map_err(|e| AuditError::Io(e.to_string()))?;
+            prepared.map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         }
-        let _lock = Self::acquire_lock(&path)?;
+        let _lock = Self::acquire_lock(&path).map_err(before_append)?;
 
         self.recover_active(&path, &entry.tenant)?;
 
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let len = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(AuditError::BeforeAppend(error.to_string())),
+        };
         if self.rotation.should_rotate(len) {
             self.rotate(&path, &entry.tenant)?;
         }
 
-        let new_hash = self.append_locked(&path, entry)?;
+        let new_hash = if required {
+            self.append_locked_required(&path, entry)?
+        } else {
+            self.append_locked(&path, entry)?
+        };
         self.cursors
             .lock()
             .expect("cursors poisoned")
             .insert(cursor_key, new_hash);
         Ok(())
         // `_lock` drop releases the flock here.
+    }
+}
+
+#[async_trait]
+impl AuditSigner for FileAuditSigner {
+    async fn sign_and_emit(&self, entry: &PlanAuditEntry) -> Result<(), AuditError> {
+        self.sign_and_emit_with(entry, false).await
     }
 }
 
@@ -1408,112 +1316,13 @@ mod tests {
         assert!(usable_resume(Some(&checkpoint), 3).is_none());
     }
 
-    mod highest_sealed_segment_tests {
-        use super::super::highest_sealed_segment;
-        use mvm_core::config::audit_segment_file_name;
-
-        /// Write the named segments and return the directory holding them.
-        fn dir_with(base: &str, seqs: &[u64]) -> tempfile::TempDir {
-            let dir = tempfile::tempdir().expect("tempdir");
-            for seq in seqs {
-                std::fs::write(
-                    dir.path().join(audit_segment_file_name(base, *seq)),
-                    b"{}\n",
-                )
-                .expect("write segment");
-            }
-            dir
-        }
-
-        /// The point of the function: the *highest* sequence wins.
-        ///
-        /// This kills a sign flip (`>` becoming `<`) but deliberately does not
-        /// claim to kill `>` becoming `==`. Under `==` the function keeps
-        /// whatever `read_dir` yields first, and `read_dir` order is
-        /// unspecified — a test asserting otherwise would pass or fail on the
-        /// filesystem's whim, which is worse than not asserting it. That
-        /// mutant is declared an accepted miss with the reason spelled out.
-        #[test]
-        fn the_highest_sequence_wins_not_the_lowest() {
-            let dir = dir_with("local", &[3, 1, 7, 2]);
-            let (seq, path) = highest_sealed_segment(dir.path(), "local")
-                .expect("scan")
-                .expect("a segment exists");
-            assert_eq!(seq, 7);
-            assert!(path.ends_with(audit_segment_file_name("local", 7)));
-        }
-
-        /// One segment is the degenerate case the comparison never runs on.
-        #[test]
-        fn a_lone_segment_is_the_highest() {
-            let dir = dir_with("local", &[4]);
-            let (seq, _) = highest_sealed_segment(dir.path(), "local")
-                .expect("scan")
-                .expect("a segment exists");
-            assert_eq!(seq, 4);
-        }
-
-        /// A tenant whose name prefixes another must not adopt its segments —
-        /// `local` and `local-two` share a prefix but not a chain.
-        #[test]
-        fn segments_of_a_similarly_named_tenant_are_not_adopted() {
-            let dir = dir_with("local", &[2]);
-            std::fs::write(
-                dir.path().join(audit_segment_file_name("local-two", 9)),
-                b"{}\n",
-            )
-            .expect("write other tenant");
-
-            let (seq, _) = highest_sealed_segment(dir.path(), "local")
-                .expect("scan")
-                .expect("a segment exists");
-            assert_eq!(seq, 2, "9 belongs to local-two");
-        }
-
-        #[test]
-        fn an_empty_directory_has_no_sealed_segment() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            assert!(
-                highest_sealed_segment(dir.path(), "local")
-                    .expect("scan")
-                    .is_none()
-            );
-        }
-
-        /// A missing directory is not an error — a chain that never rotated
-        /// has no segment directory to read.
-        #[test]
-        fn a_missing_directory_reports_no_segment_rather_than_failing() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let gone = dir.path().join("never-created");
-            assert!(
-                highest_sealed_segment(&gone, "local")
-                    .expect("scan")
-                    .is_none()
-            );
-        }
-
-        /// Files that are not segments of this chain are skipped, including
-        /// the active chain file itself.
-        #[test]
-        fn non_segment_files_are_ignored() {
-            let dir = dir_with("local", &[1]);
-            for junk in ["local.jsonl", "local.seg-notanumber.jsonl", "README.md"] {
-                std::fs::write(dir.path().join(junk), b"x").expect("write junk");
-            }
-            let (seq, _) = highest_sealed_segment(dir.path(), "local")
-                .expect("scan")
-                .expect("a segment exists");
-            assert_eq!(seq, 1);
-        }
-    }
     use rand::Rng;
 
     use ed25519_dalek::SigningKey;
     use mvm_core::plan::{PlanId, TenantId};
     use std::collections::BTreeMap;
 
-    fn fresh_key() -> SigningKey {
+    pub(super) fn fresh_key() -> SigningKey {
         {
             let mut __ed_seed = [0u8; 32];
             rand::rng().fill_bytes(&mut __ed_seed);
@@ -1521,7 +1330,7 @@ mod tests {
         }
     }
 
-    fn make_entry(tenant: &str, event: &str) -> PlanAuditEntry {
+    pub(super) fn make_entry(tenant: &str, event: &str) -> PlanAuditEntry {
         PlanAuditEntry {
             timestamp: mvm_core::util::time::utc_timestamp_now(),
             tenant: TenantId(tenant.to_string()),
@@ -2508,6 +2317,50 @@ mod tests {
     /// would make it a weakening rather than an optimization.
     mod barrier_batching {
         use super::*;
+
+        #[test]
+        fn first_use_requires_a_durable_parent_even_on_retry() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let root = tempfile::tempdir().unwrap();
+            let audit_dir = root.path().join("intermediate/audit");
+            let key = fresh_key();
+
+            for _ in 0..2 {
+                let signer = FileAuditSigner::open(key.clone(), &audit_dir).unwrap();
+                let fault = write_faults::Guard::arm(write_faults::Boundary::AuditAncestorSync);
+                assert!(
+                    signer.sync_chain_directory("local").is_err(),
+                    "an uncommitted audit directory cannot be used"
+                );
+                assert!(fault.consumed());
+            }
+            assert!(audit_dir.is_dir(), "retry must see the existing path");
+            FileAuditSigner::open(key, &audit_dir)
+                .unwrap()
+                .sync_chain_directory("local")
+                .unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn best_effort_signer_can_live_beneath_a_traverse_only_ancestor() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let root = tempfile::tempdir().unwrap();
+            let traverse = root.path().join("traverse");
+            let audit_dir = traverse.join("audit");
+            std::fs::create_dir(&traverse).unwrap();
+            std::fs::create_dir(&audit_dir).unwrap();
+            std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let opened = FileAuditSigner::open(fresh_key(), &audit_dir);
+            let required = opened
+                .as_ref()
+                .map(|signer| signer.sync_chain_directory("local"));
+            std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(opened.is_ok(), "best-effort signer must still open");
+            assert!(matches!(required, Ok(Err(_))), "required sync must refuse");
+        }
 
         #[test]
         fn a_batch_writes_every_record_and_leaves_none_unsynced() {

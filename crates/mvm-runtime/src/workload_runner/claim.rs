@@ -22,6 +22,16 @@ use crate::workload_runner::runner::{
     NetworkEndpointSpawnRequest, NetworkEndpointSpawner, TelemetryStart,
 };
 
+/// Whether this workload has any capability that requires a network endpoint.
+#[must_use]
+pub fn needs_endpoint(
+    secrets: &[SecretBinding],
+    policy: &NetworkPolicy,
+    ingress: &[mvm_core::plan::IngressMapping],
+) -> bool {
+    !secrets.is_empty() || policy.admits_outbound() || !ingress.is_empty()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClaimRefusal {
     #[error("parent is not in a claimable state")]
@@ -324,10 +334,16 @@ impl<'a> ClaimGuards<'a> {
             actor: inputs.actor,
             identity: inputs.identity,
         };
-        if inputs.secrets.is_empty()
-            && !inputs.network_policy.admits_outbound()
-            && inputs.ingress.is_empty()
-        {
+        if !needs_endpoint(inputs.secrets, inputs.network_policy, inputs.ingress) {
+            if let Some(plan) = inputs
+                .audit
+                .and_then(mvm_core::audit_sink::AuditContext::plan)
+            {
+                anyhow::ensure!(
+                    !needs_endpoint(&plan.secrets, inputs.network_policy, &plan.ingress),
+                    "the admitted plan requires an endpoint, but the runtime inputs would omit it"
+                );
+            }
             let identity_drive = self.spawner.prepare_identity(&request)?;
             // No endpoint, but still a VM-lifetime collector: telemetry does
             // not depend on whether the workload has egress to mediate.
@@ -633,6 +649,36 @@ mod tests {
                     .as_path()
             )
         );
+    }
+
+    #[test]
+    fn admitted_secret_cannot_be_dropped_to_skip_the_endpoint() {
+        let spawner = FakeSpawner::default();
+        let guards = ClaimGuards::new(&spawner);
+        let state = tempfile::tempdir().unwrap();
+        let redaction = RedactionPolicy::default();
+        let policy = NetworkPolicy::deny_all();
+        let mut plan = mvm_core::plan::test_support::PlanFixture::new().build();
+        plan.secrets.push(mvm_core::plan::SecretBinding {
+            name: "API_KEY".into(),
+            source: mvm_core::plan::SecretSource::Keystore {
+                address: "test-key".into(),
+            },
+            destinations: Vec::new(),
+            approval_required: false,
+        });
+        let audit = mvm_core::audit_sink::AuditContext::Workload {
+            plan: Box::new(plan),
+        };
+        let mut inputs = endpoint_inputs(state.path(), &redaction, &policy);
+        inputs.audit = Some(&audit);
+        let error = match guards.spawn_endpoint(&VmId("child-with-secret".into()), &inputs) {
+            Ok(_) => panic!("lost runtime secret must not skip admitted endpoint"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("admitted plan requires an endpoint"));
+        assert!(spawner.seen_vm.lock().unwrap().is_none());
+        assert!(spawner.identity_vm.lock().unwrap().is_none());
     }
 
     #[test]
