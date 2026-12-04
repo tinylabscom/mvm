@@ -306,6 +306,7 @@ fn is_definitive(refusal: &HostInterfaceError) -> bool {
         HostInterfaceError::Denied(
             Denial::StaleEpoch { .. }
                 | Denial::EpochNotPromoted { .. }
+                | Denial::EpochFenced(_)
                 | Denial::WorkloadQuarantined(_)
         )
     )
@@ -377,6 +378,12 @@ mod tests {
             Err(HostInterfaceError::Denied(denial)) => denial,
             other => panic!("expected a denial, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_fenced_epoch_is_definitive_and_an_unreadable_ledger_is_not() {
+        assert!(is_definitive(&Denial::EpochFenced(1).into()));
+        assert!(!is_definitive(&Denial::StateUnreadable("x".into()).into()));
     }
 
     #[test]

@@ -360,8 +360,8 @@ impl LivenessDeadlines<'_> {
                     store(&path, &deadlines)?;
                     continue;
                 }
-                // Quarantined, so already refused everything: a replacement
-                // would lift the quarantine. Kept until the operator acts.
+                // Quarantined or fenced, so already refused: a replacement would
+                // lift either. Kept until the record changes.
                 Err(_) => continue,
             };
             let expiry = Expiry {

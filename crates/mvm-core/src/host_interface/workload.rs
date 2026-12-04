@@ -257,7 +257,7 @@ impl WorkloadLedger {
         if !entry.fenced {
             return Err(Denial::NotFenced(fenced.get()));
         }
-        if entry.standby.is_none_or(|s| s.epoch != standby) {
+        if super::epoch_gate::admitted_standby(entry).is_none_or(|s| s.epoch != standby) {
             return Err(Denial::NoStandby {
                 unit: workload.to_owned(),
                 got: standby.get(),
@@ -284,7 +284,13 @@ impl WorkloadLedger {
     /// May `workload` start presenting `epoch`? This is the epoch gate's rule
     /// ([`super::epoch_gate::CommandGate`]) applied to this ledger.
     pub fn authorize(&self, workload: &str, epoch: ExecutionEpoch) -> Result<(), Denial> {
-        super::epoch_gate::decide(workload, self.entry(workload), epoch).map(drop)
+        super::epoch_gate::decide(
+            workload,
+            self.entry(workload),
+            epoch,
+            super::epoch_gate::EpochOperation::Act,
+        )
+        .map(drop)
     }
 }
 
@@ -437,6 +443,36 @@ mod tests {
             Err(Denial::EpochNotPromoted { got: 2, current: 1 })
         );
         assert!(!l.knows("a"));
+    }
+
+    #[test]
+    fn a_superseded_standby_cannot_be_promoted() {
+        let mut l = WorkloadLedger::default();
+        let first = l.admit_standby("a", false).unwrap();
+        l.admit_standby("a", false).unwrap();
+        l.fence("a", e(1)).unwrap();
+        assert_eq!(
+            l.promote("a", e(1), first),
+            Err(Denial::NoStandby {
+                unit: "a".into(),
+                got: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_fenced_unit_without_a_standby_is_not_promoted() {
+        let mut l = WorkloadLedger::default();
+        l.fence("a", e(1)).unwrap();
+        let before = l.clone();
+        assert_eq!(
+            l.promote("a", e(1), e(2)),
+            Err(Denial::NoStandby {
+                unit: "a".into(),
+                got: 2
+            })
+        );
+        assert_eq!(l, before);
     }
 
     #[test]

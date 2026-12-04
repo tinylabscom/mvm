@@ -55,6 +55,18 @@ const GATE: &[Entry] = &[
         "the gate's rule",
     ),
     (
+        "crates/mvm-core/src/host_interface/epoch_gate.rs",
+        "admitted_standby",
+        1,
+        "the gate's rule for which recorded standby is one",
+    ),
+    (
+        "crates/mvm-core/src/host_interface/epoch_gate.rs",
+        "decide",
+        1,
+        "the gate's rule for whether the caller is the admitted standby",
+    ),
+    (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "admits_epoch",
         1,

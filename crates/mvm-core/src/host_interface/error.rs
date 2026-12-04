@@ -30,6 +30,8 @@ pub enum Denial {
     EpochFenced(u64),
     #[error("execution epoch {0} is not fenced")]
     NotFenced(u64),
+    #[error("execution epoch {0} is not a standby")]
+    NotStandby(u64),
     #[error("workload {unit} has no standby at execution epoch {got}")]
     NoStandby { unit: String, got: u64 },
     #[error("invalid volume grant: {0}")]
