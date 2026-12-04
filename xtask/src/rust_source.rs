@@ -485,7 +485,7 @@ pub(crate) fn cfg_test_item_ranges(blanked: &str) -> Vec<std::ops::Range<usize>>
             i += 1;
             continue;
         };
-        let end = cfg_test_item_end(&chars, i + attr.len());
+        let end = item_end(&chars, i + attr.len());
         ranges.push(i..end);
         i = end;
     }
@@ -507,22 +507,24 @@ pub(crate) fn blank_ranges(text: &str, ranges: &[std::ops::Range<usize>]) -> Str
         .collect()
 }
 
-/// Index one past the end of the item starting at `from`.
+/// Index one past the end of the item starting at `from`, in blanked text as
+/// chars or bytes.
 ///
 /// A `;` inside parentheses or brackets — `[u8; 32]` in a signature — does not
-/// end the item.
-fn cfg_test_item_end(chars: &[char], from: usize) -> usize {
+/// end the item, and neither does a block closed inside them, such as a
+/// closure body in a `static` initializer.
+pub(crate) fn item_end<T: Copy + Into<char>>(chars: &[T], from: usize) -> usize {
     let mut braces = 0usize;
     let mut groups = 0usize;
     let mut i = from;
     while i < chars.len() {
-        match chars[i] {
+        match chars[i].into() {
             '(' | '[' => groups += 1,
             ')' | ']' => groups = groups.saturating_sub(1),
             '{' => braces += 1,
             '}' => {
                 braces = braces.saturating_sub(1);
-                if braces == 0 {
+                if braces == 0 && groups == 0 {
                     return i + 1;
                 }
             }
