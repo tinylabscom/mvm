@@ -166,7 +166,7 @@ httparse = "1"
 zeroize.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-tracing.workspace = true
+tracing = { workspace = true, features = ["attributes"] }
 tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
