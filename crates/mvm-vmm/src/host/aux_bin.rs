@@ -116,6 +116,14 @@ impl<'a> AuxBin<'a> {
 
 const LIBKRUN_SUPERVISOR_BIN: &str = "mvm-libkrun-supervisor";
 
+/// The local policy coordinator, which also has the idle Firecracker reaper
+/// mode: it holds no key and reads nothing a guest sends.
+pub const POLICY_COORDINATOR: AuxBin<'static> = AuxBin::new(
+    "mvm-policy-coordinator",
+    "MVM_POLICY_COORDINATOR_PATH",
+    "mvm-hostd",
+);
+
 /// Resolve `spec` to an on-disk binary. Never builds — a missing one is a
 /// hard error with a recovery hint. Code that lists what is installed (the
 /// signing sweep) uses this; availability probes use [`available`], and

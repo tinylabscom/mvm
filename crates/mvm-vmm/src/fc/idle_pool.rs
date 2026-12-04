@@ -33,17 +33,21 @@
 //! line still names the socket it was started with, so the claim records that
 //! path ([`CLAIM_ORIGIN_FILE`]) for the stop path's identity check.
 //!
-//! **Release.** Every idle process has a reaper beside it, a detached shell
-//! that stops it once it has sat unclaimed for the residency idle timeout,
-//! even when the pool directory is gone by then (a deleted home). Claiming
-//! stops the reaper. [`drain`] stops every process and reaper the pool holds;
-//! [`recover`] takes only what a crashed process left. The pool holds at most one process per shape and
-//! [`MAX_IDLE_PROCESSES`] in all, is off under `MVM_RESIDENCY=cold`, and is
+//! **Release.** Every idle process has a reaper beside it, a detached helper
+//! process ([`run_reaper`]) that stops it once it has sat unclaimed for the
+//! residency idle timeout, even when the pool directory is gone by then (a
+//! deleted home). Claiming stops the reaper. [`drain`] stops every process and
+//! reaper the pool holds; [`recover`] takes only what a crashed process left.
+//! The pool holds at most one process per shape and [`MAX_IDLE_PROCESSES`] in
+//! all, is off under `MVM_RESIDENCY=cold`, and is
 //! off when [`IDLE_POOL_ENV`] is `0`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::aux_bin::POLICY_COORDINATOR;
+use crate::host::broker_services_spawn::detach_session;
 use crate::host::network_endpoint_spawn::EndpointPid;
 use anyhow::{Context, Result, bail};
 
@@ -631,15 +635,8 @@ fn stop_reaper(claimed: &Path, entry: &Path) {
         return;
     };
     if cmdline_names(pid, entry) {
-        // The reaper leads its own session; signal the group so its `sleep`
-        // goes with it. A reaper caught before `setsid` made it a group
-        // leader has no group yet, so it is signalled alone.
         // SAFETY: `kill` takes plain integers and dereferences nothing.
-        unsafe {
-            if libc::kill(-(pid as libc::pid_t), libc::SIGKILL) != 0 {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
 }
 
@@ -865,40 +862,91 @@ fn entry_id() -> String {
     format!("{:x}{:x}", nanos & 0xffff_ffff_ffff, std::process::id())
 }
 
-/// The reaper: a detached shell that waits for the process's pid marker, waits
-/// out the idle lifetime, then stops the process if it was never claimed — or,
-/// if the pool directory itself is gone, stops it regardless, because nothing
-/// is left that could claim or find it.
-fn reaper_script() -> &'static str {
-    r#"E=$1; T=$2
-st() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
-i=0
-while [ ! -s "$E/fc.pid" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i+1)); done
-P=$(cat "$E/fc.pid" 2>/dev/null)
-P0=""
-[ -n "$P" ] && P0=$(st "$P")
-sleep "$T"
-owned=0
-if mv "$E" "$E.expired" 2>/dev/null; then owned=1
-elif [ ! -d "$(dirname "$E")" ]; then owned=1
-fi
-if [ "$owned" = 1 ] && [ -n "$P" ] && [ -n "$P0" ] \
-   && [ "$(st "$P")" = "$P0" ] \
-   && [ "$(cat /proc/$P/comm 2>/dev/null)" = firecracker ] \
-   && tr '\0' '\n' < /proc/$P/cmdline | grep -qxF "$E/fc.socket"; then
-  kill "$P"
-fi
-rm -rf "$E.expired""#
+/// The first argument that runs [`POLICY_COORDINATOR`] as an idle process's
+/// reaper, followed by the pool entry and the seconds it may wait for a claim.
+pub const REAPER_MODE_ARG: &str = "fc-idle-reap";
+
+/// Seconds the reaper waits for a starting process to write its pid marker.
+const PID_MARKER_WAIT_SECS: u32 = 30;
+
+/// The reaper's whole life: wait for the process's pid marker, wait out the
+/// idle lifetime, then [`expire`] the entry.
+///
+/// # Errors
+///
+/// `args` is not an absolute pool entry followed by a number of seconds.
+pub fn run_reaper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let (Some(entry), Some(lifetime), None) = (args.next(), args.next(), args.next()) else {
+        bail!("usage: {REAPER_MODE_ARG} ENTRY SECONDS");
+    };
+    let entry = PathBuf::from(entry);
+    anyhow::ensure!(entry.is_absolute(), "the pool entry must be absolute");
+    let lifetime = lifetime
+        .to_str()
+        .and_then(|secs| secs.parse().ok())
+        .map(Duration::from_secs)
+        .context("the idle lifetime must be a number of seconds")?;
+    let vmm = recorded_vmm(&entry, PID_MARKER_WAIT_SECS, Duration::from_secs(1));
+    std::thread::sleep(lifetime);
+    expire(&entry, vmm);
+    Ok(())
+}
+
+/// The process the entry's pid marker names, with the start time it has now.
+/// The marker is written by the starting process, so it is polled for.
+fn recorded_vmm(entry: &Path, retries: u32, interval: Duration) -> Option<EndpointPid> {
+    for left in (0..=retries).rev() {
+        if let Some(pid) = read_pid(&entry.join(PID_FILE)).filter(|pid| *pid > 1) {
+            return Some(EndpointPid::of_child(pid));
+        }
+        if left > 0 {
+            std::thread::sleep(interval);
+        }
+    }
+    None
+}
+
+/// Release an entry whose time is up. The reaper owns it only if it wins the
+/// rename a claim also makes, or if the pool directory itself is gone, since
+/// nothing is then left that could claim or find the process. `vmm` is
+/// signalled only while it still has its recorded start time and is the
+/// Firecracker serving the entry's socket.
+fn expire(entry: &Path, vmm: Option<EndpointPid>) {
+    let mut expired = entry.as_os_str().to_owned();
+    expired.push(".expired");
+    let owned =
+        std::fs::rename(entry, &expired).is_ok() || !entry.parent().is_some_and(Path::is_dir);
+    if owned
+        && let Some(vmm) = vmm.filter(EndpointPid::is_live_and_ours)
+        && let Ok(pid) = u32::try_from(vmm.pid)
+        && super::is_firecracker_for_socket(pid, &entry.join(API_SOCKET)).unwrap_or(false)
+    {
+        // SAFETY: `kill` takes plain integers and dereferences nothing.
+        unsafe { libc::kill(vmm.pid, libc::SIGTERM) };
+    }
+    let _ = std::fs::remove_dir_all(expired);
 }
 
 fn start_reaper(dir: &Path) -> Result<()> {
-    let child = mvm_core::env_hygiene::helper_command("setsid")
-        .args(["sh", "-c", reaper_script(), "mvm-fc-idle-reaper"])
+    spawn_reaper(
+        &crate::host::aux_bin::resolve_verified(&POLICY_COORDINATOR)?,
+        dir,
+    )
+}
+
+/// Start `helper` as the reaper of `dir`, in its own session so it outlives
+/// the launch, and record it so a claim can stop it.
+fn spawn_reaper(helper: &Path, dir: &Path) -> Result<()> {
+    let mut command = mvm_core::env_hygiene::helper_command(helper);
+    command
+        .arg(REAPER_MODE_ARG)
         .arg(dir)
         .arg(idle_lifetime().as_secs().to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    detach_session(&mut command);
+    let child = command
         .spawn()
         .context("starting the idle Firecracker reaper")?;
     write_private(
@@ -1363,6 +1411,11 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let entry = scratch.path().join("entry");
         std::fs::create_dir(&entry).unwrap();
+        // A stand-in for the helper binary that just stays up.
+        let helper = scratch.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         let lock = scratch.path().join("LIVE.lock");
         let held = std::fs::File::create(&lock).unwrap();
         // SAFETY: descriptor flags and an advisory lock on a file this test owns.
@@ -1371,7 +1424,7 @@ mod tests {
             assert_eq!(libc::flock(held.as_raw_fd(), libc::LOCK_EX), 0);
         }
 
-        start_reaper(&entry).unwrap();
+        spawn_reaper(&helper, &entry).unwrap();
         // Inheritable only while the reaper spawns, so a concurrent test's raw
         // child in this same process cannot pick the lock up afterwards.
         // SAFETY: descriptor flags of a file this test owns.
@@ -2022,18 +2075,174 @@ mod tests {
         );
     }
 
+    /// A pool entry holding a stand-in Firecracker, and the record the reaper
+    /// takes of it when its pid marker appears.
+    #[cfg(target_os = "linux")]
+    fn watched(root: &Path, bin: &Path) -> (PathBuf, Reaped, EndpointPid) {
+        let dir = entry(root, &format!("idle-{}", claim_token()), Some(512));
+        let procs = Reaped(vec![fake_firecracker(bin, &dir)]);
+        std::fs::write(dir.join(PID_FILE), procs.0[0].id().to_string()).unwrap();
+        let vmm = recorded_vmm(&dir, 0, Duration::ZERO).expect("the marker names it");
+        (dir, procs, vmm)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_reaper_only_stops_a_firecracker_serving_its_own_entry() {
-        let script = reaper_script();
+    fn an_unclaimed_process_is_reaped_when_its_time_is_up() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let (dir, mut procs, _) = watched(root.path(), bin.path());
+
+        run_reaper([dir.into_os_string(), "0".into()].into_iter()).unwrap();
+
+        assert_gone(&mut procs.0[0], "the unclaimed Firecracker is stopped");
+        assert!(names_in(root.path()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claim_that_beats_the_timer_keeps_its_process() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (dir, mut procs, vmm) = watched(root.path(), bin.path());
+        let claimed = take_for_claim(&dir, state.path(), |_| {}).expect("the claim wins");
+
+        expire(&dir, Some(vmm));
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(alive(&mut procs.0[0]), "a claimed process was signalled");
+        assert!(claimed.join(PID_FILE).is_file(), "the claim lost its files");
+    }
+
+    /// Claim and expiry started together: the rename picks one winner, and the
+    /// process dies exactly when the reaper is it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claim_racing_the_timer_has_exactly_one_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        for _ in 0..20 {
+            let (dir, mut procs, vmm) = watched(root.path(), bin.path());
+            let start = std::sync::Barrier::new(2);
+            let claimed = std::thread::scope(|scope| {
+                let claim = scope.spawn(|| {
+                    start.wait();
+                    take_for_claim(&dir, state.path(), |_| {})
+                });
+                start.wait();
+                expire(&dir, Some(vmm));
+                claim.join().expect("the claiming thread")
+            });
+            match claimed {
+                Some(claimed) => {
+                    assert!(alive(&mut procs.0[0]), "both sides took the process");
+                    assert!(claimed.is_dir());
+                    std::fs::remove_dir_all(claimed).unwrap();
+                }
+                None => assert_gone(&mut procs.0[0], "nobody took the process"),
+            }
+            assert!(names_in(root.path()).is_empty());
+        }
+    }
+
+    /// Another start time at the recorded pid, or a Firecracker serving some
+    /// other socket, is not the process the reaper was left to watch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reaper_never_signals_a_reused_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let (dir, mut procs, vmm) = watched(root.path(), bin.path());
+        let reused = EndpointPid {
+            started: vmm.started.map(|started| started + 1),
+            ..vmm
+        };
+        expire(&dir, Some(reused));
+
+        let other = entry(root.path(), "idle-other", Some(512));
+        expire(&other, Some(vmm));
+
+        std::thread::sleep(Duration::from_millis(100));
         assert!(
-            script.contains(r#"mv "$E" "$E.expired""#),
-            "claim race decided by rename"
+            alive(&mut procs.0[0]),
+            "a process not its own was signalled"
         );
-        assert!(script.contains("= firecracker"));
-        assert!(
-            script.contains(r#"[ "$(st "$P")" = "$P0" ]"#),
-            "the start time read when the pid appeared must still hold"
-        );
-        assert!(script.contains(r#"grep -qxF "$E/fc.socket""#));
+        assert!(names_in(root.path()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deleted_pool_directory_still_releases_the_process() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let root = home.path().join("fc-idle");
+        std::fs::create_dir(&root).unwrap();
+        let (dir, mut procs, vmm) = watched(&root, bin.path());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        expire(&dir, Some(vmm));
+
+        assert_gone(&mut procs.0[0], "nothing is left that could claim it");
+    }
+
+    #[test]
+    fn expiry_removes_its_own_entry_and_leaves_a_claimed_one() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        expire(&entry(root.path(), "idle-unclaimed", Some(512)), None);
+        assert!(names_in(root.path()).is_empty());
+
+        let taken = entry(root.path(), "idle-taken", Some(512));
+        let claimed = take_for_claim(&taken, state.path(), |_| {}).expect("claim");
+        expire(&taken, None);
+        assert!(claimed.is_dir());
+    }
+
+    #[test]
+    fn the_reaper_waits_for_the_pid_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(PID_FILE);
+        assert_eq!(recorded_vmm(dir.path(), 1, Duration::ZERO), None);
+        for refused in ["", "0", "1", "firecracker"] {
+            std::fs::write(&marker, refused).unwrap();
+            assert_eq!(
+                recorded_vmm(dir.path(), 0, Duration::ZERO),
+                None,
+                "{refused:?}"
+            );
+        }
+        std::fs::remove_file(&marker).unwrap();
+        let me = std::process::id();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                std::fs::write(&marker, format!("{me}\n")).unwrap();
+            });
+            let vmm = recorded_vmm(dir.path(), 3000, Duration::from_millis(10));
+            assert_eq!(vmm, Some(EndpointPid::of_child(me)));
+        });
+    }
+
+    #[test]
+    fn the_reaper_mode_refuses_anything_but_an_entry_and_a_lifetime() {
+        for args in [
+            &[][..],
+            &["/e"],
+            &["/e", "soon"],
+            &["/e", "1", "2"],
+            &["e", "1"],
+        ] {
+            let args = args.iter().map(std::ffi::OsString::from);
+            assert!(run_reaper(args).is_err());
+        }
     }
 }

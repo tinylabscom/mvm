@@ -198,7 +198,7 @@ mod unix {
 
     pub(super) fn ensure(home: &Path) -> Result<PathBuf> {
         use mvm_vmm::host::{
-            aux_bin::AuxBin,
+            aux_bin::POLICY_COORDINATOR,
             broker_services_spawn::{resolve_subprocess_bin_to_spawn, spawn_detached_with_config},
         };
 
@@ -232,11 +232,7 @@ mod unix {
                 });
             }
         }
-        let bin = resolve_subprocess_bin_to_spawn(&AuxBin::new(
-            "mvm-policy-coordinator",
-            "MVM_POLICY_COORDINATOR_PATH",
-            "mvm-hostd",
-        ))?;
+        let bin = resolve_subprocess_bin_to_spawn(&POLICY_COORDINATOR)?;
         let mut child = spawn_detached_with_config(
             &bin,
             &serde_json::json!({"home": home}),

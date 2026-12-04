@@ -316,9 +316,9 @@ fn prewarm_host_aux_helpers_for(host: &mvm_vmm::host::aux_bin::HostProcess) {
 }
 
 /// The per-VM host helper binaries a launch probes at spawn, limited to the
-/// ones this platform's backends spawn: the network endpoint everywhere, and
-/// on macOS the supervisors the libkrun default path and the HVF builder path
-/// spawn.
+/// ones this platform's backends spawn: the network endpoint everywhere, the
+/// idle Firecracker reaper on Linux, and on macOS the supervisors the libkrun
+/// default path and the HVF builder path spawn.
 fn launch_helper_specs() -> Vec<mvm_vmm::host::aux_bin::AuxBin<'static>> {
     use mvm_vmm::host::aux_bin::AuxBin;
     use mvm_vmm::host::codesign::RequiredEntitlement;
@@ -328,6 +328,9 @@ fn launch_helper_specs() -> Vec<mvm_vmm::host::aux_bin::AuxBin<'static>> {
         "MVM_SUBSTITUTION_ENDPOINT_PATH",
         "mvm-hostd",
     )];
+    if cfg!(target_os = "linux") {
+        specs.push(mvm_vmm::host::aux_bin::POLICY_COORDINATOR);
+    }
     if cfg!(target_os = "macos") {
         specs.push(
             AuxBin::new("mvm-hvf-supervisor", "MVM_HVF_SUPERVISOR_PATH", "mvm-hostd")
@@ -724,6 +727,9 @@ mod tests {
     fn helper_specs_cover_this_platforms_spawn_paths() {
         let bins: Vec<&str> = launch_helper_specs().iter().map(|spec| spec.bin).collect();
         assert!(bins.contains(&"mvm-network-endpoint"), "{bins:?}");
+        if cfg!(target_os = "linux") {
+            assert!(bins.contains(&"mvm-policy-coordinator"), "{bins:?}");
+        }
         if cfg!(target_os = "macos") {
             assert!(bins.contains(&"mvm-hvf-supervisor"), "{bins:?}");
             assert!(bins.contains(&"mvm-libkrun-supervisor"), "{bins:?}");

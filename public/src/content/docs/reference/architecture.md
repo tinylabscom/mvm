@@ -133,10 +133,12 @@ returned. Each idle process is stopped after 20 minutes unclaimed. The pool keep
 process per guest size and two in all, under `$MVM_HOME/fc-idle`; it is off under
 `MVM_RESIDENCY=cold` and when `MVM_FC_IDLE_POOL=0`.
 
-So a launch can leave three processes behind after `mvmctl` exits: the idle `firecracker`
+So a launch can leave two processes behind after `mvmctl` exits: the idle `firecracker`
 (its socket under `$MVM_HOME/fc-idle/idle-*`), and its reaper, a detached
-`sh -c … mvm-fc-idle-reaper` with a `sleep 1200` child. They are not a machine: they hold
-no guest, `machine ps` does not list them, and the admission budget does not count them.
+`mvm-policy-coordinator fc-idle-reap` process (a mode of that helper that holds no key and
+serves no socket). They are not a machine: they hold no guest, `machine ps` does not list
+them, and the admission budget does not count them. A host without that helper beside
+`mvmctl` (or in the directory a library embedder declared) keeps no idle processes.
 When the sleep ends the reaper stops the idle process unless a launch claimed it first (a
 claim kills the reaper), then removes its directory; a reaper whose `$MVM_HOME/fc-idle`
 has been deleted stops its process at that point regardless.
