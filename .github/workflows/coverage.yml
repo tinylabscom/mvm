@@ -76,7 +76,7 @@ jobs:
           cargo fetch --locked
           HOME="$base/home" MVM_HOME="$base/mvm" cargo llvm-cov nextest \
             --workspace --exclude xtask --exclude mvm-conformance \
-            --no-fail-fast --ignore-run-fail \
+            --ignore-run-fail \
             --lcov --output-path "$RUNNER_TEMP/coverage.lcov"
 
       - name: Report uncovered changed lines
