@@ -123,7 +123,7 @@ pub(super) fn decide(
 
 /// The recorded standby, if it is numbered above the current epoch. Any other
 /// record names no standby.
-pub(super) fn admitted_standby(entry: WorkloadEntry) -> Option<Standby> {
+pub fn admitted_standby(entry: WorkloadEntry) -> Option<Standby> {
     entry.standby.filter(|s| s.epoch > entry.epoch)
 }
 

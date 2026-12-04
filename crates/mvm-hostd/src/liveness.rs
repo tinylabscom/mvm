@@ -47,7 +47,7 @@ use mvm_contract::protocol::mailbox::ExecutionEpoch;
 use mvm_contract::timestamp::UtcTimestamp;
 use mvm_core::atomic_io::{self, FileLock};
 use mvm_core::host_interface::Denial;
-use mvm_core::host_interface::epoch_gate::CommandGate;
+use mvm_core::host_interface::epoch_gate::{CommandGate, admitted_standby};
 use mvm_core::host_interface::workload::{WorkloadChange, WorkloadLedger};
 use mvm_core::plan::{TenantId, WorkloadId};
 use mvm_core::protocol::lifecycle_audit::{LifecycleEvent, LifecycleLabel, LifecycleLabels};
@@ -346,7 +346,7 @@ impl LivenessDeadlines<'_> {
                         },
                     );
                     store(&path, &deadlines)?;
-                    let has_standby = record.entry(&unit).standby.is_some();
+                    let has_standby = admitted_standby(record.entry(&unit)).is_some();
                     commit_expiry(authority, &unit, watched.epoch, has_standby)?
                 }
                 // Fenced by an earlier pass that stopped before its report.
@@ -528,8 +528,9 @@ impl LivenessSignals<'_> {
 
 /// Commit what makes the gate refuse `epoch`, and return the unit's current
 /// epoch afterwards. A unit holding a standby is fenced, which promotes nobody.
-/// If the ledger will not take the fence, the unit is replaced like any other,
-/// dropping the standby: a silent unit must not stay current.
+/// A fence that fails but is found in the ledger is done. Otherwise the unit is
+/// replaced like any other, dropping the standby: a silent unit must not stay
+/// current.
 fn commit_expiry(
     authority: &dyn WorkloadAuthority,
     unit: &str,
@@ -542,11 +543,23 @@ fn commit_expiry(
             from_epoch: epoch,
         }) {
             Ok(commit) => return Ok(commit.entry.epoch),
-            Err(e) => tracing::warn!(
-                unit,
-                error = %format!("{e:#}"),
-                "the fence was not committed; replacing the unit, which drops its standby"
-            ),
+            Err(e) => {
+                // The fence may have committed and only its reply been lost.
+                let fenced = authority.ledger().is_ok_and(|ledger| {
+                    matches!(
+                        CommandGate::new(ledger).admit(unit, epoch),
+                        Err(Denial::EpochFenced(_))
+                    )
+                });
+                if fenced {
+                    return Ok(epoch);
+                }
+                tracing::warn!(
+                    unit,
+                    error = %format!("{e:#}"),
+                    "the fence was not confirmed; attempting to replace the unit, which would drop its standby"
+                );
+            }
         }
     }
     let commit = authority

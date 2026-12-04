@@ -551,6 +551,10 @@ fence, which drops the standby. Every gate refuses it from then on, and one
 with nothing it sends accepted. No standby is promoted and no successor is
 started: failover does not exist yet.
 
+An older binary cannot read a ledger that records a standby or a fenced unit:
+it refuses every unit, not only that one, until the entry is removed. A host
+that has admitted standbys is therefore not downgraded.
+
 The admitted period is 1.5 seconds to one hour, for at most 64 units of a
 topology. The floor is measured, not chosen. The pass that fences a unit makes
 the fence durable before any gate refuses the epoch, so the fence lands after

@@ -582,6 +582,70 @@ fn a_unit_with_a_standby_that_takes_neither_commit_stays_due() {
     assert!(entry(&host).fenced);
 }
 
+/// An owner whose fence commits and whose reply is then lost.
+struct LostFenceReply(OwnedWorkloadStore);
+
+impl WorkloadAuthority for LostFenceReply {
+    fn ledger(&self) -> Result<WorkloadLedger> {
+        self.0.ledger()
+    }
+
+    fn commit(
+        &self,
+        change: &WorkloadChange,
+    ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+        let commit = self.0.commit(change)?;
+        anyhow::ensure!(
+            !matches!(change, WorkloadChange::Fence { .. }),
+            "reply lost"
+        );
+        Ok(commit)
+    }
+}
+
+#[test]
+fn a_fence_whose_reply_is_lost_keeps_the_standby() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let pass = host
+        .deadlines()
+        .expire(&LostFenceReply(host.store()))
+        .unwrap();
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+    assert_eq!(pass.expired.len(), 1);
+    assert_eq!(pass.expired[0].current, epoch(1));
+    let after = entry(&host);
+    assert_eq!(after.epoch, epoch(1));
+    assert!(after.fenced);
+    assert_eq!(after.standby.map(|s| s.epoch), Some(epoch(2)));
+    assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+}
+
+#[test]
+fn a_recorded_standby_the_gate_does_not_admit_leaves_expiry_replacing() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    let path = canonical_dir_at(host.home.path()).join(LEDGER_FILE);
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["workloads"]["controller"]["epoch"] = 3.into();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    host.signal("controller", 3).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let expired = host.expire();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        (expired[0].fenced, expired[0].current),
+        (epoch(3), epoch(4))
+    );
+    let after = entry(&host);
+    assert!(!after.fenced && after.standby.is_none());
+}
+
 #[test]
 fn stale_standby_and_undeclared_signals_are_refused_and_audited() {
     let host = Host::admitted();
