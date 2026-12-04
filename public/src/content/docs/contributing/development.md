@@ -653,15 +653,6 @@ profiling off, ~4 us/span with it on, and aggregate throughput rises rather
 than falls under contention (`cargo test -p mvm-core --test
 span_timing_overhead -- --nocapture`).
 
-When profiling is enabled, the served metrics endpoint also carries
-`mvm_span_calls_total`, `mvm_span_self_seconds_total`,
-`mvm_span_total_seconds_total`, and `mvm_span_max_seconds`, each labelled with
-`target` and `span`. Nothing is exported when profiling is off. This is the
-scrape endpoint only, not `mvmctl ops metrics`: a profile accumulates in the
-process that ran the instrumented code, and a short-lived CLI invocation
-renders its output before doing any work, so those series would always be
-empty there.
-
 To diff two runs rather than read two tables, `bench::span_profile` captures a
 profile from a child `mvmctl` and compares them. It gates on **per-call** self
 time, so a run with more iterations does not read as a regression, and reports

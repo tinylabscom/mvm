@@ -1,9 +1,9 @@
 //! The hvf-VMM builder's host↔guest build session, over one vsock stream.
 //!
 //! A builder VM booted by the hvf VMM (HVF/KVM) has no host-mounted share, so
-//! a whole build is driven over a single vsock connection using the
-//! [`builder_transfer`](crate::builder_transfer) file primitive plus a few control
-//! messages. The sequence on one stream, in order (no interleaving, so each side
+//! a whole build is driven over a single vsock connection using file transfers
+//! plus a few control messages. The sequence on one stream, in order (no
+//! interleaving, so each side
 //! always knows what to read next):
 //!
 //! 1. host → guest: the source tree (`/work`) as a transfer.
@@ -13,9 +13,8 @@
 //! 5. guest → host: [`SessionEvent::Done`] carrying the [`BuildOutcome`].
 //! 6. guest → host (only on success): the artifact tree (`/out`) as a transfer.
 //!
-//! The guest is untrusted on the return leg, so step 6's receive is the
-//! path-sanitized [`builder_transfer::receive_into`] — a hostile guest cannot
-//! write outside the host's artifact dir.
+//! The guest is untrusted on the return leg, so whatever receives step 6 must
+//! keep every path inside the host's artifact dir.
 
 use std::path::PathBuf;
 

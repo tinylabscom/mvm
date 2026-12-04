@@ -24,8 +24,6 @@ pub mod builder_agent;
 /// session to stream back).
 /// The hvf-VMM builder's host↔guest build session over one vsock stream.
 pub mod builder_session;
-/// Builder-VM file transfer over vsock (the hvf VMM has no virtio-fs).
-pub mod builder_transfer;
 /// The single waiter for child processes: an orphan reaper that publishes
 /// what it collects, so PID-1 reaping cannot destroy an owned child's exit
 /// status.
