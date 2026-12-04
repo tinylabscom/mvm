@@ -215,6 +215,118 @@ fn a_dead_handoff_child_is_not_counted() {
     assert!(!neighbour_is_counted(home.path()));
 }
 
+/// A spent hold for "first" and an empty state dir for the child that takes over.
+fn spent_hold_and_child(home: &Path, child: &str) -> HostBudgetPermit {
+    let permit = HostBudgetPermit::reserve_at(home, &budget(), "first", charge()).unwrap();
+    let plan = plan("first");
+    permit.bind_plan(&plan).unwrap();
+    permit.mark_dispatching(&plan).unwrap();
+    neighbour(
+        home,
+        child,
+        Neighbour {
+            record: None,
+            marker: None,
+            plan: false,
+        },
+    );
+    permit
+}
+
+fn link_marker(home: &Path, child: &str, target: &Path) {
+    std::os::unix::fs::symlink(
+        target,
+        mvm_core::config::vm_state_dir_at(home, child).join("hvf.pid"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_claimed_childs_start_is_recorded_through_its_linked_marker() {
+    let home = tempfile::tempdir().unwrap();
+    let mut parent = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity =
+        mvm_vmm::host::network_endpoint_spawn::EndpointPid::of_child(parent.id()).render();
+    neighbour(
+        home.path(),
+        "standby-parent",
+        Neighbour {
+            record: None,
+            marker: Some(identity.as_bytes()),
+            plan: false,
+        },
+    );
+    let permit = spent_hold_and_child(home.path(), "claimed-child");
+    link_marker(
+        home.path(),
+        "claimed-child",
+        &mvm_core::config::vm_state_dir_at(home.path(), "standby-parent").join("hvf.pid"),
+    );
+
+    let recorded = permit.record_started("claimed-child");
+    drop(permit);
+    let while_running = HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge());
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+
+    recorded.expect("the claimed child's start is recorded");
+    assert!(while_running.is_err(), "the running VMM stays counted");
+    HostBudgetPermit::reserve_at(home.path(), &budget(), "third", charge())
+        .expect("the hold is retired once that VMM exits");
+}
+
+type LinkTarget = fn(&Path) -> std::path::PathBuf;
+
+/// Only a handoff's own shape is followed: the same marker name in a sibling
+/// state dir, itself a regular file.
+#[test]
+fn a_marker_link_of_any_other_shape_is_not_taken_as_identity() {
+    let cases: [(&str, LinkTarget); 4] = [
+        ("outside the machines dir", |home| home.join("hvf.pid")),
+        ("another marker name", |home| {
+            mvm_core::config::vm_state_dir_at(home, "other").join("qemu.pid")
+        }),
+        ("through a parent component", |home| {
+            mvm_core::config::vm_state_dir_at(home, "other").join("../other/hvf.pid")
+        }),
+        ("a second link", |home| {
+            let hop = mvm_core::config::vm_state_dir_at(home, "hop");
+            mvm_core::config::create_private_dir(&hop).unwrap();
+            std::os::unix::fs::symlink(
+                mvm_core::config::vm_state_dir_at(home, "other").join("hvf.pid"),
+                hop.join("hvf.pid"),
+            )
+            .unwrap();
+            hop.join("hvf.pid")
+        }),
+    ];
+    for (how, target) in cases {
+        let home = tempfile::tempdir().unwrap();
+        let permit = spent_hold_and_child(home.path(), "claimed-child");
+        let other = mvm_core::config::vm_state_dir_at(home.path(), "other");
+        mvm_core::config::create_private_dir(&other).unwrap();
+        for path in [
+            other.join("hvf.pid"),
+            other.join("qemu.pid"),
+            home.path().join("hvf.pid"),
+        ] {
+            atomic_io::write_private(&path, &live_marker()).unwrap();
+        }
+        let target = target(home.path());
+        link_marker(home.path(), "claimed-child", &target);
+
+        assert!(permit.record_started("claimed-child").is_err(), "{how}");
+        drop(permit);
+        assert!(
+            HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge()).is_err(),
+            "{how}: the hold stays counted"
+        );
+    }
+}
+
 /// Admission runs under the ledger lock, so evaluating it must never block.
 fn neighbour_is_counted_promptly(home: &Path) -> bool {
     let home = home.to_owned();

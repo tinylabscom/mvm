@@ -1008,6 +1008,13 @@ fn start_admitted_with_finalization(
     } else {
         backend.start(&config)
     };
+    // A wasm run is over when its start returns, however it ended, so nothing is
+    // left to hold capacity.
+    if backend.kind() == mvm_core::vm_backend::BackendKind::Wasm
+        && let Err(error) = admitted.settle_failed_host_budget_launch(&config.name)
+    {
+        tracing::warn!(%error, "host hold of an ended wasm run not settled; it stays counted");
+    }
     let start = if cli_transient || persistent {
         start
     } else {

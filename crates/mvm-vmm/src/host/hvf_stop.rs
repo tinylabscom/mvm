@@ -297,6 +297,14 @@ impl OwnedInstance {
         self.observer.retained_descriptor_count()
     }
 
+    /// Whether the owned child has exited, without asking for the authenticated
+    /// finalization [`Self::try_exited`] requires. Unknown reads as running.
+    pub fn child_exited(&self) -> bool {
+        self.child
+            .lock()
+            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))))
+    }
+
     pub fn try_exited(&self) -> Result<bool> {
         require_owned_child_custody()?;
         let exited = {

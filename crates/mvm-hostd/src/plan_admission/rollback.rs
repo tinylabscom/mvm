@@ -348,7 +348,10 @@ fn record_charge_with_rollback(
     rollback: impl FnOnce() -> Result<()>,
     audit_policy: FailureAuditPolicy,
 ) -> Result<()> {
-    admitted.host_budget.record_started(vm_name).map_err(|err| {
+    let recorded = admitted
+        .host_budget
+        .record_started_on(vm_name, backend.kind());
+    recorded.map_err(|err| {
         undo_launch_with(
             UndoLaunch {
                 backend,
