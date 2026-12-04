@@ -107,7 +107,7 @@ fn prove_consistency_in(
 
 #[cfg(test)]
 mod tests {
-    use super::super::merkle_verb_tests::{fresh_key, seed_leaves_with_key, sign_root};
+    use super::super::merkle::merkle_verb_tests::{fresh_key, seed_leaves_with_key, sign_root};
     use super::*;
 
     #[test]
