@@ -45,7 +45,8 @@ const BUDGET_TARGET: &str = "x86_64-unknown-linux-gnu";
 // default closure — the dependency is Linux-target-gated and off by default.
 // 542 -> 485: the checkout identity reads Git objects in-tree; gix is gone,
 // and `sha1-checked` keeps Git's collision-detecting SHA-1.
-const FEATURE_CLOSURE_BUDGET: usize = 485;
+// 485 -> 478: `wasmtime` no longer enables `profiling` or `compile-time-builtins`.
+const FEATURE_CLOSURE_BUDGET: usize = 478;
 
 /// The two gates measure nested sets — everything in the default closure is
 /// reachable with all features on — so a feature budget at or below the default

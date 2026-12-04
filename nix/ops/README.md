@@ -12,7 +12,6 @@ membership, network interfaces, firewall rules, systemd units,
 |---|---|---|
 | [`bootstrap/`](bootstrap/) | First-time setup — system build dependencies and the Rust toolchain for a source checkout. | Once, manually, before the first `cargo build`. |
 | [`permissions/`](permissions/) | One-shot privilege grants — `/dev/kvm` access, group membership. | Once per host, manually, with explicit sudo. |
-| [`systemd/`](systemd/) | mvm systemd unit installation (Linux production hosts). | When deploying mvm as a managed service. |
 | [`hetzner/`](hetzner/) | Cloud-init for a Hetzner test box (Linux+KVM) running the full workspace suite. | Ad hoc, when a macOS host isn't enough (live Firecracker, longer fuzz). |
 
 Every script in `ops/` MUST have a header listing:
