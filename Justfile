@@ -838,7 +838,8 @@ clean WHAT="" ARG="":
 #       Linux host binaries are built with: the exact zig from the `ziglang`
 #       PyPI package, the musl and glibc rust targets, and the pinned
 #       cargo-zigbuild. Homebrew's `zig` drifts to newer, incompatible releases
-#       (`CacheCheckFailed`). Once per machine, or after a toolchain pin bump.
+#       (`CacheCheckFailed`). Also installs the pinned cargo-nextest when the one
+#       found is older than that floor. Once per machine, or after a pin bump.
 #   typescript  the TypeScript SDK's dependencies (`npm ci`), after a fresh
 #       clone or whenever package-lock.json changes.
 
@@ -863,6 +864,10 @@ setup WHAT="":
             aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu --toolchain "${RUST}"
         if [[ "$(cargo-zigbuild --version 2>/dev/null || true)" != "cargo-zigbuild ${ZIGBUILD}" ]]; then
           cargo install cargo-zigbuild --version "${ZIGBUILD}" --locked
+        fi
+        if ! ./scripts/require-nextest.sh >/dev/null 2>&1; then
+          NEXTEST=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['metadata']['mvm']['toolchain']['nextest-min'])")
+          cargo install cargo-nextest --version "${NEXTEST}" --locked
         fi
         echo "embed toolchain ready: Rust ${RUST} + zig ${ZIG} + aarch64/x86_64 musl and glibc targets + cargo-zigbuild ${ZIGBUILD}"
         ;;

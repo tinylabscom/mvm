@@ -75,7 +75,9 @@
             just
             pkg-config
             protobuf
-          ];
+          ]
+          # .cargo/config.toml links Linux targets with lld.
+          ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.lld;
 
           buildInputs = with pkgs; [
             openssl
@@ -100,14 +102,16 @@
                 rust-analyzer
                 cargo-audit
                 cargo-deny
-                cargo-nextest
                 lld
                 nix
                 nixfmt-rfc-style
                 nodejs_22
                 pnpm
                 prettier
-                python3
+                # `just setup toolchain` installs zig with pip and the
+                # payload toolchain with rustup.
+                (python3.withPackages (ps: [ ps.pip ]))
+                rustup
                 ripgrep
                 shellcheck
                 shfmt
@@ -124,6 +128,10 @@
             shellHook = ''
               # nix develop initially starts Bash. Replace only the
               # interactive shell with the user's configured zsh.
+              # Where `just setup toolchain` installs cargo-zigbuild and
+              # cargo-nextest. Appended, so the shell's own tools win.
+              export PATH="$PATH:''${CARGO_HOME:-$HOME/.cargo}/bin"
+
               if [[ "$-" == *i* ]]; then
                 exec /bin/zsh -il
               fi

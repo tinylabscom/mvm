@@ -125,7 +125,7 @@ socket-custody fix in #4808. This entrypoint alone does not complete #4764.
   uses native HVF on macOS and native `/dev/kvm` on Linux. macOS 25 and older
   is not supported.
 - **`zig` + `cargo-zigbuild`** — source-checkout contributors only; needed to build the Linux host binaries a VM boot uses, which an `embed-host-bins` build embeds and an unembedded `mvmctl` builds on first use. `just setup toolchain` installs the pinned Zig package into `~/.local/share/mvm/toolchains/zig/<version>` rather than system Python, so it works with externally managed Python on Ubuntu and Debian; the build detects the pinned binary there. End-users running a downloaded `mvmctl` don't need them.
-- **Nix** — not needed on the host. Nix evaluation and `nix build` run inside the builder VM.
+- **Nix** — optional on the host, and only for the contributor dev shells below. `mvmctl` never uses a host Nix: its Nix evaluation and `nix build` run inside the builder VM.
 
 Direct Nix recipe sources must include `rust-toolchain.toml` and `nix/flake.lock`.
 The source snapshot's lock is authoritative: overriding only the consumer's
@@ -157,13 +157,39 @@ development prerequisites explicitly.
 
 ### Getting started
 
-If you use Nix for contributor tools, `nix develop` opens the lean shell with
-the Rust toolchain pinned by `rust-toolchain.toml` and the tools for normal
-editing, checking, and testing. `nix develop .#full` adds Zig, libclang, release,
-lint, and documentation tools. Run `just setup toolchain` in the full shell
-before payload or release builds; it installs the exact Zig and cargo-zigbuild
-pins used by this checkout. These shells do not build or publish images; that
-work belongs to `mvm-images`.
+A full clone downloads about 215 MiB, roughly 150 MiB of which is a build
+directory committed by mistake in August 2026 and deleted in September. History
+was not rewritten to remove it. Add `--filter=blob:none` to the clone below to
+skip it: that clone downloads about 30 MiB and fetches older file versions only
+when a command such as `git log -p` needs them.
+
+```bash
+git clone https://github.com/tinylabscom/mvm.git
+cd mvm
+```
+
+With Nix installed, the root `flake.nix` dev shells are the whole setup.
+`nix develop` opens the lean shell: the Rust toolchain pinned by
+`rust-toolchain.toml` and the tools for normal editing, building and checking.
+`nix develop .#full` adds the payload toolchain, libclang, release, lint and
+documentation tools. Neither shell builds or publishes images; that work
+belongs to `mvm-images`.
+
+```bash
+nix develop            # lean: just build, just check
+nix develop .#full     # everything else, including tests
+
+# Once, inside the full shell: the payload cross-targets, the pinned
+# cargo-zigbuild and a cargo-nextest new enough for `just test`.
+just setup toolchain
+
+just build
+cargo run -- doctor     # reports the builder backend + anything missing
+
+# A VM boot needs the Linux host binaries. This mvmctl builds them itself the
+# first time it needs a builder VM, and says so before it starts.
+cargo run -- bootstrap
+```
 
 The default shell is lean because first entry was slow when it carried the
 payload toolchain. Measured in October 2026 inside the builder VM, with builder
@@ -178,29 +204,39 @@ image and payload preparation excluded:
 `scripts/check-devshell-tiers.sh` keeps them out of the default shell and in
 `.#full`; it runs in the Nix flake check lane after the merge, on every push to main.
 
-A full clone downloads about 215 MiB, roughly 150 MiB of which is a build
-directory committed by mistake in August 2026 and deleted in September. History
-was not rewritten to remove it. Add `--filter=blob:none` to the clone below to
-skip it: that clone downloads about 30 MiB and fetches older file versions only
-when a command such as `git log -p` needs them.
+#### Without Nix
 
-```bash
-git clone https://github.com/tinylabscom/mvm.git
-cd mvm
+An administrator installs the system packages, once. Linux:
 
-# Source-checkout contributors: install the *pinned* zig, the Linux
-# cross-targets for the active toolchain and the pinned cargo-zigbuild. Do NOT
-# `brew install zig` — Homebrew's zig drifts off the pinned cargo-zigbuild and
-# fails with a cryptic CacheCheckFailed.
-just setup toolchain
-
-cargo build
-cargo run -- doctor     # reports the builder backend + anything missing
-
-# A VM boot needs the Linux host binaries. This mvmctl builds them itself the
-# first time it needs a builder VM, and says so before it starts.
-cargo run -- bootstrap
+```sh
+# Debian, Ubuntu
+apt-get install build-essential ca-certificates curl git lld python3-pip
+# Fedora
+dnf install ca-certificates curl gcc git lld python3-pip
+# Arch
+pacman -S ca-certificates curl gcc git lld python python-pip
 ```
+
+A C compiler builds the vendored C in the dependency tree, `lld` is the linker
+`.cargo/config.toml` names for Linux targets, and Python 3.11 or newer with
+`pip` installs the pinned Zig. Neither OpenSSL, `pkg-config` nor `protoc` is
+needed. On macOS the packages are the Xcode Command Line Tools and a Python
+3.11 or newer with `pip`; the one the Command Line Tools ship is older.
+
+Then, as yourself, install [rustup](https://rustup.rs) and run:
+
+```sh
+cargo install just --locked
+just setup toolchain     # pinned Zig, Linux targets, cargo-zigbuild, cargo-nextest
+just build
+```
+
+Do not install Zig from Homebrew or a distribution: it drifts off the pinned
+`cargo-zigbuild` and fails with a cryptic `CacheCheckFailed`. The TypeScript SDK
+and the documentation site additionally need Node 22 and pnpm.
+
+The `Contributor setup` and `Nix flake check` lanes run these steps after every
+merge to `main`; the former reads the package lines above from this page.
 
 > **Note — where the Linux host binaries come from.** Their musl cross-compile
 > is the only work `mvm-cli`'s build script still does, and it runs only when
@@ -284,12 +320,6 @@ reuse Cargo artifacts.
 > or an `mvmctl` build fails with `error[E0463]: can't find crate for core …
 > target may not be installed`. Re-run `just setup toolchain` to reinstall the
 > targets for the new toolchain.
-
-Or run the bootstrap script on a fresh machine:
-
-```bash
-./nix/ops/bootstrap/dev-setup.sh
-```
 
 ### Guest runtime pieces from a source checkout
 

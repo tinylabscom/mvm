@@ -94,10 +94,25 @@ class CargoWrapper(unittest.TestCase):
                          ["check", "name with spaces;not-a-command"])
 
     def test_missing_toolchain_fails_before_cargo_runs(self):
-        (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "missing"\n')
+        self.path_rustc("1.96.0")
+        (self.tools / "rustup").write_text("#!/bin/sh\nexit 17\n")
         result = self.run_wrapper("build")
-        self.assertEqual(result.returncode, 17)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("need Rust 1.97.1", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_pinned_compiler_on_path_serves_without_a_rustup_toolchain(self):
+        # The lean Nix dev shell carries the pinned compiler and no rustup.
+        self.path_rustc("1.97.1")
+        (self.tools / "rustup").write_text("#!/bin/sh\nexit 17\n")
+        result = self.run_wrapper("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["rust"], str(self.tools / "rustc"))
+
+    def path_rustc(self, version):
+        rustc = self.tools / "rustc"
+        rustc.write_text(f'#!/bin/sh\necho "rustc {version} (abc 2026-01-01)"\n')
+        rustc.chmod(0o755)
 
 
 class ToolchainPolicy(unittest.TestCase):
