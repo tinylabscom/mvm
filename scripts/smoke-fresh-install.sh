@@ -5,14 +5,15 @@
 #   smoke-fresh-install.sh [version]
 #
 # A throwaway HOME under /tmp stands in for a machine that has never had mvm.
-# The installer runs the way the README runs it — piped into `sh`, with the
-# optional builder VM bootstrap — pinned to `version` when one is given,
-# otherwise choosing the release the one-liner would choose today.
+# The installer runs the way the README runs it — piped into `sh` — pinned
+# to `version` when given, otherwise choosing the normal default release.
 # The published-install witness skips bootstrap and image pull, then runs
 # `mvmctl machine run --image alpine -- echo <token>` from that HOME.
-# The first run of the image boots
-# cold and leaves a standby behind. The run's stdin is redirected from
-# /dev/null, and it must print the token on stdout within its time budget.
+# It checks that MVM state has not been prewarmed and blocks build-tool calls
+# made through PATH during install and the first command.
+# The first published-install run is named to avoid creating a standby.
+# It must print the token on stdout, exit within budget, and leave no machine
+# in the inventory. The run's stdin is redirected from /dev/null.
 #
 # Three more boots follow from the same HOME, each with its own token and
 # budget, because a release binary's downloads are not checked by its first
@@ -37,7 +38,7 @@
 # MVM_SMOKE_ARCHIVE runs the same boots against a release archive that has not
 # been published yet: the archive is unpacked, mvmctl is linked into the
 # throwaway HOME's ~/.local/bin the way the installer links it, and `mvmctl
-# bootstrap` runs as the installer would run it. The installer itself cannot
+# bootstrap` runs to check pre-adoption in this separate lane. The installer cannot
 # take that archive, because it refuses anything without the signature the
 # publish step adds.
 #
@@ -68,7 +69,7 @@
 #                                  image pull before the first machine run
 #   MVM_SMOKE_OUT                  directory for the transcript and VM logs;
 #                                  default: a new directory under /tmp
-#   MVM_SMOKE_INSTALL_BUDGET_SECS  install + bootstrap budget; default 1200
+#   MVM_SMOKE_INSTALL_BUDGET_SECS  install or archive preparation budget; default 1200
 #   MVM_SMOKE_PREPARE_BUDGET_SECS  budget for each preparation step (image
 #                                  image pulls); default 900
 #   MVM_SMOKE_RUN_BUDGET_SECS      first-command budget; default 600
@@ -108,6 +109,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 BOUNDED="$REPO_ROOT/scripts/run-bounded-command.py"
 ARCHIVE="${MVM_SMOKE_ARCHIVE:-}"
 GUEST_RUNTIME="${MVM_SMOKE_GUEST_RUNTIME:-}"
+COLD_FIRST="${MVM_SMOKE_COLD_FIRST:-}"
 if [ -n "$GUEST_RUNTIME" ] && [ -z "$ARCHIVE" ]; then
   echo "MVM_SMOKE_GUEST_RUNTIME is staged beside an unpacked MVM_SMOKE_ARCHIVE; set both" >&2
   exit 2
@@ -299,7 +301,10 @@ if [ "${MVM_SMOKE_NO_HOMEBREW:-}" != "1" ]; then
 fi
 PATH_FOR_USER="$PATH_FOR_USER:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SMOKE_USER="${USER:-$(id -un)}"
-in_fresh_home() {
+SMOKE_CWD=""
+TOOL_ATTEMPTS=""
+in_fresh_home() (
+  [ -z "$SMOKE_CWD" ] || cd "$SMOKE_CWD" || exit
   env -i \
     HOME="$SMOKE_HOME" \
     USER="$SMOKE_USER" \
@@ -312,7 +317,7 @@ in_fresh_home() {
     ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
     ${DBUS_SESSION_BUS_ADDRESS:+DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"} \
     "$@"
-}
+)
 
 # Run "$@" in the rebuilt environment and a fresh session, bounded by $1
 # seconds, stdout to $2, stderr to $3, stdin from /dev/null. Sets BOUNDED_ELAPSED to the seconds it took, and
@@ -343,7 +348,8 @@ bounded() {
     PATH="$PATH_FOR_USER" \
     ${XDG_RUNTIME_DIR:+XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"} \
     ${DBUS_SESSION_BUS_ADDRESS:+DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"} \
-    sh -c 'err="$1"; shift; exec "$@" 2>>"$err"' sh "$bounded_stderr" "$@" \
+    sh -c '[ -z "$1" ] || cd "$1" || exit; err="$2"; shift 2; exec "$@" 2>>"$err"' \
+    sh "$SMOKE_CWD" "$bounded_stderr" "$@" \
     </dev/null >/dev/null 2>>"$bounded_stderr"
   bounded_status=$?
   set -e
@@ -365,6 +371,37 @@ log "HOME:       $SMOKE_HOME"
 log "budgets:    install ${INSTALL_BUDGET}s, first command ${RUN_BUDGET}s, second boot ${SECOND_RUN_BUDGET}s, SDK boot ${SDK_RUN_BUDGET}s, egress boot ${EGRESS_RUN_BUDGET}s"
 log "PATH:       $PATH_FOR_USER"
 
+if [ "$COLD_FIRST" = "1" ] && [ -z "$ARCHIVE" ]; then
+  # Keep the host utilities (including signature verifiers) and native backend
+  # prerequisites on PATH. Shadow build tools, including macOS's compiler
+  # launchers, and record attempts even when the caller ignores their failure.
+  tool_guard="$ROOT/no-build"
+  mkdir "$tool_guard"
+  cat > "$tool_guard/blocked" <<'BLOCKED'
+#!/bin/sh
+printf '%s\n' "${0##*/}" >> "${0%/*}/attempts"
+printf 'cold-first smoke blocked %s\n' "${0##*/}" >&2
+exit 126
+BLOCKED
+  chmod +x "$tool_guard/blocked"
+  build_tools="cargo cargo-zigbuild rustc rustup zig nix nix-build nix-shell cc c++ gcc g++ clang clang++ make cmake xcodebuild docker podman"
+  for tool in $build_tools; do
+    ln -s blocked "$tool_guard/$tool"
+  done
+  TOOL_ATTEMPTS="$tool_guard/attempts"
+  ordinary_path="$PATH_FOR_USER"
+  PATH_FOR_USER="$tool_guard:$PATH_FOR_USER"
+  SMOKE_CWD="$SMOKE_HOME"
+  log "cold-first: running from HOME with these PATH commands blocked: $build_tools"
+fi
+
+check_no_build_tools() {
+  if [ -n "$TOOL_ATTEMPTS" ] && [ -s "$TOOL_ATTEMPTS" ]; then
+    append "$TOOL_ATTEMPTS"
+    fail "cold-first $1 invoked a build tool"
+  fi
+}
+
 # Run the installer the way the README does.
 install_with_installer() {
   case "$INSTALLER" in
@@ -380,9 +417,11 @@ install_with_installer() {
   # `curl ... | sh`: the script arrives on the shell's stdin, so anything the
   # installer runs inherits that pipe as its own stdin — as it does for a user.
   section "install ($([ -n "$VERSION" ] && printf 'MVM_VERSION=%s ' "$VERSION")sh install.sh)"
+  skip_bootstrap=""
+  [ "$COLD_FIRST" != "1" ] || skip_bootstrap=1
   # shellcheck disable=SC2016 # the inner shell expands its own "$1"
   if bounded "$INSTALL_BUDGET" "$ROOT/install.out" "$ROOT/install.err" \
-    env ${VERSION:+"MVM_VERSION=$VERSION"} ${MVM_SMOKE_COLD_FIRST:+"MVM_SKIP_BOOTSTRAP=1"} sh -c 'cat "$1" | sh' sh "$ROOT/install.sh"; then
+    env ${VERSION:+"MVM_VERSION=$VERSION"} ${skip_bootstrap:+"MVM_SKIP_BOOTSTRAP=1"} sh -c 'cat "$1" | sh' sh "$ROOT/install.sh"; then
     install_status=0
   else
     install_status=$?
@@ -425,7 +464,7 @@ install_from_archive() {
 
   # Like the installer, a failed bootstrap is left for the first command to
   # recover from; one that outlives its budget is not.
-  if [ "${MVM_SMOKE_COLD_FIRST:-}" = "1" ]; then
+  if [ "$COLD_FIRST" = "1" ]; then
     install_status=0
     : > "$ROOT/install.out"
     : > "$ROOT/install.err"
@@ -461,7 +500,7 @@ fi
 if grep -q 'bootstrap failed' "$ROOT/install.err"; then
   log "note: the installer's bootstrap failed; the first command must recover on its own"
 fi
-if [ -n "$GUEST_RUNTIME" ] && [ "${MVM_SMOKE_COLD_FIRST:-}" != "1" ]; then
+if [ -n "$GUEST_RUNTIME" ] && [ "$COLD_FIRST" != "1" ]; then
   runtime_name="$(basename "$GUEST_RUNTIME")"
   grep -q "Guest runtime $runtime_name ready (installed beside mvmctl)" "$ROOT/install.out" "$ROOT/install.err" \
     || fail "bootstrap did not adopt the unpublished guest runtime $runtime_name staged beside mvmctl"
@@ -585,18 +624,51 @@ prepare_step() {
   [ "$prepare_status" -ne 124 ] || fail "'$*' did not finish within ${PREPARE_BUDGET}s"
   [ "$prepare_status" -eq 0 ] || fail "'$*' exited $prepare_status"
 }
-if [ "${MVM_SMOKE_COLD_FIRST:-}" != "1" ]; then
+if [ "$COLD_FIRST" != "1" ]; then
   prepare_step pull mvmctl image pull "$IMAGE"
   prepare_step pull-egress mvmctl image pull "$EGRESS_IMAGE"
 fi
 
+if [ -n "$TOOL_ATTEMPTS" ]; then
+  check_no_build_tools install
+  for state in "$SMOKE_HOME/.mvm/cache" "$SMOKE_HOME/.mvm/vms"; do
+    if [ -e "$state" ] || [ -L "$state" ]; then
+      fail "first command would start with existing MVM state: $state"
+    fi
+  done
+  log "cold-first: no MVM cache or VM state before launch"
+fi
+
 TOKEN="mvm-fresh-install-$(date +%s)-$$"
-section "first command (mvmctl machine run --image $IMAGE -- echo $TOKEN </dev/null)"
+set --
+if [ -n "$TOOL_ATTEMPTS" ]; then
+  set -- --name smoke-first
+fi
+section "first command (mvmctl machine run $* --image $IMAGE -- echo $TOKEN </dev/null)"
 boot_and_expect "first command" "$RUN_BUDGET" "$TOKEN" run \
-  mvmctl machine run --image "$IMAGE" -- echo "$TOKEN"
+  mvmctl machine run "$@" --image "$IMAGE" -- echo "$TOKEN"
 RUN_ELAPSED="$STEP_ELAPSED"
+if [ -n "$TOOL_ATTEMPTS" ]; then
+  check_no_build_tools launch
+  builder_cache="$SMOKE_HOME/.mvm/cache/builder-vm"
+  if [ -e "$builder_cache" ] || [ -L "$builder_cache" ]; then
+    fail "first command created a builder VM cache: $builder_cache"
+  fi
+  log "cold-first: no blocked PATH calls or builder VM cache"
+  PATH_FOR_USER="$ordinary_path"
+  if ! bounded "$DOCTOR_BUDGET" "$ROOT/first-inventory.out" "$ROOT/first-inventory.err" \
+    mvmctl machine ps --all --show-expired --json; then
+    append "$ROOT/first-inventory.err"
+    fail "could not verify first command teardown"
+  fi
+  if ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin) != [])' < "$ROOT/first-inventory.out"; then
+    append "$ROOT/first-inventory.out"
+    fail "first command left a machine in the inventory"
+  fi
+  log "cold-first: machine inventory is empty after the command"
+fi
 boot_pass cold
-if [ "${MVM_SMOKE_COLD_FIRST:-}" = "1" ]; then
+if [ "$COLD_FIRST" = "1" ]; then
   prepare_step pull-egress mvmctl image pull "$EGRESS_IMAGE"
 fi
 

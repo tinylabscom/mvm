@@ -6175,7 +6175,6 @@ fn top_level_help_shows_user_facing_groups_and_hides_internal_tooling() {
         "init",
         "doctor",
         "backend",
-        "bootstrap",
         "explain",
         "why",
         "prepare",
@@ -6204,7 +6203,13 @@ fn top_level_help_shows_user_facing_groups_and_hides_internal_tooling() {
 
     let help = cli_command().render_help().to_string();
     // Internal tooling stays out of the way. It still works when typed.
-    for hidden in &["storage", "reconcile", "seccomp-audit", "dashboard"] {
+    for hidden in &[
+        "storage",
+        "reconcile",
+        "seccomp-audit",
+        "dashboard",
+        "bootstrap",
+    ] {
         // Commands are listed one per line; a hidden command's name should
         // not appear as a standalone word at the start of a help line.
         let visible_as_subcommand = help.lines().any(|line| {
@@ -6217,6 +6222,22 @@ fn top_level_help_shows_user_facing_groups_and_hides_internal_tooling() {
             "dev-tooling command `{hidden}` must be hidden from top-level help but was found"
         );
     }
+}
+
+#[test]
+fn bootstrap_remains_callable_but_is_not_advertised() {
+    assert!(matches!(
+        Cli::try_parse_from(["mvmctl", "bootstrap"])
+            .unwrap()
+            .command,
+        Commands::Bootstrap(_)
+    ));
+    assert!(Cli::try_parse_from(["mvmctl", "env", "bootstrap"]).is_ok());
+    let mut env = cli_command()
+        .find_subcommand("env")
+        .expect("env group")
+        .clone();
+    assert!(!env.render_help().to_string().contains("bootstrap"));
 }
 
 #[test]

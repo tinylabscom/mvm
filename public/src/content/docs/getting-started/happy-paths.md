@@ -37,10 +37,11 @@ so it leaves no standby behind.
 mvmctl run --image alpine -- uname -a            # boot, run, tear down
 ```
 
-`install.sh` prewarms shared artifacts by default; `machine run` pulls and
-prepares an uncached image on first use. No separate `bootstrap` or image-pull
-command is required. Run `mvmctl doctor --workflow cli-run` to diagnose a
-refusal, or `mvmctl image inspect alpine` to inspect cached provenance.
+`machine run` prepares the prebuilt runtime and pulls an uncached image on
+first use. No separate setup or image-pull command is required.
+Run `mvmctl doctor --workflow cli-run` to check the host and backend without
+requiring Rust tooling. Use `mvmctl image inspect alpine` to inspect cached
+provenance.
 The first run of an image boots cold and leaves a standby behind, so later
 matching runs can claim it. Warm claims have a 300 ms launch ceiling, not a
 guarantee that every host already meets it.

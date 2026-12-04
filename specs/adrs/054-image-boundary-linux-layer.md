@@ -122,6 +122,55 @@ a guest image any image set carries, so rule 1 does not apply to it. Moving it
 would make `mvm-images` publish host libraries. Decided by the maintainer on
 2026-10-05 (#4015).
 
+### Release installs run prebuilt workloads in one command
+
+After installing or upgrading the published CLI on a supported host, a user
+must be able to run a prebuilt workload with one command, for example:
+
+```sh
+mvmctl machine run --image alpine -- /bin/uname -s
+```
+
+This is a release requirement, not a quickstart convention. `mvmctl bootstrap`,
+`mvmctl doctor`, and a separate image pull are not launch prerequisites. Neither
+installation nor launch may compile any host helper, guest binary, kernel, or
+image from source, on the host or in a builder VM. The host must meet the
+documented native-backend prerequisites, but it does not need a source checkout,
+compiler, Cargo, Zig, host Nix, Docker, or a builder VM for this workflow.
+Contributor source builds and explicit build workflows such as `machine run
+--flake` are outside this requirement.
+
+Release pipelines produce the binaries. The CLI may fetch the verified,
+version-matched release runtime, acquire the pinned Linux-layer artifacts and
+requested image, and assemble local boot artifacts from those prebuilt inputs.
+Assembly and sealing are not compilation. Installers may prewarm the same
+artifacts, but a supported install channel must not depend on prewarming having
+run or succeeded. Requiring eager preparation would make that installer step a
+hidden prerequisite; bundling every input would grow the install without
+eliminating first-use fetches for user-selected images. The launch command
+therefore owns making missing prerequisites available before it dispatches to
+the existing admission path. It does not start or fetch the builder just to
+run prebuilt content.
+
+If a required artifact cannot be acquired or verified, or the native backend
+is unavailable, the command fails before boot with an actionable error. It
+never suggests `mvmctl bootstrap` as the fix, compiles a substitute, switches
+backends, or bypasses the existing signature, verity, policy, or signed-plan
+checks. Verified cached bytes can avoid downloads; cache presence does not
+grant launch authority. Offline first use is supported only when the required
+inputs and verification material are already available locally.
+
+The release witness is an installed, published binary on each advertised
+host/backend and install path: start with fresh MVM state, no build toolchain,
+and no manual or installer prewarming, then run the documented command and
+verify guest output, exit status, and teardown. Also cover the first run after
+an upgrade without prepared artifacts for the new version, a cached rerun,
+and a clear refusal when a required artifact is unavailable offline or cannot
+be verified. Report first-use preparation separately from prepared launch
+with admission included. [#4794](https://github.com/tinylabscom/mvm/issues/4794)
+owns rollout and evidence; this decision is not a claim that every release
+path already passes.
+
 ## Where the code is today
 
 Text elsewhere in this repository must describe these as current behaviour
@@ -206,24 +255,18 @@ and cite #4100 for the direction, never the reverse.
 - There is no image-set fallback. Every launch resolver — the overlay
   attach, the SDK sidecar attach, the universal initramfs and
   `resolve_cached_runtime_overlay` — reads only the version-keyed slot this
-  CLI assembled, and a miss names `mvmctl bootstrap`. A release binary that
-  has not bootstrapped since it was installed refuses its first launch with
-  that pointer; a release published before the archive existed is a
-  different binary and keeps booting its own pinned set's copies.
-  Fetch-when-unchanged is deleted with its module and environment variable.
-  Two layers are meant here. The launch layer in `mvm-client` acquires nothing
-  and refuses an unprepared runtime
+  CLI assembled. The launch layer in `mvm-client` acquires nothing and
+  refuses an unprepared runtime
   (`launch_refuses_an_unprepared_published_runtime_without_acquiring_it`,
   `required_overlay_cache_miss_names_explicit_bootstrap`,
-  `a_download_mode_host_refuses_an_unprepared_sidecar`). `mvmctl machine run
-  --image` prepares the overlay, initramfs and OCI guest runtime before it
-  dispatches (`resolve_launch_image_source`), announced on its own line, so
-  that path needs no `mvmctl bootstrap`. This statement does not cover a
-  launch with no image reference, which resolves its default image through a
-  separate path. What #4794 proposes and is not shipped is moving
-  preparation inside the launch layer itself; if it lands, preparation must
-  stay a separately reported lane that prepared-launch measurements exclude,
-  and those witnesses change deliberately.
+  `a_download_mode_host_refuses_an_unprepared_sidecar`). Before dispatch,
+  the CLI's `resolve_launch_image_source` calls
+  `ensure_release_pieces_prepared` for both the explicit OCI image and
+  default-image branches. This establishes that those branches can prepare
+  the release guest runtime in source; it does not establish that other
+  launch prerequisites are available on every installed path. A release
+  published before the archive existed is a different binary and keeps
+  booting its own pinned set's copies.
   `mvmctl image dev ensure` without a selected checkout installs the pinned
   set's dev members, which are Linux layer.
 
