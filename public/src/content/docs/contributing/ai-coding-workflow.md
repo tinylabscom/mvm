@@ -41,25 +41,11 @@ Use one route from intent to implementation:
 4. The pull request records what changed and how it was verified.
 
 Do not recursively read `specs/`: it contains historical research and frozen
-pre-migration plans alongside durable documents. For a read-only briefing, run
-`python3 scripts/task-context.py <issue-number>`. Its output is generated from the live
-issue, linked repository documents, open pull requests, and Trail; do not save it
-as another status file.
+pre-migration plans alongside durable documents.
 
-For a plain terminal list of unchecked tasks in `tinylabscom/mvm#3731` and
-`#4839`, run `python3 scripts/watch-issues.py`. It needs Python 3 and an authenticated
-`gh` CLI, refreshes 30 seconds after each fetch on a TTY, and exits cleanly on
-Ctrl+C. Use `python3 scripts/watch-issues.py --once` for a single snapshot; redirected
-output is also one-shot. Append issue numbers, `owner/repo#number` refs, or
-GitHub issue URLs to include children explicitly; it does not crawl links.
-Only issue bodies are read (including closed issues); comments and fenced code
-examples are ignored. Headings and parent list items provide context. Fetch
-errors are shown per issue and make a one-shot run exit nonzero.
-
-A fast advisory agent may generate this briefing, classify or link work, and
-flag drift. It must propose consequential changes for review rather than
-silently closing issues, changing priority, or rewriting architectural
-decisions.
+A fast advisory agent may classify or link work and flag drift. It must propose
+consequential changes for review rather than silently closing issues, changing
+priority, or rewriting architectural decisions.
 
 ## The required worktree workflow
 

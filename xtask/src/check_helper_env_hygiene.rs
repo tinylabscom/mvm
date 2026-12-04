@@ -170,12 +170,6 @@ const RAW_SITES: &[RawSite] = &[
         Where::DevTool,
         "the CAST probe times its own spawn-to-ready cost; a cargo example that runs only on the disposable measurement host",
     ),
-    builder(
-        "crates/mvm-agentd/src/bin/mvm-builder-agent.rs",
-        "child_command",
-        "Command::new(program)",
-        "the builder agent, inside the builder VM",
-    ),
     guest(
         "crates/mvm-agentd/src/bin/mvm-guest-agent/health.rs",
         "run_shell_with_timeout",
@@ -211,12 +205,6 @@ const RAW_SITES: &[RawSite] = &[
         "main",
         "Command::new(&cmd)",
         "execs the workload under its seccomp filter, inside the guest",
-    ),
-    builder(
-        "crates/mvm-agentd/src/builder_agent.rs",
-        "child_command",
-        "Command::new(program)",
-        "the builder agent, inside the builder VM",
     ),
     guest(
         "crates/mvm-agentd/src/console.rs",
