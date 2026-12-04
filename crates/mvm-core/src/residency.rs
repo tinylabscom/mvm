@@ -123,13 +123,6 @@ pub fn decide_builder_residency_action(
     }
 }
 
-/// Whether a parked builder snapshot is still usable for the current builder
-/// source: fresh only if the source fingerprint it was captured at matches the
-/// current one (a flake / embedded-binary / nix-lib change invalidates it).
-pub fn builder_snapshot_fresh(captured_fingerprint: &str, current_fingerprint: &str) -> bool {
-    !captured_fingerprint.is_empty() && captured_fingerprint == current_fingerprint
-}
-
 /// Where a resolved policy came from — for observability in `doctor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidencySource {
@@ -334,21 +327,5 @@ mod tests {
             decide_builder_residency_action(ResidencyKind::Cold, idle, threshold),
             BuilderResidencyAction::Teardown,
         );
-    }
-
-    #[test]
-    fn snapshot_fresh_equal_nonempty_fingerprints() {
-        assert!(builder_snapshot_fresh("abc123", "abc123"));
-    }
-
-    #[test]
-    fn snapshot_fresh_differing_fingerprints_is_stale() {
-        assert!(!builder_snapshot_fresh("abc123", "xyz789"));
-    }
-
-    #[test]
-    fn snapshot_fresh_empty_captured_is_invalid() {
-        assert!(!builder_snapshot_fresh("", "abc123"));
-        assert!(!builder_snapshot_fresh("", ""));
     }
 }

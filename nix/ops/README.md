@@ -10,9 +10,8 @@ membership, network interfaces, firewall rules, systemd units,
 
 | Subdir | Purpose | When to run |
 |---|---|---|
-| [`bootstrap/`](bootstrap/) | First-time setup — system build dependencies and the Rust toolchain for a source checkout. | Once, manually, before the first `cargo build`. |
 | [`permissions/`](permissions/) | One-shot privilege grants — `/dev/kvm` access, group membership. | Once per host, manually, by an administrator. |
-| [`hetzner/`](hetzner/) | Cloud-init for a Hetzner test box (Linux+KVM) running the full workspace suite. | Ad hoc, when a macOS host isn't enough (live Firecracker, longer fuzz). |
+| [`hetzner/`](hetzner/) | Upkeep of the self-hosted KVM runner: per-job cleanup and the hourly disk sweep. | `job-cleanup.sh` from CI; the sweep is installed on the box once. |
 
 Every script in `ops/` MUST have a header listing:
 - What host state it changes
@@ -22,6 +21,9 @@ Every script in `ops/` MUST have a header listing:
 There is no host network setup to script. Workload microVMs boot without a
 NIC and their egress leaves over vsock to a per-VM host endpoint, so `mvmctl`
 creates no host bridge, TAP device, or firewall rule.
+
+Contributor setup is not here: it is the root `flake.nix` dev shells, or the
+package list in the development guide.
 
 Neither `mvmctl` nor a flake output invokes these scripts. A contributor runs
 them by hand, except `hetzner/job-cleanup.sh`, which `workspace-shard.yml` runs

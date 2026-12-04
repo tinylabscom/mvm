@@ -539,8 +539,6 @@ INFO Signing binary with hypervisor entitlement...
 
 On macOS 14+ the ad-hoc signature is accepted by Gatekeeper without an extra prompt.
 
-To pre-sign in CI (skip the re-spawn entirely), set `MVM_SIGNED=1` once the binary on disk already carries the hypervisor entitlement — the wrapper trusts the env var and skips the codesign probe.
-
 If the signing step itself fails, check that the Xcode command-line tools are installed:
 
 ```bash
@@ -567,14 +565,6 @@ mvmctl machine run --flake . --hypervisor qemu
 ```
 
 **Option 3 — PVM (advanced, external).** [SlicerVM's PVM mode](https://docs.slicervm.com/tasks/pvm/) runs real microVMs without `/dev/kvm` via a patched Firecracker plus a `kvm_pvm` host kernel module. mvm doesn't ship this — the maintenance cost (kernel patch + custom guest images, x86_64 only) is outside mvm's scope. If you need real microVM isolation on a non-nested-virt cloud VM and Option 1 isn't available, SlicerVM is the working answer in the ecosystem today.
-
-### Rootfs corrupted
-
-Re-run `mvmctl bootstrap` — it's idempotent and re-downloads a corrupted upstream squashfs rootfs:
-
-```bash
-mvmctl bootstrap
-```
 
 ### "refusing to boot ...: its ext4 journal needs replay"
 

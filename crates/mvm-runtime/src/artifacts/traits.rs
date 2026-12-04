@@ -1,9 +1,7 @@
 //! Trait surface for the artifact build/write/validate pipeline.
 //!
-//! Five thin traits; slice-1 implements `MicrovmArtifactBuilder` (via
-//! `NixMicrovmBuilder`), `FirecrackerConfigWriter`, and `ArtifactValidator`.
-//! The others exist now so callers can be wired without waiting for deferred
-//! implementations.
+//! Four thin traits. `BackendConfigWriter` and `ArtifactValidator` are
+//! implemented; the kernel and rootfs builder traits have no implementation.
 
 use mvm_core::arch::GuestArch;
 use mvm_core::kernel_format::KernelFormat;
@@ -13,7 +11,7 @@ use crate::compat::MicrovmBackend;
 use super::artifact::{
     BackendConfigArtifact, KernelArtifact, MicrovmArtifact, RootfsArtifact, ValidationReport,
 };
-use super::spec::{KernelSpec, MicrovmBuildSpec, RootfsSpec};
+use super::spec::{KernelSpec, RootfsSpec};
 
 // ── error ─────────────────────────────────────────────────────────────────────
 
@@ -62,14 +60,6 @@ pub trait KernelBuilder {
 /// Build a rootfs image from a `RootfsSpec`.
 pub trait RootfsBuilder {
     fn build_rootfs(&self, spec: &RootfsSpec) -> Result<RootfsArtifact, ArtifactError>;
-}
-
-/// Build a complete `MicrovmArtifact` from a `MicrovmBuildSpec`.
-///
-/// Implementations typically delegate to a `KernelBuilder` + `RootfsBuilder`,
-/// then assemble and validate the result.
-pub trait MicrovmArtifactBuilder {
-    fn build_microvm(&self, spec: &MicrovmBuildSpec) -> Result<MicrovmArtifact, ArtifactError>;
 }
 
 /// Write a backend-specific config file (e.g. `firecracker.json`) from a

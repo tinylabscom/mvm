@@ -36,7 +36,7 @@ mvm-contract = { workspace = true }
 # In-memory ext4 writer for the per-boot FlowMux identity drive.
 mvm-fs = { workspace = true }
 # Structured logging used by host helpers.
-tracing = { workspace = true }
+tracing = { workspace = true, features = ["attributes"] }
 # The per-VM egress CA key is held and serialized here; `Zeroizing` keeps the
 # in-memory copies from outliving their use. Already in this crate's closure
 # through mvm-core, so it adds nothing to the shipped dependency set.

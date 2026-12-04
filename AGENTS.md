@@ -102,7 +102,8 @@ direction here is not evidence that an unshipped target works.
 
 **Builder VM requirement.** All Nix builds and evals run inside the builder VM
 that `mvmctl` launches, never on host Nix or a Lima VM. There is no shell into
-it. `mvmctl` runs on the host.
+it. `mvmctl` runs on the host. The contributor dev shell (`nix develop` on the
+root `flake.nix`) is the one exception; `mvmctl` itself still never uses host Nix.
 
 Builder VM images are treated as published artifacts produced by the `mvm-images`
 repository and are downloaded and verified by default. Building the builder VM

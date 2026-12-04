@@ -3523,3 +3523,83 @@ fn bench_fit_exit_status_follows_the_verdict() {
     assert!(!no.status.success(), "{stdout}");
     assert!(stdout.contains("does not fit: memory"), "{stdout}");
 }
+
+/// `mvmctl machine build` run in `cwd` against an isolated home, with nothing
+/// on `PATH` for it to run.
+fn machine_build_in(cwd: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mvmctl"));
+    command
+        .current_dir(cwd)
+        .env("HOME", cwd.join("home"))
+        .env("MVM_HOME", cwd.join("home"))
+        .env("PATH", cwd.join("empty-path"))
+        .args(["machine", "build"]);
+    command
+}
+
+#[test]
+fn machine_build_refuses_a_source_that_is_neither_a_manifest_nor_a_flake() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    // Stops the manifest walk-up at the sandbox.
+    std::fs::create_dir(sandbox.path().join(".git")).expect("boundary");
+    let flake_only = sandbox.path().join("flake-only");
+    std::fs::create_dir(&flake_only).expect("flake dir");
+    std::fs::write(flake_only.join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake");
+
+    for source in ["openclaw", "flake-only", "."] {
+        let output = machine_build_in(sandbox.path())
+            .arg(source)
+            .output()
+            .expect("run machine build");
+        assert!(!output.status.success(), "{source} must be refused");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for expected in ["mvm.toml", "--flake"] {
+            assert!(stderr.contains(expected), "{source}: {stderr}");
+        }
+    }
+
+    let output = machine_build_in(sandbox.path())
+        .args(["--output", "image.elf"])
+        .output()
+        .expect("run machine build");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected argument '--output'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_manifest_named_mvmfile_toml_still_builds() {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let project = sandbox.path().join("project");
+    std::fs::create_dir(&project).expect("project dir");
+    std::fs::write(project.join("Mvmfile.toml"), "flake = \".\"\n").expect("manifest");
+    std::fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").expect("flake");
+    // Stands in for the builder VM's output.
+    let built = sandbox.path().join("built");
+    std::fs::create_dir(&built).expect("stub output");
+    std::fs::write(built.join("vmlinux"), b"kernel").expect("stub kernel");
+    std::fs::write(built.join("rootfs.ext4"), b"rootfs").expect("stub rootfs");
+    let sidecar = serde_json::json!({
+        "name": "project", "accessible": true, "sealed": false,
+        "entrypointKind": "command", "initSystem": "initramfs-agent",
+        "expectedBootMs": 300, "agentBinary": "real", "rootlessEntrypoint": true,
+        "hypervisor": "hvf", "overlayAware": true
+    });
+    std::fs::write(built.join("mvm-meta.json"), sidecar.to_string()).expect("stub sidecar");
+
+    for source in ["project", "project/Mvmfile.toml"] {
+        let output = machine_build_in(sandbox.path())
+            .env("MVM_BUILD_STUB_OUTDIR", &built)
+            .args([source, "--dev"])
+            .output()
+            .expect("run machine build");
+        assert!(
+            output.status.success(),
+            "{source}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -17,7 +17,7 @@
     "check:docs": "node --test tests/docs-claims.test.mjs tests/vsock-reference.test.mjs",
     "check:perf": "node scripts/check-perf-provenance.mjs",
     "check:headers": "node scripts/check-isolation-headers.mjs",
-    "check:shell": "node --test tests/site-shell.test.mjs tests/clear-content-cache.test.mjs tests/install-vanity-url.test.mjs",
+    "check:shell": "node --test tests/site-shell.test.mjs tests/clear-content-cache.test.mjs tests/install-vanity-url.test.mjs tests/weblinux-deploy-assets.test.mjs tests/weblinux-terminal-input.test.mjs tests/check-live-site.test.mjs",
     "check:deploy-assets": "node scripts/check-weblinux-deploy-assets.mjs dist",
     "check": "pnpm check:tokens && pnpm check:samples && pnpm check:docs && pnpm check:perf && pnpm check:headers && pnpm check:shell && pnpm build && node --test tests/blog-sharing.test.mjs tests/blog-index.test.mjs"
   },

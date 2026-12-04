@@ -1303,8 +1303,11 @@ jobs:
     # queue. Canonical image builds and reproducibility belong to mvm-images.
     # ubuntu-24.04 until the 26.04 runner failures are fixed
     runs-on: ubuntu-24.04
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - uses: ./.github/actions/free-disk
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
@@ -1329,6 +1332,31 @@ jobs:
       - name: Dev shell tiers stay split
         run: sh scripts/check-devshell-tiers.sh
 
+      # The root dev shells are the one-step contributor setup, so they must
+      # build the project. An empty HOME and environment keep the runner's own
+      # rustup, nextest and compilers from standing in for what a shell lacks.
+      - name: Lean dev shell checks the workspace
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/contributor"
+          export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+          mkdir -p "$HOME"
+          nix develop --ignore-environment --keep HOME --keep SSL_CERT_FILE \
+            .#default --command just check
+
+      - name: Full dev shell sets up the payload toolchain, builds and tests
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/contributor"
+          export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+          nix develop --ignore-environment --keep HOME --keep SSL_CERT_FILE \
+            .#full --command bash -euo pipefail -c '
+              just setup toolchain
+              just build
+              just test scoped mvm-contract
+              ./scripts/cargo.sh zigbuild --locked --target x86_64-unknown-linux-musl -p mvm-setpriv
+            '
+
       # This runner is x86_64, so only the x86_64-linux check variant builds
       # here; the aarch64-linux variant stays defined for parity and for a
       # future arm64 runner.
@@ -1339,10 +1367,65 @@ jobs:
             ./nix#checks.x86_64-linux.guest-rootfs-no-glibc \
             ./nix#checks.x86_64-linux.guest-rootfs-package-budget
 
+  # The development guide's non-Nix path, on images that start without a Rust
+  # toolchain (the macOS runner preinstalls the Command Line Tools, Python and
+  # rustup, so it proves the commands, not the package list). The Linux package
+  # lines come from the guide itself, so the page cannot drift from this proof.
+  # After the merge only: each leg is a cold build.
+  contributor-setup:
+    name: Contributor setup without Nix (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: ubuntu, runner: ubuntu-24.04, image: "ubuntu:24.04", manager: apt-get }
+          - { name: fedora, runner: ubuntu-24.04, image: "fedora:latest", manager: dnf }
+          - { name: arch, runner: ubuntu-24.04, image: "archlinux:latest", manager: pacman }
+          - { name: macos, runner: macos-26, image: "", manager: "" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Install the packages the development guide names
+        if: matrix.manager != ''
+        env:
+          MANAGER: ${{ matrix.manager }}
+        run: |
+          set -euo pipefail
+          guide=public/src/content/docs/contributing/development.md
+          read -r -a install <<<"$(grep -E "^${MANAGER} (install|-S) " "$guide")"
+          case "$MANAGER" in
+            apt-get) apt-get update && "${install[@]}" -y ;;
+            dnf) "${install[@]}" -y ;;
+            pacman) pacman -Syu --noconfirm "${install[@]:2}" ;;
+          esac
+
+      - name: Install rustup
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Set up the toolchain, build and test as the guide says
+        run: |
+          set -euo pipefail
+          cargo install just --locked
+          just setup toolchain
+          just build
+          just test scoped mvm-contract
+          ./scripts/cargo.sh zigbuild --locked --target x86_64-unknown-linux-musl -p mvm-setpriv
+
   test-main:
     name: Test (main)
     if: ${{ always() }}
-    needs: [lint-features, lint-features-test-support, lint-features-embed, bdd-conformance, test-workspace-extras, test-workspace-aarch64, test-release-witness, test-musl-confinement, test-linux, test-ebpf-telemetry, boot-latency, nix-flake-check]
+    needs: [lint-features, lint-features-test-support, lint-features-embed, bdd-conformance, test-workspace-extras, test-workspace-aarch64, test-release-witness, test-musl-confinement, test-linux, test-ebpf-telemetry, boot-latency, nix-flake-check, contributor-setup]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

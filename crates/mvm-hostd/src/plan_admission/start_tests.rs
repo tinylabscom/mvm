@@ -745,6 +745,70 @@ fn owned_entrypoint_refuses_a_mock_without_spending_or_losing_admission() {
     assert_eq!(started.vm_id.0, "owned-refuses-mock");
 }
 
+fn owned_hvf_admission(name: &str, keys: &std::path::Path) -> (VmStartConfig, AdmittedPlan) {
+    let config = VmStartConfig {
+        name: name.into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
+    let admitted = admit_for_run(
+        &fixture_input(name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(keys),
+        None,
+        RunPosture::on_backend(Variant::Dev, backend.kind()),
+    )
+    .expect("hvf admission");
+    (config, admitted)
+}
+
+fn start_owned_without_images(
+    config: &mut VmStartConfig,
+    admitted: &mut AdmittedPlan,
+) -> anyhow::Error {
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
+    let (mut built, mut runtime) = (None, None);
+    let error = start_owned_entrypoint(&backend, admitted, config, None, &mut built, &mut runtime)
+        .expect_err("no native images were prepared");
+    assert!(runtime.is_none(), "{error:#}");
+    error
+}
+
+/// The owned native tail spends the host hold before native preparation, so the
+/// charge the client records after activation has a hold to land on.
+#[test]
+fn owned_entrypoint_spends_the_host_hold_before_native_preparation() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    configure_host_budget(256);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, mut admitted) = owned_hvf_admission("owned-budget", dir.path());
+    configure_host_budget(1);
+    let error = start_owned_without_images(&mut config, &mut admitted);
+    assert!(
+        error.downcast_ref::<super::HostBudgetRefused>().is_some(),
+        "{error:#}"
+    );
+}
+
+/// A failure before any child can exist hands the hold back, and the spent
+/// admission releases it like any other unused hold.
+#[test]
+fn owned_entrypoint_without_images_holds_no_host_budget() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    configure_host_budget(256);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, mut admitted) = owned_hvf_admission("owned-budget", dir.path());
+    let error = start_owned_without_images(&mut config, &mut admitted);
+    assert!(
+        error.to_string().contains("image preparation missing"),
+        "{error:#}"
+    );
+    drop(admitted);
+    owned_hvf_admission("owned-next", dir.path());
+}
+
 #[test]
 fn persistent_dispatch_defers_acceptance_and_spends_the_admission() {
     let (_env, _home) = host_with_ceiling(Default::default());
@@ -1420,6 +1484,94 @@ impl mvm_runtime::checkpoint::CheckpointChainAnchor for NoAnchor {
 #[test]
 fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
     let (_env, _home) = host_with_ceiling(Default::default());
+    lost_reservation_then_cold_dispatch(_home.path());
+}
+
+/// The same fallback under a configured host budget: the claim's spend must be
+/// handed back, or the cold dispatch of the same admission is refused.
+#[test]
+fn lost_warm_reservation_under_a_host_budget_still_cold_dispatches() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    configure_host_budget(4096);
+    lost_reservation_then_cold_dispatch(_home.path());
+}
+
+#[test]
+fn a_warm_claim_under_a_host_budget_spends_the_hold_it_later_charges() {
+    let (_env, home) = host_with_ceiling(Default::default());
+    configure_host_budget(4096);
+    let keys = tempfile::tempdir().expect("keys");
+    let audit = tempfile::tempdir().expect("audit");
+    let backend =
+        mvm_runtime::AnyBackend::Mock(mvm_runtime::mock::MockBackend::new().with_standby());
+    let (config, admitted) = claim_admission(&backend, keys.path(), audit.path());
+    let permit = admitted.host_budget_permit();
+    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(home.path().join("pool"));
+    let checkpoints = mvm_runtime::checkpoint::CheckpointStore::at(home.path().join("checkpoints"));
+    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(home.path().join("snapshots"))
+        .expect("snapshot store");
+    let parent_checkpoint = mvm_core::checkpoint::CheckpointId::new("parent");
+    let registry_path = home.path().join("names.json");
+    let ctx = mvm_runtime::workload_runner::ClaimContext {
+        pool: &pool,
+        checkpoints: &checkpoints,
+        snapshots: &snapshots,
+        anchor: &NoAnchor,
+        parent_checkpoint: &parent_checkpoint,
+        registry_path: &registry_path,
+        grant_issuer: None,
+        preloaded_child_lifecycle: None,
+    };
+    let handle = selected_parent_handle(&parent_checkpoint);
+    let claimed = claim_cli_transient(&backend, admitted, config, None, &ctx, &handle)
+        .expect("mock warm claim");
+    let WarmClaimDispatch::Claimed(owned) = claimed else {
+        panic!("the mock claim was lost");
+    };
+    let (vm_id, _lifecycle) = owned.into_parts();
+    permit
+        .record_started(&vm_id.0)
+        .expect("a claimed child's charge is recorded against a spent hold");
+    backend.stop(&vm_id).expect("stop claimed fixture");
+}
+
+fn claim_admission(
+    backend: &mvm_runtime::AnyBackend,
+    keys: &std::path::Path,
+    audit: &std::path::Path,
+) -> (VmStartConfig, AdmittedPlan) {
+    let config = VmStartConfig {
+        name: "img".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admission = persistent_boundary_admission(&config.name, backend, keys, audit);
+    (config, admission.admitted)
+}
+
+fn selected_parent_handle(
+    parent_checkpoint: &mvm_core::checkpoint::CheckpointId,
+) -> mvm_core::vm_backend::StandbyHandle {
+    mvm_core::vm_backend::StandbyHandle {
+        id: "selected-parent".into(),
+        template_id: None,
+        control_socket: String::new(),
+        pid: 0,
+        kernel_sha256: String::new(),
+        vcpus: 1,
+        mem_mib: 128,
+        binding_nonce: String::new(),
+        spawned_unix_secs: 0,
+        state: mvm_core::vm_backend::StandbyState::Idle,
+        image_sha256: None,
+        root_strategy: Default::default(),
+        parent_checkpoint: Some(parent_checkpoint.to_string()),
+        preloaded_child_vm_name: None,
+        vsock_egress: false,
+    }
+}
+
+fn lost_reservation_then_cold_dispatch(home: &std::path::Path) {
     let keys = tempfile::tempdir().expect("keys");
     let audit = tempfile::tempdir().expect("audit");
     let backend = mvm_runtime::AnyBackend::Mock(
@@ -1452,14 +1604,13 @@ fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
     let plan_id = prepared.plan().plan_id.clone();
     let nonce = prepared.plan().nonce.clone();
 
-    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(_home.path().join("pool"));
-    let checkpoints =
-        mvm_runtime::checkpoint::CheckpointStore::at(_home.path().join("checkpoints"));
-    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(_home.path().join("snapshots"))
+    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(home.join("pool"));
+    let checkpoints = mvm_runtime::checkpoint::CheckpointStore::at(home.join("checkpoints"));
+    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(home.join("snapshots"))
         .expect("snapshot store");
     let anchor = NoAnchor;
     let parent_checkpoint = mvm_core::checkpoint::CheckpointId::new("parent");
-    let registry_path = _home.path().join("names.json");
+    let registry_path = home.join("names.json");
     let ctx = mvm_runtime::workload_runner::ClaimContext {
         pool: &pool,
         checkpoints: &checkpoints,
@@ -1470,23 +1621,7 @@ fn lost_warm_reservation_restores_the_exact_cli_capability_for_cold_dispatch() {
         grant_issuer: None,
         preloaded_child_lifecycle: None,
     };
-    let handle = mvm_core::vm_backend::StandbyHandle {
-        id: "selected-parent".into(),
-        template_id: None,
-        control_socket: String::new(),
-        pid: 0,
-        kernel_sha256: String::new(),
-        vcpus: 1,
-        mem_mib: 128,
-        binding_nonce: String::new(),
-        spawned_unix_secs: 0,
-        state: mvm_core::vm_backend::StandbyState::Idle,
-        image_sha256: None,
-        root_strategy: Default::default(),
-        parent_checkpoint: Some(parent_checkpoint.to_string()),
-        preloaded_child_vm_name: None,
-        vsock_egress: false,
-    };
+    let handle = selected_parent_handle(&parent_checkpoint);
 
     let prepared = match claim_prepared_cli_cold(prepared, &backend, &ctx, &handle) {
         PreparedCliWarmClaim::ReservationLost(prepared) => *prepared,

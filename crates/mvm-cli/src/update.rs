@@ -11,7 +11,11 @@ const GITHUB_REPO: &str = "tinylabscom/mvm";
 const SOURCE_HELPER_RELEASE: &str = "source-builds";
 const SOURCE_HELPER_BASE_URL_ENV: &str = "MVM_SOURCE_HELPER_BASE_URL";
 const SOURCE_HELPER_COMMIT_MARKER: &str = ".mvm-host-helpers-source-commit";
-const RELEASE_HOST_BINS: &[&str] = &["mvm-hvf-supervisor", "mvm-network-endpoint"];
+const RELEASE_HOST_BINS: &[&str] = &[
+    "mvm-hvf-supervisor",
+    "mvm-network-endpoint",
+    "mvm-policy-coordinator",
+];
 
 /// Current version compiled into the binary (from Cargo.toml).
 pub(crate) fn current_version() -> &'static str {
@@ -572,10 +576,21 @@ fn install_release_host_binaries(extracted_dir: &Path, install_dir: &Path) -> Re
             continue;
         }
         let dest = install_dir.join(hostbin);
-        std::fs::copy(&src, &dest)
+        replace_executable(&src, &dest)
             .with_context(|| format!("copying {} to {}", src.display(), dest.display()))?;
-        set_executable(&dest)?;
     }
+    Ok(())
+}
+
+/// Put an executable copy of `src` at `dest` by renaming a staged file over
+/// it: a helper still running from `dest` keeps its own file, where writing
+/// into it fails as "text file busy".
+fn replace_executable(src: &Path, dest: &Path) -> Result<()> {
+    let dir = dest.parent().context("the destination has no directory")?;
+    let staged = tempfile::NamedTempFile::new_in(dir)?.into_temp_path();
+    std::fs::copy(src, &staged)?;
+    set_executable(&staged)?;
+    staged.persist(dest)?;
     Ok(())
 }
 
@@ -1571,6 +1586,62 @@ mod tests {
             std::fs::read(install_dir.join("mvm-network-endpoint")).unwrap(),
             b"endpoint"
         );
+    }
+
+    /// A helper may be running while it is replaced (an idle-pool reaper lives
+    /// for many minutes), so the new bytes arrive as a new file: whoever holds
+    /// the old one keeps it whole.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_host_helper_never_writes_into_the_old_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (extracted, install_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let installed = install_dir.path().join("mvm-policy-coordinator");
+        std::fs::write(&installed, b"old").unwrap();
+        std::fs::write(extracted.path().join("mvm-policy-coordinator"), b"new").unwrap();
+        let held = std::fs::File::open(&installed).unwrap();
+
+        install_release_host_binaries(extracted.path(), install_dir.path()).unwrap();
+
+        assert_eq!(std::io::read_to_string(held).unwrap(), "old");
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new");
+        let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(
+            std::fs::read_dir(install_dir.path()).unwrap().count(),
+            1,
+            "no staging file is left"
+        );
+    }
+
+    /// Writing into a running executable fails with "text file busy".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_host_helper_can_be_replaced() {
+        let (extracted, install_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let installed = install_dir.path().join("mvm-policy-coordinator");
+        std::fs::copy("/bin/sleep", &installed).unwrap();
+        std::fs::write(extracted.path().join("mvm-policy-coordinator"), b"new").unwrap();
+        // A fork elsewhere in the test process can hold the copy's write
+        // descriptor for a moment.
+        let mut running = (0..100)
+            .find_map(|_| {
+                let spawned = std::process::Command::new(&installed).arg("30").spawn();
+                if spawned.is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                spawned.ok()
+            })
+            .expect("start the installed helper");
+
+        let replaced = install_release_host_binaries(extracted.path(), install_dir.path());
+
+        let still_running = running.try_wait().unwrap().is_none();
+        let _ = running.kill();
+        let _ = running.wait();
+        replaced.unwrap();
+        assert!(still_running);
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new");
     }
 
     #[test]

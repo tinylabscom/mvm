@@ -1429,6 +1429,38 @@ workflow and the post-publish gate in `publish-crates.yml`) is deleted with it.
 The dated tables above (usage map, evidence matrix, line counts) still list
 `libloading` and `crates/runmvm-client` as measured on their own dates.
 
+## Guest manifest trim (#4839)
+
+Accepted 2026-12-03, measured from `f2ba399da1` on an `aarch64-apple-darwin`
+host. Four feature selections, no replaced code:
+
+- `tar` without default features. Nothing calls `set_unpack_xattrs(true)`, so
+  the guest never restored extended attributes through it; `mvm-fs` keeps its
+  own `xattr` dependency. Drops `xattr` from the builder guest.
+- `uuid/v5` only with `mvm-core/provenance`, the one user. Drops `sha1_smol`.
+- `zeroize` without `zeroize_derive`; no first-party type derives it.
+- `tracing` without `attributes` at the workspace. Crates that use
+  `#[instrument]` ask for it; `mvm-core` asks only under `host-state`, so its
+  four instrumented functions emit no span in guest builds. Drops
+  `tracing-attributes` from the guests.
+
+Counts are distinct `name version` entries, raw `sort -u | wc -l` lines in
+brackets, for `-e normal,build`. No build time is claimed: the host was heavily
+loaded.
+
+| Surface | Before | After |
+|---|---:|---:|
+| `Cargo.lock` packages | 613 | 613 |
+| `mvmctl`, `aarch64-apple-darwin` / `x86_64-unknown-linux-gnu` | 251[357] / 256[359] | 251[356] / 256[358] |
+| `mvmctl` release features, aarch64 macOS / x86_64 Linux / aarch64 Linux | 257[365] / 263[368] / 262[368] | 257[364] / 263[367] / 262[367] |
+| `mvm-builder-guest`, host / `aarch64-unknown-linux-musl` | 102[135] / 85[116] | 98[130] / 81[111] |
+| `mvm-agentd`, host / `aarch64-unknown-linux-musl` | 98[128] / 81[108] | 95[124] / 78[104] |
+| `mvm-host-services`, `aarch64-unknown-linux-musl` | 82[110] | 79[106] |
+| `mvm-sdk` / `mvm-hostlib` / `mvm-hostd`, host | 139[182] / 232[331] / 228[326] | 136[178] / 231[329] / 227[324] |
+
+The three guest closure budgets are lowered to 81, 78 and 79. Seven detached
+fuzz lockfiles lose entries and gain none.
+
 ## Owner decisions
 
 - 2026-10-24, #4663: patch the Sigstore Rekor and timestamp crates locally so

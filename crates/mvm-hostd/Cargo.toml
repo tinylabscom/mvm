@@ -166,7 +166,7 @@ httparse = "1"
 zeroize.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-tracing.workspace = true
+tracing = { workspace = true, features = ["attributes"] }
 tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -235,8 +235,6 @@ fips = ["mvm-core/fips", "mvm-contract/fips"]
 wasm-backend = ["mvm-runtime/wasm-backend"]
 # Build the libkrun supervisor bin against libkrun's FFI.
 libkrun-sys = ["libkrun-sys/libkrun-sys"]
-# Live-boot integration tests (dev host with libkrun). Never in CI's no-VM lanes.
-libkrun-live = ["libkrun-sys"]
 # Propagate the debug-only HVF warm-restore validation lane to the supervisor.
 hvf-live-validation = ["mvm-runtime/hvf-live-validation"]
 trusted-apfs = ["mvm-runtime/trusted-apfs"]

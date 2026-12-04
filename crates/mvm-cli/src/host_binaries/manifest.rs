@@ -60,6 +60,7 @@ pub const PER_VM_HOST_BINARIES: &[PerVmBinary] = &[
     },
     // The owner-only local policy-generation coordinator. Started on demand;
     // unlike mvm-host-agent it never parses guest traffic or holds signer keys.
+    // A second mode of it reaps unclaimed idle Firecracker processes.
     PerVmBinary {
         package: "mvm-hostd",
         name: "mvm-policy-coordinator",

@@ -2,6 +2,10 @@
 
 All notable changes to mvm are documented in this file.
 
+## [Unreleased]
+
+**Upgrade note — idle Firecracker processes need `mvm-policy-coordinator`.** On Linux the reaper beside each idle process is now a mode of that helper instead of a shell script. Release archives already ship it, and the Homebrew, AUR and Nix packages now install it too. Where it is missing from beside `mvmctl` (or from the directory a library embedder declared), or is older than `mvmctl`, no idle process is kept: launches work, each starts its own Firecracker, and a warning names the helper.
+
 ## [0.28.0-rc.11] — 2026-11-17
 
 ### Added

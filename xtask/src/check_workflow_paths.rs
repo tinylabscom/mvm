@@ -1197,7 +1197,6 @@ mod tests {
                 .expect("Justfile must be readable");
         for step in [
             "cargo run -p xtask -- check-all",
-            "bash scripts/cargo-target-dir-guard.test.sh",
             "bash scripts/dev-run-guard.test.sh",
         ] {
             assert!(
@@ -1268,7 +1267,7 @@ mod tests {
                 "needs: [lint-features, lint-features-test-support, lint-features-embed, \
                  bdd-conformance, test-workspace-extras, test-workspace-aarch64, \
                  test-release-witness, test-musl-confinement, test-linux, \
-                 test-ebpf-telemetry, boot-latency, nix-flake-check]"
+                 test-ebpf-telemetry, boot-latency, nix-flake-check, contributor-setup]"
             ),
             "every post-merge lane must feed the Test (main) aggregate"
         );
@@ -1783,6 +1782,17 @@ mod tests {
             "the dev shell tier check must run in the Nix lane"
         );
         assert!(!nix.contains("Boot the mvm-images-built image"));
+        assert!(
+            nix.contains(".#default --command") && nix.contains(".#full --command"),
+            "both contributor dev shells must build the project, not only evaluate"
+        );
+        let contributor = job_block(&main, "contributor-setup");
+        assert!(
+            contributor.contains("public/src/content/docs/contributing/development.md")
+                && contributor.contains("just setup toolchain")
+                && !contributor.contains("sudo "),
+            "the non-Nix setup lane must install the guide's package lines, without sudo"
+        );
 
         let guest = job_block(&main, "guest-image-boot");
         assert!(guest.contains("if: github.event_name == 'workflow_dispatch'"));

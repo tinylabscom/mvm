@@ -375,9 +375,8 @@ jobs:
                      scripts/check-no-authority.test.sh \
                      scripts/cargo.sh \
                      scripts/e2e-phase-timings.sh \
+                     scripts/dev-env.sh \
                      scripts/dev-run-guard.test.sh \
-                     scripts/cargo-target-dir-guard.sh \
-                     scripts/cargo-target-dir-guard.test.sh \
                      scripts/prune-targets.sh \
                      scripts/prune-targets.test.sh \
                      scripts/prune-worktrees.sh \
@@ -385,9 +384,7 @@ jobs:
                      scripts/run-gcp-kvm-test.sh \
                      scripts/run-gcp-kvm-test-remote.sh \
                      scripts/run-gcp-kvm-test.test.sh \
-                     scripts/run-cve-2026-80521-gcp.sh \
                      scripts/run-cve-2026-80521-gcp-remote.sh \
-                     scripts/run-cve-2026-80521-gcp.test.sh \
                      scripts/measure-fips-cast.sh \
                      scripts/measure-fips-cast-al2023.sh \
                      scripts/check-hvf-oci-allow-host-smoke.sh \
@@ -431,12 +428,16 @@ jobs:
           python3 -m unittest scripts.test_density_idle scripts.test_density_timings
           python3 scripts/test_merge_queue_watch.py
           python3 scripts/test_fips_cast_helper.py
+          python3 nix/tests/test_native_runtime.py
+          python3 nix/packaging/homebrew/test_homebrew.py
+          python3 examples/yocto/test_check_output.py
+          python3 examples/yocto/test_write_inputs.py
+          python3 tests/test_native_gpu_witness.py
           bash scripts/check-no-ssh.test.sh
 
       - name: Disposable GCP KVM controller tests
         run: |
           bash scripts/run-gcp-kvm-test.test.sh
-          bash scripts/run-cve-2026-80521-gcp.test.sh
       - name: HVF OCI smoke harness tests
         run: bash scripts/test-hvf-oci-allow-host-smoke.sh
 
@@ -444,7 +445,7 @@ jobs:
       # it picked a package cargo cannot address with `-p`, it reported that as
       # "clippy failed" while clippy was fine. These tests pin the scoping
       # decision; they do not run clippy.
-      - name: Pre-commit hook scoping tests
+      - name: Pre-commit hook tests
         run: bash .githooks/pre-commit.test.sh
 
       - name: Install just for scoped feedback tests

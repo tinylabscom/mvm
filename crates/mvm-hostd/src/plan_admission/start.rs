@@ -101,11 +101,20 @@ pub fn start_owned_entrypoint(
         super::stash_plan_for_bridge(config)?;
     }
     // The one-use authority is spent before the first native side effect.
-    admitted.dispatched = true;
+    admitted
+        .spend_dispatch(&config.name)
+        .context(super::HostBudgetRefused)?;
+    // Taking the images cannot create a child, so a failure hands the hold back.
+    // The admission itself stays spent.
     let images = built_runtime
         .as_mut()
-        .context("owned native image preparation missing")?
-        .take_boot_images()?;
+        .context("owned native image preparation missing")
+        .and_then(|built| built.take_boot_images())
+        .inspect_err(|_| {
+            if let Err(error) = admitted.host_budget.return_unused_dispatch() {
+                tracing::warn!(%error, "unused host hold not returned; retaining capacity");
+            }
+        })?;
     *runtime = Some(backend.prepare_owned_launch_with_verified_runtime(
         config,
         images,
@@ -677,7 +686,9 @@ pub fn claim_cli_transient(
     };
     // No plan JSON can create this authority: only admission owns this value.
     // Spend it before the runner can fork or resume the child.
-    admitted.dispatched = true;
+    admitted
+        .spend_dispatch(&config.name)
+        .context(super::HostBudgetRefused)?;
     mvm_core::launch_trace::lap("warm_claim.claim_assembly");
     match backend.claim_standby_owned_via_runner(ctx, handle, &claim) {
         Ok(owned) => match super::containment_recheck::still_admitted(
@@ -693,7 +704,7 @@ pub fn claim_cli_transient(
             )),
         },
         Err(StandbyError::ReservationLost) => {
-            admitted.dispatched = false;
+            admitted.return_unused_dispatch()?;
             Ok(WarmClaimDispatch::ReservationLost(Box::new(admitted)))
         }
         Err(error) => Err(super::cli_cold::map_cli_warm_claim_error(error)),
@@ -918,7 +929,7 @@ fn start_admitted_with_finalization(
     before_dispatch()?;
     // Spent before the backend starts, so an admission that reached dispatch
     // can never authorize another launch, whatever the start's outcome.
-    if let Err(error) = admitted.mark_host_budget_dispatching(&config.name) {
+    if let Err(error) = admitted.spend_dispatch(&config.name) {
         if let Some(emitter) = params.emitter
             && let Err(audit_error) = emitter.emit_failed(
                 admitted.plan(),
@@ -930,7 +941,6 @@ fn start_admitted_with_finalization(
         }
         return Err(error.context(super::HostBudgetRefused));
     }
-    admitted.dispatched = true;
     mvm_core::launch_trace::lap("gate.host_budget_dispatching");
     if cli_transient
         && (mvm_runtime::catalog::descriptor(backend.kind()).is_workload

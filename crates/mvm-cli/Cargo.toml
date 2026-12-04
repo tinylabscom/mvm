@@ -55,6 +55,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 tar.workspace = true
+flate2.workspace = true
 hex.workspace = true
 # Decodes OTLP exporter header values, which the OpenTelemetry environment
 # convention percent-encodes (the observability module's exporter config).
@@ -68,7 +69,7 @@ toml_edit.workspace = true
 notify = { workspace = true, optional = true }
 notify-debouncer-mini = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
-tracing.workspace = true
+tracing = { workspace = true, features = ["attributes"] }
 # The observability module assembles the process-global subscriber (fmt,
 # span-timing and OTLP layers) with this. Host-only: guest binaries emit
 # through the `tracing` facade and never install a subscriber.
@@ -78,6 +79,7 @@ tracing-subscriber.workspace = true
 nix = { version = "0.29", features = ["process", "signal", "ptrace"] }
 
 [build-dependencies]
+flate2.workspace = true
 hex.workspace = true
 toml.workspace = true
 sha2.workspace = true
@@ -136,15 +138,6 @@ fips = ["mvm-core/fips", "mvm-contract/fips", "mvm-hostd/fips"]
 # libkrun headers. Builds that run the native libkrun path can enable it
 # on hosts where libkrunfw is installed.
 libkrun-sys = ["libkrun-sys/libkrun-sys"]
-# Opt-in lane for the interaction-latency gate's live libkrun probe
-# test + its boot orchestration. Off by default so `cargo test
-# --workspace` on stock CI stays VM-free (hosted macOS runners lack
-# Hypervisor.framework nested virt for a libkrun guest). Enabled on a dev
-# host / self-hosted macOS runner with the slp/krun Homebrew trio
-# installed and an `mvm-libkrun-supervisor` available on the launch path.
-# Pure test/codegate marker — mvm-cli spawns the supervisor as a
-# subprocess and does not link libkrun itself.
-libkrun-live = []
 # Release-only acceleration: let an installed binary place a signed builder
 # pack from its own `mvm` release ahead of the builder image the image lock
 # pins, and fetch published packs with `mvmctl pack`. The signed image set

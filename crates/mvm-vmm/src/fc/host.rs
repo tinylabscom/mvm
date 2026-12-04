@@ -3,12 +3,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use mvm_core::checkpoint::ContentBlob;
 
-use crate::host::config::*;
+use crate::host::shell::run_in_vm;
 #[cfg(not(target_os = "linux"))]
 use crate::host::shell::run_in_vm_stdout;
-use crate::host::shell::{run_in_vm, run_in_vm_visible};
 use crate::host::ui;
-use mvm_core::config::{ARCH, FC_CI_ASSETS_VERSION, fc_version};
+use mvm_core::config::fc_version;
 
 /// Check if Firecracker is installed on the Linux host.
 pub fn is_installed() -> Result<bool> {
@@ -29,29 +28,6 @@ fn fetchable_or_present<T>(resolved: &Result<T, super::binary::ResolveError>) ->
         resolved,
         Ok(_) | Err(super::binary::ResolveError::NotFound { .. })
     )
-}
-
-/// Check if the kernel image exists in ~/microvm/.
-pub fn has_kernel() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "ls {dir}/vmlinux-* >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
-}
-
-/// Check if the upstream squashfs rootfs exists in ~/microvm/.
-pub fn has_squashfs() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "ls {dir}/ubuntu-*.squashfs.upstream >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
-}
-
-/// Check if both kernel and squashfs assets are present.
-pub fn has_base_assets() -> Result<bool> {
-    Ok(has_kernel()? && has_squashfs()?)
 }
 
 /// Tear down a paused restore after a failed step. The step's own error is the
@@ -77,96 +53,6 @@ pub fn install() -> Result<()> {
     let path = super::fetch::install_locked()?;
     ui::success(&format!("Firecracker installed at {}.", path.display()));
     Ok(())
-}
-
-/// Download kernel and rootfs into ~/microvm/ on the Linux host.
-///
-/// Downloads run in parallel when both are needed.
-pub fn download_assets() -> Result<()> {
-    let fc_short = FC_CI_ASSETS_VERSION;
-    ui::info("Downloading kernel and rootfs...");
-    run_in_vm_visible(&format!(
-        r#"
-        set -euo pipefail
-        mkdir -p {dir} && cd {dir}
-
-        need_kernel=0
-        need_rootfs=0
-        ls vmlinux-* >/dev/null 2>&1 || need_kernel=1
-        ls ubuntu-*.squashfs.upstream >/dev/null 2>&1 || need_rootfs=1
-
-        if [ "$need_kernel" -eq 0 ] && [ "$need_rootfs" -eq 0 ]; then
-            echo '[mvm] Kernel and rootfs already downloaded.'
-            exit 0
-        fi
-
-        # Resolve latest versions from S3 index
-        if [ "$need_kernel" -eq 1 ]; then
-            echo '[mvm] Looking up latest kernel...'
-            latest_kernel_key=$(wget "http://spec.ccfc.min.s3.amazonaws.com/?prefix=firecracker-ci/{fc_short}/{arch}/vmlinux-5.10&list-type=2" -O - 2>/dev/null \
-                | grep -oP '(?<=<Key>)(firecracker-ci/{fc_short}/{arch}/vmlinux-5\.10\.[0-9]{{3}})(?=</Key>)')
-            if [ -z "$latest_kernel_key" ]; then
-                echo '[mvm] ERROR: Failed to find kernel.' >&2
-                exit 1
-            fi
-        fi
-
-        if [ "$need_rootfs" -eq 1 ]; then
-            echo '[mvm] Looking up latest rootfs...'
-            latest_ubuntu_key=$(curl -s "http://spec.ccfc.min.s3.amazonaws.com/?prefix=firecracker-ci/{fc_short}/{arch}/ubuntu-&list-type=2" \
-                | grep -oP '(?<=<Key>)(firecracker-ci/{fc_short}/{arch}/ubuntu-[0-9]+\.[0-9]+\.squashfs)(?=</Key>)' \
-                | sort -V | tail -1)
-            if [ -z "$latest_ubuntu_key" ]; then
-                echo '[mvm] ERROR: Failed to find rootfs.' >&2
-                exit 1
-            fi
-            ubuntu_version=$(basename $latest_ubuntu_key .squashfs | grep -oE '[0-9]+\.[0-9]+')
-        fi
-
-        # Download in parallel when both are needed
-        pids=""
-        if [ "$need_kernel" -eq 1 ]; then
-            echo '[mvm] Downloading kernel...'
-            wget -q --show-progress --progress=bar:force:noscroll \
-                "https://s3.amazonaws.com/spec.ccfc.min/$latest_kernel_key" &
-            pids="$pids $!"
-        else
-            echo '[mvm] Kernel already downloaded.'
-        fi
-
-        if [ "$need_rootfs" -eq 1 ]; then
-            echo '[mvm] Downloading rootfs...'
-            wget -q --show-progress --progress=bar:force:noscroll \
-                -O "ubuntu-${{ubuntu_version}}.squashfs.upstream" \
-                "https://s3.amazonaws.com/spec.ccfc.min/$latest_ubuntu_key" &
-            pids="$pids $!"
-        else
-            echo '[mvm] RootFS already downloaded.'
-        fi
-
-        # Wait for all background downloads and fail if any failed
-        for pid in $pids; do
-            wait "$pid" || {{ echo '[mvm] ERROR: A download failed.' >&2; exit 1; }}
-        done
-
-        [ "$need_kernel" -eq 1 ] && echo '[mvm] Kernel downloaded.'
-        [ "$need_rootfs" -eq 1 ] && echo "[mvm] RootFS downloaded (Ubuntu ${{ubuntu_version:-unknown}})."
-        "#,
-        dir = MICROVM_DIR,
-        arch = ARCH,
-        fc_short = fc_short,
-    ))?;
-
-    Ok(())
-}
-
-/// Check whether the downloaded squashfs file is intact.
-pub fn validate_rootfs_squashfs() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "unsquashfs -l {dir}/ubuntu-*.squashfs.upstream >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
 }
 
 /// Check if the Firecracker process is running on the Linux host.
@@ -1040,35 +926,13 @@ mod tests {
     }
 
     #[test]
-    fn each_host_probe_reports_exactly_what_its_shell_probe_answered() {
-        type Probe = fn() -> anyhow::Result<bool>;
-        let probes: [(&str, Probe); 4] = [
-            ("vmlinux-", super::has_kernel),
-            ("ubuntu-*.squashfs.upstream >/dev/null", super::has_squashfs),
-            ("unsquashfs -l", super::validate_rootfs_squashfs),
-            ("pgrep -x firecracker", super::is_running),
-        ];
-        for (needle, probe) in probes {
-            let (_guard, seen) = shell_double(vec![(needle, 1)]);
-            assert!(!probe().unwrap(), "{needle}: a failing probe is false");
-            assert!(seen.borrow()[0].contains(needle));
-            drop(_guard);
-            let (_guard, _) = shell_double(vec![]);
-            assert!(probe().unwrap(), "{needle}: a passing probe is true");
-        }
-    }
-
-    #[test]
-    fn base_assets_need_both_the_kernel_and_the_squashfs() {
-        for (kernel, squashfs, expected) in
-            [(0, 0, true), (0, 1, false), (1, 0, false), (1, 1, false)]
-        {
-            let (_guard, _) = shell_double(vec![
-                ("vmlinux-", kernel),
-                ("ubuntu-*.squashfs.upstream", squashfs),
-            ]);
-            assert_eq!(super::has_base_assets().unwrap(), expected);
-        }
+    fn the_running_probe_reports_exactly_what_its_shell_probe_answered() {
+        let (_guard, seen) = shell_double(vec![("pgrep -x firecracker", 1)]);
+        assert!(!super::is_running().unwrap(), "a failing probe is false");
+        assert!(seen.borrow()[0].contains("pgrep -x firecracker"));
+        drop(_guard);
+        let (_guard, _) = shell_double(vec![]);
+        assert!(super::is_running().unwrap(), "a passing probe is true");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! `mvmctl machine build` — build an Mvmfile or Nix flake into a microVM image.
+//! `mvmctl machine build` — build a manifest or Nix flake into a microVM image.
 
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
@@ -6,7 +6,6 @@ use serde::Serialize;
 
 use crate::ui;
 
-use mvm_client::image;
 use mvm_client::template as tmpl;
 #[cfg(test)]
 use mvm_core::manifest::key_for_manifest_identity;
@@ -21,7 +20,7 @@ use super::shared::{PhaseEvent, clap_flake_ref, resolve_flake_ref};
 
 #[derive(ClapArgs, Debug, Clone)]
 pub(in crate::commands) struct Args {
-    /// Path to a manifest file, manifest directory, or legacy Mvmfile/built-in image name
+    /// Path to a manifest file or a directory holding one
     /// (defaults to walking up from cwd looking for mvm.toml or Mvmfile.toml).
     #[arg(default_value = ".")]
     pub path: String,
@@ -30,9 +29,6 @@ pub(in crate::commands) struct Args {
     /// project tree.
     #[arg(short = 'c', long = "mvm-config")]
     pub mvm_config: Option<String>,
-    /// Output path for the built .elf image (legacy Mvmfile mode only)
-    #[arg(short, long)]
-    pub output: Option<String>,
     /// Nix flake reference (forces flake-only build mode, no manifest discovery)
     #[arg(long, value_parser = clap_flake_ref)]
     pub flake: Option<String>,
@@ -82,7 +78,7 @@ pub(in crate::commands) struct Args {
 pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Result<()> {
     // `--no-persistent-builder` flips the env-var bridge that
     // `mvm_build::pipeline::dev_build` reads. Set once at the top so every
-    // subsequent dispatch (flake / manifest / mvmfile) sees the same toggle,
+    // subsequent dispatch (flake / manifest) sees the same toggle,
     // and left set for the process's lifetime so every codepath under
     // `mvmctl machine build` agrees on the choice.
     if args.no_persistent_builder {
@@ -101,7 +97,7 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
     //   2. --mvm-config <path> → explicit manifest mode
     //   3. positional path is a manifest file/dir → manifest mode
     //   4. cwd walk-up finds a manifest → manifest mode
-    //   5. fall back to legacy Mvmfile / built-in image build via image::build
+    //   5. otherwise refuse
     if let Some(flake_ref) = args.flake {
         let mode = args.build_mode.resolve();
         return build_flake(
@@ -113,22 +109,26 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
         );
     }
 
-    if let Some(manifest_path) = resolve_manifest_for_args(&args)? {
-        build_manifest(
-            &manifest_path,
-            args.force,
-            args.update_hash,
-            args.json,
-            args.build_mode.resolve(),
-        )?;
-        return Ok(());
-    }
-
-    build_mvmfile(&args.path, args.output.as_deref())
+    let Some(manifest_path) = resolve_manifest_for_args(&args)? else {
+        anyhow::bail!(
+            "{:?} is not a manifest or a directory holding one, and no --flake was given. \
+             Point at a directory with mvm.toml (or Mvmfile.toml), or build a flake with \
+             `mvmctl machine build --flake <ref>`.",
+            args.path
+        );
+    };
+    build_manifest(
+        &manifest_path,
+        args.force,
+        args.update_hash,
+        args.json,
+        args.build_mode.resolve(),
+    )?;
+    Ok(())
 }
 
 /// Resolve a manifest filesystem path from the CLI args, or `None` if no
-/// manifest applies and we should fall through to legacy mvmfile mode.
+/// manifest applies.
 ///
 /// Resolution order:
 ///   1. `--mvm-config <path>` — explicit; error if it doesn't resolve to a manifest.
@@ -141,8 +141,7 @@ fn resolve_manifest_for_args(args: &Args) -> Result<Option<std::path::PathBuf>> 
         return Ok(Some(resolved));
     }
 
-    // Positional path: file (`./mvm.toml`), directory containing one, or
-    // (legacy) "." / image-name fallthrough.
+    // Positional path: a file (`./mvm.toml`) or a directory containing one.
     let p = std::path::Path::new(&args.path);
     if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("toml") {
         return Ok(Some(p.to_path_buf()));
@@ -151,11 +150,11 @@ fn resolve_manifest_for_args(args: &Args) -> Result<Option<std::path::PathBuf>> 
         if let Some(found) = manifest::manifest_in_dir(p)? {
             return Ok(Some(found));
         }
-        // Empty directory — try cwd walk-up before falling through.
+        // No manifest here: walk up from it.
         return manifest::discover_manifest_from_dir(p);
     }
 
-    // Path is neither a manifest file nor a directory — fall through.
+    // Neither a manifest file nor a directory.
     Ok(None)
 }
 
@@ -457,19 +456,6 @@ fn prepare_builder_vm_image_for_build_with(
     acquire()
 }
 
-fn build_mvmfile(path: &str, output: Option<&str>) -> Result<()> {
-    let elf_path = match image::build(path, output) {
-        Ok(p) => p,
-        Err(e) => {
-            audit_build_error("mvmfile", path, &e);
-            return Err(e);
-        }
-    };
-    audit_build_ok("mvmfile", path, "", &elf_path);
-    ui::success(&format!("\nImage ready: {}", elf_path));
-    Ok(())
-}
-
 fn build_flake(
     flake_ref: &str,
     profile: Option<&str>,
@@ -597,10 +583,9 @@ fn build_flake(
 
 /// Emit a `TemplateBuild` audit line for a successful build.
 ///
-/// `mode` is one of `manifest` / `flake` / `mvmfile` so the audit log
-/// distinguishes the build-graph entry path; the artifact identifier
-/// (revision hash for nix builds, ELF path for mvmfile) lands in the
-/// detail string so a reader can correlate without parsing JSON.
+/// `mode` is `manifest` or `flake` so the audit log distinguishes the
+/// build-graph entry path; the revision hash lands in the detail string so a
+/// reader can correlate without parsing JSON.
 fn audit_build_ok(mode: &str, source: &str, slot_hash: &str, artifact: &str) {
     let detail = if slot_hash.is_empty() {
         format!("mode={mode} source={source} artifact={artifact}")

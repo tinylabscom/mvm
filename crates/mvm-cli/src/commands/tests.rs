@@ -1109,7 +1109,7 @@ fn test_build_flake_defaults_to_no_profile() {
 }
 
 #[test]
-fn test_build_mvmfile_mode_still_works() {
+fn test_build_positional_path_parses_without_a_flake() {
     let cli = Cli::try_parse_from(["mvmctl", "machine", "build", "myimage"]).unwrap();
     let Commands::Machine(mg) = cli.command else {
         panic!("expected machine group")
@@ -1117,7 +1117,7 @@ fn test_build_mvmfile_mode_still_works() {
     match mg.action {
         machine::MachineAction::Build(build::Args { path, flake, .. }) => {
             assert_eq!(path, "myimage");
-            assert!(flake.is_none(), "Mvmfile mode should have no --flake");
+            assert!(flake.is_none(), "a positional path implies no --flake");
         }
         _ => panic!("Expected machine build command"),
     }
@@ -1136,7 +1136,7 @@ fn machine_build_parses_image_and_flake() {
         "expected machine build with --flake ."
     );
 
-    // `machine build myimage` (mvmfile/manifest path) also parses.
+    // `machine build myimage` (a manifest path) also parses.
     let cli_path =
         Cli::try_parse_from(["mvmctl", "machine", "build", "myimage"]).expect("path parse");
     let Commands::Machine(mg2) = cli_path.command else {

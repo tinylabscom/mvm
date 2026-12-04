@@ -363,7 +363,7 @@ is not a substitute for selecting a required-feature binary.
 | VMM backend selection | Keep VMM's default feature set empty; add `fc`, `hvf`, `libkrun`, `qemu`. Root `mvmctl`, CLI and runtime, the current direct `mvm-backends` consumers, explicitly request all four when replacing each dependency in its existing target table. Preserve current Unix driver availability, public Unix mock, non-Unix `run_sidecars`, and the raw-HVF export/refusal predicates above. VMM's `libkrun` selects the optional Rust config/process dependency, not its separate FFI-linking feature. |
 | Native caller identity | Admission owns `native-caller-identity` and its macOS dependencies/refusal path. Keep hostd, client, CLI and root forwarding; do not widen supported platforms. |
 | Egress feature owners | Egress owns `ebpf-telemetry`, with a hostd facade preserving existing selection. The Aya dependency remains optional, and eBPF loading remains Linux-gated; neither joins core host support. |
-| libkrun feature family | Preserve independent selection: root/CLI `libkrun-sys` links their dependency; hostd's feature selects its supervisor binary; build's `builder-libkrun` selects builder composition. Do not make root selection implicitly build the hostd executable. Preserve hostd's existing build-default activation in supervisor composition, not in lower extracted roles. Keep `libkrun-live` package-specific rather than treating every identically named feature as equivalent. |
+| libkrun feature family | Preserve independent selection: root/CLI `libkrun-sys` links their dependency; hostd's feature selects its supervisor binary; build's `builder-libkrun` selects builder composition. Do not make root selection implicitly build the hostd executable. Preserve hostd's existing build-default activation in supervisor composition, not in lower extracted roles. |
 | Trusted APFS | Admission owns the helper/custody surface; runtime/fs retain provider forwarding. Keep the hostd facade for its required-feature helper. Root/CLI forwarding does not currently select that helper; do not add that selection as part of extraction. |
 | HVF validation marker | Preserve current root/CLI/hostd forwarding to runtime's empty `hvf-live-validation` marker. At the source pin it selects no Rust `cfg(feature = "hvf-live-validation")` implementation; do not invent a VMM gate or claim this flag alone supplies a live witness. Raw HVF platform gates remain separate. |
 | Wasm backend | Keep `wasm-backend` and Wasmtime in runtime, with existing CLI/hostd forwarding and disabled-feature refusal. It is not part of the hypervisor fold. |
@@ -415,13 +415,14 @@ It was removed from the root exclusions on 2026-12-02.
 
 Source: the 42 declarations in `crates/mvm-vmm/src/host/mod.rs` at the source
 pin. On 2026-12-02 it declares 45: `actor_identity`, `file_memo` and
-`retained_spawn` were added later and have no destination in this table.
+`retained_spawn` were added later and have no destination in this table. The
+snapshot-upper module the pin declared has since been deleted as uncalled.
 
 | Destination | Roots |
 | --- | --- |
 | VMM backend support | `aux_bin` lookup/probe half, `boot_images`, `helper_contract`, `helper_exit`, `process_exit`, `process_identity`, `process_liveness`, `process_usage`, `uds_peer`, `runtime_meta` codec/store, `workload_wait`, `observability_target` PID readers |
 | VMM backend-specific mechanisms | `codesign`, `fc_cgroup`, `fc_kernel`, `hvf_control_transport`, `hvf_stop`, `hvf_supervisor`, `snapshot_publish` |
-| Runtime orchestration | `drive_file`, `egress_shared`, `snapshot_upper`, `broker_services_spawn`, `host_agent_spawn`, `vm_helpers`; these are launch/cleanup clients, not the service servers |
+| Runtime orchestration | `drive_file`, `egress_shared`, `broker_services_spawn`, `host_agent_spawn`, `vm_helpers`; these are launch/cleanup clients, not the service servers |
 | Runtime environment implementation, consumed through existing build contracts | `linux_env` |
 | Shared host-only support / build preparation | `ui` renderer/activity below all host callers; cold/rebuild consent and `aux_bin` source-build policy in build preparation |
 | Audit owner | `audit_substrate` |
@@ -494,7 +495,7 @@ Within `supervisor/`:
 
 | Source group | Destination |
 | --- | --- |
-| Audit chain/file/checkpoint/dedup/mirror/recorder/signer/transcript primitives | Audit |
+| Audit chain/file/checkpoint/mirror/recorder/signer/transcript primitives | Audit |
 | DNS/gateway/ICMP/secret event adapters | Their egress producer, consuming audit downward |
 | `datapath`, `endpoint`, `inspection`, `egress` | Egress |
 | Caller identity verification/replay, opaque admitted caller capability, restored-plan verification, `keystore` policy | Admission; preserve private fields and checked construction |
@@ -505,7 +506,7 @@ Within `supervisor/`:
 | `services/config_signer` | Admission |
 | `services/frame`, `services/spawn`, `services/binary_integrity` | Shared host support, after separating service-specific adapters |
 | `telemetry/ai_meter`, action enforcement, egress eBPF support | Egress |
-| `telemetry/instance_sampler`, `telemetry/self_usage` | Supervisor |
+| `telemetry/self_usage` | Supervisor |
 
 `stream::redact` is a shared scanner seam used by the endpoint's telemetry
 sink as well as the broker. Move that existing seam and curated-construction
@@ -572,7 +573,7 @@ the named operations are design obligations, not implemented changes.
 | Shared guest vocabulary outside `vsock` | Move `flowmux_drive::{GuestIngressTarget,IDENTITY_DRIVE_LABEL}`, `late_volumes::MAX_SLOTS`, `stream_input::MAX_PENDING_INPUT_BYTES`, the three `builder_agent` port constants and `encode_workload_forward_handshake` to core's corresponding guest/builder contract. Preserve the exact handshake bytes. VMM's nested transport uses that encoder; moving only the vsock directory does not remove its guest-daemon dependency. |
 | Grant helpers | Core owns `verifying_key_from_hex`, `host_signer_pub_token`, `pin_verb_grant`, `re_pin_verb_grant`, `is_verb_trust_baseline`, `TrustDecision`, `trust_decision`, `parse_require_grant_cmdline`, `launch_requires_grant` and `load_host_signer_verifying_key`, with their shared constants. The last function is also called by the host runner. |
 | Guest enforcement | Agentd retains `enforce_verb_grant`, `enforce_drive_grant`, `enforce_application_terminal_grant`, `program_identity_refusal`, `path_is_in_drive_roots`, anchor writing/provisioning, `load_pinned_verb_grant` and its persisted-envelope readers, and `load_verb_trust_policy`. |
-| Audit substrate | Audit owns `supervisor/audit/{signer,audit_file,audit_recorder,audit_mirror,audit_checkpoint,audit_dedup,transcript_sink}`. Existing supervisor exports may re-export downward temporarily. DNS/ICMP/gateway/secret producer adapters remain egress-owned. |
+| Audit substrate | Audit owns `supervisor/audit/{signer,audit_file,audit_recorder,audit_mirror,audit_checkpoint,transcript_sink}`. Existing supervisor exports may re-export downward temporarily. DNS/ICMP/gateway/secret producer adapters remain egress-owned. |
 | Audit clients and stream vocabulary | Move `broker/audit_client.rs` to audit; move `stream/input_gate.rs::InputRefusal` and its stable reason mapping to audit vocabulary. Move the single capture seed filename to core configuration. Keep input leases, session gates and journal implementation in broker. |
 | Combined signer helper | Admission owns `audit_signer/helper.rs`, `SignerHelperConfig` and the same helper executable/process. Core transport owns `helper_client.rs` and its frame limit. Change the helper config's serde default from the audit server's private default function to the identical shared helper frame limit. Audit retains `Chain`, canonical validation and audit-category handling. |
 | Admission versus boot transaction | Admission retains opaque `AdmittedPlan`, checked construction, policy/replay decisions and `MailboxLaunchPosture`. Supervisor owns `AdmitAndStartParams`, `StartAdmittedParams`, `StartedMachine`, `admit_and_start*`, `start_admitted*`, post-admission enforcement, `final_gates::run_post_admission_gates`, rollback and verb-grant-sidecar composition. Moving the caller but leaving `final_gates` in admission retains an upward edge through `use super::*`. |

@@ -3,16 +3,17 @@
 if [ -n "${BASH_SOURCE:-}" ]; then
     dev_env_path="${BASH_SOURCE}"
 elif [ -n "${ZSH_VERSION:-}" ]; then
+    # shellcheck disable=SC2296 # zsh-only expansion
     dev_env_path="${(%):-%N}"
 else
     dev_env_path="$0"
 fi
 
 dev_env_dir=$(
-    CDPATH= cd -- "$(dirname -- "$dev_env_path")" >/dev/null 2>&1 && pwd
+    CDPATH='' cd -- "$(dirname -- "$dev_env_path")" >/dev/null 2>&1 && pwd
 )
 repo_root=$(
-    CDPATH= cd -- "${dev_env_dir}/.." >/dev/null 2>&1 && pwd
+    CDPATH='' cd -- "${dev_env_dir}/.." >/dev/null 2>&1 && pwd
 )
 dev_state_root="${repo_root}/.mvm-test"
 
@@ -24,8 +25,9 @@ dev_state_root="${repo_root}/.mvm-test"
 # *different* worktree, and `export` carries it into every child from then on.
 # Two source trees then share one CARGO_TARGET_DIR, and cargo fingerprints
 # embed absolute paths — so each alternation between the trees recompiles the
-# whole workspace, and concurrent builds serialize on that one target dir's
-# lock. Nothing reports this; the build is simply slow forever.
+# whole workspace, concurrent builds serialize on that one target dir's lock,
+# and rustc can type-check one tree against an rlib built from the other,
+# failing on a field that exists in none of the sources being compiled.
 #
 # A value already inside this worktree is honoured as-is (that is a real
 # override). One pointing outside is reclaimed, loudly. Set
@@ -54,10 +56,21 @@ _mvm_dev_env_claim() {
         return 0
     fi
 
-    printf 'dev-env: %s pointed outside this worktree (%s) — reclaiming to %s\n' \
+    printf 'dev-env: %s pointed outside this worktree (%s) — reclaiming to %s (MVM_DEV_ENV_KEEP_INHERITED=1 keeps it)\n' \
         "${_mvm_name}" "${_mvm_have}" "${_mvm_want}" >&2
     export "${_mvm_name}=${_mvm_want}"
 }
+
+# scripts/cargo.sh wants only this much: an exported CARGO_TARGET_DIR pointing
+# outside this tree is reclaimed to ./target, and nothing else changes.
+if [ -n "${_mvm_claim_target_only:-}" ]; then
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        _mvm_dev_env_claim CARGO_TARGET_DIR "${repo_root}/target"
+    fi
+    unset -f _mvm_dev_env_claim
+    unset _mvm_name _mvm_want _mvm_have
+    return 0
+fi
 
 _mvm_dev_env_claim MVM_HOME "${dev_state_root}"
 _mvm_dev_env_claim CARGO_TARGET_DIR "${dev_state_root}/target"

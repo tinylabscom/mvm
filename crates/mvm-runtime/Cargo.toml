@@ -85,8 +85,7 @@ uuid.workspace = true
 libc.workspace = true
 ext4-view.workspace = true
 tempfile.workspace = true
-toml.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, features = ["attributes"] }
 # `fs`: `LocalBackend`'s atomic put (write-tmp + fsync + rename) over
 # `tokio::fs`.
 tokio = { workspace = true, features = ["fs"] }
@@ -95,6 +94,7 @@ zeroize.workspace = true
 # Writes the gzip stream of the universal-initramfs test fixture.
 flate2 = { workspace = true, optional = true }
 [dev-dependencies]
+toml.workspace = true
 flate2.workspace = true
 # Used by tests/phase3c_supervisor_dispatch.rs only; the lib never names it.
 libkrun-sys.workspace = true
