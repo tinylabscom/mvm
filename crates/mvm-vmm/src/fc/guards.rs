@@ -59,14 +59,24 @@ fn orphan_cleanup_script(dir: &str) -> String {
     let pid = q(&format!("{dir}/fc.pid"));
     let old_pid = q(&format!("{dir}/.fc-pid"));
     let socket = q(&super::fc_api_socket_path(dir));
+    // A pid marker goes only once its process has: a signal that was ignored
+    // leaves the marker saying the machine may still be running.
     format!(
         r#"
+                reap() {{
+                    kill "$1" 2>/dev/null || return 0
+                    tries=0
+                    while kill -0 "$1" 2>/dev/null; do
+                        tries=$((tries + 1))
+                        [ "$tries" -eq 20 ] && kill -9 "$1" 2>/dev/null
+                        [ "$tries" -ge 40 ] && return 1
+                        sleep 0.05
+                    done
+                }}
                 if [ -f {pid} ]; then
-                    kill "$(cat {pid})" 2>/dev/null || true
-                    rm -f {pid}
+                    reap "$(cat {pid})" && rm -f {pid}
                 elif [ -f {old_pid} ]; then
-                    kill "$(cat {old_pid})" 2>/dev/null || true
-                    rm -f {old_pid}
+                    reap "$(cat {old_pid})" && rm -f {old_pid}
                 fi
                 rm -f {socket}
                 "#
@@ -227,6 +237,47 @@ mod tests {
 mod script_tests {
     use super::orphan_cleanup_script;
     use crate::host::shell::shell_quote;
+
+    /// The marker is what says a machine may still be running, so it outlives
+    /// any Firecracker the cleanup could not make exit.
+    #[test]
+    fn the_orphan_cleanup_never_removes_the_marker_of_a_live_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = mvm_core::env_hygiene::helper_command("sh")
+            .args(["-c", "trap '' TERM; : > \"$1\"; exec sleep 30", "sh"])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let marker = dir.path().join("fc.pid");
+        std::fs::write(&marker, child.id().to_string()).unwrap();
+
+        let status = mvm_core::env_hygiene::helper_command("sh")
+            .args([
+                "-c",
+                &orphan_cleanup_script(&dir.path().display().to_string()),
+            ])
+            .status()
+            .unwrap();
+        let exited = child.try_wait().unwrap().is_some();
+        let kept = marker.exists();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(status.success());
+        assert!(
+            exited || kept,
+            "a process that ignored the signal runs on with no marker"
+        );
+    }
 
     #[test]
     fn the_orphan_cleanup_script_keeps_a_hostile_directory_one_inert_word() {

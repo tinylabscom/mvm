@@ -192,6 +192,14 @@ impl AdmittedPlan {
         Ok(())
     }
 
+    /// Settle the hold of a launch that is over. A machine that may still run
+    /// stays counted, and so does a hold the ledger cannot settle.
+    fn settle_ended_launch(&self, vm_name: &str) {
+        if let Err(error) = self.settle_failed_host_budget_launch(vm_name) {
+            tracing::warn!(vm = %vm_name, %error, "ended launch's host hold not settled; it stays counted");
+        }
+    }
+
     /// Settle the host hold after this admission's launch of `vm_name` failed.
     pub fn settle_failed_host_budget_launch(&self, vm_name: &str) -> Result<()> {
         self.host_budget.settle_failed_launch(vm_name)
@@ -504,6 +512,8 @@ mod admission_support_tests;
 mod admit_tests;
 #[cfg(test)]
 mod admitted_plan_tests;
+#[cfg(test)]
+mod budget_settlement_tests;
 #[cfg(test)]
 mod bundle_admission_tests;
 #[cfg(test)]

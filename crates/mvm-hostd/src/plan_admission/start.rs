@@ -949,6 +949,7 @@ fn start_admitted_with_finalization(
             || backend.kind() == mvm_core::vm_backend::BackendKind::Mock)
         && let Err(err) = super::stash_plan_for_bridge(&config)
     {
+        admitted.settle_ended_launch(&config.name);
         return Err(CliStartFailure::Unrecorded(err).into());
     }
     mvm_core::launch_trace::lap("gate.stash_plan_for_bridge");
@@ -1008,13 +1009,6 @@ fn start_admitted_with_finalization(
     } else {
         backend.start(&config)
     };
-    // A wasm run is over when its start returns, however it ended, so nothing is
-    // left to hold capacity.
-    if backend.kind() == mvm_core::vm_backend::BackendKind::Wasm
-        && let Err(error) = admitted.settle_failed_host_budget_launch(&config.name)
-    {
-        tracing::warn!(%error, "host hold of an ended wasm run not settled; it stays counted");
-    }
     let start = if cli_transient || persistent {
         start
     } else {
@@ -1348,6 +1342,15 @@ fn start_admitted_with_finalization(
                     )),
                 );
                 return Err(CliStartFailure::UncertainStop(err).into());
+            }
+            // The backend refused: nothing of this launch is left to run unless
+            // the failure still holds a child, and the ledger keeps any machine
+            // whose markers say it may be running. An actor's hold belongs to
+            // its coordinator.
+            let mut err = err;
+            if actor_owner.is_none() && !mvm_runtime::backend::start_failure_may_hold_vmm(&mut err)
+            {
+                admitted.settle_ended_launch(&vm_name);
             }
             if !cli_transient
                 && !fork

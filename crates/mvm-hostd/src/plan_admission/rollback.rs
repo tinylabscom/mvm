@@ -112,6 +112,9 @@ pub(super) fn undo_launch_with(
     audit_policy: FailureAuditPolicy,
 ) -> anyhow::Error {
     let stopped = rollback();
+    if stopped.is_ok() {
+        undo.admitted.settle_ended_launch(&undo.vm_id.0);
+    }
     if let Err(stop_err) = &stopped {
         tracing::warn!(
             error = %stop_err,
