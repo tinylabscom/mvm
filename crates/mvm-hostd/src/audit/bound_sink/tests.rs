@@ -256,6 +256,21 @@ struct SwitchableSigner {
     fail: AtomicBool,
 }
 
+struct SealRefusingSigner {
+    refuse: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl AuditSigner for SealRefusingSigner {
+    async fn sign_and_emit(&self, _entry: &PlanAuditEntry) -> Result<(), AuditError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            Err(AuditError::Seal("injected signer refusal".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl AuditSigner for SwitchableSigner {
     async fn sign_and_emit(&self, _entry: &PlanAuditEntry) -> Result<(), AuditError> {
@@ -348,6 +363,111 @@ fn repeated_write_errors_remain_counted_and_recovery_preserves_incomplete_eviden
     assert_eq!(saved["completeness"], "host_record_incomplete");
     assert_eq!(saved["health"]["write_failures"], 4);
     assert_eq!(saved["health"]["denials_suppressed"], 2);
+}
+
+#[test]
+fn invalid_events_refuse_and_mark_incomplete_without_advancing_append_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let signer = Arc::new(SwitchableSigner {
+        fail: AtomicBool::new(false),
+    });
+    let sink = BoundRecorder::builder(
+        recorder(signer.clone()),
+        runtime.handle().clone(),
+        AuditContext::Builder {
+            tenant: mvm_core::plan::TenantId("local".into()),
+            name: "builder-one".into(),
+        },
+    )
+    .health_file(dir.path().join("health.json"))
+    .build()
+    .unwrap();
+
+    signer.fail.store(true, Ordering::SeqCst);
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    signer.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        sink.record("invalid.event", BTreeMap::new())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(sink.record("flow.opened", BTreeMap::new()).is_err());
+    assert_eq!(sink.health().consecutive_write_failures, 1);
+    assert_eq!(sink.health().write_failures, 3);
+    assert!(sink.health().host_record_incomplete());
+
+    signer.fail.store(true, Ordering::SeqCst);
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    assert_eq!(sink.health().consecutive_write_failures, 2);
+    signer.fail.store(false, Ordering::SeqCst);
+    sink.record("host.flow.allowed", BTreeMap::new()).unwrap();
+    assert_eq!(sink.health().consecutive_write_failures, 0);
+}
+
+#[test]
+fn signer_refusal_without_an_append_marks_unknown_evidence_not_a_write_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let signer = Arc::new(SealRefusingSigner {
+        refuse: AtomicBool::new(false),
+    });
+    let sink = BoundRecorder::builder(
+        recorder(signer.clone()),
+        runtime.handle().clone(),
+        context(),
+    )
+    .health_file(dir.path().join("health.json"))
+    .build()
+    .unwrap();
+    signer.refuse.store(true, Ordering::SeqCst);
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    assert!(sink.health().host_record_incomplete());
+    assert_eq!(sink.health().write_failures, 1);
+    assert_eq!(sink.health().consecutive_write_failures, 0);
+}
+
+#[test]
+fn health_persistence_failure_does_not_advance_journal_append_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let signer = Arc::new(SwitchableSigner {
+        fail: AtomicBool::new(false),
+    });
+    let health_dir = dir.path().join("health");
+    std::fs::create_dir(&health_dir).unwrap();
+    let health_file = health_dir.join("health.json");
+    let sink = BoundRecorder::builder(
+        recorder(signer.clone()),
+        runtime.handle().clone(),
+        context(),
+    )
+    .health_file(health_file.clone())
+    .build()
+    .unwrap();
+
+    signer.fail.store(true, Ordering::SeqCst);
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    signer.fail.store(false, Ordering::SeqCst);
+    std::fs::remove_dir_all(&health_dir).unwrap();
+    std::fs::write(&health_dir, b"not a directory").unwrap();
+    assert!(sink.flush_health().is_err());
+    assert!(sink.flush_health().is_err());
+    assert_eq!(sink.health().consecutive_write_failures, 1);
+    assert_eq!(sink.health().write_failures, 3);
+    assert!(sink.health().host_record_incomplete());
+
+    sink.record("host.flow.allowed", BTreeMap::new()).unwrap();
+    assert_eq!(sink.health().consecutive_write_failures, 0);
+    std::fs::remove_file(&health_dir).unwrap();
+    std::fs::create_dir(&health_dir).unwrap();
+    sink.flush_health().unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(health_file).unwrap()).unwrap();
+    assert_eq!(saved["completeness"], "host_record_incomplete");
+    assert_eq!(saved["health"]["write_failures"], 3);
+    assert_eq!(saved["health"]["consecutive_write_failures"], 0);
 }
 
 #[test]
