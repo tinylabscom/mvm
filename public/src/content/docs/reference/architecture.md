@@ -138,7 +138,8 @@ So a launch can leave two processes behind after `mvmctl` exits: the idle `firec
 `mvm-policy-coordinator fc-idle-reap` process (a mode of that helper that holds no key and
 serves no socket). They are not a machine: they hold no guest, `machine ps` does not list
 them, and the admission budget does not count them. A host without that helper beside
-`mvmctl` (or in the directory a library embedder declared) keeps no idle processes.
+`mvmctl` (or in the directory a library embedder declared) keeps no idle processes, and the
+first refill that finds it missing or stale logs a warning.
 When the sleep ends the reaper stops the idle process unless a launch claimed it first (a
 claim kills the reaper), then removes its directory; a reaper whose `$MVM_HOME/fc-idle`
 has been deleted stops its process at that point regardless.

@@ -665,12 +665,32 @@ pub fn refill_in_background(shape: IdleShape) {
 }
 
 fn refill(root: &Path, shape: IdleShape) -> Result<()> {
+    // The reaper is handed paths under `root` and refuses relative ones.
+    anyhow::ensure!(
+        root.is_absolute(),
+        "the idle pool root {} is not absolute",
+        root.display()
+    );
     super::daemon::validate_required_scope("fc-idle-refill", &shape.bounds())?;
     discard_abandoned(root);
     let entries = idle_entries(root);
     if !needs_refill(&entries, shape) {
         return Ok(());
     }
+    // No process is started that nothing would release.
+    let reaper = match crate::host::aux_bin::resolve_verified(&POLICY_COORDINATOR) {
+        Ok(reaper) => reaper,
+        Err(error) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "no idle Firecracker is kept: its reaper, mvm-policy-coordinator, is missing or stale"
+                );
+            });
+            return Ok(());
+        }
+    };
     match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => bail!("{} is not a directory", root.display()),
@@ -688,7 +708,7 @@ fn refill(root: &Path, shape: IdleShape) -> Result<()> {
     let scope = super::spawn_scope_prefix(&format!("fc-idle-{id}"), &dir, &shape.bounds())?;
     // The reaper first: if this process dies anywhere below, the entry is still
     // released on time.
-    if let Err(error) = start_reaper(&dir) {
+    if let Err(error) = spawn_reaper(&reaper, &dir) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(error);
     }
@@ -874,13 +894,18 @@ const PID_MARKER_WAIT_SECS: u32 = 30;
 ///
 /// # Errors
 ///
-/// `args` is not an absolute pool entry followed by a number of seconds.
+/// `args` is not an unclaimed entry of an idle pool, by absolute path,
+/// followed by a number of seconds.
 pub fn run_reaper(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let (Some(entry), Some(lifetime), None) = (args.next(), args.next(), args.next()) else {
         bail!("usage: {REAPER_MODE_ARG} ENTRY SECONDS");
     };
     let entry = PathBuf::from(entry);
-    anyhow::ensure!(entry.is_absolute(), "the pool entry must be absolute");
+    anyhow::ensure!(
+        is_pool_socket_path(&entry.join(API_SOCKET)),
+        "{} is not an idle pool entry",
+        entry.display()
+    );
     let lifetime = lifetime
         .to_str()
         .and_then(|secs| secs.parse().ok())
@@ -925,13 +950,6 @@ fn expire(entry: &Path, vmm: Option<EndpointPid>) {
         unsafe { libc::kill(vmm.pid, libc::SIGTERM) };
     }
     let _ = std::fs::remove_dir_all(expired);
-}
-
-fn start_reaper(dir: &Path) -> Result<()> {
-    spawn_reaper(
-        &crate::host::aux_bin::resolve_verified(&POLICY_COORDINATOR)?,
-        dir,
-    )
 }
 
 /// Start `helper` as the reaper of `dir`, in its own session so it outlives
@@ -1106,6 +1124,28 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    /// A reaper is handed its entry's path, so a relative pool would start a
+    /// process nothing releases.
+    #[test]
+    fn refill_refuses_a_relative_pool_root() {
+        let error = refill(Path::new("relative/fc-idle"), shape(512)).unwrap_err();
+        assert!(format!("{error:#}").contains("absolute"), "{error:#}");
+    }
+
+    #[test]
+    fn a_missing_reaper_helper_leaves_the_pool_off_and_creates_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("MVM_HOME", scratch.path());
+        mvm_core::spawn_scope::pretend_mechanism_present(&mut env, scratch.path()).unwrap();
+        env.set(POLICY_COORDINATOR.env_var, scratch.path().join("absent"));
+        let root = mvm_core::config::fc_idle_pool_dir();
+
+        refill(&root, shape(512)).expect("the pool is off, not broken");
+
+        assert!(!root.exists());
     }
 
     #[test]
@@ -2098,12 +2138,14 @@ mod tests {
     fn an_unclaimed_process_is_reaped_when_its_time_is_up() {
         let root = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
-        let (dir, mut procs, _) = watched(root.path(), bin.path());
+        let pool = root.path().join("fc-idle");
+        std::fs::create_dir(&pool).unwrap();
+        let (dir, mut procs, _) = watched(&pool, bin.path());
 
         run_reaper([dir.into_os_string(), "0".into()].into_iter()).unwrap();
 
         assert_gone(&mut procs.0[0], "the unclaimed Firecracker is stopped");
-        assert!(names_in(root.path()).is_empty());
+        assert!(names_in(&pool).is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -2233,16 +2275,26 @@ mod tests {
     }
 
     #[test]
-    fn the_reaper_mode_refuses_anything_but_an_entry_and_a_lifetime() {
+    fn the_reaper_mode_refuses_anything_but_a_pool_entry_and_a_lifetime() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("idle-a");
+        std::fs::create_dir(&outside).unwrap();
+        let outside = outside.to_str().unwrap();
         for args in [
             &[][..],
-            &["/e"],
-            &["/e", "soon"],
-            &["/e", "1", "2"],
-            &["e", "1"],
+            &["/h/fc-idle/idle-a"],
+            &["/h/fc-idle/idle-a", "soon"],
+            &["/h/fc-idle/idle-a", "1", "2"],
+            &["fc-idle/idle-a", "0"],
+            &["/h/fc-idle/claimed-idle-a", "0"],
+            &[outside, "0"],
         ] {
             let args = args.iter().map(std::ffi::OsString::from);
             assert!(run_reaper(args).is_err());
         }
+        assert!(
+            Path::new(outside).is_dir(),
+            "a directory outside the pool was removed"
+        );
     }
 }

@@ -30,8 +30,9 @@ fn the_reaper_mode_stops_an_unclaimed_process_and_removes_its_entry() {
     use mvm_vmm::fc::idle_pool::REAPER_MODE_ARG;
 
     let scratch = tempfile::tempdir().expect("tempdir");
-    let entry = scratch.path().join("idle-live");
-    std::fs::create_dir(&entry).expect("entry");
+    let pool = scratch.path().join("fc-idle");
+    let entry = pool.join("idle-live");
+    std::fs::create_dir_all(&entry).expect("entry");
     let firecracker = scratch.path().join("firecracker");
     std::fs::copy("/bin/sh", &firecracker).expect("copy a shell");
     let mut vmm = Command::new(&firecracker)
@@ -43,6 +44,8 @@ fn the_reaper_mode_stops_an_unclaimed_process_and_removes_its_entry() {
         ])
         .arg(entry.join("fc.socket"))
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn a stand-in");
     std::fs::write(entry.join("fc.pid"), vmm.id().to_string()).expect("pid marker");
@@ -63,5 +66,5 @@ fn the_reaper_mode_stops_an_unclaimed_process_and_removes_its_entry() {
     assert!(reaper.expect("run the reaper").success());
     assert!(reaped, "the unclaimed process still runs");
     assert!(!entry.exists());
-    assert!(!scratch.path().join("idle-live.expired").exists());
+    assert!(!pool.join("idle-live.expired").exists());
 }

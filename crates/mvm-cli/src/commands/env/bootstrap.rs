@@ -293,7 +293,7 @@ fn prewarm_host_aux_helpers_for(host: &mvm_vmm::host::aux_bin::HostProcess) {
     if !host.builds_helpers_from_source() {
         return;
     }
-    for spec in launch_helper_specs() {
+    for spec in prewarm_helper_specs() {
         let bin = spec.bin;
         // `available` is the resolver's own gate: true only when resolution
         // succeeds or a source build can produce the helper. Skipping a false
@@ -315,10 +315,21 @@ fn prewarm_host_aux_helpers_for(host: &mvm_vmm::host::aux_bin::HostProcess) {
     }
 }
 
+/// What a contributor build prewarms: [`launch_helper_specs`] and, on Linux,
+/// the idle pool's reaper. A launch works without the reaper, so it is not one
+/// of the helpers whose absence makes bootstrap install them.
+fn prewarm_helper_specs() -> Vec<mvm_vmm::host::aux_bin::AuxBin<'static>> {
+    let mut specs = launch_helper_specs();
+    if cfg!(target_os = "linux") {
+        specs.push(mvm_vmm::host::aux_bin::POLICY_COORDINATOR);
+    }
+    specs
+}
+
 /// The per-VM host helper binaries a launch probes at spawn, limited to the
-/// ones this platform's backends spawn: the network endpoint everywhere, the
-/// idle Firecracker reaper on Linux, and on macOS the supervisors the libkrun
-/// default path and the HVF builder path spawn.
+/// ones this platform's backends spawn: the network endpoint everywhere, and
+/// on macOS the supervisors the libkrun default path and the HVF builder path
+/// spawn.
 fn launch_helper_specs() -> Vec<mvm_vmm::host::aux_bin::AuxBin<'static>> {
     use mvm_vmm::host::aux_bin::AuxBin;
     use mvm_vmm::host::codesign::RequiredEntitlement;
@@ -328,9 +339,6 @@ fn launch_helper_specs() -> Vec<mvm_vmm::host::aux_bin::AuxBin<'static>> {
         "MVM_SUBSTITUTION_ENDPOINT_PATH",
         "mvm-hostd",
     )];
-    if cfg!(target_os = "linux") {
-        specs.push(mvm_vmm::host::aux_bin::POLICY_COORDINATOR);
-    }
     if cfg!(target_os = "macos") {
         specs.push(
             AuxBin::new("mvm-hvf-supervisor", "MVM_HVF_SUPERVISOR_PATH", "mvm-hostd")
@@ -388,8 +396,8 @@ pub(super) fn run_steps(production: bool) -> Result<()> {
 mod tests {
     use super::{
         PiecesSource, acquire_bootstrap_artifacts_with, launch_helper_specs, pieces_source,
-        prepare_runtime_pieces_with, prewarm_host_aux_helpers_for, prewarm_pieces_from_release,
-        publishes_its_guest_runtime, release_assembly_line,
+        prepare_runtime_pieces_with, prewarm_helper_specs, prewarm_host_aux_helpers_for,
+        prewarm_pieces_from_release, publishes_its_guest_runtime, release_assembly_line,
     };
     use mvm_build::guest_bins::release::{ReleaseGuestRuntime, ReleaseGuestRuntimeOrigin};
     use mvm_client::launch::runtime_overlay::RuntimeOverlayAcquireMode;
@@ -727,13 +735,25 @@ mod tests {
     fn helper_specs_cover_this_platforms_spawn_paths() {
         let bins: Vec<&str> = launch_helper_specs().iter().map(|spec| spec.bin).collect();
         assert!(bins.contains(&"mvm-network-endpoint"), "{bins:?}");
-        if cfg!(target_os = "linux") {
-            assert!(bins.contains(&"mvm-policy-coordinator"), "{bins:?}");
-        }
         if cfg!(target_os = "macos") {
             assert!(bins.contains(&"mvm-hvf-supervisor"), "{bins:?}");
             assert!(bins.contains(&"mvm-libkrun-supervisor"), "{bins:?}");
         }
+    }
+
+    /// A launch works without the idle pool's reaper, so its absence never
+    /// sends bootstrap to install helpers into a directory it may not write.
+    /// A contributor build still prewarms it.
+    #[test]
+    fn the_idle_pool_reaper_is_prewarmed_but_never_required() {
+        let names = |specs: Vec<mvm_vmm::host::aux_bin::AuxBin<'static>>| {
+            specs.iter().map(|spec| spec.bin).collect::<Vec<_>>()
+        };
+        assert!(!names(launch_helper_specs()).contains(&"mvm-policy-coordinator"));
+        assert_eq!(
+            names(prewarm_helper_specs()).contains(&"mvm-policy-coordinator"),
+            cfg!(target_os = "linux")
+        );
     }
 
     /// Probe-answering scripts stand in for installed helpers through the
@@ -744,7 +764,7 @@ mod tests {
     fn helper_prewarm_verifies_installed_helpers_without_building() {
         let mut env = mvm_core::util::test_env::TestEnv::new();
         let dir = tempfile::tempdir().unwrap();
-        for spec in launch_helper_specs() {
+        for spec in prewarm_helper_specs() {
             let helper = dir.path().join(spec.bin);
             std::fs::write(
                 &helper,
