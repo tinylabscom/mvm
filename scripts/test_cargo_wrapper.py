@@ -23,6 +23,7 @@ class CargoWrapper(unittest.TestCase):
         for name in ["cargo.sh", "dev-env.sh"]:
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.97.1"\n')
+        (self.root / "Cargo.toml").write_text('zig = "0.13.0"\n')
         self.tools = self.root / "tools"
         self.tools.mkdir()
         rustup = self.tools / "rustup"
@@ -39,6 +40,7 @@ class CargoWrapper(unittest.TestCase):
                 'import json, os, sys\n'
                 'print(json.dumps({"argv": sys.argv[1:], "rust": os.environ["RUSTC"], '
                 '"toolchain": os.environ["RUSTUP_TOOLCHAIN"], '
+                '"zig": os.environ.get("CARGO_ZIGBUILD_ZIG_PATH"), '
                 '"target": os.environ.get("CARGO_TARGET_DIR")}))\n'
                 'sys.exit(int(os.environ.get("TEST_STATUS", "0")))\n'
             )
@@ -49,10 +51,12 @@ class CargoWrapper(unittest.TestCase):
             **os.environ,
             "PATH": f"{self.tools}:{os.environ['PATH']}",
             "TEST_TOOLS": str(self.tools),
+            "HOME": str(self.root),
             "RUSTUP_TOOLCHAIN": "unwanted-nightly",
             "RUSTC": "/unwanted/rustc",
         }
-        for name in ["CARGO_TARGET_DIR", "MVM_DEV_ENV_KEEP_INHERITED", "TEST_STATUS"]:
+        for name in ["CARGO_TARGET_DIR", "CARGO_ZIGBUILD_ZIG_PATH",
+                     "MVM_DEV_ENV_KEEP_INHERITED", "TEST_STATUS"]:
             env.pop(name, None)
         return subprocess.run(
             ["bash", str(self.root / "scripts/cargo.sh"), *args],
@@ -68,6 +72,7 @@ class CargoWrapper(unittest.TestCase):
                 "argv": [command, "--locked"],
                 "rust": str(self.tools / "rustc"),
                 "toolchain": "1.97.1",
+                "zig": None,
                 "target": target,
             })
 
@@ -108,6 +113,16 @@ class CargoWrapper(unittest.TestCase):
         result = self.run_wrapper("check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["rust"], str(self.tools / "rustc"))
+
+    def test_the_zig_that_setup_installed_serves_zigbuild(self):
+        zig = self.root / ".local/share/mvm/toolchains/zig/0.13.0/ziglang/zig"
+        zig.parent.mkdir(parents=True)
+        zig.write_text("#!/bin/sh\n")
+        zig.chmod(0o755)
+        for override, expected in [({}, str(zig)), ({"CARGO_ZIGBUILD_ZIG_PATH": "/mine"}, "/mine")]:
+            result = self.run_wrapper("zigbuild", **override)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["zig"], expected)
 
     def path_rustc(self, version):
         rustc = self.tools / "rustc"
