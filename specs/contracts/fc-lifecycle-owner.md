@@ -1,21 +1,22 @@
 # Firecracker persistent lifecycle owner
 
-Status: **Preparatory contract and test model, deferred past the demo by
-maintainer decision on 2026-11-14 and tracked in
-[#5522](https://github.com/tinylabscom/mvm/issues/5522). No process host,
-positive factory, protocol version or native mechanism is enabled.** The process
-model decision (an `ADR-061` §"Decision record 022" amendment or a Firecracker-specific decision, with a
-focused review packet) has not been made. This document and
-`crates/mvm-client/tests/fc_owner_contract.rs` are preserved unchanged for when
-the work resumes.
+Status: **Preparatory contract and test model; no process host, positive
+factory, protocol version or native mechanism is enabled.** The owner chose
+the persistent invoking-user per-VM direction for detached production on
+2026-12-04 ([#6234](https://github.com/tinylabscom/mvm/issues/6234)).
+ADR-061 §"Decision record 022" records the process-model amendment; this
+contract's executable test model exists at
+`crates/mvm-client/tests/fc_owner_contract.rs`, but the production owner
+remains unimplemented and the model does not qualify an exact-VM
+audit-failure stop. The earlier deferral and closure of
+[#5522](https://github.com/tinylabscom/mvm/issues/5522) remain historical.
 
 Scope: [PS-06 #3716](https://github.com/tinylabscom/mvm/issues/3716), coordinated
 with [#4414](https://github.com/tinylabscom/mvm/issues/4414) and
 [#4839](https://github.com/tinylabscom/mvm/issues/4839).
 [ADR-061 §"Decision record 022"](../adrs/061-crate-layout-by-where-code-runs.md#3-host-process-model--separate-role-binaries-across-three-tiers)
-still describes direct Firecracker driving without a separate supervisor.
-Changing that accepted process model requires a recorded FC-specific decision.
-HVF owner approval does not supply it.
+describes the current direct-drive path and the selected future owner.
+HVF owner approval does not qualify Firecracker's implementation.
 
 ## Proposed boundary
 

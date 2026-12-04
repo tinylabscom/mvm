@@ -1033,8 +1033,58 @@ plan, or write the audit chain — machine-checked by
   regaining an async runtime dependency they don't need.
 - **Per-VM tier.** `mvm-hostd`'s libkrun and HVF supervisor targets run one
   process per guest VM, confining a VMM-level compromise to that one VM.
-  Firecracker is driven directly and has no separate gateway/supervisor
-  process.
+  Firecracker is currently driven directly and has no separate
+  gateway/supervisor process.
+
+##### Firecracker lifecycle owner amendment — 2026-12-04
+
+For detached production Firecracker workloads, the invoking CLI or Studio
+process cannot remain the original owner after it exits. The owner therefore
+chooses one persistent, invoking-user process per VM to create Firecracker and
+retain the original native handle. Both frontends use the same typed
+`mvm-client` lifecycle; neither replays CLI arguments, reconstructs custody
+from a PID or delegates lifecycle authority to the network endpoint, broker
+or host agent. Disconnect before an explicit detach commit requests bounded
+cancellation; after activation, readiness and accounting permit detach to
+commit, a frontend disconnect leaves that VM with its owner. A transient
+invocation keeps its owner until terminal cleanup. A restart requires a fresh
+admitted plan, epoch and owner; a lost owner is not reconstructed. This changes
+the target Firecracker process model above, not the current runtime. The
+preparatory boundary and its operation semantics live in
+[`fc-lifecycle-owner.md`](../contracts/fc-lifecycle-owner.md); #6234 tracks
+the implementation review and qualification.
+
+The audit-failure stop is a narrow operation on that original owner. The
+bound endpoint counts consecutive failed required journal appends across its
+sessions; a successful append resets only the streak, not sticky incomplete
+evidence or a stop intent already latched. A suppressed repeat is not an
+append. On the third failure for a production workload, the endpoint reports
+one latched threshold over a narrowly authenticated, one-way channel bound
+to the admitted tenant, workload, plan, execution epoch, owner incarnation
+and native generation. The endpoint can report its own audit health, not
+command arbitrary stops or hold the controlling principal's key. The owner
+verifies the report and stops and reaps the original VM and closes its effect
+holders. Sending a report, losing its acknowledgement or finding a persisted
+PID is not proof of a stop. Failed health persistence, notification delivery,
+endpoint death, owner death and failed cleanup must leave an explicit unknown
+or quarantined outcome; the design must prove that effects close and the VM
+stops under those failures before claiming the production guarantee. A later
+successful append or duplicate report cannot cancel a latched stop.
+Development workloads continue with incomplete evidence.
+
+Review the owner's executable/source/signing identity, independently scoped
+key-holder operations, same-principal control authentication, birth-time
+containment and owner-death recovery before wiring the new role. Refuse a
+requested guarantee before boot when those prerequisites are unavailable;
+do not silently substitute a backend. Host-interface authorization first
+and actual bound-journal readiness later must refer to the same admitted
+plan. When no network endpoint is needed, the launch owner must still
+establish that later journal witness before cold boot or warm activation;
+an endpoint handshake or policy-time assertion cannot stand in for it.
+Both stages count in cold and warm latency. #5538 owns the stop, preflight
+and real-backend witnesses; #5510 owns density and admission-inclusive
+latency measurement. No owner process, stop guarantee or live witness is
+shipped by this decision.
 
 ##### Cold HVF invocation owner (removed direction)
 
