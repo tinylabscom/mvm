@@ -105,15 +105,6 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
     let init = workflow
         .map(|workflow| workflow.init.clone())
         .unwrap_or_default();
-    let volumes = match manifest_source.as_ref() {
-        Some(source) => source
-            .workflow
-            .volumes
-            .iter()
-            .map(|spec| absolutize_manifest_volume_spec(spec, &source.base_dir))
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
-    };
     let desired = build_machine_spec(MachineSpecInputs {
         name: &args.name,
         image: args.create_flags.image.as_deref(),
@@ -135,7 +126,7 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
         mem_initial: args.create_flags.mem_initial.as_deref(),
         profile: args.create_flags.profile,
         workflow,
-        volumes: &volumes,
+        volumes: &[],
         init: &init,
         policy: &args.create_flags.policy,
         project: manifest_source.as_ref().map(|source| &source.project),

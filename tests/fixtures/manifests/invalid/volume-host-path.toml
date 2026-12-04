@@ -1,0 +1,5 @@
+# Invalid: a declared volume is named, never a host path.
+image = "alpine:3.20"
+cpus = 1
+mem = "256M"
+volumes = ["./state.img:/work:1G"]

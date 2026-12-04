@@ -46,7 +46,6 @@ fn write_metadata(revision: &Path) {
         "profile": "test",
         "vcpus": 1,
         "mem_mib": 128,
-        "data_disk_mib": 0,
         "snapshot": {
             "created_at": "2026-01-01T00:00:00Z",
             "vmstate_size_bytes": 1,

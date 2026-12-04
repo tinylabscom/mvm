@@ -1710,34 +1710,25 @@ fn create_args_from_manifest(manifest: &Path, profile: Option<RunProfile>) -> Ma
     }
 }
 
-/// Write an image-backed manifest declaring one volume and return its path.
-fn manifest_with_volume(dir: &Path, volume: &str) -> PathBuf {
-    let path = dir.join("mvm.toml");
-    std::fs::write(
-        &path,
-        format!("image = \"alpine:latest\"\n[dev]\nvolumes = [\"{volume}\"]\n"),
-    )
-    .expect("manifest");
-    path
-}
-
-/// `machine create` applies the same volume grants as `machine run`: a
-/// writable disk image under `standard` is accepted.
+/// A declared volume that nothing would create or attach must not yield a
+/// machine without it.
 #[test]
-fn create_accepts_a_rw_disk_image_under_standard() {
+fn create_refuses_a_manifest_with_declared_volumes() {
     let _state = IsolatedMachineState::new();
     let dir = tempfile::tempdir().expect("tempdir");
-    let manifest = manifest_with_volume(dir.path(), "./state.img:/data:20G:rw");
-    let spec = create_args_from_manifest(&manifest, Some(RunProfile::Standard))
+    let manifest = dir.path().join("mvm.toml");
+    std::fs::write(
+        &manifest,
+        "image = \"alpine:latest\"\nvolumes = [\"work:/work:1G\"]\n",
+    )
+    .expect("manifest");
+    let message = create_args_from_manifest(&manifest, None)
         .into_spec()
-        .expect("standard must accept a writable disk image");
-    assert_eq!(spec.profile, "standard");
-    assert_eq!(
-        spec.volumes,
-        vec![format!(
-            "{}:/data:20G:rw",
-            dir.path().join("state.img").display()
-        )]
+        .expect_err("declared volumes are refused")
+        .to_string();
+    assert!(
+        message.contains("declared volumes are not supported by machine create yet"),
+        "{message}"
     );
 }
 
@@ -1766,51 +1757,6 @@ rules = [{ method = "GET", path = "/repos/org/**", outcome = "allow" }]
     assert_eq!(spec.allow_host, vec!["api.github.com:443"]);
     assert_eq!(spec.routes.len(), 1);
     assert_eq!(spec.routes[0].id, "github");
-}
-
-/// ...and refuses a host directory at create time under every profile,
-/// including the `dev` default a CLI-created machine gets, instead of saving a
-/// spec that `machine start` would refuse.
-#[test]
-fn create_refuses_a_directory_volume_under_every_profile() {
-    let _state = IsolatedMachineState::new();
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join("src")).expect("src dir");
-    for volume in ["./src:/work:ro", "./src:/work:rw"] {
-        let manifest = manifest_with_volume(dir.path(), volume);
-        for profile in [
-            None,
-            Some(RunProfile::Standard),
-            Some(RunProfile::Dev),
-            Some(RunProfile::Permissive),
-        ] {
-            let message = create_args_from_manifest(&manifest, profile)
-                .into_spec()
-                .expect_err("a persistent machine takes no host directory")
-                .to_string();
-            assert!(
-                message.contains("cannot attach a live host directory"),
-                "{profile:?} {volume}: {message}"
-            );
-            assert!(
-                message.contains(&format!("--host {}", dir.path().join("src").display())),
-                "{profile:?} {volume}: {message}"
-            );
-        }
-    }
-}
-
-/// ...and refuses any volume under `restrictive`.
-#[test]
-fn create_restrictive_refuses_a_disk_image() {
-    let _state = IsolatedMachineState::new();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let manifest = manifest_with_volume(dir.path(), "./state.img:/data:20G:rw");
-    let message = create_args_from_manifest(&manifest, Some(RunProfile::Restrictive))
-        .into_spec()
-        .expect_err("restrictive must refuse every volume")
-        .to_string();
-    assert!(message.contains("does not allow volumes"), "{message}");
 }
 
 /// The boot-time check stays as defense in depth for a spec that reached
@@ -2700,7 +2646,6 @@ allow_hosts = ["api.example.com"]
 
 [dev]
 init = ["pip install -r requirements.txt"]
-volumes = ["./state.img:/data:1G:rw"]
 "#,
     )
     .expect("manifest");
@@ -2739,13 +2684,7 @@ volumes = ["./state.img:/data:1G:rw"]
     assert_eq!(spec.mem_initial.as_deref(), Some("512M"));
     assert_eq!(spec.profile, "dev");
     assert_eq!(spec.init, vec!["pip install -r requirements.txt"]);
-    assert_eq!(
-        spec.volumes,
-        vec![format!(
-            "{}:/data:1G:rw",
-            dir.path().join("state.img").display()
-        )]
-    );
+    assert!(spec.volumes.is_empty());
 }
 
 #[test]

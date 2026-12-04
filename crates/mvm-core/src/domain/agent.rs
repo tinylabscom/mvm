@@ -1302,7 +1302,6 @@ mod tests {
             instance_resources: InstanceResources {
                 vcpus: 1,
                 mem_mib: 512,
-                data_disk_mib: 0,
             },
             desired_counts: DesiredCounts {
                 running: 1,
@@ -1444,7 +1443,6 @@ mod tests {
             instance_resources: InstanceResources {
                 vcpus: 1,
                 mem_mib: 512,
-                data_disk_mib: 0,
             },
             desired_counts: DesiredCounts {
                 running: 1,
@@ -1522,7 +1520,6 @@ mod tests {
             instance_resources: InstanceResources {
                 vcpus: 1,
                 mem_mib: 512,
-                data_disk_mib: 0,
             },
             desired_counts: DesiredCounts {
                 running: 1,

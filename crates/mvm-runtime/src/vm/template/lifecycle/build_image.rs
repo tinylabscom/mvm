@@ -148,7 +148,6 @@ pub fn template_build_from_image(
         profile: persisted.profile.clone(),
         vcpus: persisted.vcpus,
         mem_mib: persisted.mem_mib,
-        data_disk_mib: persisted.data_disk_mib,
         snapshot: None,
         build_mode: Some(build_mode_label(mode).to_string()),
     };
@@ -206,7 +205,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: Some("imgdemo".to_string()),
             backend: "mock".to_string(),
             provenance: Provenance::current(),

@@ -347,7 +347,6 @@ impl ProjectPolicyCandidate {
                 && built.vcpus == manifest.cpus
                 && built.mem_mib == manifest.mem_mib()?
                 && built.mem_initial_mib == manifest.mem_initial_mib()?
-                && built.data_disk_mib == manifest.data_disk_mib()?
                 && built.name == manifest.name,
             "built slot does not match the committed manifest; a staged rebuild cannot replace it"
         );

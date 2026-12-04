@@ -742,7 +742,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: None,
             backend: "firecracker".into(),
             provenance: Provenance {

@@ -1406,7 +1406,6 @@ mod tests {
             profile: "worker".into(),
             vcpus: 2,
             mem_mib: 512,
-            data_disk_mib: 0,
             snapshot: None,
             build_mode: Some("dev".into()),
         };
@@ -1498,7 +1497,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: None,
             backend: "mock".into(),
             provenance: Provenance::current(),
@@ -1524,7 +1522,6 @@ mod tests {
             profile: "minimal".into(),
             vcpus: 2,
             mem_mib: 512,
-            data_disk_mib: 0,
             snapshot: None,
             build_mode: Some("dev".into()),
         }

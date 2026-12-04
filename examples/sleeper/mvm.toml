@@ -5,5 +5,4 @@ flake = "."
 profile = "default"
 cpus = 1
 mem = "256M"
-data_disk = "0"
 net = false

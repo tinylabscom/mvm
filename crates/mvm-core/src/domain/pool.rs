@@ -331,8 +331,6 @@ fn default_compression() -> String {
 pub struct InstanceResources {
     pub vcpus: u8,
     pub mem_mib: u32,
-    #[serde(default)]
-    pub data_disk_mib: u32,
 }
 
 /// Desired instance counts by status, evaluated by the reconcile loop.
@@ -411,7 +409,6 @@ mod tests {
             instance_resources: InstanceResources {
                 vcpus: 2,
                 mem_mib: 1024,
-                data_disk_mib: 2048,
             },
             desired_counts: DesiredCounts {
                 running: 3,

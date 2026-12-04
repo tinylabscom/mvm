@@ -6,7 +6,7 @@ Three files describe this microVM:
 
 - `flake.nix` — what's _inside_ the microVM (services, packages, NixOS config). Customize freely.
 - `baseline.nix` — baseline NixOS guest configuration imported by the flake.
-- `mvm.toml` — how `mvmctl` builds and runs the flake (sizing, profile selector). Fields: `flake`, `profile`, `vcpus`, `mem`, `data_disk`, `net`.
+- `mvm.toml` — how `mvmctl` builds and runs the flake (sizing, profile selector). Fields: `flake`, `profile`, `vcpus`, `mem`, `net`.
 
 To build and boot:
 

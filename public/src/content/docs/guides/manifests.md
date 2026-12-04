@@ -41,10 +41,10 @@ profile = "default"           # flake package selector; machine profile is CLI-s
 cpus = 2
 mem = "1024M"                 # memory cap
 mem_initial = "512M"          # optional initial host commitment
-data_disk = "0"               # flake/build flow only today
 net = false                   # default-deny unless true or allow_hosts narrows it
 gpu = false                   # opt in to the CUDA/NVML remoting plane
 # gpu_device = 1              # optional host ordinal; implies gpu = true
+volumes = ["state:/data/state:1G"]   # persistent; NAME:/GUEST:SIZE
 
 [network]
 allow_hosts = ["api.example.com:443"]   # "http://HOST[:PORT]" also admits plain HTTP under production
@@ -55,19 +55,18 @@ include = ["./policy/extra.toml"]   # extra groups
 
 [dev]
 init = []                     # dev-only; machine start fails closed today
-volumes = ["./state.img:/data/state:1G:rw"]
 
 name = "openclaw"             # optional; display + S3 channel hint
 ```
 
 Unknown keys are rejected. `image` and `flake` are mutually exclusive; setting
-both is an error. Volumes default read-only; use `:rw` explicitly for a writable
-mount. `[dev].volumes` feeds a persistent machine, which cannot attach a live
-host directory, so its entries are disk images (`HOST.img:/GUEST:SIZE[:rw]`);
-`machine create` refuses a directory entry and names `mvmctl machine volume
-mount` for snapshotting one in. Relative volume host paths in an image-backed
-manifest are resolved relative to the manifest file when persisted by
-`machine create`.
+both is an error.
+
+Each `volumes` entry declares a persistent volume as `NAME:/GUEST:SIZE`. It
+takes no host path and no mode. The guest path must pass the guest mount
+allow-list (for example `/work` or `/data`), the size must be at least 1 MiB,
+and names and guest paths must be unique. `machine create` does not create or
+attach declared volumes yet: it refuses a manifest that has any.
 
 Each field's owner:
 
@@ -78,12 +77,11 @@ Each field's owner:
 | `cpus` | mvmctl — host-side sizing | **Yes** |
 | `mem` | mvmctl — host-side sizing | **Yes** |
 | `mem_initial` | mvmctl — optional balloon initial commitment | Optional |
-| `data_disk` | mvmctl — host-side block device sizing | **Yes** |
 | `net`, `[network].allow_hosts` | mvmctl — effective egress policy | Optional |
 | `gpu` | mvmctl — enable the remoted CUDA/NVML plane | Optional |
 | `gpu_device` | mvmctl — pin the VM to one host GPU ordinal | Optional; implies `gpu = true` |
 | `[dev].init` | mvmctl — future dev-only init hook | Parsed, start fails closed today |
-| `[dev].volumes` | mvmctl — persistent disk images | Optional |
+| `volumes` | mvmctl — declared persistent volumes | Optional; `machine create` refuses them today |
 | `[policy]` | mvmctl — the authored policy profile and groups a run of this project resolves; `--policy` replaces it. See [Policy and profiles](/guides/policy-and-profiles/) | Optional |
 | `name` | mvmctl — display in `ls`, optional S3 channel key | Optional |
 
@@ -106,7 +104,7 @@ mvmctl machine build               # discover manifest, run nix build, persist a
 mvmctl machine run --manifest .                  # boot the built microVM
 ```
 
-Repeated edits are just edits. The next `mvmctl machine build` re-reads `mvm.toml` and re-runs the build. Resource changes (`cpus`, `mem`, `data_disk`) update silently; identity changes (`flake`, `profile`) trip a drift refusal that asks you to `--force` or rename — see [Drift detection](#drift-detection) below.
+Repeated edits are just edits. The next `mvmctl machine build` re-reads `mvm.toml` and re-runs the build. Resource changes (`cpus`, `mem`) update silently; identity changes (`flake`, `profile`) trip a drift refusal that asks you to `--force` or rename — see [Drift detection](#drift-detection) below.
 
 For an image-backed durable machine:
 
@@ -115,9 +113,6 @@ image = "alpine:3.20"
 cpus = 2
 mem = "512M"
 net = false
-
-[dev]
-volumes = ["./workspace.img:/work:2G:rw"]
 ```
 
 ```bash
@@ -270,7 +265,7 @@ The slot's `manifest.json` records the manifest's identity-shaping fields (`flak
 
 > Manifest at `<path>` declares `flake=X, profile=Y`. The slot at `<sha256>` was last built with `flake=X', profile=Y'`. Pass `--force` to overwrite, or pick a different manifest directory.
 
-This catches typos, "I'm in the wrong cwd" mistakes, and accidental flake-ref churn. Resource changes (`cpus`, `mem`, `data_disk`) update silently; only the build-identity fields trip the gate.
+This catches typos, "I'm in the wrong cwd" mistakes, and accidental flake-ref churn. Resource changes (`cpus`, `mem`) update silently; only the build-identity fields trip the gate.
 
 ## Schema versioning
 

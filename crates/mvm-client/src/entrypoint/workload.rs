@@ -148,7 +148,6 @@ mod tests {
             "profile": "default",
             "vcpus": 1,
             "mem_mib": 256,
-            "data_disk_mib": 0,
             "backend": "mock",
             "provenance": {
                 "toolchain_version": "0",

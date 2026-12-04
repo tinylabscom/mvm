@@ -16,8 +16,8 @@
 //! profile = "default"
 //! cpus = 2
 //! mem = "1024M"
-//! data_disk = "0"
 //! name = "openclaw"       # optional, display only
+//! volumes = ["work:/work:20G"]   # persistent; NAME:/GUEST:SIZE, no host path
 //!
 //! # Stored secrets this project binds to every run. Names and destinations
 //! # only — a value is refused by the schema, never read.
@@ -36,6 +36,10 @@
 //! lives in `mvmctl machine run` flags / `~/.mvm/config/config.toml` / mvmd tenant
 //! config), no dependencies (Nix owns build deps; mvmd owns runtime
 //! deps).
+
+mod declared_volume;
+
+pub use declared_volume::DeclaredVolume;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -81,10 +85,6 @@ fn default_vcpus() -> u8 {
 
 fn default_mem() -> String {
     "1024M".to_string()
-}
-
-fn default_data_disk() -> String {
-    "0".to_string()
 }
 
 const MAX_MANIFEST_INCLUDES: usize = 16;
@@ -271,6 +271,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "ManifestNetwork::is_empty")]
     pub network: ManifestNetwork,
 
+    /// Persistent volumes the workload keeps, each `NAME:/GUEST:SIZE`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<DeclaredVolume>,
+
     /// Optional development-only machine hints.
     #[serde(default, skip_serializing_if = "ManifestDev::is_empty")]
     pub dev: ManifestDev,
@@ -300,10 +304,6 @@ pub struct Manifest {
     /// extra groups (`[policy]`). A `--policy` flag replaces it.
     #[serde(default, skip_serializing_if = "ManifestPolicy::is_empty")]
     pub policy: ManifestPolicy,
-
-    /// Human-readable data disk size; `"0"` means no data disk.
-    #[serde(default = "default_data_disk")]
-    pub data_disk: String,
 
     /// Optional display name used in `template list` output and as
     /// the S3 channel key for `template push`/`pull`. NOT the
@@ -494,8 +494,6 @@ impl Manifest {
                 ));
             }
         }
-        let _ = parse_human_size(&self.data_disk)
-            .with_context(|| format!("invalid `data_disk` field: {:?}", self.data_disk))?;
         for entry in &self.network.allow_hosts {
             parse_destination(entry)
                 .with_context(|| format!("invalid allow_hosts entry: {entry:?}"))?;
@@ -520,8 +518,16 @@ impl Manifest {
                 ));
             }
         }
-        for volume in &self.dev.volumes {
-            validate_volume_spec(volume)?;
+        let mut names = BTreeSet::new();
+        let mut guests = BTreeSet::new();
+        for volume in &self.volumes {
+            if !names.insert(volume.name.as_str()) {
+                return Err(anyhow!("duplicate volume name {:?}", volume.name.as_str()));
+            }
+            // `Path` ordering ignores `.` and repeated separators.
+            if !guests.insert(Path::new(&volume.guest)) {
+                return Err(anyhow!("duplicate volume guest path {:?}", volume.guest));
+            }
         }
         if let Some(name) = self.name.as_deref() {
             validate_template_name(name)
@@ -562,7 +568,7 @@ impl Manifest {
             allow_hosts: self.network.allow_hosts.clone(),
             ai: self.network.ai.clone(),
             init: self.dev.init.clone(),
-            volumes: self.dev.volumes.clone(),
+            volumes: self.volumes.clone(),
             cpus: u32::from(self.cpus),
             mem: self.mem.clone(),
             mem_initial: self.mem_initial.clone(),
@@ -588,46 +594,6 @@ impl Manifest {
             None => Ok(None),
         }
     }
-
-    /// Data disk in MiB.
-    pub fn data_disk_mib(&self) -> Result<u32> {
-        parse_human_size(&self.data_disk)
-            .with_context(|| format!("invalid `data_disk` field: {:?}", self.data_disk))
-    }
-}
-
-fn looks_like_volume_mode_typo(tail: &str) -> bool {
-    !tail.is_empty()
-        && tail.len() <= 8
-        && !tail.contains('/')
-        && tail.chars().all(|ch| ch.is_ascii_alphanumeric())
-}
-
-fn validate_volume_spec(spec: &str) -> Result<()> {
-    let (host, rest) = spec
-        .split_once(':')
-        .ok_or_else(|| anyhow!("volume must be 'host:guest[:mode]', got {spec:?}"))?;
-    if host.is_empty() {
-        return Err(anyhow!("volume host path must not be empty: {spec:?}"));
-    }
-    let guest = match rest.rsplit_once(':') {
-        Some((path, "ro" | "rw")) => path,
-        Some((_, tail)) if looks_like_volume_mode_typo(tail) => {
-            return Err(anyhow!(
-                "volume mode must be 'ro' or 'rw' when present, got {tail:?} in {spec:?}"
-            ));
-        }
-        _ => rest,
-    };
-    if guest.is_empty() {
-        return Err(anyhow!("volume guest path must not be empty: {spec:?}"));
-    }
-    if !guest.starts_with('/') {
-        return Err(anyhow!(
-            "volume guest path must be absolute (start with '/'): {spec:?}"
-        ));
-    }
-    Ok(())
 }
 
 /// Refuse a `[secrets]` table shaped to hold anything but names and hosts,
@@ -915,13 +881,11 @@ impl ManifestPolicy {
 pub struct ManifestDev {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<String>,
 }
 
 impl ManifestDev {
     fn is_empty(&self) -> bool {
-        self.init.is_empty() && self.volumes.is_empty()
+        self.init.is_empty()
     }
 }
 
@@ -934,7 +898,7 @@ pub struct ManifestMachineWorkflow {
     pub allow_hosts: Vec<String>,
     pub ai: Option<AiPolicy>,
     pub init: Vec<String>,
-    pub volumes: Vec<String>,
+    pub volumes: Vec<DeclaredVolume>,
     pub cpus: u32,
     pub mem: String,
     pub mem_initial: Option<String>,
@@ -1194,7 +1158,6 @@ pub struct PersistedManifest {
     /// keep working without a rebuild.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_initial_mib: Option<u32>,
-    pub data_disk_mib: u32,
 
     /// Display name from the manifest (NOT the registry key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1233,7 +1196,6 @@ impl PersistedManifest {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: None,
             backend: backend.to_owned(),
             provenance: Provenance::current(),
@@ -1260,7 +1222,6 @@ impl PersistedManifest {
         let manifest_hash = canonical_key_for_path(canonical_path)?;
         let mem_mib = manifest.mem_mib()?;
         let mem_initial_mib = manifest.mem_initial_mib()?;
-        let data_disk_mib = manifest.data_disk_mib()?;
         let now = provenance.built_at.clone();
         Ok(Self {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -1271,7 +1232,6 @@ impl PersistedManifest {
             vcpus: manifest.cpus,
             mem_mib,
             mem_initial_mib,
-            data_disk_mib,
             name: manifest.name.clone(),
             backend: backend.to_string(),
             provenance,
@@ -1388,7 +1348,6 @@ mod tests {
             profile = "default"
             cpus = 2
             mem = "1024M"
-            data_disk = "0"
         "#
     }
 
@@ -1487,13 +1446,12 @@ mod tests {
         assert_eq!(m.profile, "default");
         assert_eq!(m.cpus, 2);
         assert_eq!(m.mem, "1024M");
-        assert_eq!(m.data_disk, "0");
         assert!(!m.net);
         assert!(!m.gpu);
         assert_eq!(m.gpu_device, None);
         assert!(m.network.allow_hosts.is_empty());
         assert!(m.dev.init.is_empty());
-        assert!(m.dev.volumes.is_empty());
+        assert!(m.volumes.is_empty());
         assert!(m.name.is_none());
         assert_eq!(m.schema_version, MANIFEST_SCHEMA_VERSION);
     }
@@ -1520,7 +1478,6 @@ mod tests {
             profile = "default"
             cpus = 2
             mem = "1024M"
-            data_disk = "0"
             [network]
             allow_hosts = ["api.openai.com:443"]
             [network.ai]
@@ -1621,7 +1578,6 @@ mod tests {
             profile = "default"
             cpus = 2
             mem = "1G"
-            data_disk = "0"
             name = "openclaw"
         "#;
         let m = Manifest::from_toml_str(toml).expect("parses");
@@ -1635,7 +1591,6 @@ mod tests {
         assert_eq!(m.profile, "default");
         assert_eq!(m.cpus, 2);
         assert_eq!(m.mem, "1024M");
-        assert_eq!(m.data_disk, "0");
     }
 
     #[test]
@@ -1712,14 +1667,12 @@ mod tests {
 
             [dev]
             init = ["pip install -r requirements.txt"]
-            volumes = ["./src:/work:rw", "./cache:/cache"]
         "#;
         let m = Manifest::from_toml_str(toml).expect("parses");
         let workflow = m.machine_workflow().expect("image-backed machine workflow");
         assert!(m.net);
         assert_eq!(m.network.allow_hosts.len(), 2);
         assert_eq!(m.dev.init, vec!["pip install -r requirements.txt"]);
-        assert_eq!(m.dev.volumes, vec!["./src:/work:rw", "./cache:/cache"]);
         assert_eq!(workflow.cpus, 4);
         assert_eq!(workflow.mem, "8G");
         assert_eq!(workflow.mem_initial.as_deref(), Some("512M"));
@@ -1917,34 +1870,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_dev_volume_mode_is_rejected() {
-        let toml = r#"
-            image = "alpine:3.20"
-            cpus = 2
-            mem = "1024M"
-
-            [dev]
-            volumes = ["./src:/work:bogus"]
-        "#;
-        let err = Manifest::from_toml_str(toml).expect_err("rejects invalid volume mode");
-        assert!(format!("{err:#}").contains("volume mode"));
-    }
-
-    #[test]
-    fn dev_volume_guest_path_must_be_absolute() {
-        let toml = r#"
-            image = "alpine:3.20"
-            cpus = 2
-            mem = "1024M"
-
-            [dev]
-            volumes = ["./src:work"]
-        "#;
-        let err = Manifest::from_toml_str(toml).expect_err("rejects relative guest path");
-        assert!(format!("{err:#}").contains("guest path"));
-    }
-
-    #[test]
     fn too_small_mem_rejected() {
         let toml = r#"
             flake = "."
@@ -1982,10 +1907,9 @@ mod tests {
     }
 
     #[test]
-    fn mem_mib_and_data_disk_mib_convert() {
+    fn mem_mib_converts() {
         let m = Manifest::from_toml_str(minimal_manifest_toml()).unwrap();
         assert_eq!(m.mem_mib().unwrap(), 1024);
-        assert_eq!(m.data_disk_mib().unwrap(), 0);
     }
 
     #[test]
@@ -2261,7 +2185,6 @@ mod tests {
         assert_eq!(manifest.image.as_deref(), Some("alpine:3.20"));
         assert_eq!(manifest.cpus, 2);
         assert_eq!(manifest.mem, "512M");
-        assert_eq!(manifest.data_disk, "0");
         assert!(!manifest.net);
         assert!(manifest.policy.is_empty());
     }
@@ -2291,8 +2214,7 @@ mod tests {
             "[secrets]\napi = { hosts = [\"api.example.com\"] }\n",
             "[grants]\nallow_hosts = [\"api.example.com:443\"]\n",
             "gpu = true\n",
-            "data_disk = \"1G\"\n",
-            "[dev]\nvolumes = [\"./data.img:/data:1G:rw\"]\n",
+            "volumes = [\"work:/work:1G\"]\n",
             "mem = 512\n",
             "cpus = 0\n",
         ] {
@@ -2620,7 +2542,6 @@ mod tests {
         assert_eq!(p.mem_mib, 1024);
         // Minimal manifest fixture has no `mem_initial` set.
         assert_eq!(p.mem_initial_mib, None);
-        assert_eq!(p.data_disk_mib, 0);
         assert_eq!(p.flake_ref, ".");
         assert_eq!(p.profile, "default");
         assert_eq!(p.backend, "firecracker");
@@ -2718,7 +2639,6 @@ mod tests {
             profile = "default"
             cpus = 2
             mem = "1G"
-            data_disk = "0"
             name = "openclaw"
         "#;
         write(tmp.path(), "mvm.toml", toml);

@@ -513,7 +513,7 @@ mod tests {
         let metadata = json!({
             "schema_version":1, "revision_hash":"abc12345", "flake_ref":".",
             "flake_lock_hash":"lock", "profile":"default", "vcpus":2,
-            "mem_mib":1024, "data_disk_mib":0, "built_at":snapshot.created_at,
+            "mem_mib":1024, "built_at":snapshot.created_at,
             "artifact_paths":{"vmlinux":"vmlinux","rootfs":"rootfs.ext4","fc_base_config":"fc-base.json"},
             "snapshot":snapshot
         });

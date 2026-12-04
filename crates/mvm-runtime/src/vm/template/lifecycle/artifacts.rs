@@ -615,7 +615,6 @@ pub(super) fn bundle_artifacts_for_sha(
         vcpus: u8::try_from(vcpus_u32.min(u32::from(u8::MAX))).unwrap_or(u8::MAX),
         mem_mib,
         mem_initial_mib: None,
-        data_disk_mib: 0,
         created_at: installed.manifest.created_at.clone(),
         updated_at: now,
         default_network_policy: None,

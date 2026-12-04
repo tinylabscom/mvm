@@ -43,7 +43,7 @@ directory is not automatically mounted into the guest.
 | `net` | Request the built-in development network preset when `true`; `false` is the default. |
 | `[network].allow_hosts` | Name specific outbound destinations instead of relying on the preset. |
 | `[policy].profile`, `[policy].include` | Select an authored profile and compose reusable groups or verified pack policy. |
-| `[dev].volumes` | Attach explicit disk images to a persistent development machine. |
+| `volumes` | Declare persistent volumes as `NAME:/GUEST:SIZE`. `machine create` does not support them yet and refuses the manifest. |
 
 The root `profile` key selects a **flake package**, not the `--profile`
 run security tier or the authored `[policy].profile`. Unknown keys are

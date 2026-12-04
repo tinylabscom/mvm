@@ -35,7 +35,6 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
     println!("  Profile:    {}", persisted.profile);
     println!("  vCPUs:      {}", persisted.vcpus);
     println!("  Mem (MiB):  {}", persisted.mem_mib);
-    println!("  Disk (MiB): {}", persisted.data_disk_mib);
     println!("  Backend:    {}", persisted.backend);
     println!("  Built at:   {}", persisted.updated_at);
     println!("  Toolchain:  {}", persisted.provenance.toolchain_version);

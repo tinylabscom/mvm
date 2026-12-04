@@ -64,7 +64,7 @@ use lifecycle::{
     shell_machine, stop_machine,
 };
 use mailbox::{MachineMailboxAction, recv_mailbox};
-use manifest_source::{absolutize_manifest_volume_spec, load_machine_manifest_source};
+use manifest_source::load_machine_manifest_source;
 #[cfg(test)]
 use mvm_client::host_keypair::PUBLIC_FILENAME;
 use mvm_client::host_keypair::{host_signer_id, load_or_init};
@@ -1327,15 +1327,6 @@ impl MachineCreateArgs {
         let init = workflow
             .map(|workflow| workflow.init.clone())
             .unwrap_or_default();
-        let volumes = match manifest_source.as_ref() {
-            Some(source) => source
-                .workflow
-                .volumes
-                .iter()
-                .map(|spec| absolutize_manifest_volume_spec(spec, &source.base_dir))
-                .collect::<Result<Vec<_>>>()?,
-            None => Vec::new(),
-        };
         build_machine_spec(MachineSpecInputs {
             name: &name,
             image: self.image.as_deref(),
@@ -1357,7 +1348,7 @@ impl MachineCreateArgs {
             mem_initial: self.mem_initial.as_deref(),
             profile: self.profile,
             workflow,
-            volumes: &volumes,
+            volumes: &[],
             init: &init,
             policy: &self.policy,
             project: manifest_source.as_ref().map(|source| &source.project),
