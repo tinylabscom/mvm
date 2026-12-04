@@ -89,11 +89,11 @@ verification under `trust`. Domains that already own their own subcommands
 
 | Group / top-level          | Commands                                                                                                                                                                |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Daily drivers (top-level)  | `machine` (`run`/`fork`/`restore`/`exec`/`console`/`logs`/`ls`/`stop`/…), `build`, `dev`, `doctor`, `init`, `bootstrap`                                       |
+| Daily drivers (top-level)  | `machine` (`run`/`fork`/`restore`/`exec`/`console`/`logs`/`ls`/`stop`/…), `build`, `dev`, `doctor`, `init` |
 | `machine <sub>` (advanced) | `pause`, `resume`, `snapshot`, `save`, `restore`, `checkpoint`, `cp`, `fs`, `proc`, `diff`, `wait`, `boot-report`, `telemetry`, `set-ttl`, `mailbox-expire`, `sandbox`, `session`, `volume` |
 | `dev <sub>`                | `compile`, `validate`, `kernel`, `runtime-overlay`, `sdk-sidecar`, `address`, `image-set`, `guest-bins`                                                                 |
 | `ops <sub>`                | `metrics`, `config`, `mcp`                                                                                                                                              |
-| `env <sub>`                | `bootstrap`, `cleanup`, `uninstall`, `update`, `sign`                                                                                                                   |
+| `env <sub>`                | `cleanup`, `uninstall`, `update`, `sign` |
 | `trust <sub>`              | `add`/`list`/`remove` (publishers), `instructions`, `attest`, `receipt`, `audit`                                                                                        |
 | Other top-level            | `image`, `catalog`, `manifest`, `network`, `cache`, `pool`, `secret`, `bundle`, `deps`, `artifact`, `capture`, `deploy`, `deployments`, `topology`, `policy`, `backend` |
 
