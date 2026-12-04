@@ -17,6 +17,7 @@ on:
       - "public/**"
       - "web/mvm-demo/**"
       - "web/mvm-demo-guest/**"
+      - "web/weblinux-demo/**"
       - ".github/workflows/workers.yml"
       - ".github/workflows/website.yml"
 concurrency:
