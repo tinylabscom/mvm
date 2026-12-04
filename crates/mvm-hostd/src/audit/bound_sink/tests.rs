@@ -471,6 +471,35 @@ fn health_persistence_failure_does_not_advance_journal_append_streak() {
 }
 
 #[test]
+fn malformed_and_truncated_journal_tails_mark_incomplete_without_a_write_streak() {
+    for tail in [b"malformed\n".as_slice(), b"malformed".as_slice()] {
+        let dir = crate::audit::test_fixtures::AuditDir::new();
+        let runtime = runtime();
+        let journal = dir.path().join("audit.jsonl");
+        let signer =
+            FileAuditSigner::open_file(ed25519_dalek::SigningKey::from_bytes(&[11; 32]), &journal)
+                .unwrap();
+        let sink = BoundRecorder::builder(
+            recorder(Arc::new(signer)),
+            runtime.handle().clone(),
+            context(),
+        )
+        .health_file(dir.path().join("health.json"))
+        .build()
+        .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        std::io::Write::write_all(&mut file, tail).unwrap();
+        assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+        assert_eq!(sink.health().consecutive_write_failures, 0);
+        assert_eq!(sink.health().write_failures, 1);
+        assert!(sink.health().host_record_incomplete());
+    }
+}
+
+#[test]
 fn an_unwritable_journal_marks_the_epoch_before_returning_the_error() {
     use std::os::unix::fs::PermissionsExt;
 

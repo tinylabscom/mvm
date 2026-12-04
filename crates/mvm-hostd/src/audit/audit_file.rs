@@ -391,6 +391,13 @@ impl FileAuditSigner {
     }
 }
 
+fn before_append(error: AuditError) -> AuditError {
+    match error {
+        AuditError::Io(reason) => AuditError::BeforeAppend(reason),
+        other => other,
+    }
+}
+
 impl FileAuditSigner {
     /// Commit the pathname that locates an already-synced required entry.
     pub(crate) fn sync_chain_directory(&self, tenant: &str) -> Result<(), AuditError> {
@@ -557,7 +564,7 @@ impl FileAuditSigner {
         // between our last in-memory snapshot and this call. The in-memory
         // cursor cache stays a fast-path hint; restoration here is the source
         // of truth.
-        let prev_hash = self.restore_cursor(path)?;
+        let prev_hash = self.restore_cursor(path).map_err(before_append)?;
         self.write_signed(path, entry, prev_hash, sync_policy_for(&entry.event), false)
     }
 
@@ -566,7 +573,7 @@ impl FileAuditSigner {
         path: &Path,
         entry: &PlanAuditEntry,
     ) -> Result<[u8; 32], AuditError> {
-        let prev_hash = self.restore_cursor(path)?;
+        let prev_hash = self.restore_cursor(path).map_err(before_append)?;
         self.write_signed(path, entry, prev_hash, SyncPolicy::Barrier, true)
     }
 
@@ -633,10 +640,13 @@ impl FileAuditSigner {
         required: bool,
     ) -> Result<[u8; 32], AuditError> {
         let envelope = seal(entry.clone(), prev_hash, &self.signing_key).map_err(|e| match e {
-            mvm_contract::verify::SealError::Serialize(err) => AuditError::Io(err.to_string()),
+            mvm_contract::verify::SealError::Serialize(err) => {
+                AuditError::BeforeAppend(err.to_string())
+            }
             mvm_contract::verify::SealError::Sign(reason) => AuditError::Seal(reason),
         })?;
-        let line = serde_json::to_string(&envelope).map_err(|e| AuditError::Io(e.to_string()))?;
+        let line = serde_json::to_string(&envelope)
+            .map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         let new_hash = hash_line(line.as_bytes());
 
         let mut file = OpenOptions::new()
@@ -761,8 +771,9 @@ impl FileAuditSigner {
     /// sequence leaves a state [`Self::recover_active`] can finish, and never
     /// leaves a sealed segment that nothing points at.
     fn rotate(&self, active: &Path, tenant: &mvm_core::plan::TenantId) -> Result<(), AuditError> {
-        let seq = Self::active_segment_seq(active)?;
-        let content = std::fs::read_to_string(active).map_err(|e| AuditError::Io(e.to_string()))?;
+        let seq = Self::active_segment_seq(active).map_err(before_append)?;
+        let content =
+            std::fs::read_to_string(active).map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         // Counting this segment's own sealing record, which is about to be
         // appended, so the number a successor cross-checks needs no adjustment
         // at the reading end.
@@ -1034,19 +1045,23 @@ impl FileAuditSigner {
         active: &Path,
         tenant: &mvm_core::plan::TenantId,
     ) -> Result<(), AuditError> {
-        let live = std::fs::metadata(active).map(|m| m.len()).unwrap_or(0);
+        let live = match std::fs::metadata(active) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(AuditError::BeforeAppend(error.to_string())),
+        };
         if live > 0 {
             let mut file = OpenOptions::new()
                 .read(true)
                 .open(active)
-                .map_err(|e| AuditError::Io(e.to_string()))?;
+                .map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
             let mut window = CURSOR_TAIL_WINDOW.min(live);
             loop {
-                let tail = read_tail(&mut file, live, window)?;
+                let tail = read_tail(&mut file, live, window).map_err(before_append)?;
                 match last_line(&tail, window >= live) {
                     TailScan::Line(line) => {
                         let envelope: SignedEnvelope = serde_json::from_slice(line)
-                            .map_err(|e| AuditError::Io(e.to_string()))?;
+                            .map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
                         if mvm_core::audit_verify::segment::sealed_from_entry(&envelope.entry)
                             .is_some()
                         {
@@ -1057,7 +1072,7 @@ impl FileAuditSigner {
                         break;
                     }
                     TailScan::Empty => {
-                        return Err(AuditError::Io(
+                        return Err(AuditError::BeforeAppend(
                             "nonempty active audit segment has no signed records".into(),
                         ));
                     }
@@ -1073,13 +1088,14 @@ impl FileAuditSigner {
         }
         let base = Self::segment_base(active);
         let dir = active.parent().unwrap_or(Path::new("."));
-        let Some((seq, sealed_path)) = highest_sealed_segment(dir, &base)? else {
+        let Some((seq, sealed_path)) = highest_sealed_segment(dir, &base).map_err(before_append)?
+        else {
             // No sealed segments: this really is a fresh genesis chain.
             return Ok(());
         };
         let (sealed, tip) = self.authenticated_predecessor(active, &sealed_path, tenant)?;
         if sealed.segment != seq {
-            return Err(AuditError::Io(format!(
+            return Err(AuditError::BeforeAppend(format!(
                 "audit segment {} seals segment {} but is filed as {seq}",
                 sealed_path.display(),
                 sealed.segment
@@ -1103,27 +1119,40 @@ impl FileAuditSigner {
             &base,
             &self.signing_key.verifying_key(),
         )
-        .map_err(|e| AuditError::Io(format!("verifying predecessor history: {e}")))?;
-        let predecessor = history
-            .segments
-            .last()
-            .filter(|segment| segment.path == predecessor_path)
-            .ok_or_else(|| AuditError::Io("verified predecessor segment disappeared".into()))?;
+        .map_err(|e| AuditError::BeforeAppend(format!("verifying predecessor history: {e}")))?;
+        let last = history.segments.last();
+        let predecessor = match last {
+            Some(segment) if segment.path == predecessor_path => Some(segment),
+            Some(segment)
+                if segment.path == active && segment.active && segment.content.is_empty() =>
+            {
+                history
+                    .segments
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|index| history.segments.get(index))
+                    .filter(|previous| previous.path == predecessor_path)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            AuditError::BeforeAppend("verified predecessor segment disappeared".into())
+        })?;
         let Some(last) = predecessor.content.lines().rfind(|l| !l.is_empty()) else {
-            return Err(AuditError::Io(format!(
+            return Err(AuditError::BeforeAppend(format!(
                 "newest audit segment {} is empty; refusing to continue",
                 predecessor_path.display()
             )));
         };
         let envelope: SignedEnvelope =
-            serde_json::from_str(last).map_err(|e| AuditError::Io(e.to_string()))?;
+            serde_json::from_str(last).map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         let Some(sealed) = mvm_core::audit_verify::segment::sealed_from_entry(&envelope.entry)
         else {
             // The newest segment on disk does not end with a sealing record, so
             // it was never retired. Refuse rather than guess: appending a
             // continuation onto an unsealed predecessor would fabricate a
             // handoff the writer never made.
-            return Err(AuditError::Io(format!(
+            return Err(AuditError::BeforeAppend(format!(
                 "audit segment {} is the newest on disk but carries no sealing record; \
                  refusing to continue a chain that was never sealed",
                 predecessor_path.display()
@@ -1137,13 +1166,13 @@ impl FileAuditSigner {
                 .count() as u64
                 != sealed.entries
         {
-            return Err(AuditError::Io(format!(
+            return Err(AuditError::BeforeAppend(format!(
                 "audit segment {} seal does not match its verified contents",
                 predecessor_path.display()
             )));
         }
         if self.fixed_file.is_none() && envelope.entry.tenant != *tenant {
-            return Err(AuditError::Io(format!(
+            return Err(AuditError::BeforeAppend(format!(
                 "audit segment {} belongs to a different tenant",
                 predecessor_path.display()
             )));
@@ -1212,13 +1241,17 @@ impl FileAuditSigner {
             } else {
                 mvm_core::config::create_private_dir_resolved(parent)
             };
-            prepared.map_err(|e| AuditError::Io(e.to_string()))?;
+            prepared.map_err(|e| AuditError::BeforeAppend(e.to_string()))?;
         }
-        let _lock = Self::acquire_lock(&path)?;
+        let _lock = Self::acquire_lock(&path).map_err(before_append)?;
 
         self.recover_active(&path, &entry.tenant)?;
 
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let len = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(AuditError::BeforeAppend(error.to_string())),
+        };
         if self.rotation.should_rotate(len) {
             self.rotate(&path, &entry.tenant)?;
         }
@@ -2985,6 +3018,43 @@ mod tests {
                 &retry.verifying_key(),
             )
             .expect("the full shared stream must verify");
+        }
+
+        #[tokio::test]
+        async fn a_zero_byte_successor_recovers_the_authenticated_predecessor() {
+            let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("shared.jsonl");
+            let key = fresh_key();
+            let signer = FileAuditSigner::open_file(key.clone(), &active)
+                .unwrap()
+                .with_rotation(RotationPolicy::at_bytes(1));
+            signer
+                .sign_and_emit(&make_entry("tenant-a", "plan.admitted"))
+                .await
+                .unwrap();
+            let fault = write_faults::Guard::arm(write_faults::Boundary::RotationDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("tenant-a", "audit.journal.ready"))
+                .await
+                .expect_err("the interrupted handoff must fail");
+            assert!(fault.consumed());
+            drop(fault);
+            // A crash can leave the newly opened successor with no continuation.
+            std::fs::write(&active, b"").unwrap();
+            let retry = FileAuditSigner::open_file(key, &active)
+                .unwrap()
+                .with_rotation(RotationPolicy::never());
+            retry
+                .sign_and_emit(&make_entry("tenant-b", "plan.admitted"))
+                .await
+                .expect("an empty successor cannot obscure its verified predecessor");
+            mvm_core::audit_verify::set::verify_segment_set(
+                dir.path(),
+                "shared",
+                &retry.verifying_key(),
+            )
+            .expect("the recovered shared stream must verify");
         }
 
         #[tokio::test]
