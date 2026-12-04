@@ -130,7 +130,7 @@ mod tests {
         shims
     }
 
-    /// While the Nix recipe still builds the shims for the image flakes, the
+    /// While the Nix recipe still builds the shims, the
     /// two must install the same objects under the same names. The recipe is
     /// read unconditionally: when it is deleted, this test goes with it rather
     /// than passing with nothing to compare.
