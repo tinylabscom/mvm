@@ -513,7 +513,7 @@ fn clear_dev_vm_scratch() -> Option<u8> {
         ui::info(&format!("Dev VM disk usage: {}%", pct));
     }
     ui::info("Clearing temporary files...");
-    let _ = linux_shell::run_in_vm("sudo rm -rf /tmp/* /var/tmp/* 2>/dev/null");
+    let _ = linux_shell::run_in_vm("rm -rf /tmp/* /var/tmp/* 2>/dev/null");
     disk_before
 }
 

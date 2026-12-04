@@ -471,7 +471,7 @@ REVIEWED = {
 OPEN_NOTES = {
     "mvm-vmm/src/host/shell/exec.rs": "`run_in_vm*`/`run_on_vm*` hand a caller-built script to `bash -c` (host bash on native Linux and for custom VM names); `run_host` runs a caller-named program but has CLI callers only. Every library caller was read (see the shell-wrapper caller audit) and the unquoted ones fixed, but the seam itself still accepts any string, so nothing stops a new caller interpolating raw. Missing: a gate or typed command form that makes unquoted interpolation into these scripts unrepresentable, and a wall-clock bound (builds are long-running, so the bound has to be per caller).",
     "mvm-vmm/src/host/linux_env.rs": "`NativeEnv::{run, run_visible, run_capture}` run `bash -c <script>` for every `LinuxEnv` caller. Same gap as `shell/exec.rs`: callers are audited and tested, the wrapper is not constrained.",
-    "mvm-runtime/src/host_shell.rs": "`HostShellEnvironment` implements `ShellEnvironment` by running `bash -c <script>` on the host (the Linux nix-build fallback). Its library caller (`lifecycle/build.rs`) is audited and tested; the Mvmfile recipe in `image.rs` is author-trusted by design. Missing: the same constraint on the seam and a per-caller timeout.",
+    "mvm-runtime/src/host_shell.rs": "`HostShellEnvironment` implements `ShellEnvironment` by running `bash -c <script>` on the host (the Linux nix-build fallback). Its library caller (`lifecycle/build.rs`) is audited and tested. Missing: the same constraint on the seam and a per-caller timeout.",
 }
 
 REQUIRED_CLASSES = ("hypervisor", "helper bin", "systemd-run", "net (nft)", "codesign", "factory", "process control")

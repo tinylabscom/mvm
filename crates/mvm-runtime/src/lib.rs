@@ -18,7 +18,7 @@
 //   exception; direct `VmBackend` implementation.
 //
 // Plus the FC support modules: `firecracker` (installer helpers),
-// `microvm` (control/lifecycle), and `image` (Mvmfile.toml); and the
+// `microvm` (control/lifecycle), and `image` (runtime volume config); and the
 // Machine product abstraction (`machine`) — the
 // construction + capability-gate seam the CLI, mvmd, and the SDKs share.
 

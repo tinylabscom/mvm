@@ -1,4 +1,4 @@
-//! Build & artifact commands — flake/Mvmfile builds, runtime-overlay and SDK
+//! Build & artifact commands — flake/manifest builds, runtime-overlay and SDK
 //! sidecar prebuilds, and flake validation.
 //! The `image` catalog lives in the top-level `catalog` module; `flake`
 //! validation is the `validate` subcommand.

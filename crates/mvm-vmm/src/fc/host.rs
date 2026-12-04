@@ -3,12 +3,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use mvm_core::checkpoint::ContentBlob;
 
-use crate::host::config::*;
+use crate::host::shell::run_in_vm;
 #[cfg(not(target_os = "linux"))]
 use crate::host::shell::run_in_vm_stdout;
-use crate::host::shell::{run_in_vm, run_in_vm_visible};
 use crate::host::ui;
-use mvm_core::config::{ARCH, FC_CI_ASSETS_VERSION, fc_version};
+use mvm_core::config::fc_version;
 
 /// Check if Firecracker is installed on the Linux host.
 pub fn is_installed() -> Result<bool> {
@@ -29,29 +28,6 @@ fn fetchable_or_present<T>(resolved: &Result<T, super::binary::ResolveError>) ->
         resolved,
         Ok(_) | Err(super::binary::ResolveError::NotFound { .. })
     )
-}
-
-/// Check if the kernel image exists in ~/microvm/.
-pub fn has_kernel() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "ls {dir}/vmlinux-* >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
-}
-
-/// Check if the upstream squashfs rootfs exists in ~/microvm/.
-pub fn has_squashfs() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "ls {dir}/ubuntu-*.squashfs.upstream >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
-}
-
-/// Check if both kernel and squashfs assets are present.
-pub fn has_base_assets() -> Result<bool> {
-    Ok(has_kernel()? && has_squashfs()?)
 }
 
 /// Tear down a paused restore after a failed step. The step's own error is the
@@ -77,198 +53,6 @@ pub fn install() -> Result<()> {
     let path = super::fetch::install_locked()?;
     ui::success(&format!("Firecracker installed at {}.", path.display()));
     Ok(())
-}
-
-/// Download kernel and rootfs into ~/microvm/ on the Linux host.
-///
-/// Downloads run in parallel when both are needed.
-pub fn download_assets() -> Result<()> {
-    let fc_short = FC_CI_ASSETS_VERSION;
-    ui::info("Downloading kernel and rootfs...");
-    run_in_vm_visible(&format!(
-        r#"
-        set -euo pipefail
-        mkdir -p {dir} && cd {dir}
-
-        need_kernel=0
-        need_rootfs=0
-        ls vmlinux-* >/dev/null 2>&1 || need_kernel=1
-        ls ubuntu-*.squashfs.upstream >/dev/null 2>&1 || need_rootfs=1
-
-        if [ "$need_kernel" -eq 0 ] && [ "$need_rootfs" -eq 0 ]; then
-            echo '[mvm] Kernel and rootfs already downloaded.'
-            exit 0
-        fi
-
-        # Resolve latest versions from S3 index
-        if [ "$need_kernel" -eq 1 ]; then
-            echo '[mvm] Looking up latest kernel...'
-            latest_kernel_key=$(wget "http://spec.ccfc.min.s3.amazonaws.com/?prefix=firecracker-ci/{fc_short}/{arch}/vmlinux-5.10&list-type=2" -O - 2>/dev/null \
-                | grep -oP '(?<=<Key>)(firecracker-ci/{fc_short}/{arch}/vmlinux-5\.10\.[0-9]{{3}})(?=</Key>)')
-            if [ -z "$latest_kernel_key" ]; then
-                echo '[mvm] ERROR: Failed to find kernel.' >&2
-                exit 1
-            fi
-        fi
-
-        if [ "$need_rootfs" -eq 1 ]; then
-            echo '[mvm] Looking up latest rootfs...'
-            latest_ubuntu_key=$(curl -s "http://spec.ccfc.min.s3.amazonaws.com/?prefix=firecracker-ci/{fc_short}/{arch}/ubuntu-&list-type=2" \
-                | grep -oP '(?<=<Key>)(firecracker-ci/{fc_short}/{arch}/ubuntu-[0-9]+\.[0-9]+\.squashfs)(?=</Key>)' \
-                | sort -V | tail -1)
-            if [ -z "$latest_ubuntu_key" ]; then
-                echo '[mvm] ERROR: Failed to find rootfs.' >&2
-                exit 1
-            fi
-            ubuntu_version=$(basename $latest_ubuntu_key .squashfs | grep -oE '[0-9]+\.[0-9]+')
-        fi
-
-        # Download in parallel when both are needed
-        pids=""
-        if [ "$need_kernel" -eq 1 ]; then
-            echo '[mvm] Downloading kernel...'
-            wget -q --show-progress --progress=bar:force:noscroll \
-                "https://s3.amazonaws.com/spec.ccfc.min/$latest_kernel_key" &
-            pids="$pids $!"
-        else
-            echo '[mvm] Kernel already downloaded.'
-        fi
-
-        if [ "$need_rootfs" -eq 1 ]; then
-            echo '[mvm] Downloading rootfs...'
-            wget -q --show-progress --progress=bar:force:noscroll \
-                -O "ubuntu-${{ubuntu_version}}.squashfs.upstream" \
-                "https://s3.amazonaws.com/spec.ccfc.min/$latest_ubuntu_key" &
-            pids="$pids $!"
-        else
-            echo '[mvm] RootFS already downloaded.'
-        fi
-
-        # Wait for all background downloads and fail if any failed
-        for pid in $pids; do
-            wait "$pid" || {{ echo '[mvm] ERROR: A download failed.' >&2; exit 1; }}
-        done
-
-        [ "$need_kernel" -eq 1 ] && echo '[mvm] Kernel downloaded.'
-        [ "$need_rootfs" -eq 1 ] && echo "[mvm] RootFS downloaded (Ubuntu ${{ubuntu_version:-unknown}})."
-        "#,
-        dir = MICROVM_DIR,
-        arch = ARCH,
-        fc_short = fc_short,
-    ))?;
-
-    Ok(())
-}
-
-/// Prepare the ext4 root filesystem from the downloaded squashfs.
-///
-/// No SSH is configured in the rootfs. MicroVMs run headless and
-/// communicate via vsock only.
-pub fn prepare_rootfs() -> Result<()> {
-    ui::info("Preparing root filesystem...");
-    run_in_vm_visible(&prepare_rootfs_script())?;
-
-    Ok(())
-}
-
-/// The script [`prepare_rootfs`] runs.
-fn prepare_rootfs_script() -> String {
-    format!(
-        r#"
-        set -euo pipefail
-        cd {dir}
-
-        squashfs_file=$(ls ubuntu-*.squashfs.upstream 2>/dev/null | tail -1)
-        if [ -z "$squashfs_file" ]; then
-            echo '[mvm] ERROR: No squashfs file found.' >&2
-            exit 1
-        fi
-        ubuntu_version=$(echo $squashfs_file | grep -oE '[0-9]+\.[0-9]+')
-
-        if ls ubuntu-*.ext4 >/dev/null 2>&1; then
-            echo '[mvm] ext4 rootfs already exists, skipping.'
-        else
-{resolve_mkfs}
-            echo '[mvm] Extracting squashfs...'
-            # Root needs no privilege-escalation helper — and root hosts such
-            # as rescue shells and root containers often have no sudo at all.
-            SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
-            $SUDO rm -rf squashfs-root
-            $SUDO unsquashfs $squashfs_file
-
-            echo '[mvm] Creating ext4 filesystem (1GB)...'
-            truncate -s 1G "ubuntu-${{ubuntu_version}}.ext4"
-            $SUDO "$mkfs_ext4" -d squashfs-root -F "ubuntu-${{ubuntu_version}}.ext4"
-
-            $SUDO rm -rf squashfs-root
-            echo '[mvm] Root filesystem prepared.'
-        fi
-
-        echo ''
-        echo 'Setup Summary:'
-        KERNEL=$(ls vmlinux-* 2>/dev/null | tail -1)
-        [ -f "$KERNEL" ] && echo "  Kernel:  $KERNEL" || echo "  ERROR: Kernel not found"
-        ROOTFS=$(ls *.ext4 2>/dev/null | tail -1)
-        [ -f "$ROOTFS" ] && echo "  Rootfs:  $ROOTFS" || echo "  ERROR: Rootfs not found"
-        "#,
-        dir = MICROVM_DIR,
-        resolve_mkfs = resolve_mkfs_ext4_script(MKFS_EXT4_FALLBACK_DIRS),
-    )
-}
-
-/// Where `mkfs.ext4` lives when `PATH` lacks it: e2fsprogs installs it under
-/// sbin, which a non-root user's `PATH` often omits.
-const MKFS_EXT4_FALLBACK_DIRS: &[&str] = &["/usr/sbin", "/sbin"];
-
-/// Shell that sets `mkfs_ext4` to `mkfs.ext4` from `PATH`, else from the first
-/// of `fallback_dirs` that has it, and exits non-zero naming where it looked
-/// when none does. The resolved path is what runs, so a `sudo` that keeps the
-/// caller's `PATH` finds the same binary.
-fn resolve_mkfs_ext4_script(fallback_dirs: &[&str]) -> String {
-    let dirs: Vec<String> = fallback_dirs
-        .iter()
-        .map(|d| crate::host::shell::shell_quote(d))
-        .collect();
-    let dirs = dirs.join(" ");
-    let shown = fallback_dirs.join(" ");
-    format!(
-        r#"mkfs_ext4=$(command -v mkfs.ext4 || true)
-if [ -z "$mkfs_ext4" ]; then
-    for d in {dirs}; do
-        if [ -x "$d/mkfs.ext4" ]; then mkfs_ext4="$d/mkfs.ext4"; break; fi
-    done
-fi
-if [ -z "$mkfs_ext4" ]; then
-    echo '[mvm] ERROR: mkfs.ext4 not found on PATH or in {shown}; install e2fsprogs.' >&2
-    exit 1
-fi"#
-    )
-}
-
-/// Write the state file with discovered asset filenames.
-pub fn write_state() -> Result<()> {
-    run_in_vm(&format!(
-        r#"
-        cd {dir}
-        cat > .mvm-state <<STATEEOF
-{{
-    "kernel": "$(ls vmlinux-* 2>/dev/null | tail -1)",
-    "rootfs": "$(ls *.ext4 2>/dev/null | tail -1)"
-}}
-STATEEOF
-        "#,
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(())
-}
-
-/// Check whether the downloaded squashfs file is intact.
-pub fn validate_rootfs_squashfs() -> Result<bool> {
-    let output = run_in_vm(&format!(
-        "unsquashfs -l {dir}/ubuntu-*.squashfs.upstream >/dev/null 2>&1",
-        dir = MICROVM_DIR,
-    ))?;
-    Ok(output.status.success())
 }
 
 /// Check if the Firecracker process is running on the Linux host.
@@ -1076,102 +860,6 @@ mod tests {
         }
     }
 
-    /// Run the mkfs.ext4 resolution under `path`, with `fallbacks` standing in
-    /// for /usr/sbin and /sbin, and return (exit code, stdout).
-    fn resolve_mkfs(path: &std::path::Path, fallbacks: &[&std::path::Path]) -> (i32, String) {
-        let dirs: Vec<String> = fallbacks.iter().map(|d| d.display().to_string()).collect();
-        let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
-        let script = format!(
-            "{}\nprintf '%s' \"$mkfs_ext4\"",
-            super::resolve_mkfs_ext4_script(&dirs)
-        );
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &script])
-            .env_clear()
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    }
-
-    fn fake_mkfs(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = dir.join("mkfs.ext4");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        bin
-    }
-
-    #[test]
-    fn the_rootfs_script_parses_and_runs_the_resolved_mkfs_ext4() {
-        let script = super::prepare_rootfs_script();
-        let out = std::process::Command::new("bash")
-            .args(["-n", "-c", &script])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            script.contains(r#"$SUDO "$mkfs_ext4" -d squashfs-root"#),
-            "{script}"
-        );
-        assert!(!script.contains("$SUDO mkfs.ext4"), "{script}");
-        let resolve = script.find("mkfs_ext4=$(command -v mkfs.ext4").unwrap();
-        let extract = script.find("unsquashfs").unwrap();
-        assert!(
-            resolve < extract,
-            "resolve mkfs.ext4 before any privileged step"
-        );
-    }
-
-    #[test]
-    fn mkfs_ext4_is_found_in_sbin_when_path_lacks_it() {
-        let root = tempfile::tempdir().unwrap();
-        let (path_dir, sbin) = (root.path().join("bin"), root.path().join("sbin"));
-        std::fs::create_dir_all(&path_dir).unwrap();
-        std::fs::create_dir_all(&sbin).unwrap();
-        let bin = fake_mkfs(&sbin);
-        let (code, found) = resolve_mkfs(&path_dir, &[&root.path().join("none"), &sbin]);
-        assert_eq!((code, found), (0, bin.display().to_string()));
-    }
-
-    #[test]
-    fn mkfs_ext4_on_path_wins_over_the_fallbacks() {
-        let root = tempfile::tempdir().unwrap();
-        let (path_dir, sbin) = (root.path().join("bin"), root.path().join("sbin"));
-        std::fs::create_dir_all(&path_dir).unwrap();
-        std::fs::create_dir_all(&sbin).unwrap();
-        let on_path = fake_mkfs(&path_dir);
-        fake_mkfs(&sbin);
-        let (code, found) = resolve_mkfs(&path_dir, &[&sbin]);
-        assert_eq!((code, found), (0, on_path.display().to_string()));
-    }
-
-    #[test]
-    fn a_missing_mkfs_ext4_fails_naming_where_it_looked() {
-        let root = tempfile::tempdir().unwrap();
-        let script = super::resolve_mkfs_ext4_script(&["/nonexistent-sbin"]);
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &script])
-            .env_clear()
-            .env("PATH", root.path())
-            .output()
-            .unwrap();
-        assert_ne!(out.status.code(), Some(0));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("mkfs.ext4") && stderr.contains("/nonexistent-sbin"),
-            "{stderr}"
-        );
-        assert!(stderr.contains("e2fsprogs"), "{stderr}");
-    }
-
     #[test]
     fn the_pid_marker_probe_keeps_a_hostile_path_one_inert_word() {
         for v in [
@@ -1238,35 +926,13 @@ mod tests {
     }
 
     #[test]
-    fn each_host_probe_reports_exactly_what_its_shell_probe_answered() {
-        type Probe = fn() -> anyhow::Result<bool>;
-        let probes: [(&str, Probe); 4] = [
-            ("vmlinux-", super::has_kernel),
-            ("ubuntu-*.squashfs.upstream >/dev/null", super::has_squashfs),
-            ("unsquashfs -l", super::validate_rootfs_squashfs),
-            ("pgrep -x firecracker", super::is_running),
-        ];
-        for (needle, probe) in probes {
-            let (_guard, seen) = shell_double(vec![(needle, 1)]);
-            assert!(!probe().unwrap(), "{needle}: a failing probe is false");
-            assert!(seen.borrow()[0].contains(needle));
-            drop(_guard);
-            let (_guard, _) = shell_double(vec![]);
-            assert!(probe().unwrap(), "{needle}: a passing probe is true");
-        }
-    }
-
-    #[test]
-    fn base_assets_need_both_the_kernel_and_the_squashfs() {
-        for (kernel, squashfs, expected) in
-            [(0, 0, true), (0, 1, false), (1, 0, false), (1, 1, false)]
-        {
-            let (_guard, _) = shell_double(vec![
-                ("vmlinux-", kernel),
-                ("ubuntu-*.squashfs.upstream", squashfs),
-            ]);
-            assert_eq!(super::has_base_assets().unwrap(), expected);
-        }
+    fn the_running_probe_reports_exactly_what_its_shell_probe_answered() {
+        let (_guard, seen) = shell_double(vec![("pgrep -x firecracker", 1)]);
+        assert!(!super::is_running().unwrap(), "a failing probe is false");
+        assert!(seen.borrow()[0].contains("pgrep -x firecracker"));
+        drop(_guard);
+        let (_guard, _) = shell_double(vec![]);
+        assert!(super::is_running().unwrap(), "a passing probe is true");
     }
 
     #[test]
@@ -1303,16 +969,6 @@ mod tests {
         assert!(super::is_installed().unwrap());
         super::install().unwrap();
         assert!(seen.borrow().is_empty(), "no shell, no download: {seen:?}");
-    }
-
-    #[test]
-    fn preparing_the_rootfs_and_writing_state_run_their_scripts() {
-        let (_guard, seen) = shell_double(vec![]);
-        super::prepare_rootfs().unwrap();
-        super::write_state().unwrap();
-        let scripts = seen.borrow();
-        assert!(scripts[0].contains("mkfs.ext4"));
-        assert!(scripts[1].contains(".mvm-state"));
     }
 
     #[test]

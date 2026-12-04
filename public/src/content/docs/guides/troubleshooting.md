@@ -566,14 +566,6 @@ mvmctl machine run --flake . --hypervisor qemu
 
 **Option 3 — PVM (advanced, external).** [SlicerVM's PVM mode](https://docs.slicervm.com/tasks/pvm/) runs real microVMs without `/dev/kvm` via a patched Firecracker plus a `kvm_pvm` host kernel module. mvm doesn't ship this — the maintenance cost (kernel patch + custom guest images, x86_64 only) is outside mvm's scope. If you need real microVM isolation on a non-nested-virt cloud VM and Option 1 isn't available, SlicerVM is the working answer in the ecosystem today.
 
-### Rootfs corrupted
-
-Re-run `mvmctl bootstrap` — it's idempotent and repaves any corrupted rootfs from the upstream squashfs without destroying the dev VM:
-
-```bash
-mvmctl bootstrap
-```
-
 ### "refusing to boot ...: its ext4 journal needs replay"
 
 The guest mounts its root filesystem from a read-only drive, and ext4 cannot
