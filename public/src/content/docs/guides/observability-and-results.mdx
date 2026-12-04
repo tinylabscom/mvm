@@ -57,26 +57,18 @@ the interval before the guest agent starts is reported as unavailable.
 
 ## Host-side eBPF egress telemetry
 
-On Linux, `mvm` can attach a host-side [eBPF](https://ebpf.io/) probe to the
-per-VM egress substitution process. The probe observes outbound `tcp_connect`
-events from the host-side path that forwards guest vsock traffic to real
-endpoints, so network telemetry stays attached to the same process that enforces
-policy decisions.
+The Linux-only [eBPF](https://ebpf.io/) egress probe is an opt-in prototype,
+not production event delivery. The `ebpf-telemetry` feature is off by default.
+Its loader can attach to `tcp_connect` and read destination IPv4 addresses and
+ports from a ring buffer, but no production supervisor calls the probe manager
+and nothing drains its event receiver into metrics or audit. Its procfs
+"fallback" does not collect events. Do not count an attached probe or an
+inactive fallback handle as egress telemetry coverage.
 
-What the probe records:
-
-- destination IPv4 address and port for each observed `tcp_connect`;
-- events through an eBPF ring buffer, read by a dedicated worker thread;
-- a procfs fallback when the eBPF object is unavailable or the host lacks BPF
-  load permissions.
-
-What it does **not** do:
-
-- It does not give the guest a network device; the vsock-only invariant still
-  holds.
-- It does not read guest memory, payloads, or TLS cleartext.
-- It is not a data-plane enforcement point; policy decisions happen at the
-  existing admission and forwarding seams.
+The probe neither enforces egress policy nor replaces the endpoint's required
+denial audit. It adds no guest network device and does not inspect payloads.
+End-to-end delivery and bounded collection are tracked in
+[#6209](https://github.com/tinylabscom/mvm/issues/6209).
 
 The eBPF object is built separately with nightly Rust and `bpf-linker`:
 
@@ -84,11 +76,9 @@ The eBPF object is built separately with nightly Rust and `bpf-linker`:
 just check ebpf
 ```
 
-The `test-ebpf-telemetry` CI lane loads and attaches the probe on every
-code-bearing merge group, so a broken object or loader surfaces before it can
-reach `main`. On macOS and on Linux builds without the `ebpf-telemetry` feature,
-the loader returns a no-op stub and telemetry continues from the audit and
-metrics surfaces above.
+The `test-ebpf-telemetry` CI lane builds and load/attach-tests the probe; it
+does not assert that a real connection event reaches a sink. Without the
+feature, the loader returns a no-op handle, not eBPF coverage.
 
 ## CLI result workflow
 
