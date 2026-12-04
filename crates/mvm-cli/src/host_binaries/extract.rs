@@ -57,13 +57,21 @@ fn extract_payload(payload: &[PayloadBinary], cache_root: &Path) -> std::io::Res
         if final_path.exists() && verify_sha(&final_path, &bin.sha256_hex)? {
             continue;
         }
-        write_atomic(&final_path, &bin.contents()?, 0o755)?;
-        if !verify_sha(&final_path, &bin.sha256_hex)? {
+        let mut staged = tempfile::NamedTempFile::new_in(&target)?;
+        staged.write_all(&bin.contents().map_err(|e| {
+            std::io::Error::new(e.kind(), format!("read payload {}: {e}", bin.name))
+        })?)?;
+        if !verify_sha(staged.path(), &bin.sha256_hex)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("post-extract SHA mismatch for {}", bin.name),
+                format!("payload SHA mismatch for {}", bin.name),
             ));
         }
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        staged.as_file().sync_all()?;
+        staged.persist(&final_path)?;
     }
     Ok(target)
 }
@@ -144,29 +152,11 @@ fn verify_sha(path: &Path, expected_hex: &str) -> std::io::Result<bool> {
     Ok(hex::encode(h.finalize()) == expected_hex)
 }
 
-fn write_atomic(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let tmp = target.with_extension(format!("tmp.{}.{}", std::process::id(), rand_suffix()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    std::fs::rename(&tmp, target)
-}
-
-fn rand_suffix() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since_epoch| since_epoch.as_nanos());
-    format!("{n:x}")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{boot_payload_from, combined_hash_hex, no_payload_message};
+    use super::{boot_payload_from, combined_hash_hex, extract_payload, no_payload_message};
     use crate::host_binaries::source::{CompiledIn, PayloadBinary, PayloadSource};
+    use std::os::unix::fs::PermissionsExt;
 
     fn sha(bytes: &[u8]) -> String {
         hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
@@ -201,6 +191,40 @@ mod tests {
         payload[0] = PayloadBinary::compiled_in("mvm-host-vm-init", &sha(b"INIT"), b"TAMPERED");
         let err = boot_payload_from(&payload, cache.path()).unwrap_err();
         assert!(err.to_string().contains("mvm-host-vm-init"), "{err}");
+        assert!(
+            !cache
+                .path()
+                .join(combined_hash_hex(&payload))
+                .join("mvm-host-vm-init")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_verified_cache_hit_does_not_decode_the_payload() {
+        let cache = tempfile::tempdir().unwrap();
+        let digest = sha(b"INIT");
+        let payload = [PayloadBinary::compiled_in("init", &digest, b"INIT")];
+        let dir = extract_payload(&payload, cache.path()).unwrap();
+        let path = dir.join("init");
+        assert_eq!(std::fs::read(&path).unwrap(), b"INIT");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let broken = [PayloadBinary::compiled_gzip(
+            "init",
+            &digest,
+            b"not gzip".as_slice(),
+            4,
+        )];
+        assert_eq!(extract_payload(&broken, cache.path()).unwrap(), dir);
+
+        std::fs::write(&path, b"damaged cache").unwrap();
+        assert!(extract_payload(&broken, cache.path()).is_err());
+        assert_eq!(extract_payload(&payload, cache.path()).unwrap(), dir);
+        assert_eq!(std::fs::read(path).unwrap(), b"INIT");
     }
 
     #[test]
