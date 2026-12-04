@@ -963,6 +963,7 @@ out of `check-all` without a recorded reason.
 | Supply chain | `security.yml` `cargo-deny`, `cargo-audit` (nightly, tags; `cargo-audit` also runs `check-vendored-advisories`) | `just lint supply-chain` |
 | Release build | `release.yml` `build` | `just build release` |
 | Linux-gated and feature-gated type checks | `ci.yml` `test-workspace-build` | `just check gated` |
+| Changed-line coverage: production lines changed since `origin/main` ran under the tests, or are excused in `xtask/data/diff-coverage-excuses.toml` | none (needs a coverage run) | `just check diff-coverage`; to merge several platforms' lcov files, `cargo run -p xtask -- check-diff-coverage --base origin/main --lcov <file> [--lcov <file> ...] [--report]` |
 
 The pre-commit hook runs fmt and scoped clippy only; everything above is a
 manual or CI step.
