@@ -1698,7 +1698,6 @@ mod tests {
             "invalid or missing ${name} scope",
             "code=true",
             "architecture=true",
-            "just/",
             "third_party/",
             "\\.githooks/",
             "uninstall\\.sh",

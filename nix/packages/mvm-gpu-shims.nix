@@ -4,9 +4,8 @@
 #
 # Each derivation builds one cdylib example of the mvm-gpu crate, linked
 # against the same libc the guest userland runs (glibc for OCI-rooted guests,
-# musl for the sealed overlay). The image composition (which guests carry the
-# shims and where the loader finds them) lives in the mvm-images repository;
-# these recipes only produce the .so files with the right sonames.
+# musl for the sealed overlay). These recipes only produce the .so files with
+# the right sonames.
 
 {
   pkgs,
@@ -142,8 +141,8 @@ let
   each = lib.mapAttrs (libName: shim: shimFor ({ inherit libName; } // shim)) shims;
 in
 # One derivation per variant: flake `packages` outputs must be derivations,
-# and consumers (the runtime overlay in mvm-images) want the whole shim set
-# at once anyway. symlinkJoin merges each shim's $out/lib/<soname>.
+# and a consumer wants the whole shim set at once anyway. symlinkJoin merges
+# each shim's $out/lib/<soname>.
 pkgs.symlinkJoin {
   name = "mvm-gpu-shims-${variant}";
   paths = lib.attrValues each;
