@@ -25,9 +25,11 @@ pub(in crate::commands) fn resolve_launch_image_source(
     prod: bool,
     provenance: Option<&OciProvenanceSink>,
 ) -> Result<crate::exec::ImageSource> {
-    crate::release_guest_runtime::ensure_release_pieces_prepared()?;
     let Some(reference) = image_ref else {
-        return resolve_default_image_source(prod);
+        return prepare_prebuilt_launch(
+            resolve_default_image_source(prod)?,
+            crate::release_guest_runtime::ensure_release_pieces_prepared,
+        );
     };
     let oci_cache_root = super::super::super::image::oci_cache_root();
     // A prod run refuses a mutable OCI tag before ANY work — the
@@ -36,6 +38,7 @@ pub(in crate::commands) fn resolve_launch_image_source(
     // below. The pull path re-checks it, so this only reorders the
     // refusal ahead of the workload-kernel resolution.
     super::super::super::image::ensure_prod_digest_pin(reference, prod)?;
+    crate::release_guest_runtime::ensure_release_pieces_prepared()?;
     // Resolve the workload kernel BEFORE the pull. An `--image` run
     // boots the materialized OCI rootfs (with its injected agent), so
     // it needs only a workload kernel — a cached workload/default-image
@@ -91,6 +94,22 @@ pub(in crate::commands) fn resolve_launch_image_source(
             .as_ref()
             .map(|tree| tree.display().to_string()),
     })
+}
+
+/// Prepare the running release's runtime for a bare kernel/rootfs pair only.
+/// Template, bundle and registry-pack runtime selection remains with admission.
+pub(super) fn prepare_prebuilt_launch(
+    source: crate::exec::ImageSource,
+    prepare: impl FnOnce() -> Result<()>,
+) -> Result<crate::exec::ImageSource> {
+    match &source {
+        crate::exec::ImageSource::Prebuilt { .. } => prepare()?,
+        crate::exec::ImageSource::Template(_)
+        | crate::exec::ImageSource::PinnedTemplate { .. }
+        | crate::exec::ImageSource::WasmModule { .. }
+        | crate::exec::ImageSource::RegistryPack { .. } => {}
+    }
+    Ok(source)
 }
 
 fn prepare_launch_pieces_for_image() -> Result<()> {
@@ -229,6 +248,54 @@ mod oci_runtime_tests {
     use super::*;
     use mvm_build::artifact_acquisition::DistributionChannel;
     use mvm_client::launch::runtime_overlay::RuntimeOverlayAcquireMode;
+
+    #[test]
+    fn a_prebuilt_launch_prepares_the_runtime_before_returning_its_image() {
+        use crate::exec::ImageSource;
+        let prebuilt = || ImageSource::Prebuilt {
+            kernel_path: "verified-kernel".into(),
+            rootfs_path: "verified-rootfs".into(),
+            initrd_path: None,
+            label: "runtime-pack:fixture".into(),
+            unpacked_oci_root: None,
+        };
+        let mut prepared = false;
+        let image = prepare_prebuilt_launch(prebuilt(), || {
+            prepared = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(prepared);
+        assert!(matches!(
+            image,
+            ImageSource::Prebuilt { kernel_path, rootfs_path, .. }
+                if kernel_path == "verified-kernel" && rootfs_path == "verified-rootfs"
+        ));
+        assert_eq!(
+            prepare_prebuilt_launch(prebuilt(), || anyhow::bail!("release runtime unavailable"))
+                .unwrap_err()
+                .to_string(),
+            "release runtime unavailable"
+        );
+    }
+
+    #[test]
+    fn a_pinned_template_keeps_its_runtime_selection() {
+        use crate::exec::ImageSource;
+        let source = ImageSource::PinnedTemplate {
+            slot_hash: "bundle-slot".into(),
+            revision_hash: "pinned-revision".into(),
+        };
+        let image = prepare_prebuilt_launch(source, || {
+            anyhow::bail!("must not substitute the current release runtime")
+        })
+        .unwrap();
+        assert!(matches!(
+            image,
+            ImageSource::PinnedTemplate { slot_hash, revision_hash }
+                if slot_hash == "bundle-slot" && revision_hash == "pinned-revision"
+        ));
+    }
 
     #[test]
     fn image_run_prepares_from_the_running_binarys_own_source() {

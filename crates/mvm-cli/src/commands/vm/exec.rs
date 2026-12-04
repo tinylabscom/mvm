@@ -1217,11 +1217,19 @@ fn build_exec_request(
     // --manifest/--image at the clap layer, so it short-circuits the match
     // below entirely rather than adding a third leg to it.
     let source_override_was_set = source_override.is_some();
-    let image = if runtime_pack {
-        super::runtime_pack::resolve_runtime_pack_image_source(prod)
-            .context("resolving --runtime-pack image source")?
-    } else if let Some(source) = source_override {
-        source
+    let preselected_image = if runtime_pack {
+        Some(
+            super::runtime_pack::resolve_runtime_pack_image_source(prod)
+                .context("resolving --runtime-pack image source")?,
+        )
+    } else {
+        source_override
+    };
+    let image = if let Some(source) = preselected_image {
+        image_source::prepare_prebuilt_launch(
+            source,
+            crate::release_guest_runtime::ensure_release_pieces_prepared,
+        )?
     } else if let Some(pin) = args
         .registry_pack_image
         .as_ref()

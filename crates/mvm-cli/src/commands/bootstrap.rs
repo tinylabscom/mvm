@@ -6,8 +6,7 @@
 //! ahead of time, not on the launch path. Idempotent — a fast verification when
 //! the environment and both artifacts are already cached.
 //!
-//! `install.sh` runs this automatically after installing the binary unless
-//! `MVM_SKIP_BOOTSTRAP=1`, and users can run it explicitly any time.
+//! An explicit contributor command, not part of installing or updating a release.
 
 use anyhow::{Context, Result, bail};
 use clap::Args as ClapArgs;

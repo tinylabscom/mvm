@@ -365,16 +365,20 @@ pub fn apply_telemetry_status(records: &mut [MachineInventoryRecord]) {
     }
 }
 
-/// The full local inventory: every persisted machine definition joined with
-/// every live VM `client` can see, readiness back-filled from the registry,
-/// secret-reference counts from the per-machine sidecars, and telemetry
-/// status from each collector's snapshot.
+/// Local workload inventory: persisted machine definitions joined with live
+/// VMs `client` can see, excluding infrastructure such as unclaimed warm
+/// standbys. Readiness, secret-reference counts, and telemetry are back-filled
+/// from local state.
 /// Read-only — no state dir, registry entry, or audit log is mutated.
 /// Filter with [`InventoryQuery::matches`]; the unfiltered stream includes
 /// stopped and expired machines so callers own visibility policy.
 pub async fn list_local_inventory(client: &dyn MvmClient) -> Result<Vec<MachineInventoryRecord>> {
     let specs = read_persisted_specs()?;
     let mut records = inventory_with_specs(client, specs).await?;
+    let unclaimed = crate::standby::unclaimed_standby_vms();
+    records.retain(|record| {
+        record.kind == MachineKind::Persistent || !unclaimed.contains(&record.name)
+    });
     apply_registry_readiness(&mut records);
     apply_attended_runs(&mut records);
     apply_secret_ref_counts(&mut records);
@@ -939,6 +943,54 @@ mod tests {
                 ("web", MachineKind::Persistent, MachineStatus::Running),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn list_local_inventory_excludes_only_unclaimed_pool_machines() {
+        use crate::standby::SupervisorStandbyPool;
+        use mvm_core::vm_backend::{StandbyHandle, StandbyState};
+
+        let _home = IsolatedHome::new();
+        let mock = MockBackend::default();
+        let pool = SupervisorStandbyPool::open().expect("open pool");
+        let mut handle = StandbyHandle {
+            id: "standby-idle".into(),
+            template_id: None,
+            control_socket: "/pool/control.sock".into(),
+            pid: 1,
+            kernel_sha256: "ab".repeat(32),
+            vcpus: 1,
+            mem_mib: 256,
+            binding_nonce: "ab".repeat(32),
+            spawned_unix_secs: 1,
+            state: StandbyState::Idle,
+            image_sha256: None,
+            root_strategy: Default::default(),
+            parent_checkpoint: None,
+            preloaded_child_vm_name: Some("preloaded-child".into()),
+            vsock_egress: false,
+        };
+        pool.record(&handle).expect("record idle standby");
+        handle.id = "standby-claimed".into();
+        handle.state = StandbyState::Claimed;
+        handle.preloaded_child_vm_name = None;
+        pool.record(&handle).expect("record claimed standby");
+
+        for name in [
+            "standby-idle",
+            "preloaded-child",
+            "standby-claimed",
+            "standby-user-workload",
+        ] {
+            let boot = mvm_core::client::dto::MachineSpec::builder(name, "img")
+                .expect("declared image parses")
+                .build();
+            mock.run_machine(boot).await.expect("register running VM");
+        }
+
+        let records = list_local_inventory(&mock).await.expect("inventory");
+        let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
+        assert_eq!(names, ["standby-claimed", "standby-user-workload"]);
     }
 
     #[tokio::test]

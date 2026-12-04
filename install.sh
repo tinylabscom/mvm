@@ -45,7 +45,7 @@
 #   MVM_TRUSTED_COSIGN_SHA256 trusted bootstrap-cosign hash override (rotation only)
 #   MVM_SKIP_HASH_VERIFY   set to 1 to skip the release-manifest checksum (emergency only)
 #   MVM_SKIP_CODESIGN      set to 1 to skip macOS codesign
-#   MVM_SKIP_BOOTSTRAP     set to 1 to defer prewarming to the first launch
+#   MVM_SKIP_BOOTSTRAP     skip compatibility preparation for legacy releases
 #   MVM_UPDATE_API_URL     override https://api.github.com (tests)
 #   MVM_UPDATE_DOWNLOAD_URL override https://github.com (tests)
 #   MVM_COSIGN_DOWNLOAD_URL override the pinned cosign release base (tests)
@@ -871,6 +871,7 @@ fetch_guest_runtime_sidecar() {
 # Only a 404 is tolerated, and only because releases before the asset existed
 # have none; anything that fails to verify stops the install.
 stage_guest_runtime() {
+  staged_guest_runtime=0
   runtime="mvm-guest-bins-${VERSION}.tar.gz"
   if download_archive "$REL/$runtime" "$TMP/$runtime"; then
     :
@@ -878,6 +879,10 @@ stage_guest_runtime() {
     runtime_status="$?"
     if [ "$runtime_status" -eq 44 ]; then
       rm -f "$TMP/$runtime"
+      if [ -f "$TMP/checksums.txt" ] &&
+        awk -v name="$runtime" '$2 == name { found = 1 } END { exit !found }' "$TMP/checksums.txt"; then
+        die "release runtime $runtime is listed but could not be downloaded"
+      fi
       warn "release $VERSION publishes no guest runtime ($runtime); it predates the asset"
       return 0
     fi
@@ -891,6 +896,7 @@ stage_guest_runtime() {
     mv "$TMP/$staged" "$SRC/guest-runtime/$staged" \
       || die "could not stage $staged beside mvmctl"
   done
+  staged_guest_runtime=1
 }
 
 # --- Backend component selection ---------------------------------------------
@@ -966,7 +972,7 @@ prune_payloads_from_table() {
 pick_backend() {
   picker_auto="$1"
   picker_names="$2"
-  picker_tty="${MVM_INSTALL_TTY:-/dev/tty}"
+  picker_tty="${MVM_INSTALL_TTY-/dev/tty}"
   [ -n "$picker_tty" ] || return 1
   ( : < "$picker_tty" ) 2>/dev/null || return 1
   say "More than one backend can serve this host:"
@@ -1548,17 +1554,15 @@ case ":$PATH:" in
   *) say "Add to PATH:  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
 esac
 
-# Prewarm known launch artifacts after installing the verified release. An
-# image chosen later still acquires its own bytes on first use.
-if [ "${MVM_SKIP_BOOTSTRAP:-}" != "1" ]; then
-  say "Prewarming the builder VM and workload kernel..."
-  if "$INSTALL_DIR/mvmctl" bootstrap; then
-    say "Builder VM and workload kernel ready."
-  else
-    warn "prewarming failed — the first machine command will retry missing artifacts."
+# Older releases, including the baked fallback, did not publish their own
+# runtime archive and can depend on install-time preparation. Releases with
+# a staged runtime prepare from those verified bytes on first use.
+if [ "$staged_guest_runtime" = 0 ] && [ "${MVM_SKIP_BOOTSTRAP:-}" != 1 ]; then
+  say "Preparing this older release for its first run..."
+  if ! "$INSTALL_DIR/mvmctl" bootstrap; then
+    warn "preparation of this older release did not finish."
   fi
-else
-  say "Installed. Your first machine run prepares any missing launch artifacts automatically."
 fi
 
-say "Run 'mvmctl doctor' to check your host."
+say "Try your first VM:"
+printf '%s\n' 'mvmctl machine run --image alpine -- /bin/uname -s'

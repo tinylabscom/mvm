@@ -1263,34 +1263,23 @@ fn fresh_install_refuses_a_missing_signature_bundle() {
 }
 
 #[test]
-fn install_sh_prewarms_by_default_and_honors_skip() {
-    let release = Release::new("v9.9.9");
+fn install_sh_does_not_prepare_launch_artifacts() {
+    let release = Release::new("v9.9.9").with_guest_runtime();
     let (base, _stop) = serve_releases(&[&release]);
-
-    let run = |skip_bootstrap: bool| -> String {
-        let host = Host::new();
-        let log = host.root.join("invocations.log");
-        let mut command = host.installer(&base, "v9.9.9");
-        command.env("MVM_TEST_INVOCATION_LOG", &log);
-        if skip_bootstrap {
-            command.env("MVM_SKIP_BOOTSTRAP", "1");
-        } else {
-            command.env_remove("MVM_SKIP_BOOTSTRAP");
-        }
-        assert!(
-            command.status().unwrap().success(),
-            "install.sh should succeed"
-        );
-        std::fs::read_to_string(&log).unwrap_or_default()
-    };
+    let host = Host::new();
+    let log = host.root.join("invocations.log");
+    let output = host
+        .installer(&base, "v9.9.9")
+        .env_remove("MVM_SKIP_BOOTSTRAP")
+        .env("MVM_TEST_INVOCATION_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let invocations = std::fs::read_to_string(log).expect("recorded verifier invocations");
 
     assert!(
-        run(false).contains("bootstrap"),
-        "default install must prepare known launch artifacts"
-    );
-    assert!(
-        !run(true).contains("bootstrap"),
-        "MVM_SKIP_BOOTSTRAP=1 must defer preparation to first use"
+        !invocations.lines().any(|line| line == "bootstrap"),
+        "default install must not invoke environment setup: {invocations}"
     );
 }
 
@@ -1324,6 +1313,11 @@ fn install_sh_stages_the_verified_guest_runtime_beside_mvmctl() {
 
     let output = host.install(&base, "v9.9.9");
     assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).lines().last(),
+        Some("mvmctl machine run --image alpine -- /bin/uname -s"),
+        "the last line must be a ready-to-paste first run"
+    );
     let directory = host.current_target().join("guest-runtime");
     let staged = directory.join(&name);
     assert_eq!(
@@ -1356,8 +1350,14 @@ fn install_sh_installs_a_release_that_predates_the_guest_runtime() {
     let release = Release::new("v9.9.9");
     let (base, _stop) = serve_releases(&[&release]);
     let host = Host::new();
+    let log = host.root.join("invocations.log");
 
-    let output = host.install(&base, "v9.9.9");
+    let output = host
+        .installer(&base, "v9.9.9")
+        .env_remove("MVM_SKIP_BOOTSTRAP")
+        .env("MVM_TEST_INVOCATION_LOG", &log)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("publishes no guest runtime"),
@@ -1365,6 +1365,31 @@ fn install_sh_installs_a_release_that_predates_the_guest_runtime() {
         stderr(&output)
     );
     assert!(!host.current_target().join("guest-runtime").exists());
+    assert!(
+        std::fs::read_to_string(log)
+            .expect("recorded verifier invocations")
+            .lines()
+            .any(|line| line == "bootstrap"),
+        "older releases without a staged runtime retain install-time preparation"
+    );
+}
+
+#[test]
+fn install_sh_refuses_a_missing_runtime_listed_in_the_release_manifest() {
+    let release = Release::new("v9.9.9").with_guest_runtime();
+    let name = release.guest_runtime_name();
+    let mut routes = release.routes();
+    routes.retain(|(path, _)| !path.ends_with(&format!("/{name}")));
+    let (base, _stop) = serve(routes);
+    let host = Host::new();
+
+    let output = host.install(&base, "v9.9.9");
+    assert!(
+        !output.status.success(),
+        "missing runtime must refuse install"
+    );
+    assert!(stderr(&output).contains("is listed but could not be downloaded"));
+    assert!(!host.bin().join("mvmctl").exists());
 }
 
 /// A guest runtime whose bytes the signed manifest does not vouch for stops
@@ -2428,6 +2453,10 @@ fn install_sh_upgrade_removes_the_files_the_table_no_longer_owns() {
     // it and its PATH entry goes with it. The kept v1 release is untouched.
     let output = table_install(&host, &base, "v2.0.0", "26.0", "testalt");
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stdout(&output).contains("Choose a backend"),
+        "an explicitly empty MVM_INSTALL_TTY must not open the caller's terminal"
+    );
     assert!(
         !host.bin().join("mvm-hvf-supervisor").exists(),
         "the dropped backend leaves PATH"
