@@ -1885,8 +1885,10 @@ nobody refuses every externally-signed plan. Pinning a key delegates plan
 _authorship_, not host policy — the grant ceiling, host budget, validity
 window, replay protection, and content-address check above all still apply to
 an externally-signed plan unchanged, so a fleet signer cannot ask for more
-than the operator's ceiling allows. A pinned entry whose key does not parse
-fails the whole admission rather than being silently skipped.
+than the operator's ceiling allows. Every keystore secret a plan references
+must already be stored on this host under the plan's tenant; a missing one
+refuses the plan. A pinned entry whose key does not parse fails the whole
+admission rather than being silently skipped.
 
 `machine start`, `machine exec`, `machine shell`, and `machine stop` require the
 named `MachineSpec` to exist first. `machine start` resolves the stored OCI
