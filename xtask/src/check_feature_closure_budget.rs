@@ -46,7 +46,8 @@ const BUDGET_TARGET: &str = "x86_64-unknown-linux-gnu";
 // 542 -> 485: the checkout identity reads Git objects in-tree; gix is gone,
 // and `sha1-checked` keeps Git's collision-detecting SHA-1.
 // 485 -> 478: `wasmtime` no longer enables `profiling` or `compile-time-builtins`.
-const FEATURE_CLOSURE_BUDGET: usize = 478;
+// 478 -> 473: wasmtime 51 dropped the `cap-std` family.
+const FEATURE_CLOSURE_BUDGET: usize = 473;
 
 /// The two gates measure nested sets — everything in the default closure is
 /// reachable with all features on — so a feature budget at or below the default

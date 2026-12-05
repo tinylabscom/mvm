@@ -1872,3 +1872,30 @@ distinct `name version` entries, raw `sort -u | wc -l` lines in brackets, for
 
 The shipped default and release closures never held `wasmtime`, so only the
 all-features budget in `xtask` is lowered, from 485 to 478.
+
+## `wasmtime` 51.0.1 and the `io-extras` patch (#4839)
+
+Accepted 2026-12-04, measured from `5f70fbee4a` on an `aarch64-apple-darwin`
+host. The 2026-12-04 RustSec advisories against `wasmtime` 49.0.7 are fixed in
+48.0.11, 50.0.4 and 51.0.1. Resolving each gave 615 `Cargo.lock` packages for
+48.0.11 (a downgrade) and 608 for 50.0.4 and 51.0.1, against 613 before, so the
+newest line was taken. It raises the workspace `rust-version` from 1.96 to 1.97
+and `libc` from 0.2.186 to 0.2.191, both required by `wasmtime` itself.
+
+`wasmtime-wasi` no longer depends on the `cap-std` family: `ambient-authority`,
+`cap-primitives`, `fs-set-times`, `io-lifetimes`, `maybe-owned` and `winx` leave
+the lockfile, and the vendored `third_party/io-extras-0.19.0` patch, which
+nothing resolves any more, is removed. The `wasmtime` proc macros add `syn` 3
+beside `syn` 2, in the optional Wasm tier only.
+
+| Surface (`-e normal,build`, distinct `name version`) | Before | After |
+|---|---:|---:|
+| `Cargo.lock` packages | 613 | 608 |
+| `mvmctl`, aarch64 macOS / x86_64 Linux | 251 / 256 | unchanged |
+| `mvm-builder-guest`, host / `aarch64-unknown-linux-musl` | 98 / 81 | unchanged |
+| `mvm-runtime --features wasm-backend`, aarch64 macOS / x86_64 Linux | 266 / 267 | 261 / 262 |
+
+The all-features budget in `xtask` is lowered from 478 to 473. No further
+feature was trimmed: `wasmtime-wasi`'s `p1` already requires `p2` and the
+component model, and dropping the remaining unused features removes no package
+from the lockfile.
