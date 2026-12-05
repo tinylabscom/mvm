@@ -202,8 +202,9 @@ mod tests {
         (result, resumed.get(), flushed.get(), terminated)
     }
 
-    /// A failed activation whose rollback could not stop the VM leaves an agent
-    /// that refuses every verb; requiring a flush of it made it unstoppable.
+    /// An agent the activation request never reached refuses every verb with
+    /// `NotActivated`; requiring a flush of it made the VM unstoppable. A failed
+    /// activation answers differently and is still refused.
     #[test]
     fn a_guest_that_was_never_activated_has_nothing_to_flush() {
         require_guest_filesystem_flush(GuestResponse::NotActivated).unwrap();
