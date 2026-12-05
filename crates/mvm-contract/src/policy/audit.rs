@@ -40,6 +40,7 @@ pub enum LocalAuditKind {
     VolumeLock,
     VolumeSnapshot,
     VolumeRestore,
+    VolumeDelete,
     /// `MVM_ALLOW_UNENCRYPTED_VOLUME_STORAGE=1` admitted volume plaintext onto
     /// storage that is not verified encrypted. Detail: `purpose=… path=…
     /// reason=…`.
@@ -1249,6 +1250,7 @@ mod tests {
             LocalAuditKind::VolumeLock,
             LocalAuditKind::VolumeSnapshot,
             LocalAuditKind::VolumeRestore,
+            LocalAuditKind::VolumeDelete,
             LocalAuditKind::VolumeStorageOverride,
             LocalAuditKind::UpdateInstall,
             LocalAuditKind::Uninstall,

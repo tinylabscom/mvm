@@ -911,6 +911,20 @@ fn volume_snapshot_parses() {
 }
 
 #[test]
+fn volume_rm_parses() {
+    let cli = Cli::try_parse_from(["mvmctl", "machine", "volume", "rm", "work", "--yes"]).unwrap();
+    let Commands::Machine(mg) = cli.command else {
+        panic!("expected machine group")
+    };
+    assert!(matches!(
+        mg.action,
+        machine::MachineAction::Vm(group::VmCmd::Volume(volume::Args {
+            command: volume::VolumeCmd::Rm { volume, yes },
+        })) if volume == "work" && yes
+    ));
+}
+
+#[test]
 fn volume_restore_parses() {
     let cli = Cli::try_parse_from([
         "mvmctl",

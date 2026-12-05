@@ -159,6 +159,11 @@ pub trait VolumeService: Send + Sync {
     /// Release every lease `owner` holds and re-seal any just-in-time
     /// unlocked volume. Idempotent and safe after a crash.
     fn release_owner_leases(&self, owner: &str) -> Result<ReleaseOutcome>;
+
+    /// Destroy a managed volume: plaintext, ciphertext, wrapped key, and
+    /// catalog entry. Refused while any machine attaches, leases, or declares
+    /// it, while it has snapshots, or when any of that cannot be read.
+    fn delete_volume(&self, name: &str) -> Result<()>;
 }
 
 /// Local implementation composing the volume catalog, encryption lifecycle,
@@ -425,6 +430,91 @@ impl VolumeService for LocalVolumeService {
         let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
         lease::release_keys_for_owner(owner, None)
     }
+
+    fn delete_volume(&self, name: &str) -> Result<()> {
+        lifecycle::validate_volume_name(name)
+            .with_context(|| format!("invalid volume name: {name:?}"))?;
+        let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
+        let mut catalog = lifecycle::recover_local_volume_catalog()?;
+        let entry = catalog
+            .get(name)
+            .with_context(|| format!("no managed local volume named {name:?}"))?
+            .clone();
+        refuse_volume_in_use(&entry)?;
+        lifecycle::delete_volume_locked(&mut catalog, name)
+    }
+}
+
+/// Refuse to delete a volume anything still references: a lease, any owner's
+/// attachment registry, a machine spec's declared volumes, or a snapshot.
+/// Anything that cannot be read counts as a reference.
+fn refuse_volume_in_use(entry: &LocalVolumeEntry) -> Result<()> {
+    let name = entry.volume_name.as_str();
+    let refused = || format!("refusing to delete volume {name:?}");
+    lease::ensure_volume_not_attached(entry, "delete").with_context(refused)?;
+    if let Some(lease) = AttachmentLeaseCatalog::load()
+        .with_context(refused)?
+        .leases
+        .values()
+        .find(|lease| lease.relock_volume.as_deref() == Some(name))
+    {
+        bail!(
+            "cannot delete volume {name:?}: VM {:?} holds a launch lease on it",
+            lease.vm_name
+        );
+    }
+    for spec in mvm_runtime::machine::persist::list_machine_specs().with_context(refused)? {
+        if spec
+            .declared_volumes
+            .iter()
+            .any(|declared| declared == name)
+        {
+            bail!(
+                "cannot delete volume {name:?}: machine {:?} declares it; remove the machine \
+                 or the declaration first",
+                spec.name
+            );
+        }
+    }
+    let instances = mvm_core::config::instances_root();
+    let owners = match std::fs::read_dir(&instances) {
+        Ok(owners) => owners.collect::<std::io::Result<Vec<_>>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+    .with_context(|| format!("listing {}", instances.display()))
+    .with_context(refused)?;
+    for owner in owners {
+        let owner = owner
+            .file_name()
+            .into_string()
+            .map_err(|raw| anyhow::anyhow!("instance directory {raw:?} is not UTF-8"))
+            .with_context(refused)?;
+        let registry = VolumeMountRegistry::load(&owner)
+            .with_context(|| format!("reading the volume attachments of {owner:?}"))
+            .with_context(refused)?;
+        if let Some((guest, _)) = registry
+            .iter()
+            .find(|(_, mount)| mount.volume_name == name || mount.host_path == entry.host_path)
+        {
+            bail!("cannot delete volume {name:?}: machine {owner:?} attaches it at {guest:?}");
+        }
+    }
+    let snapshots = super::snapshot::snapshot_volume_root(name);
+    match std::fs::read_dir(&snapshots).map(|mut found| found.next().is_some()) {
+        Ok(true) => bail!(
+            "cannot delete volume {name:?}: it has snapshots under {}, which would keep its \
+             data recoverable",
+            snapshots.display()
+        ),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error)
+                .with_context(|| format!("listing {}", snapshots.display()))
+                .with_context(refused);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl LocalVolumeService {
@@ -999,7 +1089,8 @@ fn managed_encryption_state(state: LocalVolumeState) -> EncryptionState {
         LocalVolumeState::Unlocking
         | LocalVolumeState::Locking
         | LocalVolumeState::Publishing
-        | LocalVolumeState::Restoring => EncryptionState::Recovering,
+        | LocalVolumeState::Restoring
+        | LocalVolumeState::Deleting => EncryptionState::Recovering,
     }
 }
 

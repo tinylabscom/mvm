@@ -694,6 +694,9 @@ mod tests {
         fn release_owner_leases(&self, owner: &str) -> Result<mvm_client::volume::ReleaseOutcome> {
             self.inner.release_owner_leases(owner)
         }
+        fn delete_volume(&self, name: &str) -> Result<()> {
+            self.inner.delete_volume(name)
+        }
     }
 
     fn fail_second_create(operation: &str, n: usize) -> bool {

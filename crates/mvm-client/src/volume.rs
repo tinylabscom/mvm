@@ -30,6 +30,8 @@
 //! No DTO, log line, error message, or audit field produced by this module
 //! carries key material or plaintext volume bytes.
 
+#[cfg(test)]
+mod delete_tests;
 pub mod dto;
 mod lease;
 mod lifecycle;

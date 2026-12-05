@@ -105,6 +105,17 @@ pub(in crate::commands) enum VolumeCmd {
         #[arg(long)]
         remote: bool,
     },
+    /// Delete a managed local volume and its data for good.
+    ///
+    /// Refused while any machine attaches, leases, or declares the volume,
+    /// while it has snapshots, and for host-backed volumes, whose host data
+    /// mvm does not own.
+    Rm {
+        volume: String,
+        /// Delete without asking. Required when stdin is not a terminal.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Delete a detached remote volume.
     Delete {
         volume: String,
@@ -221,9 +232,20 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
         }
         VolumeCmd::Delete { volume, remote } => {
             if !remote {
-                bail!("local volume deletion is not implicit; use --remote for tenant volumes");
+                bail!(
+                    "delete is for tenant volumes with --remote; use `volume rm` for a local one"
+                );
             }
             remote::delete(&volume)
+        }
+        VolumeCmd::Rm { volume, yes } => {
+            use std::io::IsTerminal as _;
+            rm(
+                &volume,
+                yes,
+                std::io::stdin().is_terminal(),
+                crate::ui::confirm,
+            )
         }
         VolumeCmd::Mount {
             name,
@@ -299,6 +321,29 @@ fn unlock(volume_name: &str) -> Result<()> {
 fn lock(volume_name: &str) -> Result<()> {
     service().lock_volume(volume_name)?;
     println!("locked volume {volume_name:?}");
+    Ok(())
+}
+
+/// Delete a managed volume, asking first unless `--yes`; with neither a
+/// terminal nor `--yes` it refuses.
+fn rm(
+    volume_name: &str,
+    yes: bool,
+    stdin_is_terminal: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<()> {
+    if !yes {
+        if !stdin_is_terminal {
+            bail!("refusing to delete volume {volume_name:?} without confirmation; pass --yes");
+        }
+        if !confirm(&format!(
+            "Delete volume {volume_name:?}? Its data cannot be recovered."
+        )) {
+            bail!("volume deletion aborted");
+        }
+    }
+    service().delete_volume(volume_name)?;
+    println!("deleted volume {volume_name:?}");
     Ok(())
 }
 
@@ -755,6 +800,26 @@ mod tests {
         let mut marker = [0u8; 1];
         image.read_exact(&mut marker).unwrap();
         assert_eq!(marker, [0x7a]);
+    }
+
+    #[test]
+    fn cli_rm_without_yes_and_no_terminal_refuses() {
+        let guard = DataDirGuard::new();
+        let root = guard.path().join("vol-root");
+        create("work", Some(root.to_str().unwrap()), VOLUME_SIZE).unwrap();
+
+        let error = rm("work", false, false, |_| panic!("no terminal, no prompt")).unwrap_err();
+        assert!(format!("{error:#}").contains("--yes"), "{error:#}");
+        let error = rm("work", false, true, |prompt| {
+            assert!(prompt.contains("cannot be recovered"), "{prompt}");
+            false
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("aborted"), "{error:#}");
+        assert!(LocalVolumeCatalog::load().unwrap().get("work").is_some());
+
+        rm("work", true, false, |_| panic!("--yes never prompts")).unwrap();
+        assert!(LocalVolumeCatalog::load().unwrap().get("work").is_none());
     }
 
     #[test]

@@ -282,6 +282,12 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
                 set_local_volume_state(&mut catalog, &name, LocalVolumeState::Locked)?;
                 changed = true;
             }
+            LocalVolumeState::Deleting => {
+                remove_managed_artifacts(&entry)
+                    .with_context(|| format!("finishing interrupted deletion of {name:?}"))?;
+                catalog.volumes.remove(&name);
+                changed = true;
+            }
         }
     }
     if changed {
@@ -687,6 +693,94 @@ pub(crate) fn lock_volume_locked(
 fn finish_publishing(catalog: &mut LocalVolumeCatalog, entry: &LocalVolumeEntry) -> Result<()> {
     remove_materialized_volume(entry)?;
     set_local_volume_state(catalog, &entry.volume_name, LocalVolumeState::Locked)
+}
+
+/// Destroy a managed volume: its plaintext, its ciphertext, and the catalog
+/// entry that holds its wrapped data key. The caller holds the lifecycle lock,
+/// passes a recovered catalog, and has proven nothing uses the volume.
+///
+/// The `Deleting` state is persisted before the first file goes, so an
+/// interrupted deletion is finished by [`recover_local_volume_catalog`] and the
+/// volume is never unlocked or attached again in between.
+pub(crate) fn delete_volume_locked(
+    catalog: &mut LocalVolumeCatalog,
+    volume_name: &str,
+) -> Result<()> {
+    let entry = catalog
+        .get(volume_name)
+        .with_context(|| format!("no managed local volume named {volume_name:?}"))?
+        .clone();
+    let [_, ciphertext] = managed_artifacts(&entry)?;
+    set_local_volume_state(catalog, volume_name, LocalVolumeState::Deleting)?;
+    catalog.save()?;
+    remove_managed_artifacts(&entry)?;
+    catalog.volumes.remove(volume_name);
+    catalog.save()?;
+    mvm_core::audit_emit!(
+        VolumeDelete,
+        "volume={volume_name} ciphertext={} state=deleted",
+        ciphertext.display()
+    );
+    Ok(())
+}
+
+/// The plaintext and ciphertext paths of a managed volume, once proven to be
+/// the volume's own files in the layout [`create_mvm_managed`] writes:
+/// `<root>/unlocked/<name>.ext4` and `<root>/encrypted/<name>.mvve`. Neither
+/// file nor its directory may be a symlink, and an existing file must be a
+/// regular file; anything else is refused rather than deleted.
+fn managed_artifacts(entry: &LocalVolumeEntry) -> Result<[PathBuf; 2]> {
+    let name = &entry.volume_name;
+    let LocalVolumeEncryption::MvmManaged(encryption) = &entry.encryption else {
+        bail!(
+            "volume {name:?} is host-backed: its data lives in host storage mvm does not own, \
+             so it will not delete it"
+        );
+    };
+    let plaintext = PathBuf::from(&entry.host_path);
+    let ciphertext = PathBuf::from(&encryption.ciphertext_path);
+    fn root_of<'a>(path: &'a Path, dir: &str, file: String) -> Option<&'a Path> {
+        let parent = path.parent()?;
+        (path.file_name()? == file.as_str() && parent.file_name()? == dir)
+            .then(|| parent.parent())
+            .flatten()
+    }
+    let plaintext_root = root_of(&plaintext, "unlocked", format!("{name}.ext4"));
+    let ciphertext_root = root_of(&ciphertext, "encrypted", format!("{name}.mvve"));
+    if plaintext_root.is_none() || plaintext_root != ciphertext_root {
+        bail!("volume {name:?} records files outside its managed locations; refusing to delete");
+    }
+    for path in [&plaintext, &ciphertext] {
+        let dir = path.parent().expect("layout checked above");
+        for (candidate, want_dir) in [(dir, true), (path.as_path(), false)] {
+            let metadata = match fs::symlink_metadata(candidate) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspecting {}", candidate.display()));
+                }
+            };
+            let kind = metadata.file_type();
+            if (want_dir && !kind.is_dir()) || (!want_dir && !kind.is_file()) {
+                bail!(
+                    "{} is not a regular {}; refusing to delete volume {name:?}",
+                    candidate.display(),
+                    if want_dir { "directory" } else { "file" }
+                );
+            }
+        }
+    }
+    Ok([plaintext, ciphertext])
+}
+
+/// Remove a managed volume's plaintext, then its ciphertext. Already-missing
+/// files are fine, so a repeated or resumed deletion converges.
+fn remove_managed_artifacts(entry: &LocalVolumeEntry) -> Result<()> {
+    for path in managed_artifacts(entry)? {
+        remove_file_if_present(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Tolerant re-seal used by lease release: seals the volume when (and only

@@ -2675,6 +2675,8 @@ checks. See the [Sandboxed Exec](/guides/exec/) guide for the full background.
 | `mvmctl machine volume unlock <name>`                                                                 | Decrypt a managed volume into its plaintext mount directory                              |
 | `mvmctl machine volume lock <name>`                                                                   | Seal a managed volume back into its encrypted archive and remove plaintext               |
 | `mvmctl machine volume catalog`                                                                       | List managed local volumes                                                               |
+| `mvmctl machine volume rm <name>`                                                                     | Delete a managed local volume and its data; asks on a terminal, refuses without one      |
+| `mvmctl machine volume rm <name> --yes`                                                               | Delete without asking                                                                    |
 | `mvmctl machine volume catalog --json`                                                                | List managed local volumes as JSON                                                       |
 | `mvmctl machine volume mount <vm> --volume <name> --guest <absolute-path>`                            | Register an unlocked managed local virtio-fs volume mount for a VM. Read-only by default |
 | `mvmctl machine volume mount <vm> --volume <name> --host <absolute-dir> --guest <absolute-path>`      | Register an ad-hoc encrypted host directory as a virtio-fs volume mount                  |
@@ -2696,6 +2698,17 @@ in `~/.mvm/volumes/registry.json`; it does not leave a plaintext directory
 behind. `volume unlock` decrypts that archive into a private plaintext mount
 directory, `volume mount` refuses the volume while it is locked, and
 `volume lock` reseals the directory and removes plaintext after use.
+
+`volume rm` is the only command that destroys a local volume's data. It
+removes the plaintext image if the volume is unlocked, the encrypted archive,
+and the catalog entry holding the wrapped data key, and records a
+`volume_delete` audit event. It refuses while any machine's attachment
+registry references the volume, while a launch lease holds it, while a
+machine spec declares it (also after a hand `volume unmount`), while it has
+snapshots, and whenever one of those records cannot be read. It deletes only
+the volume's own files under its managed root, never through a symlink, and
+refuses host-backed volumes: their host data is not mvm's to delete. An
+interrupted deletion is finished by the next volume operation.
 
 Ad-hoc `--host` mounts and `--host-backed` managed volumes keep the previous
 host-backed model: the exact host directory must live on encrypted backing
