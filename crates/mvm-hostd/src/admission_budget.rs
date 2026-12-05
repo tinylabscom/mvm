@@ -4,8 +4,9 @@
 //! charges before reserving capacity. Its short ledger lock is released before
 //! boot. Charges use configured maxima, never current balloon usage.
 //!
-//! Possibly dispatched holds survive launcher death. A launch that is over is
-//! settled by `HostBudgetPermit::settle_failed_launch`, which releases an
+//! Possibly dispatched holds survive launcher death until the next admission
+//! finds their launching process gone and no machine of theirs that may run.
+//! A launch that is over is settled by `HostBudgetPermit::settle_failed_launch`, which releases an
 //! ordinary hold only when no PID marker leaves its machine possibly running,
 //! the ledger's own liveness rule. The shared start tail settles a refused
 //! backend start, unless the failure still holds a child that may be running,

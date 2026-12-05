@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use tracing::instrument;
 
+use crate::host::process_liveness::SCOPE_LAUNCHER_PID_FILE;
 use crate::host::shell::{run_in_vm_visible, shell_quote};
 use crate::host::ui;
 
@@ -208,10 +209,6 @@ pub(crate) fn validate_required_scope(
     }
     Ok(())
 }
-
-/// The file the launch script records a scoped launcher's pid in, so the
-/// launch can fail if the service manager never creates the scope.
-pub(super) const SCOPE_LAUNCHER_PID_FILE: &str = "scope-launcher.pid";
 
 /// The file the launch body is written to, which its launcher's command line
 /// names until it becomes Firecracker.
