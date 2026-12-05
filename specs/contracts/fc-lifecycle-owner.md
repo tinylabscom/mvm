@@ -3,7 +3,8 @@
 Status: **Preparatory contract and test model; no process host, positive
 factory, protocol version or native mechanism is enabled.** The owner chose
 the persistent invoking-user per-VM direction for detached production on
-2026-12-04, then approved a separately monitored per-VM watchdog and
+2026-12-04, then approved a separately monitored per-VM watchdog, a
+separate invoking-user key-holder under the trusted-host threat model, and
 conditional unsupported-host refusal
 ([#6234](https://github.com/tinylabscom/mvm/issues/6234)).
 ADR-061 §"Decision record 022" records the process-model amendment; this
@@ -31,14 +32,27 @@ No new crate, privileged service, generic backend framework or
 broker/host-agent role reuse is proposed. Both role executables' packaging
 and identities must be reviewed before launch wiring.
 
-The live owner must retain admission, final configuration, original frozen boot
-inputs, volume/runtime leases, output and independent errors through uncertainty.
-Neither an owner nor native completion is serialized. PID markers, endpoint
-paths, persisted generations and audit metadata cannot restore original custody.
+An independently authenticated, invoking-user host-tier key-holder retains
+admission and tenant-audit keys across frontend detach; neither owner nor
+watchdog receives a key. It reuses the existing policy and signing authority
+through closed, operation-scoped requests, not a second admission decision
+or unrestricted sign-bytes. Its executable identity, service lifetime and
+one-use handoff must be reviewed alongside the owner and watchdog roles.
+The intended adversary is a compromised workload on a trusted host; this
+model does not claim protection from another malicious same-UID host process.
+
+The holder retains the key-bearing admission context, emitter and one-shot
+dispatch authority. At the existing final host gate it issues a reviewed,
+operation-bound, one-use launch authorization; the keyless owner retains that
+authorization, final configuration, original frozen boot inputs, volume/runtime
+leases, output and independent errors through uncertainty. A serialized plan
+does not create or replenish launch authority. Neither an owner nor native
+completion is serialized. PID markers, endpoint paths, persisted generations
+and audit metadata cannot restore original custody.
 FC terminal Exec, same-session Sync, original-process exit, cleanup and audit
 outcome remain separate requirements for successful execution; HVF `ConfirmedExit`
 is not an FC proof. Safe abort instead requires original child-free preparation
-or confirmed original-process exit, plus cleanup/audit and durable retirement.
+or confirmed original-process exit, plus cleanup and a canonical audit outcome.
 It must not fabricate Exec/Sync success or a successful execution receipt.
 
 ## Operation semantics
@@ -56,11 +70,13 @@ It must not fabricate Exec/Sync success or a successful execution receipt.
 | Watchdog loss | Before birth, refuse. After birth, the live owner makes a bounded stop attempt through the original handle and closes effect holders; failure to confirm cessation or cleanup remains unknown and quarantined. A lost watchdog cannot be replaced by a persisted PID or silently ignored. |
 
 Record quarantine durably before native effects. All volume reuse, image deletion,
-generation replacement and automatic restart must honor it. Only the original
-live owner may retire the matching quarantine after the applicable successful
-execution or safe-abort proof, cleanup/audit and durable retirement. Failed or
-interrupted retirement refuses reuse. Administrative reconciliation after owner
-loss is outside this API.
+generation replacement and automatic restart must honor it. The holder first
+checks operation-bound native and cleanup evidence, records the canonical
+audit outcome durably and returns its closure result. Only then may the
+original live owner durably retire the matching quarantine. A lost or ambiguous
+closure reply permits a bound query, not another seal or quarantine release.
+Failed or interrupted retirement refuses reuse. Administrative reconciliation
+after owner loss is outside this API.
 
 ## Authentication and key custody prerequisites
 
@@ -82,6 +98,19 @@ operations are required for admission, canonical audit closure and lifecycle
 authentication/control. Existing plan/telemetry or caller-registration signing
 purposes are not implicitly reusable. No raw key, unrestricted sign-bytes oracle
 or local-key fallback is permitted. Missing reviewed services refuse activation.
+The holder retains an operation ID, canonical request digest, enrolled principal,
+admitted plan/configuration/epoch, original owner incarnation and native
+generation as those facts become available. It must preserve the existing
+one-shot admission and final host gates; a serialized plan cannot recreate
+spent launch authority. Its closed requests register/admit, bind the original
+generation once, record legal lifecycle transitions, close success or safe
+abort from independently checked evidence, and query an existing result after
+a lost reply. Duplicate requests are idempotent; conflicting retries refuse.
+The owner has no general signing or policy-authoring verb. Same-UID paths do
+not authenticate later principal control: use fresh connection-bound proof
+by the enrolled principal over phase-appropriate binding, verb and sequence.
+Until these exact operations and role identities are reviewed and witnessed,
+the existing signer-helper protocol is not a qualifying substitute.
 
 ## Native containment prerequisites
 

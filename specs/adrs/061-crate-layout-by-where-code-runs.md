@@ -1091,6 +1091,22 @@ the stop guarantee. The watchdog's own failure, simultaneous loss, cold/warm
 latency and per-VM density cost still need a native witness and security review
 before any stop claim.
 
+The owner and watchdog remain keyless. A separate invoking-user host-tier
+key-holder must survive frontend detach and retain the existing admission and
+tenant-audit signing authority. Its bounded, operation-scoped interface runs
+the existing admission path once, records canonical lifecycle and closure
+events from retained binding, and refuses unknown or conflicting outcomes;
+it is not a raw-signing oracle or a second policy authority. The trusted
+launcher binds each role's verified executable identity and inherited
+connection to the exact operation. Later controlling-principal requests
+still need fresh, connection-bound cryptographic proof; UID and a private
+socket alone are insufficient. This chooses the existing compromised-workload,
+trusted-host threat model, **not** resistance to a malicious process already
+running as the invoking host user. Once implemented, production refuses
+before birth if the reviewed holder or role identity cannot be established;
+today's direct-drive runtime remains unchanged. The current signer-helper
+protocol and `AuditEmitter` handoff do not already implement this boundary.
+
 Review the owner's executable/source/signing identity, independently scoped
 key-holder operations, same-principal control authentication, birth-time
 containment and owner-death recovery before wiring the new role. Refuse a
