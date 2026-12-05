@@ -104,6 +104,17 @@ pub fn transient_run_dev_console(pty: bool, image_sealed: bool) -> bool {
 /// directory of its own under `/tmp`; that directory goes too, or every such
 /// run leaves one behind.
 pub(crate) fn remove_transient_state_dir(staging_dir: &str) {
+    // A start or stop that failed may have left the VMM running, and these
+    // markers are the only way left to find, stop and count it.
+    if mvm_vmm::host::process_liveness::state_dir_has_live_process(std::path::Path::new(
+        staging_dir,
+    )) {
+        tracing::warn!(
+            dir = staging_dir,
+            "transient state dir kept: its machine may still be running"
+        );
+        return;
+    }
     if let Err(e) =
         mvm_runtime::vm::reconcile::remove_fallback_socket_dir(std::path::Path::new(staging_dir))
     {
@@ -619,6 +630,20 @@ mod tests {
             !socket_dir.exists(),
             "the fallback socket dir must be removed"
         );
+    }
+
+    /// A failed or unconfirmed stop leaves the VMM running; its markers are
+    /// then the only way to find, stop and count it.
+    #[test]
+    fn remove_transient_state_dir_keeps_the_dir_of_a_live_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("vm");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("hvf.pid"), std::process::id().to_string()).unwrap();
+
+        remove_transient_state_dir(&dir.to_string_lossy());
+
+        assert!(dir.join("hvf.pid").exists());
     }
 
     #[test]
