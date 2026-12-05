@@ -10,12 +10,14 @@ use mvm_contract::plan::topology::{
 };
 use mvm_contract::protocol::vm_backend::BackendKind;
 use mvm_contract::timestamp::UtcTimestamp;
-use mvm_core::host_interface::workload::WorkloadLedger;
+use mvm_core::host_interface::workload::{
+    CanonicalLedger, LEDGER_FILE, MAX_LEDGER_BYTES, WorkloadEntry, WorkloadLedger, canonical_dir_at,
+};
 use mvm_core::util::test_env::TestEnv;
 
 use super::*;
 use crate::audit::host_keypair::HostSigner;
-use crate::policy_generation::workload_store::OwnedWorkloadStore;
+use crate::policy_generation::workload_store::{OwnedWorkloadStore, QUARANTINE_RESERVE_BYTES};
 use crate::state_cells::{CellCaller, CellRefusal, StateCells};
 use crate::topology_admission::{
     HostCpus, RefusalStage, TopologyAdmission, TopologyAdmissionRequest, TopologyRefused,
@@ -431,6 +433,261 @@ fn the_replacement_epoch_is_armed_by_its_own_first_signal() {
         (expired[0].fenced, expired[0].current),
         (epoch(2), epoch(3))
     );
+}
+
+fn admit_standby(host: &Host) {
+    host.store()
+        .commit(&WorkloadChange::AdmitStandby {
+            workload: "controller".to_string(),
+            from_epoch: epoch(1),
+            self_promotes: true,
+        })
+        .unwrap();
+}
+
+fn entry(host: &Host) -> WorkloadEntry {
+    WorkloadLedger::load_at(host.home.path())
+        .unwrap()
+        .entry("controller")
+}
+
+#[test]
+fn expiry_fences_a_unit_with_a_standby_and_promotes_nobody() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    assert_eq!(
+        host.expire(),
+        vec![Expiry {
+            tenant: tenant(),
+            unit: id("controller"),
+            fenced: epoch(1),
+            current: epoch(1),
+        }]
+    );
+    let after = entry(&host);
+    assert_eq!(after.epoch, epoch(1));
+    assert!(after.fenced);
+    assert_eq!(after.standby.map(|s| s.epoch), Some(epoch(2)));
+
+    let err = host.signal("controller", 1).unwrap_err();
+    assert!(matches!(
+        refusal(&err),
+        LivenessRefusal::Epoch {
+            denial: Denial::EpochFenced(1),
+            ..
+        }
+    ));
+    assert!(host.expire().is_empty());
+    assert!(load(&host.path()).unwrap().is_empty());
+    let events = host.events(LIVENESS_EPOCH_REPLACED_EVENT);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["labels"]["fenced_epoch"], "1");
+    assert_eq!(events[0]["labels"]["epoch"], "1", "no new epoch is current");
+}
+
+#[test]
+fn a_pass_interrupted_after_its_fence_reports_on_the_next_pass() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    let mut deadlines = load(&host.path()).unwrap();
+    deadlines.get_mut("controller").unwrap().state = State::Fencing;
+    store(&host.path(), &deadlines).unwrap();
+    host.store()
+        .commit(&WorkloadChange::Fence {
+            workload: "controller".to_string(),
+            from_epoch: epoch(1),
+        })
+        .unwrap();
+
+    let expired = host.expire();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].current, epoch(1));
+    assert!(entry(&host).fenced);
+    assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+    assert!(load(&host.path()).unwrap().is_empty());
+}
+
+#[test]
+fn a_fence_the_full_ledger_refuses_falls_back_to_a_replacement() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    // Fill the ledger past the limit a fence is held to.
+    let path = canonical_dir_at(host.home.path()).join(LEDGER_FILE);
+    let mut canonical: CanonicalLedger =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut n = 0;
+    while serde_json::to_vec(&canonical).unwrap().len() as u64
+        <= MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES
+    {
+        for _ in 0..500 {
+            canonical.workloads.replace(&format!("{n:0>256}")).unwrap();
+            n += 1;
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let expired = host.expire();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        (expired[0].fenced, expired[0].current),
+        (epoch(1), epoch(3))
+    );
+    let after = entry(&host);
+    assert_eq!(after.epoch, epoch(3));
+    assert!(!after.fenced && after.standby.is_none());
+    let gate = CommandGate::load_at(host.home.path()).unwrap();
+    assert!(gate.admit("controller", epoch(1)).is_err());
+    assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+}
+
+/// An owner that can be read and takes no change.
+struct ReadOnly(OwnedWorkloadStore);
+
+impl WorkloadAuthority for ReadOnly {
+    fn ledger(&self) -> Result<WorkloadLedger> {
+        self.0.ledger()
+    }
+
+    fn commit(
+        &self,
+        _: &WorkloadChange,
+    ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+        anyhow::bail!("no commits")
+    }
+}
+
+#[test]
+fn quarantine_wins_if_it_lands_after_the_expiry_read() {
+    struct QuarantineBeforeReplace(OwnedWorkloadStore);
+
+    impl WorkloadAuthority for QuarantineBeforeReplace {
+        fn ledger(&self) -> Result<WorkloadLedger> {
+            self.0.ledger()
+        }
+
+        fn commit(
+            &self,
+            change: &WorkloadChange,
+        ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+            if matches!(change, WorkloadChange::Fence { .. }) {
+                anyhow::bail!("fence refused");
+            }
+            self.0.commit(&WorkloadChange::Quarantine {
+                workload: "controller".into(),
+            })?;
+            self.0.commit(change)
+        }
+    }
+
+    for has_standby in [false, true] {
+        let host = Host::admitted();
+        if has_standby {
+            admit_standby(&host);
+        }
+        host.signal("controller", 1).unwrap();
+        host.clock.advance_ms(i64::from(PERIOD_MS));
+
+        let pass = host
+            .deadlines()
+            .expire(&QuarantineBeforeReplace(host.store()))
+            .unwrap();
+        let after = entry(&host);
+        assert!(after.quarantined, "standby: {has_standby}");
+        assert_eq!(after.epoch, epoch(1));
+        assert_eq!(after.standby.is_some(), has_standby);
+        assert!(pass.expired.is_empty());
+        assert!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).is_empty());
+    }
+}
+
+#[test]
+fn a_unit_with_a_standby_that_takes_neither_commit_stays_due() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let pass = host.deadlines().expire(&ReadOnly(host.store())).unwrap();
+    assert!(pass.expired.is_empty());
+    assert_eq!(pass.failures.len(), 1);
+    assert!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).is_empty());
+    assert_eq!(
+        load(&host.path()).unwrap()["controller"].state,
+        State::Fencing
+    );
+
+    assert_eq!(host.expire().len(), 1, "the next pass retries");
+    assert!(entry(&host).fenced);
+}
+
+/// An owner whose fence commits and whose reply is then lost.
+struct LostFenceReply(OwnedWorkloadStore);
+
+impl WorkloadAuthority for LostFenceReply {
+    fn ledger(&self) -> Result<WorkloadLedger> {
+        self.0.ledger()
+    }
+
+    fn commit(
+        &self,
+        change: &WorkloadChange,
+    ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+        let commit = self.0.commit(change)?;
+        anyhow::ensure!(
+            !matches!(change, WorkloadChange::Fence { .. }),
+            "reply lost"
+        );
+        Ok(commit)
+    }
+}
+
+#[test]
+fn a_fence_whose_reply_is_lost_keeps_the_standby() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    host.signal("controller", 1).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let pass = host
+        .deadlines()
+        .expire(&LostFenceReply(host.store()))
+        .unwrap();
+    assert!(pass.failures.is_empty(), "{:?}", pass.failures);
+    assert_eq!(pass.expired.len(), 1);
+    assert_eq!(pass.expired[0].current, epoch(1));
+    let after = entry(&host);
+    assert_eq!(after.epoch, epoch(1));
+    assert!(after.fenced);
+    assert_eq!(after.standby.map(|s| s.epoch), Some(epoch(2)));
+    assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+}
+
+#[test]
+fn a_recorded_standby_the_gate_does_not_admit_leaves_expiry_replacing() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    let path = canonical_dir_at(host.home.path()).join(LEDGER_FILE);
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["workloads"]["controller"]["epoch"] = 3.into();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    host.signal("controller", 3).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let expired = host.expire();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        (expired[0].fenced, expired[0].current),
+        (epoch(3), epoch(4))
+    );
+    let after = entry(&host);
+    assert!(!after.fenced && after.standby.is_none());
 }
 
 #[test]

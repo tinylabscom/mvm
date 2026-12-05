@@ -11,14 +11,14 @@
 //! cell and presents its unit and epoch, and the topology says whether that
 //! unit writes the cell, reads it, or neither. Whether the epoch may act is the
 //! epoch gate's decision over the durable workload record, asked afresh on
-//! every call. A write must also carry a version greater than the stored one
-//! and fit the cell.
+//! every call, and it lets a unit's standby read and never write. A write must
+//! also carry a version greater than the stored one and fit the cell.
 //!
 //! Every operation holds the cell's lock from before it asks the gate until
 //! its write is synced, which is what keeps a cell to one writer at a time
 //! across threads and processes. Because the gate is asked inside the lock, a
-//! write admitted just before its epoch was replaced can still complete, but
-//! never after a write from the epoch that replaced it.
+//! write admitted just before its epoch was fenced or replaced can still
+//! complete, but never after a write from the epoch that succeeded it.
 //!
 //! Refusals of authority (an unknown cell, a unit without the role, an epoch
 //! the gate refuses) are written to the tenant's chain. A stale version or an
@@ -36,7 +36,7 @@ use mvm_contract::plan::topology::{StateCell, Topology};
 use mvm_contract::protocol::mailbox::ExecutionEpoch;
 use mvm_core::atomic_io::{self, FileLock, NewFile, write_private_new};
 use mvm_core::host_interface::Denial;
-use mvm_core::host_interface::epoch_gate::CommandGate;
+use mvm_core::host_interface::epoch_gate::{CommandGate, EpochOperation};
 use mvm_core::plan::{TenantId, WorkloadId};
 use mvm_core::protocol::lifecycle_audit::{LifecycleEvent, LifecycleLabel, LifecycleLabels};
 use sha2::{Digest as _, Sha256};
@@ -184,6 +184,14 @@ impl Operation {
             Self::Read => "read",
         }
     }
+
+    /// What the epoch gate is asked.
+    fn epoch_operation(self) -> EpochOperation {
+        match self {
+            Self::Write => EpochOperation::Act,
+            Self::Read => EpochOperation::ReadCell,
+        }
+    }
 }
 
 /// The host's cell service.
@@ -293,7 +301,7 @@ impl StateCells<'_> {
     /// Ask the epoch gate, over the record as committed now.
     fn admit(&self, home: &Path, caller: &CellCaller<'_>, op: Operation) -> Result<()> {
         let gate = CommandGate::load_at(home).context("loading the epoch gate's record")?;
-        gate.admit(&caller.unit.0, caller.epoch)
+        gate.admit_for(&caller.unit.0, caller.epoch, op.epoch_operation())
             .map(drop)
             .map_err(|denial| {
                 self.refuse(

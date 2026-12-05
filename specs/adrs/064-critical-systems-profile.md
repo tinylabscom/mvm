@@ -543,11 +543,17 @@ plan's unit and epoch or is refused:
 - A pause on HVF leaves the supervisor running, so a paused unit that misses
   its deadline is fenced like any other silent unit.
 
-Expiry fences and reports, and that is all it does. The expired epoch is
-replaced in the workload ledger, every gate refuses it from then on, and one
+Expiry fences and reports, and that is all it does. In the workload ledger the
+expired epoch is fenced where the unit holds a standby, which makes no other
+epoch current, and replaced otherwise, or when the ledger will not take the
+fence, which drops the standby. Every gate refuses it from then on, and one
 `liveness.epoch_replaced` entry is written. The fenced guest is left running
 with nothing it sends accepted. No standby is promoted and no successor is
 started: failover does not exist yet.
+
+An older binary cannot read a ledger that records a standby or a fenced unit:
+it refuses every unit, not only that one, until the entry is removed. A host
+that has admitted standbys is therefore not downgraded.
 
 The admitted period is 1.5 seconds to one hour, for at most 64 units of a
 topology. The floor is measured, not chosen. The pass that fences a unit makes
@@ -655,6 +661,15 @@ for a pair.
 | Cast delivered, unacknowledged | Redelivered only if marked safe to repeat as D4 requires; otherwise recorded unavailable |
 | Supervision report or order | Never dropped: a newly current controller also reconciles from the host's epoch record |
 
+A Call that ADR-057 D4 allows to be carried, and that a copy held when it
+failed, is handed once to the promoted standby: one attempt, recorded durably
+before delivery. If that copy also fails while holding it, it is closed with a
+signed gave-up record, the sender is told, and no third copy receives it. For
+such a Call this replaces the attempt limit of ADR-057 section 7 once a copy has
+failed. A message no failed copy received does not use this allowance. Delivery
+to a pair depends on audited acceptance, retention and epoch-bound recovery of
+the mailbox journal (#4622), which are not built.
+
 Where a message is sealed to one recipient's key,
 as the end-to-end envelope intends, the standby cannot open it as sent; how it
 is delivered then is part of that envelope's design (ADR-057 D1).
@@ -670,7 +685,8 @@ The design targets, on hosts with flash storage and a resident standby, are 500
 ms after a crash and 2 s after a hang, and lower where measurement allows. They
 are goals to prove; no failover has been measured. The bound runs from the
 failure to the promoted standby having read its cells, so it includes the
-report to the supervisor and its order. It does not include step 4. Of the
+report to the supervisor, its order and any restart of the destination mailbox
+authority inside that time. It does not include step 4. Of the
 parts, only the fence is measured (the table above); report, order, promotion
 and cell read are not. For a hang the bound also includes the liveness period,
 whose 1.5 second floor leaves little room under 2 s on the slower measured

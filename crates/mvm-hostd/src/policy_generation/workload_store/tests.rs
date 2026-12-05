@@ -5,6 +5,7 @@ use mvm_core::host_interface::workload::{
     CanonicalLedger, LEDGER_FILE, PENDING_FILE, WorkloadChange, WorkloadLedger, archive_path_at,
     canonical_dir_at, legacy_path_at,
 };
+use mvm_core::host_interface::{epoch_gate::CommandGate, error::Denial};
 
 use super::*;
 
@@ -20,6 +21,33 @@ fn replace(name: &str, from: u64) -> WorkloadChange {
     WorkloadChange::Replace {
         workload: name.to_owned(),
         from_epoch: ExecutionEpoch::new(from).unwrap(),
+    }
+}
+
+fn epoch(n: u64) -> ExecutionEpoch {
+    ExecutionEpoch::new(n).unwrap()
+}
+
+fn admit_standby(name: &str, from: u64) -> WorkloadChange {
+    WorkloadChange::AdmitStandby {
+        workload: name.to_owned(),
+        from_epoch: epoch(from),
+        self_promotes: false,
+    }
+}
+
+fn fence(name: &str, from: u64) -> WorkloadChange {
+    WorkloadChange::Fence {
+        workload: name.to_owned(),
+        from_epoch: epoch(from),
+    }
+}
+
+fn promote(name: &str, fenced: u64, standby: u64) -> WorkloadChange {
+    WorkloadChange::Promote {
+        workload: name.to_owned(),
+        fenced_epoch: epoch(fenced),
+        standby_epoch: epoch(standby),
     }
 }
 
@@ -276,6 +304,64 @@ fn quarantine_is_idempotent_and_a_stale_replace_changes_nothing() {
     assert_eq!(ledger.entry("a").epoch, ExecutionEpoch::new(3).unwrap());
 }
 
+#[test]
+fn a_fence_survives_a_restart_with_no_current_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkloadStore::open(home.path()).unwrap();
+    store.commit(&admit_standby("a", 1)).unwrap();
+    let fenced = store.commit(&fence("a", 1)).unwrap();
+    assert!(fenced.entry.fenced);
+    assert_eq!(fenced.entry.epoch, epoch(1), "a fence promotes nobody");
+    assert_eq!(store.commit(&fence("a", 1)).unwrap(), fenced);
+    assert_eq!(sequence(home.path()), 2, "a repeated fence writes nothing");
+    let error = store.commit(&fence("a", 2)).unwrap_err();
+    assert!(
+        error.to_string().contains("expected 2, current 1"),
+        "{error:#}"
+    );
+
+    drop(store);
+    let _reopened = WorkloadStore::open(home.path()).unwrap();
+    let gate = CommandGate::load_at(home.path()).unwrap();
+    assert_eq!(gate.admit("a", epoch(1)), Err(Denial::EpochFenced(1)));
+    assert_eq!(
+        gate.admit("a", epoch(2)),
+        Err(Denial::EpochNotPromoted { got: 2, current: 1 })
+    );
+}
+
+#[test]
+fn a_promotion_is_committed_once() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkloadStore::open(home.path()).unwrap();
+    store.commit(&admit_standby("a", 1)).unwrap();
+    assert!(store.commit(&promote("a", 1, 2)).is_err(), "not yet fenced");
+    store.commit(&fence("a", 1)).unwrap();
+    let promoted = store.commit(&promote("a", 1, 2)).unwrap();
+    assert_eq!((promoted.sequence, promoted.entry.epoch), (3, epoch(2)));
+    let gate = CommandGate::load_at(home.path()).unwrap();
+    assert_eq!(gate.admit("a", epoch(2)), Ok(epoch(2)));
+
+    let before = ledger_bytes(home.path());
+    let error = store.commit(&promote("a", 1, 2)).unwrap_err();
+    assert!(!is_unresolved(&error), "{error:#}");
+    assert_eq!(ledger_bytes(home.path()), before);
+}
+
+#[test]
+fn a_standby_admission_from_a_stale_epoch_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkloadStore::open(home.path()).unwrap();
+    store.commit(&quarantine("other")).unwrap();
+    let before = ledger_bytes(home.path());
+    let error = store.commit(&admit_standby("a", 2)).unwrap_err();
+    assert!(
+        error.to_string().contains("expected 2, current 1"),
+        "{error:#}"
+    );
+    assert_eq!(ledger_bytes(home.path()), before);
+}
+
 fn seed(home: &Path, count: usize) {
     let mut workloads = WorkloadLedger::default();
     for n in 0..count {
@@ -299,10 +385,55 @@ fn replacements_cannot_use_the_room_containment_needs() {
     seed(home.path(), MAX_WORKLOADS - QUARANTINE_RESERVE);
 
     assert!(store.commit(&replace("fresh", 1)).is_err());
+    assert!(store.commit(&admit_standby("fresh", 1)).is_err());
+    assert!(store.commit(&fence("fresh", 1)).is_err());
     assert!(
         store.commit(&replace("w0", 2)).is_ok(),
         "a known entry is not new"
     );
+    assert!(store.commit(&quarantine("fresh")).is_ok());
+}
+
+#[test]
+fn a_standby_or_fence_cannot_grow_a_known_entry_into_the_byte_reserve() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkloadStore::open(home.path()).unwrap();
+    let limit = (MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES) as usize;
+    let mut canonical = CanonicalLedger {
+        sequence: 5,
+        ..Default::default()
+    };
+    let len = |c: &CanonicalLedger| serde_json::to_vec(c).unwrap().len();
+    canonical.workloads.replace("known").unwrap();
+    let mut n = 0;
+    // Measure in chunks: serializing after every entry would be quadratic.
+    while len(&canonical) + 100 * 300 < limit {
+        for _ in 0..100 {
+            canonical.workloads.replace(&format!("{n:0>256}")).unwrap();
+            n += 1;
+        }
+    }
+    // One last name sized to land the ledger exactly on the reduced limit.
+    let mut probe = canonical.clone();
+    probe.workloads.replace("z").unwrap();
+    let last = "z".repeat(limit - len(&probe) + 1);
+    canonical.workloads.replace(&last).unwrap();
+    assert_eq!(len(&canonical), limit);
+    let dir = canonical_dir_at(home.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(LEDGER_FILE),
+        serde_json::to_vec(&canonical).unwrap(),
+    )
+    .unwrap();
+
+    let before = ledger_bytes(home.path());
+    for change in [admit_standby("known", 2), fence("known", 2)] {
+        let error = store.commit(&change).unwrap_err();
+        assert!(error.to_string().contains("size limit"), "{error:#}");
+    }
+    assert_eq!(ledger_bytes(home.path()), before);
+    assert!(store.commit(&replace("known", 2)).is_ok());
     assert!(store.commit(&quarantine("fresh")).is_ok());
 }
 
@@ -534,7 +665,7 @@ mod destinations {
                 .enroll_destination(&other)
                 .unwrap_err()
                 .to_string()
-                .contains("epoch changed"),
+                .contains("stale execution epoch"),
             "a new destination cannot enroll under a replaced epoch"
         );
     }
@@ -618,8 +749,37 @@ mod destinations {
         store.commit(&quarantine("w")).unwrap();
         let before = ledger_bytes(home.path());
         let error = store.commit_destination(&retention(0, &key())).unwrap_err();
-        assert!(format!("{error:#}").contains("epoch changed"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("stale execution epoch"),
+            "{error:#}"
+        );
         assert_eq!(ledger_bytes(home.path()), before);
+    }
+
+    #[test]
+    fn a_fenced_epoch_neither_enrolls_nor_commits() {
+        let (home, store) = enrolled();
+        store.commit(&fence("w", 1)).unwrap();
+        let before = ledger_bytes(home.path());
+        let mut other = enrollment("w", 1);
+        other.destination = "e".repeat(64);
+        for error in [
+            store.enroll_destination(&other).unwrap_err(),
+            store
+                .commit_destination(&prepared("w", 1, 0, &key()))
+                .unwrap_err(),
+            store.commit_destination(&retention(0, &key())).unwrap_err(),
+        ] {
+            assert!(is_refusal(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("fenced"), "{error:#}");
+        }
+        assert_eq!(ledger_bytes(home.path()), before);
+
+        // The quarantine exemption does not reach past a fence.
+        store.commit(&quarantine("w")).unwrap();
+        let error = store.commit_destination(&retention(0, &key())).unwrap_err();
+        assert!(format!("{error:#}").contains("fenced"), "{error:#}");
+        assert_eq!(disk_tip(home.path()), tip(0));
     }
 
     #[test]

@@ -3,18 +3,36 @@
 //! The gate is keyed by unit. Each unit's current epoch is read from the
 //! durable record, the workload ledger the policy coordinator alone writes, so
 //! replacing one unit fences its old epoch for every service that asks and
-//! leaves every other unit as it was. Only the current epoch of a unit that is
-//! not quarantined passes. An older epoch is stale. A newer one has not been
-//! promoted: a standby is numbered above its unit's current epoch and stays
-//! refused until the record names it current.
+//! leaves every other unit as it was. What an epoch may do depends on the
+//! operation it asks for, and anything not listed is refused. Only the current
+//! epoch of a unit may act, and not once it is fenced. A standby is numbered
+//! above its unit's current epoch and never acts until the record names it
+//! current; before that it may read cells, signal its own liveness and, if it
+//! promotes itself, receive the supervision report and, once the current epoch
+//! is fenced, order its own promotion. A quarantined unit is refused everything.
 
 use std::{collections::BTreeMap, path::Path};
 
 use super::{
     ExecutionEpoch,
     error::{Denial, HostInterfaceError},
-    workload::{WorkloadEntry, WorkloadLedger},
+    workload::{Standby, WorkloadEntry, WorkloadLedger},
 };
+
+/// What an epoch asks to do for its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochOperation {
+    /// Anything only the unit's running copy may do.
+    Act,
+    /// Read the unit's state cells, as its running copy or its standby.
+    ReadCell,
+    /// A standby reporting that it is alive.
+    SignalStandbyLiveness,
+    /// A self-promoting standby being told how the current copy is supervised.
+    ReceiveSupervisionReport,
+    /// A self-promoting standby ordering itself current after a fence.
+    OrderOwnPromotion,
+}
 
 /// Per-unit epoch gate over the durable record, plus a per-unit command
 /// sequence that must rise strictly, so a replayed or reordered command from
@@ -46,7 +64,19 @@ impl CommandGate {
 
     /// May `epoch` act for `unit`? Returns the current epoch when it may.
     pub fn admit(&self, unit: &str, epoch: ExecutionEpoch) -> Result<ExecutionEpoch, Denial> {
-        decide(unit, self.record.entry(unit), epoch)
+        self.admit_for(unit, epoch, EpochOperation::Act)
+    }
+
+    /// May `epoch` do `op` for `unit`? The number returned is the unit's
+    /// current epoch, which is not the caller's when a standby is allowed: never
+    /// use it to bind the caller.
+    pub fn admit_for(
+        &self,
+        unit: &str,
+        epoch: ExecutionEpoch,
+        op: EpochOperation,
+    ) -> Result<ExecutionEpoch, Denial> {
+        decide(unit, self.record.entry(unit), epoch, op)
     }
 
     /// Admit a command: the epoch must pass [`Self::admit`] and `seq` must be
@@ -67,12 +97,34 @@ pub(super) fn decide(
     unit: &str,
     entry: WorkloadEntry,
     epoch: ExecutionEpoch,
+    op: EpochOperation,
 ) -> Result<ExecutionEpoch, Denial> {
-    admit_at(entry.epoch, epoch)?;
+    use EpochOperation::{
+        Act, OrderOwnPromotion, ReadCell, ReceiveSupervisionReport, SignalStandbyLiveness,
+    };
     if entry.quarantined {
         return Err(Denial::WorkloadQuarantined(unit.to_owned()));
     }
-    Ok(entry.epoch)
+    let (got, current) = (epoch.get(), entry.epoch.get());
+    let standby = admitted_standby(entry).filter(|s| s.epoch == epoch);
+    match (admit_at(entry.epoch, epoch), standby, op) {
+        (Ok(_), _, _) if entry.fenced => Err(Denial::EpochFenced(got)),
+        (Ok(now), _, Act | ReadCell) => Ok(now),
+        (Ok(_), _, SignalStandbyLiveness | ReceiveSupervisionReport | OrderOwnPromotion) => {
+            Err(Denial::NotStandby(got))
+        }
+        (Err(_), Some(_), ReadCell | SignalStandbyLiveness) => Ok(entry.epoch),
+        (Err(_), Some(s), ReceiveSupervisionReport) if s.self_promotes => Ok(entry.epoch),
+        (Err(_), Some(s), OrderOwnPromotion) if s.self_promotes && entry.fenced => Ok(entry.epoch),
+        (Err(_), Some(s), OrderOwnPromotion) if s.self_promotes => Err(Denial::NotFenced(current)),
+        (Err(refusal), _, _) => Err(refusal),
+    }
+}
+
+/// The recorded standby, if it is numbered above the current epoch. Any other
+/// record names no standby.
+pub fn admitted_standby(entry: WorkloadEntry) -> Option<Standby> {
+    entry.standby.filter(|s| s.epoch > entry.epoch)
 }
 
 /// The epoch half of the gate's rule, for a verifier that is handed its
@@ -175,6 +227,177 @@ mod tests {
             Err(Denial::StaleEpoch { got: 1, current: 2 })
         );
         assert!(g.accept("b", epoch(1), 1).is_ok(), "sequences are per unit");
+    }
+
+    #[test]
+    fn every_epoch_and_operation_has_one_answer() {
+        use EpochOperation::*;
+        const OPS: [EpochOperation; 5] = [
+            Act,
+            ReadCell,
+            SignalStandbyLiveness,
+            ReceiveSupervisionReport,
+            OrderOwnPromotion,
+        ];
+        let ledger = |standby: Option<bool>, fenced: bool, quarantined: bool| {
+            let mut l = WorkloadLedger::default();
+            if let Some(self_promotes) = standby {
+                l.admit_standby("a", self_promotes).unwrap();
+            }
+            if fenced {
+                l.fence("a", epoch(1)).unwrap();
+            }
+            if quarantined {
+                l.quarantine("a");
+            }
+            l
+        };
+        let ok = || Ok(epoch(1));
+        let not_standby = || Err(Denial::NotStandby(1));
+        let unpromoted = |got| Err(Denial::EpochNotPromoted { got, current: 1 });
+        let current = || [ok(), ok(), not_standby(), not_standby(), not_standby()];
+        let other = |n| std::array::from_fn(|_| unpromoted(n));
+        let fenced = || std::array::from_fn(|_| Err(Denial::EpochFenced(1)));
+        let plain_standby = || [unpromoted(2), ok(), ok(), unpromoted(2), unpromoted(2)];
+        let quarantined = || std::array::from_fn(|_| Err(Denial::WorkloadQuarantined("a".into())));
+        type Row = [Result<ExecutionEpoch, Denial>; 5];
+        let cases: [(&str, WorkloadLedger, [Row; 3]); 6] = [
+            (
+                "plain",
+                ledger(None, false, false),
+                [current(), other(2), other(3)],
+            ),
+            (
+                "standby",
+                ledger(Some(false), false, false),
+                [current(), plain_standby(), other(3)],
+            ),
+            (
+                "self-promoting standby",
+                ledger(Some(true), false, false),
+                [
+                    current(),
+                    [unpromoted(2), ok(), ok(), ok(), Err(Denial::NotFenced(1))],
+                    other(3),
+                ],
+            ),
+            (
+                "fenced, standby",
+                ledger(Some(false), true, false),
+                [fenced(), plain_standby(), other(3)],
+            ),
+            (
+                "fenced, self-promoting standby",
+                ledger(Some(true), true, false),
+                [fenced(), [unpromoted(2), ok(), ok(), ok(), ok()], other(3)],
+            ),
+            (
+                "quarantined",
+                ledger(Some(true), true, true),
+                [quarantined(), quarantined(), quarantined()],
+            ),
+        ];
+        for (name, record, rows) in cases {
+            let gate = CommandGate::new(record);
+            for (n, row) in (1..).zip(rows) {
+                for (op, want) in OPS.into_iter().zip(row) {
+                    assert_eq!(
+                        gate.admit_for("a", epoch(n), op),
+                        want,
+                        "{name}: epoch {n} {op:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_replacement_the_old_epoch_is_stale_for_every_operation() {
+        use EpochOperation::*;
+        let mut ledger = replaced(&["a"]);
+        ledger.admit_standby("a", true).unwrap();
+        for fenced in [false, true] {
+            if fenced {
+                ledger.fence("a", epoch(2)).unwrap();
+            }
+            let gate = CommandGate::new(ledger.clone());
+            for op in [
+                Act,
+                ReadCell,
+                SignalStandbyLiveness,
+                ReceiveSupervisionReport,
+                OrderOwnPromotion,
+            ] {
+                assert_eq!(
+                    gate.admit_for("a", epoch(1), op),
+                    Err(Denial::StaleEpoch { got: 1, current: 2 }),
+                    "fenced {fenced} {op:?}"
+                );
+            }
+            let current = gate.admit_for("a", epoch(2), Act);
+            let standby = gate.admit_for("a", epoch(3), ReadCell);
+            assert_eq!(standby, Ok(epoch(2)), "fenced {fenced}");
+            assert_eq!(
+                current,
+                if fenced {
+                    Err(Denial::EpochFenced(2))
+                } else {
+                    Ok(epoch(2))
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_standby_never_acts() {
+        let mut ledger = WorkloadLedger::default();
+        ledger.admit_standby("a", true).unwrap();
+        let refused = Err(Denial::EpochNotPromoted { got: 2, current: 1 });
+        assert_eq!(
+            CommandGate::new(ledger.clone()).admit("a", epoch(2)),
+            refused
+        );
+        ledger.fence("a", epoch(1)).unwrap();
+        assert_eq!(CommandGate::new(ledger).admit("a", epoch(2)), refused);
+    }
+
+    #[test]
+    fn a_fenced_current_epoch_is_refused_by_every_way_in() {
+        let mut ledger = WorkloadLedger::default();
+        ledger.fence("a", epoch(1)).unwrap();
+        let refused = Denial::EpochFenced(1);
+        assert_eq!(ledger.authorize("a", epoch(1)), Err(refused.clone()));
+        assert_eq!(ledger.authorize_local_start("a"), Err(refused.clone()));
+        let mut gate = CommandGate::new(ledger);
+        assert_eq!(gate.admit("a", epoch(1)), Err(refused.clone()));
+        assert_eq!(gate.accept("a", epoch(1), 1), Err(refused));
+    }
+
+    #[test]
+    fn a_recorded_standby_not_above_the_current_epoch_is_no_standby() {
+        for standby in [2, 3] {
+            let mut ledger: WorkloadLedger = serde_json::from_str(&format!(
+                r#"{{"a":{{"epoch":3,"quarantined":false,"fenced":true,"standby":{{"epoch":{standby},"self_promotes":true}}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                ledger.promote("a", epoch(3), epoch(standby)),
+                Err(Denial::NoStandby {
+                    unit: "a".into(),
+                    got: standby
+                })
+            );
+            let gate = CommandGate::new(ledger);
+            let want = if standby == 3 {
+                Denial::EpochFenced(3)
+            } else {
+                Denial::StaleEpoch { got: 2, current: 3 }
+            };
+            assert_eq!(
+                gate.admit_for("a", epoch(standby), EpochOperation::ReadCell),
+                Err(want)
+            );
+        }
     }
 
     #[test]

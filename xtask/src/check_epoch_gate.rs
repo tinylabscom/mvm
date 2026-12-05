@@ -55,6 +55,18 @@ const GATE: &[Entry] = &[
         "the gate's rule",
     ),
     (
+        "crates/mvm-core/src/host_interface/epoch_gate.rs",
+        "admitted_standby",
+        1,
+        "the gate's rule for which recorded standby is one",
+    ),
+    (
+        "crates/mvm-core/src/host_interface/epoch_gate.rs",
+        "decide",
+        1,
+        "the gate's rule for whether the caller is the admitted standby",
+    ),
+    (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "admits_epoch",
         1,
@@ -63,6 +75,12 @@ const GATE: &[Entry] = &[
 ];
 
 const AGREEMENT: &[Entry] = &[
+    (
+        "crates/mvm-core/src/host_interface/workload.rs",
+        "promote",
+        1,
+        "a promotion order names the standby the record holds; currency is decided by the gate above it",
+    ),
     (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "validate_bounds",
