@@ -55,35 +55,49 @@ fn read_owned(path: &Path, limit: usize, forbidden_mode: u32) -> Result<Option<V
     Ok(Some(bytes))
 }
 
+/// How often a file replaced between its open and its inspection is reopened.
+const REPLACED_REOPENS: usize = 128;
+
 fn open_owned(path: &Path, forbidden_mode: u32) -> Result<Option<std::fs::File>> {
-    let fd = match rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let file = std::fs::File::from(fd);
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1,
-        "host accounting file {} is not a regular file with a single link",
+    for _ in 0..REPLACED_REOPENS {
+        let fd = match rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        // No link left: an atomic replace or a removal landed after the open,
+        // and the path now answers for whatever took its place.
+        if meta.nlink() == 0 {
+            continue;
+        }
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "host accounting file {} is not a regular file with a single link",
+            path.display()
+        );
+        ensure!(
+            meta.mode() & forbidden_mode == 0,
+            "host accounting file {path} has unsafe permissions {mode:04o}, which open it \
+             to group or others; restrict it to its owner (for example `chmod 600 {path}`)",
+            path = path.display(),
+            mode = meta.mode() & 0o7777
+        );
+        private_fs::require_current_owner(&meta)?;
+        return Ok(Some(file));
+    }
+    anyhow::bail!(
+        "host accounting file {} kept being replaced while it was opened",
         path.display()
-    );
-    ensure!(
-        meta.mode() & forbidden_mode == 0,
-        "host accounting file {path} has unsafe permissions {mode:04o}, which open it \
-         to group or others; restrict it to its owner (for example `chmod 600 {path}`)",
-        path = path.display(),
-        mode = meta.mode() & 0o7777
-    );
-    private_fs::require_current_owner(&meta)?;
-    Ok(Some(file))
+    )
 }
 
 pub(super) fn current_owner() -> Result<String> {
