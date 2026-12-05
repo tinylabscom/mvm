@@ -139,7 +139,6 @@ instead of typing it:
 | --- | --- |
 | `env://VAR` | the environment of this `mvmctl` |
 | `file:///abs/path` | a regular file, at most 64 KiB |
-| `keychain://service/account` | your OS keychain (macOS Keychain, Linux Secret Service) |
 | `op://vault/item/field` (or `op://vault/item/section/field`) | 1Password, through `op read` |
 | `bw://item/field` | Bitwarden, through `bw get <field> <item>`; the field is `password`, `username`, `notes` or `totp` |
 

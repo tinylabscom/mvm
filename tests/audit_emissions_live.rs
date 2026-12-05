@@ -108,9 +108,8 @@
 //!   CLI verb and on-disk action name are decoupled — `ls` →
 //!   `"list"`, `rm` → `"delete"` — so the negative tests also pin
 //!   the rename surface against accidental drift. The sandbox
-//!   sets `MVM_SECRET_STORE_BACKEND=file` so the test never
-//!   touches the OS keystore (no DBus / Keychain dependency on
-//!   any host).
+//!   runs against the file secret store under its own
+//!   `MVM_HOME`.
 //!
 //! ## Hermetic setup
 //!
@@ -195,18 +194,6 @@ impl AuditSandbox {
         // runner's own override doesn't leak into the subprocess.
         c.env("HOME", self.home_path())
             .env("MVM_HOME", self.mvm_root())
-            // Pin the file-backed secret store. The default
-            // (`default_secret_store`) auto-picks the OS keyring
-            // when reachable, which on Linux CI runners means the
-            // libsecret / Secret-Service path — and the `keyring`
-            // crate reports the backend reachable based on header
-            // availability, not a live `set_password` round-trip.
-            // CI runners with `libsecret` but no live Secret-Service
-            // daemon would otherwise fail every secret_* test with
-            // a socket-not-found error. Pinning `file` here makes
-            // the suite hermetic: no DBus, no keychain, no
-            // host-state dependency.
-            .env("MVM_SECRET_STORE_BACKEND", "file")
             // The update/download verbs fetch through `mvm-http`, which honours
             // `*_PROXY`. Tests point those at a loopback fixture, so pin
             // `no_proxy` to loopback: an inherited proxy on a dev box or CI
@@ -2323,7 +2310,6 @@ fn secret_put_emits_create_action_in_secret_audit_log() {
     let sandbox = AuditSandbox::new();
     let output = sandbox
         .mvmctl()
-        .env("MVM_SECRET_STORE_BACKEND", "file")
         .args([
             "secret",
             "put",

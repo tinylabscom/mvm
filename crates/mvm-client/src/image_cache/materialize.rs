@@ -1050,7 +1050,7 @@ mod tests {
         let keys_home = tempfile::tempdir().expect("keys tempdir");
         // The evidence builder loads (and may create) the host signing key;
         // point the whole mvm world at a scratch home so the test never
-        // touches the developer's real keyring.
+        // touches the developer's real home.
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(keys_home.path());
         let digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";

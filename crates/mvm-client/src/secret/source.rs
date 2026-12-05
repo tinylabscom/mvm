@@ -7,7 +7,6 @@
 //! | ---------------------------------- | ------------------------------------------- |
 //! | `env://VAR`                        | this process's environment                  |
 //! | `file:///abs/path`                 | a regular file, at most 64 KiB              |
-//! | `keychain://service/account`       | the operator's OS keychain                  |
 //! | `op://vault/item[/section]/field`  | 1Password, through `op read`                |
 //! | `bw://item/field`                  | Bitwarden, through `bw get <field> <item>`  |
 //!
@@ -34,8 +33,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use secrecy::ExposeSecret;
-
 use super::SecretValueInput;
 
 /// The most a source may yield. A credential is a few hundred bytes; a file or
@@ -50,9 +47,7 @@ const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 /// Why a source reference could not be used. Never carries a value.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
-    #[error(
-        "unrecognised secret source {0:?}; expected env://, file://, keychain://, op:// or bw://"
-    )]
+    #[error("unrecognised secret source {0:?}; expected env://, file://, op:// or bw://")]
     UnknownScheme(String),
     #[error("malformed secret source {reference:?}: {reason}")]
     Malformed {
@@ -120,7 +115,6 @@ impl BitwardenField {
 pub enum SecretSource {
     Env { var: String },
     File { path: PathBuf },
-    Keychain { service: String, account: String },
     OnePassword { reference: String },
     Bitwarden { item: String, field: BitwardenField },
 }
@@ -130,7 +124,6 @@ impl std::fmt::Display for SecretSource {
         match self {
             Self::Env { var } => write!(f, "env://{var}"),
             Self::File { path } => write!(f, "file://{}", path.display()),
-            Self::Keychain { service, account } => write!(f, "keychain://{service}/{account}"),
             Self::OnePassword { reference } => f.write_str(reference),
             Self::Bitwarden { item, field } => write!(f, "bw://{item}/{}", field.as_str()),
         }
@@ -170,19 +163,10 @@ impl std::str::FromStr for SecretSource {
                 path: path.to_path_buf(),
             });
         }
-        if let Some(rest) = reference.strip_prefix("keychain://") {
-            let (service, account) = rest
-                .split_once('/')
-                .ok_or_else(|| malformed("expected keychain://service/account"))?;
-            if !is_keychain_part(service) || !is_keychain_part(account) {
-                return Err(malformed(
-                    "service and account must be non-empty and printable, without `/`",
-                ));
-            }
-            return Ok(Self::Keychain {
-                service: service.to_string(),
-                account: account.to_string(),
-            });
+        if reference.starts_with("keychain://") {
+            return Err(malformed(
+                "keychain:// is not supported: mvm does not read the OS keychain; use env://, file://, op:// or bw://",
+            ));
         }
         if let Some(rest) = reference.strip_prefix("op://") {
             let segments: Vec<&str> = rest.split('/').collect();
@@ -226,10 +210,6 @@ fn is_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn is_keychain_part(part: &str) -> bool {
-    !part.is_empty() && !part.contains('/') && !part.chars().any(char::is_control)
 }
 
 /// A vault, item, section or field name as a password-manager CLI takes it.
@@ -327,15 +307,6 @@ impl SourceResolver {
                 reference: reference.clone(),
             })?,
             SecretSource::File { path } => read_file(path, &reference)?,
-            SecretSource::Keychain { service, account } => {
-                mvm_core::crypto::secret_store::read_os_keychain_item(service, account)
-                    .map_err(|e| SourceError::Read {
-                        reference: reference.clone(),
-                        detail: format!("{e:#}"),
-                    })?
-                    .expose_secret()
-                    .clone()
-            }
             SecretSource::OnePassword { reference: op_ref } => self.run_cli(
                 Cli::OnePassword,
                 &["read", "--no-newline", op_ref.as_str()],
@@ -555,6 +526,7 @@ fn finish_value(mut value: String, reference: &str) -> Result<String, SourceErro
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use secrecy::ExposeSecret;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -585,7 +557,6 @@ mod tests {
         for reference in [
             "env://ANTHROPIC_API_KEY",
             "file:///run/secrets/api",
-            "keychain://mvm-dev/anthropic",
             "op://Private/Anthropic/credential",
             "op://Private/Anthropic API/keys/credential",
             "bw://anthropic key/password",
@@ -602,8 +573,6 @@ mod tests {
             "env://A-B",
             "file://relative/path",
             "file:///etc/../etc/shadow",
-            "keychain://service-only",
-            "keychain:///account",
             "op://vault/item",
             "op://vault/item/field?attribute=otp",
             "op://vault/-item/field",
@@ -617,6 +586,17 @@ mod tests {
             "plain-value",
         ] {
             assert!(parse(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_keychain_reference_is_refused_with_the_reason() {
+        for reference in ["keychain://mvm-dev/anthropic", "keychain://service-only"] {
+            let err = parse(reference).unwrap_err().to_string();
+            assert!(
+                err.contains("does not read the OS keychain") && err.contains("op://"),
+                "{err}"
+            );
         }
     }
 

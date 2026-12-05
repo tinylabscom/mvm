@@ -55,19 +55,12 @@ fn compiler_does_not_link_authoring_or_execution_crates() {
 /// with the host signer and the bundler, which consume compiler output.
 ///
 /// `mvm-contract` links `ed25519-dalek` to verify audit logs, so the crate is in
-/// the tree; what the compiler must not do is reach a keystore or a TLS/PKI
+/// the tree; what the compiler must not do is reach a TLS/PKI
 /// stack, or name a signing key type in its own source.
 #[test]
 fn compiler_cannot_hold_or_use_a_signing_key() {
     let tree = dependency_tree();
-    for forbidden in [
-        "mvm-hostd",
-        "mvm-hostlib",
-        "keyring",
-        "ring",
-        "rcgen",
-        "rustls",
-    ] {
+    for forbidden in ["mvm-hostd", "mvm-hostlib", "ring", "rcgen", "rustls"] {
         assert!(
             !names_crate(&tree, forbidden),
             "compiler must not depend on key-custody crate {forbidden}:\n{tree}"

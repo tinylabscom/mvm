@@ -1063,12 +1063,11 @@ mod boot_preflight {
     use mvm_core::crypto::secret_binding::{
         BindingStore, FileBindingStore, SecretApproval, SecretBindingMeta,
     };
-    use mvm_core::crypto::secret_store::{BACKEND_ENV, FileSecretStore, default_secrets_dir};
+    use mvm_core::crypto::secret_store::{FileSecretStore, default_secrets_dir};
     use std::sync::Arc;
 
     fn fixture(parent_secrets: Vec<SecretBinding>) -> Fixture {
         let mut fixture = Fixture::new(parent_secrets);
-        fixture._env.set(BACKEND_ENV, "file");
         fixture._env.set("MVM_TENANT", "local");
         fixture
     }

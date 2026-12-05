@@ -25,13 +25,9 @@
 //! recorder is available, the same posture labels ride the chain-signed
 //! `secret.*` event.
 //!
-//! ## Backend choice
+//! ## Backend
 //!
-//! [`SecretService::local`] goes through the default store selection:
-//! - Auto store when the OS keystore is reachable: writes prefer
-//!   `KeyringSecretStore`, while reads/lists/deletes keep file-backed
-//!   secrets visible.
-//! - `FileSecretStore` everywhere else (CI Linux, headless hosts).
+//! [`SecretService::local`] stores values in the encrypted `FileSecretStore`.
 //!
 //! Tests inject temp-dir stores via [`SecretService::builder`] and
 //! [`run_using_service`].
@@ -81,8 +77,8 @@ pub(in crate::commands) enum SecretAction {
         #[arg(long, conflicts_with = "from")]
         value_file: Option<PathBuf>,
         /// Read the value from where it already lives on this host:
-        /// env://VAR, file:///abs/path, keychain://service/account,
-        /// op://vault/item/field or bw://item/field. Resolved once, now.
+        /// env://VAR, file:///abs/path, op://vault/item/field or
+        /// bw://item/field. Resolved once, now.
         #[arg(long, value_name = "REF", conflicts_with = "value")]
         from: Option<String>,
     },
@@ -156,8 +152,8 @@ pub(in crate::commands) enum SecretAction {
         #[arg(long, conflicts_with = "from")]
         value_file: Option<PathBuf>,
         /// Read the value from where it already lives on this host:
-        /// env://VAR, file:///abs/path, keychain://service/account,
-        /// op://vault/item/field or bw://item/field. Resolved once, now.
+        /// env://VAR, file:///abs/path, op://vault/item/field or
+        /// bw://item/field. Resolved once, now.
         #[arg(long, value_name = "REF", conflicts_with = "value")]
         from: Option<String>,
     },

@@ -642,7 +642,7 @@ one. Keyless (`<file>.sigstore.json`) signatures are produced in CI by
 | `mvmctl secret put <name>`                                | Store or replace a local secret using hidden interactive input when stdin is a terminal, or piped stdin otherwise                 |
 | `mvmctl secret put <name> --value -`                      | Store or replace a local secret from stdin                                                                                        |
 | `mvmctl secret put <name> --value-file <path>`            | Store or replace a local secret from a file                                                                                       |
-| `mvmctl secret put <name> --from <ref>`                   | Store a secret read on the host from `env://VAR`, `file:///path`, `keychain://service/account`, `op://vault/item/field` or `bw://item/field`. `set` takes `--from` too|
+| `mvmctl secret put <name> --from <ref>`                   | Store a secret read on the host from `env://VAR`, `file:///path`, `op://vault/item/field` or `bw://item/field`. `set` takes `--from` too|
 | `mvmctl secret put <name> --value <value>`                | Store or replace a local secret from an inline value. Avoid in interactive shells because the value may be saved in shell history |
 | `mvmctl secret set <name> --provider <provider>`          | Store a secret and bind it to a catalogued provider's destinations and auth type                                                  |
 | `mvmctl secret set <name> --host <host> --type <auth>`    | Store a secret and bind it to explicit destinations. Repeat `--host`; `*.` subdomain wildcards supported                          |
@@ -737,12 +737,10 @@ variable; a secret bound with `--host` uses its own name, uppercased. See
 
 Secret values are write-only through the CLI after storage: `get` is a presence
 check and never emits the raw value. Replace a secret by running `secret put`
-again with the same name. Local secret storage is encrypted at rest: the OS
-keyring backend stores values in the platform keystore, and the file fallback
-stores AES-256-GCM encrypted records with mode-0600 files and a mode-0600 local
-store key. Auto backend mode keeps file-backed secrets visible when the OS
-keyring is reachable, so a backend probe change cannot hide an existing secret.
-Legacy plaintext file records are refused; replace them with `secret put`.
+again with the same name. Local secret storage is encrypted at rest: the file
+store keeps AES-256-GCM encrypted records in mode-0600 files under a mode-0600
+local store key. `mvmctl` does not read or write the OS keychain, and a
+`keychain://` source is refused. Legacy plaintext file records are refused; replace them with `secret put`.
 Secret audit entries in `~/.mvm/audit/secrets.jsonl` record the operation
 metadata plus `secret_visibility: "write_only"` and
 `storage_security: "encrypted_at_rest"`; secret values are never logged.

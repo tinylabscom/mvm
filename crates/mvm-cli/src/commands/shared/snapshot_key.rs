@@ -38,7 +38,7 @@ mod tests {
         assert!(line.contains("/h/keys/local.key"), "{line}");
         assert!(line.contains("0600"), "{line}");
         assert_eq!(
-            provisioned_notice(&HostSnapshotKey::Existing(SnapshotKeySource::Keystore)),
+            provisioned_notice(&HostSnapshotKey::Existing(SnapshotKeySource::KeyFile)),
             None
         );
     }

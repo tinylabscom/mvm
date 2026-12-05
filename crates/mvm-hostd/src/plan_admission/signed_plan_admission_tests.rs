@@ -276,8 +276,7 @@ fn a_malformed_pin_refuses_admission() {
 
 #[test]
 fn a_plan_referencing_a_missing_keystore_secret_is_refused_without_spending_its_nonce() {
-    let (mut env, _home) = host_pinning(vec![pin_for("fleet-prod", &fleet_key())]);
-    env.set(mvm_core::crypto::secret_store::BACKEND_ENV, "file");
+    let (_env, _home) = host_pinning(vec![pin_for("fleet-prod", &fleet_key())]);
     let plan = PlanFixture::new()
         .tenant("fleet-tenant")
         .secrets(vec![mvm_core::plan::SecretBinding {
@@ -298,9 +297,9 @@ fn a_plan_referencing_a_missing_keystore_secret_is_refused_without_spending_its_
     };
 
     refused("an empty keystore must refuse");
-    store_secret(&mut env, "local", "openai");
+    store_secret("local", "openai");
     refused("another tenant's secret of the same name must not satisfy the plan");
 
-    store_secret(&mut env, "fleet-tenant", "openai");
+    store_secret("fleet-tenant", "openai");
     admit(&signed, &ledger).expect("the refusals left the nonce unspent");
 }

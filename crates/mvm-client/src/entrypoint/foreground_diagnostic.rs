@@ -12,19 +12,8 @@ const SCRIPT: &str = include_str!("foreground_diagnostic.sh");
 const OUTPUT_LIMIT: usize = 512 * 1024;
 const SYNTHETIC_SECRET: &str = "foreground-diagnostic-anthropic";
 
-fn require_file_secret_backend(selection: Option<&str>) -> Result<()> {
-    ensure!(
-        selection == Some("file"),
-        "diagnostic requires the private-home file secret backend"
-    );
-    Ok(())
-}
-
 fn prepared_synthetic_binding() -> Result<crate::admission::secrets::ResolvedPlanSecrets> {
     use secrecy::ExposeSecret as _;
-    // Require the explicit file selector before opening any secret service;
-    // unset/auto could consult the native credential store.
-    require_file_secret_backend(std::env::var("MVM_SECRET_STORE_BACKEND").ok().as_deref())?;
     let store = mvm_core::crypto::secret_store::default_secret_store();
     let value = store.get("local", SYNTHETIC_SECRET)?;
     ensure!(
@@ -518,14 +507,6 @@ fn native_claude_foreground_request_refusal() -> Result<()> {
     let report = observed?;
     eprintln!("{}", serde_json::to_string(&report)?);
     Ok(())
-}
-
-#[test]
-fn secret_backend_gate_refuses_native_and_automatic_selection() {
-    require_file_secret_backend(Some("file")).unwrap();
-    for selection in [None, Some("auto"), Some("keyring"), Some("FILE"), Some("")] {
-        assert!(require_file_secret_backend(selection).is_err());
-    }
 }
 
 #[test]

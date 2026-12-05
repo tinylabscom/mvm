@@ -631,7 +631,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(data.path());
-        crate::plan_admission::test_support::store_secret(&mut env, LOCAL_TENANT, "openai");
+        crate::plan_admission::test_support::store_secret(LOCAL_TENANT, "openai");
         let keys = tempfile::tempdir().unwrap();
 
         let rootfs = data.path().join("rootfs.ext4");

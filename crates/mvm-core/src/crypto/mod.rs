@@ -15,7 +15,7 @@ pub mod entrypoint_delegation;
 pub mod entrypoint_identity;
 pub mod image_verify;
 pub mod key_rotation;
-// Key-provider backends (env/file/OS keychain). Only the pure
+// Key-provider backends (env/file). Only the pure
 // `validate_shell_id` name validator is compiled for guests — the plan
 // manifest validator shares it; every stateful provider is host-state.
 pub mod keystore;

@@ -12,6 +12,11 @@ declined; the reasons are recorded so they are not re-derived.
 > measurements below that list them are kept as recorded. Likewise `gix` and
 > `gix-object` were removed with the in-tree Git object reader (see the
 > #4538 row); later dated measurements that list them are kept as recorded.
+>
+> Superseded in part: the `keyring` dependency and the `mvm-core/os-keyring`
+> feature were removed (the crate was built with no platform backend, so it
+> only ever resolved to its in-process mock store). The #4663 `keyring` row and
+> the dated inventory rows that list it are kept as recorded.
 
 ## Decisions
 
