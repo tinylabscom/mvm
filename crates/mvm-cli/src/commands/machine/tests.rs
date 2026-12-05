@@ -1171,7 +1171,7 @@ fn detach_resolves_to_an_auto_name_and_named_uses_the_given_name() {
     assert_ne!(auto, "web");
 }
 
-fn spec_fixture(name: &str) -> MachineSpec {
+pub(super) fn spec_fixture(name: &str) -> MachineSpec {
     MachineSpec {
         schema_version: MACHINE_SPEC_SCHEMA_VERSION,
         name: name.to_string(),

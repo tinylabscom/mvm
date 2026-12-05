@@ -313,7 +313,12 @@ fn start_machine_inner(
         SpecReconcile::Reuse => {}
     }
     if let Some(declared) = declared {
-        super::declared_volumes::attach_or_restore(&spec, previous.as_ref(), &declared)?;
+        super::declared_volumes::attach_or_restore(
+            &crate::commands::vm::volume::service(),
+            &spec,
+            previous.as_ref(),
+            &declared,
+        )?;
     }
     enforce_dev_init_profile(&spec.profile, &spec.init)?;
     enforce_persisted_volume_profile(&spec.profile, &spec.volumes)?;

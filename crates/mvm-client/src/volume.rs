@@ -51,6 +51,7 @@ pub use mvm_runtime::machine::persist::load_machine_spec;
 pub use service::{
     DenyAllHostEncryptionProbe, HostEncryptionProbe, LaunchPreparation, LocalVolumeService,
     SessionRelease, VolumeService, default_block_volume_root, probe_from_fn,
+    remove_empty_attachment_registry,
 };
 
 #[cfg(test)]
@@ -1560,6 +1561,17 @@ mod tests {
             format!("{error:#}").contains("is not a valid ext4 image"),
             "got: {error:#}"
         );
+    }
+
+    /// The catalog takes the same names the request builders do.
+    #[test]
+    fn catalog_volume_names_follow_the_volume_name_rule() {
+        let validate = super::lifecycle::validate_volume_name;
+        validate("input_data").expect("an underscore is allowed");
+        validate(&"a".repeat(63)).expect("63 characters fit");
+        for name in [&"a".repeat(64), "Input", "-input", ""] {
+            assert!(validate(name).is_err(), "{name:?} must be refused");
+        }
     }
 
     #[test]

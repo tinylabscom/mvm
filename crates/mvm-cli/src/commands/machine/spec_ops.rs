@@ -37,7 +37,12 @@ pub(super) fn create_machine(args: MachineCreateArgs) -> Result<()> {
         None
     };
     save_machine_spec(&spec, force)?;
-    declared_volumes::attach_or_restore(&spec, previous.as_ref(), &declared)?;
+    declared_volumes::attach_or_restore(
+        &crate::commands::vm::volume::service(),
+        &spec,
+        previous.as_ref(),
+        &declared,
+    )?;
     mvm_core::audit_emit!(
         ConfigChange,
         vm: &spec.name,

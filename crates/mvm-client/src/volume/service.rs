@@ -723,6 +723,25 @@ fn detach_locked(owner: &str, guest_path: &str, lock: &FileLock) -> Result<Attac
     Ok(attachment_record(owner, &dropped))
 }
 
+/// Remove `owner`'s attachment registry file when it holds no attachment, so
+/// a machine whose creation was rolled back leaves no registry behind. A
+/// registry with entries (registrations made before the machine existed) is
+/// kept.
+pub fn remove_empty_attachment_registry(owner: &str) -> Result<()> {
+    validate_vm_name(owner).with_context(|| format!("invalid VM name: {owner:?}"))?;
+    let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
+    if !VolumeMountRegistry::load(owner)?.is_empty() {
+        return Ok(());
+    }
+    let path = VolumeMountRegistry::path_for(owner);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What settling a transient attempt's receipt did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionRelease {
