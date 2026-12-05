@@ -84,6 +84,20 @@ been detached, `machine start` refuses until `machine start --manifest`
 reattaches it. Every other command that builds
 or launches from a manifest (`machine build`, `machine run`, `run` and the
 rest), and the SDK launch paths, refuse a manifest that declares volumes.
+`machine create` needs an explicit machine name when the manifest declares
+volumes; it does not generate one, because the volumes are named after it.
+
+A declared volume costs time and disk in proportion to its declared size, not
+to what the guest has written: `machine create` formats and encrypts the whole
+image, `machine start` decrypts all of it and `machine stop` re-encrypts all of
+it. While the machine runs the host holds about twice the declared size (the
+sealed archive and the plaintext), briefly about three times while
+`machine stop` writes the new archive.
+
+Projects scaffolded by an older `mvmctl init` contain `data_disk = "0"`, and
+some carry a `[dev]` table with `volumes`. Neither key exists any more, so such
+a manifest no longer parses: delete those lines and declare volumes in the
+top-level `volumes` list.
 
 :::caution[Flush before machine stop]
 On HVF, `machine stop` does not ask the guest to flush before the VM is
@@ -93,8 +107,10 @@ volume, declared or attached by hand, can be lost or left corrupted across a
 stop. A plain `sync` does not help: the workload seccomp profile denies it and
 it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
 inside the guest before `machine stop`, for example
-`mvmctl machine exec web -- sync /data/state.db`. This flow has not been
-verified on Firecracker either.
+`mvmctl machine exec web -- sync /data/state.db`. Ad-hoc `machine exec` is not
+granted under the `standard` profile, so a machine created with `--profile
+standard` relies on its workload to `fsync` what it writes before the stop.
+This flow has not been verified on Firecracker either.
 :::
 
 Each field's owner:

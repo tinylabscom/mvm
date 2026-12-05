@@ -67,7 +67,18 @@ declared volume the encrypted managed volume `<machine>_<name>`, here
 must grant writable disk images, so `restrictive` refuses. Only `machine
 create` and `machine start --manifest` accept `volumes`; `machine build`,
 `machine run`, `run` and the SDK launch paths refuse a manifest that declares
-them.
+them. A machine that declares volumes needs an explicit name: `machine create
+--manifest mvm.toml` without one is refused, because a generated name would
+leave the volumes under a name nobody knows.
+
+Cost scales with the declared size, not with what the guest has written. A
+declared volume is one encrypted image of its full size: `machine create`
+formats and encrypts it, `machine start` decrypts all of it and `machine stop`
+encrypts all of it again. Those commands take longer as the declared size
+grows, and the host needs free space of about twice the declared size while
+the machine runs (the sealed archive and the plaintext image), and about
+three times briefly while `machine stop` writes the new archive. Declare what
+the workload needs, not a generous round number.
 
 The volume's lifetime is not the machine's:
 
@@ -104,8 +115,17 @@ volume, declared or attached by hand, can be lost or left corrupted across a
 stop. A plain `sync` does not help: the workload seccomp profile denies it and
 it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
 inside the guest before `machine stop`, for example
-`mvmctl machine exec web -- sync /data/state.db`. This flow has not been
-verified on Firecracker either.
+`mvmctl machine exec web -- sync /data/state.db`. That needs ad-hoc
+`machine exec`, which the `standard` profile does not grant: a machine created
+with `--profile standard` cannot be flushed from outside, so its workload
+itself must `fsync` what it writes before the machine is stopped. This flow has not been verified on Firecracker either.
+:::
+
+:::note[Projects scaffolded before volumes moved into mvm.toml]
+Older `mvmctl init` scaffolds wrote `data_disk = "0"`, and some projects carry
+a `[dev]` table with `volumes`. Both keys are gone and the manifest no longer
+parses with them: delete those lines, and declare any volume the project needs
+in the top-level `volumes` list instead.
 :::
 
 ## Managed encrypted volume
