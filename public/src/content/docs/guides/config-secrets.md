@@ -63,7 +63,7 @@ A managed secret stays on the host; the guest holds a placeholder. The model is:
 1. Store the value and bind it to its destinations with
    `mvmctl secret set <name> --provider <provider>` (or `--host <host>
    --type <type>` for an uncatalogued destination). `--from op://…`,
-   `bw://…`, `keychain://…`, `env://…` or `file://…` reads the value from
+   `bw://…`, `env://…` or `file://…` reads the value from
    where it already lives instead of a prompt.
 2. Bind it to a run with `--secret <name>[:HOST,...]` on `mvmctl run` or
    `mvmctl machine run`, declare it for every run of a project in `mvm.toml`'s

@@ -244,17 +244,6 @@ fn repeated_native_construction_shares_the_bounded_lane_without_store_access() {
 }
 
 #[test]
-fn dedicated_native_feature_does_not_flip_the_legacy_keyring_factory() {
-    let entry = keyring::Entry::new_with_target(
-        "mvm-tenant-secrets",
-        "com.tinylabs.mvm.test.factory-selection",
-        "no-store-operation",
-    )
-    .unwrap();
-    assert!(entry.get_credential().is::<keyring::mock::MockCredential>());
-}
-
-#[test]
 fn competing_enrollment_never_overwrites_the_winner() {
     let store = MemoryStore::default();
     let first = IdentityClient::start(Box::new(store.clone())).unwrap();

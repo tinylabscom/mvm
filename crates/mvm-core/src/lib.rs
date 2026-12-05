@@ -6,15 +6,6 @@
 // `deny` (not `forbid`) so `util::test_env` can carry the one narrow
 // unsafe carve-out for process-wide env mutation in tests.
 
-// `os-keyring` only adds the OS keychain provider inside `host-state`
-// modules, so without `host-state` it compiles the keyring dependency into
-// the closure with no code able to use it.
-#[cfg(all(feature = "os-keyring", not(feature = "host-state")))]
-compile_error!(
-    "feature `os-keyring` is inert without `host-state`: the only keychain provider lives in \
-     host-state-gated modules; fix: also enable `host-state`, or drop `os-keyring`"
-);
-
 pub mod action;
 pub mod admission_durability;
 pub mod arch;

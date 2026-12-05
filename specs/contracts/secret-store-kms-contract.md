@@ -11,14 +11,12 @@ broader custody direction; this document narrows it to the tenant secret store.
 
 The seam is `mvm_core::crypto::secret_store::SecretStore`: `put`, `get`,
 `delete` and `list` over `(tenant, name)`, with values carried as `SecretBox`.
-Two local providers implement it.
+One local provider implements it.
 
 - `FileSecretStore`: one AES-256-GCM record per secret at
   `<base>/<tenant>/<name>` (mode 0600, directories 0700), encrypted under a
   per-base 32-byte key file created once with mode 0600 and refused if the mode
   differs.
-- `KeyringSecretStore` (`os-keyring` feature): OS keystore entry per secret,
-  with a name index beside it.
 
 Operator commands reach the store through `mvm-client`; the host-side
 substitution endpoint in `mvm-hostd` is the only other reader. No provider shells out, and no provider receives a value
@@ -40,9 +38,6 @@ The local providers add no remote or cloud dependency.
 
 - `FileSecretStore`: `aes-gcm` (AEAD), `zeroize` and `rand`, all unconditional
   `mvm-core` dependencies.
-- `KeyringSecretStore`: the `keyring` crate, optional in `mvm-core` and enabled
-  only by the `os-keyring` feature, so the file provider and the guest closure
-  do not carry it.
 
 The associated-data change (#4928) touched only
 `crates/mvm-core/src/crypto/secret_store.rs`: it passes existing arguments to
@@ -61,8 +56,8 @@ Production construction sites of `FileSecretStore`, and readers of the
 | `mvm-hostd::keyholder::resolver` | resolves a reference to a value through `Arc<dyn SecretStore>` |
 | `mvm-hostd::jailer` | names the store key path (`file_store_key_path_for_base`) |
 
-`KeyringSecretStore` has no caller outside `mvm-core`; it is reached only
-through `default_secret_store`.
+`default_secret_store` is `FileSecretStore` over the default secrets directory;
+there is no other provider and no backend selector.
 
 Tests in `mvm-core` (`crypto::secret_store::tests`, run with
 `--features host-state`): the file provider is covered by
@@ -76,15 +71,8 @@ Tests in `mvm-core` (`crypto::secret_store::tests`, run with
 `file_list_returns_sorted_names`, `file_list_returns_empty_for_unknown_tenant`,
 `file_rejects_unsafe_tenant_id`, `file_rejects_unsafe_secret_name`,
 `file_put_creates_tenant_dir_at_0700` and `file_put_creates_secret_at_0600`.
-The keyring and selection path is covered by
-`auto_store_reads_file_backed_secret_when_keyring_misses`,
-`auto_store_lists_file_backed_secret_when_keyring_index_is_empty`,
-`persistence_keyring_put_refuses_entry_local_storage`,
-`persistence_auto_put_survives_store_recreation`,
-`keyring_index_round_trips_through_save_load`,
-`keyring_index_is_empty_when_missing`, `keyring_entry_validates_tenant_and_name`
-and `default_secret_store_returns_some_impl`. The module's filtered run passed
-20 tests; that is a count of this module, not of the consumers.
+A secret already on disk stays readable through the default store, covered by
+`default_store_reads_a_secret_the_file_store_already_holds`.
 
 Consumers exercise the file provider through their own tests, which build
 `FileSecretStore::with_dir` over a temporary directory: `mvm-client`
@@ -137,7 +125,7 @@ A KMS provider protects the data key; it does not hold secret values.
   identity mechanism and the credential source need reviewed scope before
   implementation; nothing in this contract chooses them.
 - **Failure.** Unreachable, throttled, denied and key-disabled are distinct
-  typed errors. None degrades to the file or keyring provider, and a failed
+  typed errors. None degrades to the file provider, and a failed
   unwrap never returns partial or cached-stale plaintext as success. A bounded
   in-memory data-key cache is permitted only with an explicit lifetime, and is
   zeroized on drop.

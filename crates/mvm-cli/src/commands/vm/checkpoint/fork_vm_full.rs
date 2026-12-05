@@ -1041,7 +1041,6 @@ mod tests {
         let mut env = mvm_core::util::test_env::TestEnv::new();
         let home = tempfile::tempdir().unwrap();
         env.isolate_mvm_home(home.path());
-        env.set(mvm_core::crypto::secret_store::BACKEND_ENV, "file");
 
         let declared = vec![SecretBinding {
             name: "STRIPE_KEY".to_string(),

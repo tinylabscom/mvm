@@ -20,7 +20,7 @@ mvm-vmm = { workspace = true, features = ["fc", "hvf", "libkrun", "qemu"] }
 # `egress-ca`: `network_endpoint_spawn::build_egress_tls_delivery`
 # mints the per-VM name-constrained intermediate (`crypto::egress_ca`) so the
 # guest can trust host-terminated bound-host TLS. Sync (rcgen/ring), no tokio.
-mvm-core = { workspace = true, features = ["egress-ca", "host-state", "os-keyring"] }
+mvm-core = { workspace = true, features = ["egress-ca", "host-state"] }
 mvm-agentd.workspace = true
 # Builder orchestration and pure ext4 materialization are unconditional in
 # mvm-build; the overlay-aware admission gate is called from every backend's

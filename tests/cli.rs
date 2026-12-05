@@ -2680,7 +2680,7 @@ fn secret_set_help_and_parser_cover_every_injection_mode() {
         ("path-key", "bearer", "url_path"),
         ("basic-key", "basic", "basic_auth"),
     ] {
-        let stored = isolated_secret_mvmctl(home.path())
+        let stored = isolated_mvmctl(home.path())
             .args([
                 "secret",
                 "set",
@@ -2702,7 +2702,7 @@ fn secret_set_help_and_parser_cover_every_injection_mode() {
             String::from_utf8_lossy(&stored.stderr)
         );
     }
-    let listed = isolated_secret_mvmctl(home.path())
+    let listed = isolated_mvmctl(home.path())
         .args(["secret", "ls"])
         .output()
         .expect("run mvmctl secret ls");
@@ -2714,19 +2714,11 @@ fn secret_set_help_and_parser_cover_every_injection_mode() {
     }
 }
 
-/// An isolated `mvmctl` whose secrets live in the file store, so nothing
-/// reaches the operator's keychain.
-fn isolated_secret_mvmctl(home: &std::path::Path) -> Command {
-    let mut command = isolated_mvmctl(home);
-    command.env("MVM_SECRET_STORE_BACKEND", "file");
-    command
-}
-
 /// A secret the host has never stored refuses the run before anything boots.
 #[test]
 fn run_with_an_unknown_secret_refuses_before_boot() {
     let home = tempfile::tempdir().unwrap();
-    let out = isolated_secret_mvmctl(home.path())
+    let out = isolated_mvmctl(home.path())
         .args(["run", "--secret", "never-stored", "--", "true"])
         .output()
         .expect("run mvmctl run");
@@ -2744,7 +2736,7 @@ fn run_with_an_unknown_secret_refuses_before_boot() {
 #[test]
 fn run_with_a_destination_outside_the_binding_refuses_before_boot() {
     let home = tempfile::tempdir().unwrap();
-    let stored = isolated_secret_mvmctl(home.path())
+    let stored = isolated_mvmctl(home.path())
         .args([
             "secret",
             "set",
@@ -2762,7 +2754,7 @@ fn run_with_a_destination_outside_the_binding_refuses_before_boot() {
         String::from_utf8_lossy(&stored.stderr)
     );
 
-    let out = isolated_secret_mvmctl(home.path())
+    let out = isolated_mvmctl(home.path())
         .args([
             "run",
             "--secret",
