@@ -65,8 +65,11 @@ both is an error.
 Each `volumes` entry declares a persistent volume as `NAME:/GUEST:SIZE`. It
 takes no host path and no mode. The guest path must pass the guest mount
 allow-list (for example `/work` or `/data`), the size must be at least 1 MiB,
-and names and guest paths must be unique. `machine create` does not create or
-attach declared volumes yet: it refuses a manifest that has any.
+names and guest paths must be unique, and one guest path cannot sit inside
+another. Declared volumes are not created or attached yet, so every command
+that builds or launches from a manifest (`machine build`, `machine run`,
+`machine create`, `machine start --manifest` and the rest), and the SDK
+launch paths, refuse a manifest that has any.
 
 Each field's owner:
 
@@ -81,7 +84,7 @@ Each field's owner:
 | `gpu` | mvmctl — enable the remoted CUDA/NVML plane | Optional |
 | `gpu_device` | mvmctl — pin the VM to one host GPU ordinal | Optional; implies `gpu = true` |
 | `[dev].init` | mvmctl — future dev-only init hook | Parsed, start fails closed today |
-| `volumes` | mvmctl — declared persistent volumes | Optional; `machine create` refuses them today |
+| `volumes` | mvmctl — declared persistent volumes | Optional; builds and launches refuse them today |
 | `[policy]` | mvmctl — the authored policy profile and groups a run of this project resolves; `--policy` replaces it. See [Policy and profiles](/guides/policy-and-profiles/) | Optional |
 | `name` | mvmctl — display in `ls`, optional S3 channel key | Optional |
 

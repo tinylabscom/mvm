@@ -1727,7 +1727,7 @@ fn create_refuses_a_manifest_with_declared_volumes() {
         .expect_err("declared volumes are refused")
         .to_string();
     assert!(
-        message.contains("declared volumes are not supported by machine create yet"),
+        message.contains("declared volumes are not supported yet"),
         "{message}"
     );
 }

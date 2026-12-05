@@ -518,15 +518,22 @@ impl Manifest {
                 ));
             }
         }
-        let mut names = BTreeSet::new();
-        let mut guests = BTreeSet::new();
-        for volume in &self.volumes {
-            if !names.insert(volume.name.as_str()) {
-                return Err(anyhow!("duplicate volume name {:?}", volume.name.as_str()));
-            }
-            // `Path` ordering ignores `.` and repeated separators.
-            if !guests.insert(Path::new(&volume.guest)) {
-                return Err(anyhow!("duplicate volume guest path {:?}", volume.guest));
+        for (index, volume) in self.volumes.iter().enumerate() {
+            for earlier in &self.volumes[..index] {
+                if earlier.name == volume.name {
+                    return Err(anyhow!("duplicate volume name {:?}", volume.name.as_str()));
+                }
+                let (first, second) = (Path::new(&earlier.guest), Path::new(&volume.guest));
+                if first == second {
+                    return Err(anyhow!("duplicate volume guest path {:?}", volume.guest));
+                }
+                if first.starts_with(second) || second.starts_with(first) {
+                    return Err(anyhow!(
+                        "nested volume guest paths {:?} and {:?}",
+                        earlier.guest,
+                        volume.guest
+                    ));
+                }
             }
         }
         if let Some(name) = self.name.as_deref() {
@@ -541,6 +548,21 @@ impl Manifest {
                     .with_context(|| format!("invalid `[secrets.{name}].hosts` entry {host:?}"))?;
             }
         }
+        Ok(())
+    }
+
+    /// Refuse declared volumes. Every path that builds or launches from a
+    /// manifest calls this: nothing creates or attaches them yet.
+    ///
+    /// # Errors
+    ///
+    /// The manifest declares at least one volume.
+    pub fn refuse_declared_volumes(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.volumes.is_empty(),
+            "declared volumes are not supported yet; remove `volumes` from {}",
+            path.display()
+        );
         Ok(())
     }
 

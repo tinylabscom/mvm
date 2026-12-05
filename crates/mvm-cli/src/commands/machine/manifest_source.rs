@@ -21,17 +21,13 @@ pub(super) fn load_machine_manifest_source(arg: &Path) -> Result<MachineManifest
         .with_context(|| format!("resolving machine manifest {}", arg.display()))?;
     let manifest = Manifest::read_file(&manifest_path)
         .with_context(|| format!("reading machine manifest {}", manifest_path.display()))?;
+    manifest.refuse_declared_volumes(&manifest_path)?;
     let routes = manifest.network.routes.clone();
     let workflow = manifest.machine_workflow().ok_or_else(|| {
         anyhow!(
             "machine create --manifest requires an image-backed manifest; flake-backed manifests belong to `mvmctl machine run --flake`"
         )
     })?;
-    anyhow::ensure!(
-        workflow.volumes.is_empty(),
-        "declared volumes are not supported by machine create yet; remove `volumes` from {}",
-        manifest_path.display()
-    );
     let project =
         mvm_client::policy_profiles::ProjectPolicy::from_manifest(&manifest_path, &manifest);
     Ok(MachineManifestSource {

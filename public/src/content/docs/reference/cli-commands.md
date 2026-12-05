@@ -1954,8 +1954,8 @@ device with no upstream route or presents no NIC device at all. When the named s
 manifest, `machine create --manifest`
 persists the manifest's `net`, `[network].allow_hosts`, `cpus`, `mem`,
 `mem_initial`, and `[dev].init` fields into the durable
-machine spec. A manifest that declares `volumes` is refused, because
-`machine create` does not create or attach them yet. `dev.init` currently requires
+machine spec. Declared `volumes` are not created or attached yet, so every
+command that builds or launches from a manifest refuses one that has any. `dev.init` currently requires
 `--profile dev` or `--profile permissive`; standard/prod-like profiles refuse
 it. Initialization uses the original guest connection without holding the
 machine's lifecycle lock, so operator stop is not blocked by a hung init

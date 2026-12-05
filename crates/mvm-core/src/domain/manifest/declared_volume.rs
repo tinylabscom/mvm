@@ -2,6 +2,7 @@
 //! It carries no host path: the host decides where the bytes live.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +17,8 @@ use crate::volume::VolumeName;
 #[serde(try_from = "String", into = "String")]
 pub struct DeclaredVolume {
     pub name: VolumeName,
-    /// Guest mount point, admitted by the guest mount allow-list.
+    /// Guest mount point, admitted by the guest mount allow-list and stored
+    /// without `.` components or repeated separators.
     pub guest: String,
     pub size_mib: u32,
 }
@@ -34,6 +36,11 @@ impl FromStr for DeclaredVolume {
         let name = VolumeName::new(name).with_context(|| format!("invalid volume {spec:?}"))?;
         let guest =
             validate_mount_path(guest).with_context(|| format!("invalid volume {spec:?}"))?;
+        let guest = Path::new(&guest)
+            .components()
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned();
         let size_mib =
             parse_human_size(size).with_context(|| format!("invalid volume size in {spec:?}"))?;
         if size_mib == 0 {
@@ -162,6 +169,31 @@ mod tests {
                 .expect_err("duplicates are refused");
             assert!(format!("{error:#}").contains(wanted), "{error:#}");
         }
+    }
+
+    #[test]
+    fn guest_path_is_stored_normalized() {
+        for spec in ["a:/data/./x:1G", "a:/data//x/:1G"] {
+            let volume: DeclaredVolume = spec.parse().expect("parses");
+            assert_eq!(volume.guest, "/data/x", "{spec}");
+        }
+    }
+
+    #[test]
+    fn manifest_refuses_nested_guest_paths() {
+        for volumes in [
+            "\"a:/work:1G\", \"b:/work/src:1G\"",
+            "\"a:/work/src:1G\", \"b:/work/./:1G\"",
+        ] {
+            let error = Manifest::from_toml_str(&format!("volumes = [{volumes}]\n"))
+                .expect_err("nested mounts are refused");
+            assert!(
+                format!("{error:#}").contains("nested volume guest paths"),
+                "{error:#}"
+            );
+        }
+        Manifest::from_toml_str("volumes = [\"a:/data/work:1G\", \"b:/data/work-src:1G\"]\n")
+            .expect("a shared name prefix is not nesting");
     }
 
     #[test]
