@@ -78,7 +78,9 @@ nothing here deletes data: `mvmctl machine volume` manages the volumes themselve
 A volume is sealed again after it is attached. `machine start` unlocks the
 machine's declared volumes just in time and seals them again when the machine
 stops or the start fails; a volume you attached by hand still has to be
-unlocked with `mvmctl machine volume unlock` first. Every other command that builds
+unlocked with `mvmctl machine volume unlock` first. If a declared volume has
+been detached, `machine start` refuses until `machine start --manifest`
+reattaches it. Every other command that builds
 or launches from a manifest (`machine build`, `machine run`, `run` and the
 rest), and the SDK launch paths, refuse a manifest that declares volumes.
 

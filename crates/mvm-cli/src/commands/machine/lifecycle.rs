@@ -265,6 +265,30 @@ fn init_then_reacquire(
     Ok(lifecycle)
 }
 
+/// Save the spec `machine start` resolved and, when the start named a source,
+/// attach the volumes it declares (reattaching any detached by hand).
+pub(super) fn save_start_spec(
+    spec: &MachineSpec,
+    action: &SpecReconcile,
+    declared: Option<&[mvm_core::manifest::DeclaredVolume]>,
+) -> Result<()> {
+    let previous = load_machine_spec(&spec.name).ok();
+    match action {
+        SpecReconcile::Create => save_machine_spec(spec, false)?,
+        SpecReconcile::Recreate { .. } => overwrite_machine_spec(spec)?,
+        SpecReconcile::Reuse => {}
+    }
+    if let Some(declared) = declared {
+        super::declared_volumes::attach_or_restore(
+            &crate::commands::vm::volume::service(),
+            spec,
+            previous.as_ref(),
+            declared,
+        )?;
+    }
+    Ok(())
+}
+
 fn start_machine_inner(
     args: MachineStartArgs,
     lifecycle: Option<&MachineLifecycleLock>,
@@ -306,20 +330,7 @@ fn start_machine_inner(
             }
         }
     }
-    let previous = load_machine_spec(&args.name).ok();
-    match action {
-        SpecReconcile::Create => save_machine_spec(&spec, false)?,
-        SpecReconcile::Recreate { .. } => overwrite_machine_spec(&spec)?,
-        SpecReconcile::Reuse => {}
-    }
-    if let Some(declared) = declared {
-        super::declared_volumes::attach_or_restore(
-            &crate::commands::vm::volume::service(),
-            &spec,
-            previous.as_ref(),
-            &declared,
-        )?;
-    }
+    save_start_spec(&spec, &action, declared.as_deref())?;
     enforce_dev_init_profile(&spec.profile, &spec.init)?;
     enforce_persisted_volume_profile(&spec.profile, &spec.volumes)?;
     let effective_hypervisor = super::runtime::effective_hypervisor(args.hypervisor.as_deref());

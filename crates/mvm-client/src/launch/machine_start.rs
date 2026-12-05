@@ -243,6 +243,31 @@ pub fn start_machine_spec(
     start_machine_spec_in_lifecycle(spec, host, params, &lifecycle)
 }
 
+/// `spec`'s volumes, leased through `host`. Refused first when a volume the
+/// spec declares is no longer attached: booting without it would hand the
+/// workload an empty directory where its data belongs.
+pub fn prepare_start_volumes(
+    spec: &mp::MachineSpec,
+    host: &dyn StartHost,
+) -> Result<LaunchPreparation> {
+    if !spec.declared_volumes.is_empty() {
+        use crate::volume::VolumeService as _;
+        let attached = crate::volume::LocalVolumeService::new().list_attachments(&spec.name)?;
+        if let Some(missing) = spec
+            .declared_volumes
+            .iter()
+            .find(|declared| !attached.iter().any(|record| &record.volume == *declared))
+        {
+            bail!(
+                "machine {name:?} declares volume {missing:?} but it is not attached; run \
+                 `mvmctl machine start {name} --manifest <mvm.toml>` to reattach it",
+                name = spec.name
+            );
+        }
+    }
+    host.prepare_volumes(&spec.name, &spec.volumes)
+}
+
 /// Start under the same transition that checked and stopped a predecessor.
 pub fn start_machine_spec_in_lifecycle(
     spec: &mp::MachineSpec,
@@ -348,8 +373,7 @@ pub fn start_machine_spec_in_lifecycle(
     // start without leaving a lease behind.
     let secrets =
         crate::admission::secrets::resolve_machine_secrets(&spec.name, &*host.secret_service()?)?;
-    let prepared_volumes = host
-        .prepare_volumes(&spec.name, &spec.volumes)
+    let prepared_volumes = prepare_start_volumes(spec, host)
         .context("resolving registered local volumes before admission")?;
     let workload_dir = persistent_workload_dir(spec);
     let start_params = PersistentImageStartParams {
@@ -924,6 +948,34 @@ mod tests {
             assert!(!prepared.volumes[0].read_only, "{profile}");
             // Dropped uncommitted, so the next profile can take the lease.
         }
+    }
+
+    /// A start refuses, before any lease, when a declared volume was detached
+    /// by hand; while it is attached the embedder leases it.
+    #[test]
+    fn a_detached_declared_volume_refuses_the_start() {
+        use crate::volume::VolumeService as _;
+        let home = crate::volume::test_support::TestVolumeHome::new();
+        register_writable_managed_volume(&home);
+        let mut machine = spec("web");
+        machine.declared_volumes = vec!["state".to_string()];
+        let host = EmbedderStartHost::new(None, "standard");
+        let prepared = prepare_start_volumes(&machine, &host).expect("attached");
+        assert_eq!(prepared.volumes.len(), 1);
+        drop(prepared);
+
+        crate::volume::test_support::service()
+            .detach("web", "/data/state")
+            .expect("detach");
+        let message = format!(
+            "{:#}",
+            prepare_start_volumes(&machine, &host).expect_err("detached")
+        );
+        assert!(
+            message.contains("declares volume \"state\" but it is not attached"),
+            "{message}"
+        );
+        assert!(message.contains("--manifest"), "{message}");
     }
 
     /// `restrictive` grants no writable disk image, and a profile name that

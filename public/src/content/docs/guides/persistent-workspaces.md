@@ -89,9 +89,10 @@ that follows it. Which lock that is depends on who unlocked it:
 - **Just-in-time unlock** happens when a library or SDK start (`LocalBackend`,
   the host library) finds a registered volume locked, and when `mvmctl machine
   start` (or `restart`) finds one of the machine's declared `volumes` locked.
-  `machine start` leaves any other locked volume refused. The start unlocks it,
-  holds the attachment lease for the life of the machine, and re-seals it when
-  that lease is released at stop. It re-seals only what it unlocked itself.
+  The start unlocks it, holds the attachment lease for the life of the machine,
+  and re-seals it when that lease is released at stop. It re-seals only what it
+  unlocked itself. `machine start` still refuses any other locked volume, and
+  refuses to boot when a declared volume is no longer attached.
 - **A refused or failed start** re-seals every volume it unlocked just in time
   before it returns, including the ones unlocked before the refusal, and
   releases its leases. A volume you unlocked explicitly is left unlocked.

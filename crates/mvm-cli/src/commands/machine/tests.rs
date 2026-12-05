@@ -1765,6 +1765,55 @@ fn create_attaches_declared_volumes_and_rm_keeps_them() {
     assert_eq!(volumes[0].created_at, created_at);
 }
 
+/// A declared volume detached by hand refuses a plain `machine start`
+/// instead of booting without it, and `machine start --manifest` reattaches
+/// it so the next start leases it.
+#[test]
+fn a_hand_detached_declared_volume_refuses_start_until_manifest_reattaches() {
+    use mvm_client::launch::machine_start::prepare_start_volumes;
+    use mvm_client::volume::VolumeService as _;
+
+    let _state = IsolatedMachineState::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = declared_volume_manifest(dir.path());
+    create_machine(create_args_from_manifest(&manifest, None)).expect("create");
+    crate::commands::vm::volume::service()
+        .detach("web", "/data")
+        .expect("hand detach");
+
+    let plain = start_args_with_create_flags("web", MachineStartCreateFlags::default());
+    let (spec, action, declared) = super::lifecycle::resolve_start_spec(&plain).expect("plain");
+    super::lifecycle::save_start_spec(&spec, &action, declared.as_deref()).expect("save");
+    let host = super::lifecycle::CliStartHost::for_spec(&spec, false);
+    let message = match prepare_start_volumes(&spec, &host) {
+        Ok(_) => panic!("a detached declared volume must refuse the start"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        message.contains("machine \"web\" declares volume \"web_data\" but it is not attached"),
+        "{message}"
+    );
+    assert!(
+        message.contains("mvmctl machine start web --manifest"),
+        "{message}"
+    );
+
+    let with_manifest = start_args_with_create_flags(
+        "web",
+        MachineStartCreateFlags {
+            manifest: Some(manifest.display().to_string()),
+            ..MachineStartCreateFlags::default()
+        },
+    );
+    let (spec, action, declared) =
+        super::lifecycle::resolve_start_spec(&with_manifest).expect("manifest");
+    super::lifecycle::save_start_spec(&spec, &action, declared.as_deref()).expect("reattach");
+    assert_eq!(declared_volume_state("web").1, ["web_data:/data"]);
+    let host = super::lifecycle::CliStartHost::for_spec(&spec, false);
+    let prepared = prepare_start_volumes(&spec, &host).expect("reattached volume leases");
+    assert_eq!(prepared.volumes.len(), 1);
+}
+
 /// A profile that grants no writable disk image refuses declared volumes,
 /// and the refusal leaves neither a machine nor a volume behind.
 #[test]
@@ -4718,14 +4767,9 @@ fn machine_start_unlocks_only_declared_volumes_just_in_time() {
     assert!(message.contains("is locked"), "{message}");
 
     spec.declared_volumes = vec!["state".to_string()];
-    let started = std::time::Instant::now();
     let prepared = super::lifecycle::CliStartHost::for_spec(&spec, false)
         .prepare_volumes("web", &[])
         .expect("declared volume unlocks just in time");
-    eprintln!(
-        "just-in-time unlock of a 3 MiB volume: {:?}",
-        started.elapsed()
-    );
     assert_eq!(prepared.volumes.len(), 1);
     assert_eq!(encryption(), EncryptionState::Unlocked);
     drop(prepared);
