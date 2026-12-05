@@ -401,6 +401,7 @@ fn a_build_without_an_image_checkout_names_where_the_sources_live() {
     assert!(refusal.contains("$MVM_IMAGES_DIR"), "{refusal}");
     assert!(refusal.contains("tinylabscom/mvm-images"), "{refusal}");
     assert!(!refusal.contains("nix/images"), "{refusal}");
+    assert!(!refusal.contains("sibling"), "{refusal}");
 }
 
 #[test]

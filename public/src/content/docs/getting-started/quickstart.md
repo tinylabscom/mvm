@@ -90,8 +90,8 @@ host dependencies. For an interactive shell, boot a workload instead — see
 :::note
 The builder image (~200MB) is downloaded and verified against the image lock
 on first use. It is built locally only when an `mvm-images` checkout is
-selected, through `MVM_IMAGES_DIR` or a clone beside this one: image
-construction lives in that repository.
+selected with `MVM_IMAGES_DIR` and `MVM_ALLOW_LOCAL_BUILDER_BUILD=1` is set:
+image construction lives in that repository.
 :::
 
 ## 3. Day-to-Day Commands
