@@ -1309,15 +1309,9 @@ fn build_machine_spec(inputs: MachineSpecInputs<'_>) -> Result<MachineSpec> {
 impl MachineCreateArgs {
     /// The spec to save, and the volumes its manifest declares.
     fn into_spec(self) -> Result<(MachineSpec, Vec<DeclaredVolume>)> {
-        // Auto-generate a name when `NAME` is omitted, mirroring `machine run
-        // -d` (`create_machine` prints the chosen name).
-        let name = match self.name {
-            Some(name) => {
-                validate_machine_name(&name)?;
-                name
-            }
-            None => auto_machine_name(),
-        };
+        if let Some(name) = &self.name {
+            validate_machine_name(name)?;
+        }
         let manifest_source = match (self.image.is_none(), self.manifest.as_deref()) {
             (_, Some(arg)) => Some(load_machine_manifest_source(Path::new(arg))?),
             (true, None) => Some(load_machine_manifest_source(Path::new(".")).with_context(
@@ -1334,6 +1328,17 @@ impl MachineCreateArgs {
         let declared = workflow
             .map(|workflow| workflow.volumes.clone())
             .unwrap_or_default();
+        // Auto-generate a name when `NAME` is omitted, mirroring `machine run
+        // -d` (`create_machine` prints the chosen name). Declared volumes are
+        // named after the machine, so a generated name would strand them.
+        let name = match self.name {
+            Some(name) => name,
+            None if !declared.is_empty() => bail!(
+                "the manifest declares volumes, which are named after the machine; \
+                 give it a name: mvmctl machine create <name> --manifest <path>"
+            ),
+            None => auto_machine_name(),
+        };
         let mut spec = build_machine_spec(MachineSpecInputs {
             name: &name,
             image: self.image.as_deref(),

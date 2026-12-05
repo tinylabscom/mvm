@@ -1765,6 +1765,22 @@ fn create_attaches_declared_volumes_and_rm_keeps_them() {
     assert_eq!(volumes[0].created_at, created_at);
 }
 
+/// A generated name would strand the declared volumes under a name nobody
+/// knows, so `machine create` asks for one instead of creating anything.
+#[test]
+fn create_without_a_name_refuses_declared_volumes() {
+    let _state = IsolatedMachineState::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut args = create_args_from_manifest(&declared_volume_manifest(dir.path()), None);
+    args.name = None;
+
+    let error = format!("{:#}", create_machine(args).expect_err("refused"));
+    assert!(error.contains("declares volumes"), "{error}");
+    assert!(error.contains("machine create <name>"), "{error}");
+    let (volumes, _) = declared_volume_state("web");
+    assert!(volumes.is_empty(), "nothing created: {volumes:?}");
+}
+
 /// A declared volume detached by hand refuses a plain `machine start`
 /// instead of booting without it, and `machine start --manifest` reattaches
 /// it so the next start leases it.
