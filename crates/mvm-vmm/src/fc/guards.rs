@@ -55,20 +55,34 @@ impl FirecrackerGuard {
 /// The cleanup script for an orphaned Firecracker in `dir`; every path is
 /// quoted, since `dir` derives from the VM name.
 fn orphan_cleanup_script(dir: &str) -> String {
+    orphan_cleanup_script_at(dir, "/proc")
+}
+
+fn orphan_cleanup_script_at(dir: &str, proc_root: &str) -> String {
     use crate::host::shell::shell_quote as q;
     let pid = q(&format!("{dir}/fc.pid"));
     let old_pid = q(&format!("{dir}/.fc-pid"));
+    let identity = q(&format!("{dir}/{}", super::idle_pool::FC_IDENTITY_FILE));
+    let proc_root = q(proc_root);
     let socket = q(&super::fc_api_socket_path(dir));
-    // A pid marker goes only once its process has: a signal that was ignored
-    // leaves the marker saying the machine may still be running.
+    // A pid marker is a bare number that may have been recycled, so only the
+    // process whose start time the identity record names is signalled. The
+    // marker goes only once no process holds its pid; otherwise it keeps
+    // saying the machine may still be running.
     format!(
         r#"
+                ours() {{
+                    start=$(sed 's/^.*) //' {proc_root}/"$1"/stat 2>/dev/null | cut -d' ' -f20)
+                    [ -n "$start" ] && [ "$(cat {identity} 2>/dev/null)" = "$1 $start" ]
+                }}
                 reap() {{
-                    kill "$1" 2>/dev/null || return 0
+                    kill -0 "$1" 2>/dev/null || return 0
+                    ours "$1" || return 1
+                    kill "$1" 2>/dev/null
                     tries=0
                     while kill -0 "$1" 2>/dev/null; do
                         tries=$((tries + 1))
-                        [ "$tries" -eq 20 ] && kill -9 "$1" 2>/dev/null
+                        [ "$tries" -eq 20 ] && ours "$1" && kill -9 "$1" 2>/dev/null
                         [ "$tries" -ge 40 ] && return 1
                         sleep 0.05
                     done
@@ -235,8 +249,102 @@ mod tests {
 
 #[cfg(test)]
 mod script_tests {
-    use super::orphan_cleanup_script;
+    use super::{orphan_cleanup_script, orphan_cleanup_script_at};
     use crate::host::shell::shell_quote;
+    use std::path::Path;
+    use std::process::Child;
+
+    /// A live child that ignores `SIGTERM`, ready to be signalled.
+    fn stubborn_child(dir: &Path) -> Child {
+        let ready = dir.join("ready");
+        let child = mvm_core::env_hygiene::helper_command("sh")
+            .args(["-c", "trap '' TERM; : > \"$1\"; exec sleep 30", "sh"])
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child
+    }
+
+    /// A process table under `dir` saying `pid` started at `start`.
+    fn proc_with_start(dir: &Path, pid: u32, start: u64) -> String {
+        let entry = dir.join("proc").join(pid.to_string());
+        std::fs::create_dir_all(&entry).unwrap();
+        let skipped = "0 ".repeat(18);
+        std::fs::write(
+            entry.join("stat"),
+            format!("{pid} (a) b) S {skipped}{start} 0\n"),
+        )
+        .unwrap();
+        dir.join("proc").display().to_string()
+    }
+
+    fn clean_up(dir: &Path, proc_root: &str) {
+        let status = mvm_core::env_hygiene::helper_command("sh")
+            .args([
+                "-c",
+                &orphan_cleanup_script_at(&dir.display().to_string(), proc_root),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn the_orphan_cleanup_signals_only_the_process_its_identity_record_names() {
+        for identity in [None, Some("{pid} 100"), Some("1{pid} 200"), Some("{pid}")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = stubborn_child(dir.path());
+            let pid = child.id();
+            // The live process started at 200: whatever else was recorded, it
+            // is not the one this launch started.
+            let proc_root = proc_with_start(dir.path(), pid, 200);
+            let marker = dir.path().join("fc.pid");
+            std::fs::write(&marker, pid.to_string()).unwrap();
+            if let Some(record) = identity {
+                let record = record.replace("{pid}", &pid.to_string());
+                std::fs::write(dir.path().join("fc.identity"), record).unwrap();
+            }
+
+            // `SIGKILL` is what the stubborn child cannot ignore, so surviving
+            // the cleanup means it was never escalated against.
+            clean_up(dir.path(), &proc_root);
+            let exited = child.try_wait().unwrap().is_some();
+            let kept = marker.exists();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            assert!(!exited, "{identity:?}: an unconfirmed process was killed");
+            assert!(kept, "{identity:?}: nothing proves the machine is gone");
+        }
+    }
+
+    #[test]
+    fn the_orphan_cleanup_removes_the_marker_once_the_confirmed_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = stubborn_child(dir.path());
+        let pid = child.id();
+        let proc_root = proc_with_start(dir.path(), pid, 200);
+        let marker = dir.path().join("fc.pid");
+        std::fs::write(&marker, pid.to_string()).unwrap();
+        std::fs::write(dir.path().join("fc.identity"), format!("{pid} 200\n")).unwrap();
+        // Firecracker is reparented and reaped at once; do the same.
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+
+        clean_up(dir.path(), &proc_root);
+        let kept = marker.exists();
+        let status = reaper.join().unwrap();
+
+        assert!(!status.success(), "the child was escalated against");
+        assert!(!kept, "an exited process leaves no marker");
+    }
 
     /// The marker is what says a machine may still be running, so it outlives
     /// any Firecracker the cleanup could not make exit.
@@ -294,6 +402,7 @@ mod script_tests {
             for part in [
                 shell_quote(&format!("{v}/fc.pid")),
                 shell_quote(&format!("{v}/.fc-pid")),
+                shell_quote(&format!("{v}/fc.identity")),
                 shell_quote(&crate::fc::fc_api_socket_path(v)),
             ] {
                 assert!(rest.contains(&part), "{part} missing from {script}");
