@@ -3,7 +3,9 @@
 Status: **Preparatory contract and test model; no process host, positive
 factory, protocol version or native mechanism is enabled.** The owner chose
 the persistent invoking-user per-VM direction for detached production on
-2026-12-04 ([#6234](https://github.com/tinylabscom/mvm/issues/6234)).
+2026-12-04, then approved a separately monitored per-VM watchdog and
+conditional unsupported-host refusal
+([#6234](https://github.com/tinylabscom/mvm/issues/6234)).
 ADR-061 §"Decision record 022" records the process-model amendment; this
 contract's executable test model exists at
 `crates/mvm-client/tests/fc_owner_contract.rs`, but the production owner
@@ -20,11 +22,14 @@ HVF owner approval does not qualify Firecracker's implementation.
 
 ## Proposed boundary
 
-One invoking-user Linux process would host one typed client lifecycle and create
-the original Firecracker process. CLI and Studio would use the same library
-service, not execute mvmctl or replay CLI arguments. No new crate, privileged
-service, generic backend framework or broker/host-agent role reuse is proposed.
-Executable packaging and identity must be reviewed before launch wiring.
+One invoking-user Linux owner process would host one typed client lifecycle
+and create the original Firecracker process. One separate, invoking-user
+watchdog per VM would confirm its owner-death observer and generation-scoped
+cgroup termination authority **before Firecracker is created**. CLI and Studio
+would use the same library service, not execute mvmctl or replay CLI arguments.
+No new crate, privileged service, generic backend framework or
+broker/host-agent role reuse is proposed. Both role executables' packaging
+and identities must be reviewed before launch wiring.
 
 The live owner must retain admission, final configuration, original frozen boot
 inputs, volume/runtime leases, output and independent errors through uncertainty.
@@ -47,7 +52,8 @@ It must not fabricate Exec/Sync success or a successful execution receipt.
 | Disconnect | Before detach commitment, request bounded cancellation. After commitment, disconnect does not implicitly cancel detached execution. |
 | Cancel/stop | Serialize with activation/dispatch and remain serviceable under slow output or guest I/O. Use the original owner; pre-execution or uncertain cleanup uses abort, never successful completion. |
 | Result ACK | Acknowledge delivery of the exact terminal revision only. Early/stale ACK refuses; repeated delivery cannot repeat cleanup or audit sealing. |
-| Owner death | Keep generation-bound quarantine. No original-owner reconstruction, automatic restart, generation replacement or numeric-PID cleanup. |
+| Owner death | The already armed watchdog requests cgroup-wide cessation for only that generation. Keep quarantine until cessation and holder cleanup are independently established. No original-owner reconstruction, automatic restart, generation replacement or numeric-PID cleanup. |
+| Watchdog loss | Before birth, refuse. After birth, the live owner makes a bounded stop attempt through the original handle and closes effect holders; failure to confirm cessation or cleanup remains unknown and quarantined. A lost watchdog cannot be replaced by a persisted PID or silently ignored. |
 
 Record quarantine durably before native effects. All volume reuse, image deletion,
 generation replacement and automatic restart must honor it. Only the original
@@ -79,7 +85,7 @@ or local-key fallback is permitted. Missing reviewed services refuse activation.
 
 ## Native containment prerequisites
 
-Both the host and FC must be bounded from birth under the invoking UID. No
+The owner, watchdog and FC must be bounded from birth under the invoking UID. No
 sudo, shell, setpriv, systemd-run, post-spawn cgroup move or privilege escalation
 qualifies. Missing delegated cgroup/controller/kernel support refuses before birth.
 
@@ -88,11 +94,22 @@ review, not an existing factory. It would retain an original pidfd and reap
 responsibility, not reconstruct a `std::process::Child`. Native boundary safety,
 descriptor lifetime and actual permission/controller support require review.
 
-Parent-death signaling alone is not qualified containment. The creation-to-arming
-race, spawning-thread lifetime, exec transitions, descendants and bounded cessation
-must be closed by the selected mechanism and demonstrated on Linux. Frontend death
-must not kill a deliberately detached host. Quarantine is a refusal record, not
-execution containment or terminal evidence.
+The watchdog must be confirmed armed before Firecracker is created, retain a
+pre-opened generation-bound cgroup kill authority, and monitor the original
+owner's death without a saved-PID lookup. An already-born idle or preloaded
+warm VM cannot gain qualifying custody from a later claim. The owner must
+monitor watchdog death and keep stop intake serviceable under slow guest I/O.
+After native birth, watchdog loss requires a bounded stop attempt through the
+original handle and effect-holder cleanup. Their creation-to-arming and
+simultaneous-death races, descendants, effect holders outside the VM cgroup,
+watchdog authority loss and bounded cessation require a reviewed failure
+policy and Linux witness. Parent-death signaling alone is not qualified
+containment. Frontend death must not kill a deliberately detached owner.
+Quarantine is a refusal record, not execution containment or terminal evidence.
+Once the proposed owner path is implemented, new production launches will
+refuse before birth if these prerequisites cannot be established. Today's
+direct-drive production path remains unchanged and does not establish the
+audit-failure stop; development also remains best-effort.
 
 The following qualification ceilings are proposals, not approved defaults or
 measurements. Signed policy/operator ceilings can only narrow them.

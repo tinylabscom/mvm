@@ -1072,6 +1072,25 @@ stops under those failures before claiming the production guarantee. A later
 successful append or duplicate report cannot cancel a latched stop.
 Development workloads continue with incomplete evidence.
 
+The owner also has one separately monitored, invoking-user per-VM watchdog.
+Its owner-death observer and generation-scoped cgroup kill handle are confirmed
+armed **before Firecracker is created**; a previously born idle or warm VM
+cannot acquire that custody retroactively. If the watchdog is lost before
+birth, refuse; after birth, the owner attempts a bounded stop through its
+original handle and closes effect holders. Unconfirmed cessation or cleanup
+remains unknown and quarantined. Neither a watchdog notification nor a cgroup
+kill request is evidence of original-process exit, reap, effect-holder cleanup
+or successful audit closure. Parent-death signaling may add defense in depth but
+is not this guarantee by itself. Once this owner path is implemented, a new
+production launch will refuse before native birth when the required delegated
+cgroup, birth-time placement, original handle or watchdog arming is unavailable;
+there is no PID-marker or detached-shell fallback on that path. This is
+conditional unsupported-host behavior, not a blanket refusal on healthy hosts.
+Today’s direct-drive production path remains unchanged and does not satisfy
+the stop guarantee. The watchdog's own failure, simultaneous loss, cold/warm
+latency and per-VM density cost still need a native witness and security review
+before any stop claim.
+
 Review the owner's executable/source/signing identity, independently scoped
 key-holder operations, same-principal control authentication, birth-time
 containment and owner-death recovery before wiring the new role. Refuse a
