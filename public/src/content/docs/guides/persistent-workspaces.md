@@ -76,7 +76,8 @@ The volume's lifetime is not the machine's:
   [Lifetimes](#lifetimes-unlock-attach-release-relock)). If a declared volume
   has been detached by hand, `machine start` refuses until `machine start
   --manifest` reattaches it.
-- **Edits.** Creating the machine again from the manifest reattaches the same
+- **Edits.** Creating the existing machine again from the manifest
+  (`machine create web --manifest mvm.toml --force`) reattaches the same
   volume. A changed size is refused: a declared volume cannot grow or shrink.
   Dropping a declaration detaches the volume and keeps it.
 - **Removal.** `machine rm` detaches the machine's declared volumes and keeps
@@ -94,6 +95,18 @@ mvmctl machine volume rm web_data --yes
 `volume unmount`), while it is attached or leased, while it has snapshots, and
 for host-backed volumes. See the
 [CLI reference](/reference/cli-commands/) for the full rules.
+
+:::caution[Flush before machine stop]
+On HVF, `machine stop` does not ask the guest to flush before the VM is
+stopped. From reading the code (not observed), libkrun, QEMU and
+apple-container behave the same way. Recent writes to any writable managed
+volume, declared or attached by hand, can be lost or left corrupted across a
+stop. A plain `sync` does not help: the workload seccomp profile denies it and
+it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
+inside the guest before `machine stop`, for example
+`mvmctl machine exec web -- sync /data/state.db`. This flow has not been
+verified on Firecracker either.
+:::
 
 ## Managed encrypted volume
 

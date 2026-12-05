@@ -71,7 +71,8 @@ Feature: Volumes declared in mvm.toml
     Then the command exits with code 1
     And the error output contains "declares it; remove the machine or the declaration first"
     When I run mvmctl in the isolated mvm home with "machine volume unmount web /data"
-    And I run mvmctl in the isolated mvm home with "machine volume rm web_data --yes"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine volume rm web_data --yes"
     Then the command exits with code 1
     And the error output contains "declares it; remove the machine or the declaration first"
     When I run mvmctl in the isolated mvm home with "machine rm web --yes"
@@ -93,7 +94,7 @@ Feature: Volumes declared in mvm.toml
     Then the command exits with code 0
     When I run mvmctl in an isolated live home with "machine start bdd-declared"
     Then the command exits with code 0
-    When I execute shell command "printf declared-persisted > /data/marker && sync" in machine "bdd-declared"
+    When I execute shell command "printf declared-persisted > /data/marker && sync /data/marker" in machine "bdd-declared"
     Then the command exits with code 0
     When I run mvmctl in the isolated mvm home with "machine stop bdd-declared --yes"
     Then the command exits with code 0

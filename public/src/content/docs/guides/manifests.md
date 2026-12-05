@@ -71,7 +71,8 @@ another.
 `machine create` (and `machine start --manifest`) creates each declared volume
 on the host as the encrypted managed volume `<machine>_<name>`, for example `web_data`, and attaches it read-write at
 its guest path. The profile must grant writable disk images, so `restrictive`
-refuses. Creating the machine again reattaches the same volume; a changed size
+refuses. Creating the existing machine again (`machine create --force`)
+reattaches the same volume; a changed size
 is refused. Dropping a declaration detaches the volume and keeps it, and
 `machine rm` detaches the machine's declared volumes and keeps them too, so
 nothing here deletes data: `mvmctl machine volume` manages the volumes themselves.
@@ -83,6 +84,18 @@ been detached, `machine start` refuses until `machine start --manifest`
 reattaches it. Every other command that builds
 or launches from a manifest (`machine build`, `machine run`, `run` and the
 rest), and the SDK launch paths, refuse a manifest that declares volumes.
+
+:::caution[Flush before machine stop]
+On HVF, `machine stop` does not ask the guest to flush before the VM is
+stopped. From reading the code (not observed), libkrun, QEMU and
+apple-container behave the same way. Recent writes to any writable managed
+volume, declared or attached by hand, can be lost or left corrupted across a
+stop. A plain `sync` does not help: the workload seccomp profile denies it and
+it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
+inside the guest before `machine stop`, for example
+`mvmctl machine exec web -- sync /data/state.db`. This flow has not been
+verified on Firecracker either.
+:::
 
 Each field's owner:
 
