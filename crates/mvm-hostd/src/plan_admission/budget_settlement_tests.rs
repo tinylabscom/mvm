@@ -140,3 +140,18 @@ fn an_unconfirmed_rollback_keeps_its_hold() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_start_that_may_still_hold_a_vmm_keeps_its_hold() {
+    for (tail, start) in &TAILS[..2] {
+        let launch = Launch::on(MockBackend::new().with_uncertain_native_start());
+        let error = start(&launch).expect_err("the native start is unconfirmed");
+        let admitted = launch.budget_is_free();
+        mvm_runtime::backend::reap_uncertain_native_start_failure_for_test(error);
+        assert!(
+            admitted.is_err(),
+            "{tail}: a possibly live child stays counted"
+        );
+    }
+}
