@@ -402,6 +402,17 @@ impl ColdHvfBootFailure {
         Ok(())
     }
 
+    /// Whether the VMM process this launch spawned is gone, as seen on the child
+    /// handle it kept. An exit is not rollback proof: custody stays retained.
+    pub fn vmm_exited(&mut self) -> bool {
+        match &mut self.custody_mut().outcome {
+            FailedLaunchOutcome::NeverLaunched | FailedLaunchOutcome::ConfirmedRollback(_) => true,
+            FailedLaunchOutcome::Unconfirmed { child, .. } => {
+                matches!(child.try_wait(), Ok(Some(_)))
+            }
+        }
+    }
+
     /// Borrow only the actual authenticated rollback outcome already held.
     pub fn confirmed_exit(&mut self) -> Option<&crate::host::hvf_stop::ConfirmedExit> {
         match &self.custody_mut().outcome {
@@ -497,6 +508,15 @@ impl ColdHvfOwner {
 
     pub fn open(&mut self) -> Result<()> {
         self.inner_mut().open()
+    }
+
+    /// Whether this owner's VMM child has exited. Not authenticated stop proof.
+    pub fn vmm_exited(&self) -> bool {
+        self.inner()
+            .vm
+            .owned
+            .as_ref()
+            .is_some_and(crate::host::hvf_stop::OwnedInstance::child_exited)
     }
 
     pub fn validate_live(&self) -> Result<()> {
@@ -788,6 +808,40 @@ impl ColdNativeCustody {
 
 #[cfg(test)]
 mod tests {
+    /// A rollback that could not adopt the child keeps it, so only that handle
+    /// can say whether its VMM is gone.
+    #[test]
+    fn a_failed_launch_reports_the_exit_of_the_child_it_kept() {
+        let child = mvm_core::env_hygiene::helper_command("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let mut failure = super::ColdHvfBootFailure {
+            error: Some(anyhow::anyhow!("exited before adoption")),
+            custody: Some(Box::new(std::sync::Mutex::new(
+                super::FailedLaunchCustody {
+                    outcome: super::FailedLaunchOutcome::Unconfirmed {
+                        child,
+                        vm_name: "kept-child".into(),
+                    },
+                    supporting: Vec::new(),
+                },
+            ))),
+        };
+
+        assert!(!failure.vmm_exited(), "a running child is not gone");
+        // SAFETY: the pid names the child this test spawned and still owns.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !failure.vmm_exited() {
+            assert!(std::time::Instant::now() < deadline, "exit never observed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let failure = failure.into_released_error();
+        assert!(failure.is_err(), "an exit alone is not rollback proof");
+    }
+
     use super::super::tests::{sample_paths, spec_with};
     use super::super::{KernelImage, PID_FILE_NAME, relay_supervisor_config};
     use super::*;

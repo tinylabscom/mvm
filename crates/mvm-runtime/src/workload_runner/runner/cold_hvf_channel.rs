@@ -261,6 +261,20 @@ impl ColdHvfChannel {
             .validate_live()
     }
 
+    /// Whether the VMM process this owner spawned is gone, observed on the
+    /// owner's own child handle. This is not authenticated stop proof, so it
+    /// releases no custody. Unknown reads as running.
+    pub fn vmm_exited(&mut self) -> bool {
+        let Some(custody) = self.custody.as_mut() else {
+            return true;
+        };
+        match (&custody.native, &mut custody.failed_boot) {
+            (Some(native), _) => native.vmm_exited(),
+            (None, Some(failed)) => failed.vmm_exited(),
+            (None, None) => false,
+        }
+    }
+
     /// Consume only a preparation that never acquired native custody, or whose
     /// failed boot already retained an actual confirmed rollback outcome.
     /// A live/uncertain owner is returned intact; this performs no stop.

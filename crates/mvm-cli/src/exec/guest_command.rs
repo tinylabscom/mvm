@@ -104,6 +104,22 @@ pub fn transient_run_dev_console(pty: bool, image_sealed: bool) -> bool {
 /// directory of its own under `/tmp`; that directory goes too, or every such
 /// run leaves one behind.
 pub(crate) fn remove_transient_state_dir(staging_dir: &str) {
+    // A start or stop that failed may have left the VMM running, or a detached
+    // launcher about to become it, and this dir is the only way left to find,
+    // stop and count it.
+    use mvm_vmm::host::process_liveness::{
+        SCOPE_LAUNCHER_PID_FILE, pid_file_has_live_process, state_dir_has_live_process,
+    };
+    let dir = std::path::Path::new(staging_dir);
+    if state_dir_has_live_process(dir)
+        || pid_file_has_live_process(&dir.join(SCOPE_LAUNCHER_PID_FILE))
+    {
+        tracing::warn!(
+            dir = staging_dir,
+            "transient state dir kept: its machine may still be running"
+        );
+        return;
+    }
     if let Err(e) =
         mvm_runtime::vm::reconcile::remove_fallback_socket_dir(std::path::Path::new(staging_dir))
     {
@@ -619,6 +635,38 @@ mod tests {
             !socket_dir.exists(),
             "the fallback socket dir must be removed"
         );
+    }
+
+    /// A failed or unconfirmed stop leaves the VMM running; its markers are
+    /// then the only way to find, stop and count it.
+    #[test]
+    fn remove_transient_state_dir_keeps_the_dir_of_a_live_machine() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("vm");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("hvf.pid"), std::process::id().to_string()).unwrap();
+
+        remove_transient_state_dir(&dir.to_string_lossy());
+
+        assert!(dir.join("hvf.pid").exists());
+    }
+
+    /// A detached launcher that has not written its marker yet still becomes
+    /// the VMM.
+    #[test]
+    fn remove_transient_state_dir_keeps_the_dir_of_a_live_launcher() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("vm");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("scope-launcher.pid"),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+
+        remove_transient_state_dir(&dir.to_string_lossy());
+
+        assert!(dir.join("scope-launcher.pid").exists());
     }
 
     #[test]

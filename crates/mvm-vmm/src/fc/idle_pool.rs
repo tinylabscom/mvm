@@ -589,6 +589,14 @@ fn move_files(
         origin_dir.join(API_SOCKET).to_string_lossy().as_bytes(),
     )
     .context("recording the claimed process's original socket")?;
+    // Linked, not moved: a hand-over that fails below still stops the process
+    // through the entry's record.
+    let identity = state_dir.join(FC_IDENTITY_FILE);
+    remove_if_present(&identity)?;
+    if claimed.join(FC_IDENTITY_FILE).exists() {
+        std::fs::hard_link(claimed.join(FC_IDENTITY_FILE), &identity)
+            .context("recording the claimed process's identity")?;
+    }
     std::fs::rename(claimed.join(PID_FILE), state_dir.join(PID_FILE))
         .context("moving the pid marker")?;
     Ok(())
@@ -1330,9 +1338,16 @@ mod tests {
         // probe, so the hand-over is driven past it directly.
         std::fs::write(claimed.join(PID_FILE), "1").unwrap();
         std::fs::write(state.path().join(SPAWN_SCOPE_FILE), "stale.scope").unwrap();
+        // A failed launch signals only a pid its state dir's record confirms.
+        std::fs::write(claimed.join(FC_IDENTITY_FILE), "1 7\n").unwrap();
+        std::fs::write(state.path().join(FC_IDENTITY_FILE), "9 9\n").unwrap();
         let api = state.path().join(API_SOCKET);
 
         move_files(&claimed, &origin, state.path(), &api).expect("moved");
+        assert_eq!(
+            std::fs::read_to_string(state.path().join(FC_IDENTITY_FILE)).unwrap(),
+            "1 7\n"
+        );
 
         assert!(
             std::os::unix::net::UnixStream::connect(&api).is_ok(),
