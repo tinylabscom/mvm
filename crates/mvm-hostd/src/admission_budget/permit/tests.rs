@@ -1271,3 +1271,62 @@ fn a_charge_record_that_cannot_be_renamed_into_place_fails_the_start() {
         .collect();
     assert!(leftovers.is_empty(), "no temp file is left: {leftovers:?}");
 }
+
+/// A `sleep` standing in for a VMM this process spawned, and its marker text.
+fn own_vmm() -> (std::process::Child, String) {
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let identity =
+        mvm_vmm::host::network_endpoint_spawn::EndpointPid::of_child(child.id()).render();
+    (child, identity)
+}
+
+/// Kill `child` and wait for it to exit without reaping it.
+fn leave_unreaped(child: &mut std::process::Child) {
+    child.kill().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while mvm_vmm::host::process_liveness::pid_is_alive(child.id() as i32) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child never exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn write_marker(home: &Path, name: &str, file: &str, text: &str) {
+    let directory = mvm_core::config::vm_state_dir_at(home, name);
+    mvm_core::config::create_private_dir(&directory).unwrap();
+    atomic_io::write_private(&directory.join(file), text.as_bytes()).unwrap();
+}
+
+#[test]
+fn a_failed_launch_whose_vmm_is_an_unreaped_child_releases_its_hold() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = dispatched(home.path(), "first");
+    let (mut vmm, identity) = own_vmm();
+    write_marker(home.path(), "first", "hvf.pid", &identity);
+    leave_unreaped(&mut vmm);
+    let settled = permit.settle_failed_launch("first");
+    drop(permit);
+    let next = HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge());
+    vmm.wait().unwrap();
+    settled.unwrap();
+    next.unwrap();
+}
+
+#[test]
+fn a_running_hold_whose_vmm_exited_unreaped_is_retired() {
+    let home = tempfile::tempdir().unwrap();
+    let permit = dispatched(home.path(), "first");
+    let (mut vmm, identity) = own_vmm();
+    write_marker(home.path(), "first", "hvf.pid", &identity);
+    permit.record_started("first").unwrap();
+    drop(permit);
+    leave_unreaped(&mut vmm);
+    let next = HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge());
+    vmm.wait().unwrap();
+    next.unwrap();
+}

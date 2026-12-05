@@ -108,9 +108,9 @@ pub(super) fn owner_is_confirmed_dead(owner: &str) -> bool {
     let Some(record) = EndpointPid::parse(owner) else {
         return false;
     };
-    // SAFETY: signal zero only observes this positive process ID.
-    if unsafe { libc::kill(record.pid, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    // An exited child its parent has not reaped is dead too.
+    if !mvm_vmm::host::process_liveness::pid_is_alive(record.pid) {
+        return true;
     }
     let current = EndpointPid::of_child(record.pid as u32);
     matches!((record.started, current.started), (Some(old), Some(now)) if old != now)
