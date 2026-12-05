@@ -1,5 +1,6 @@
-use anyhow::Result;
-use mvm_core::plan::ExecutionPlan;
+use anyhow::{Context, Result};
+use mvm_core::crypto::secret_store::default_secret_store;
+use mvm_core::plan::{ExecutionPlan, SecretSource};
 
 /// Run the host-interface preflight for this plan through the local adapter.
 ///
@@ -13,9 +14,9 @@ use mvm_core::plan::ExecutionPlan;
 /// that call this, the grant ceiling (`admit_grants`) and the host-budget
 /// reservation (`reserve_plan_budget`, or `verify_plan_resources` against a
 /// pre-held permit) bound resources first. Secret bindings are checked before
-/// admission by the client launch paths (`bind_approval`), and inside hostd
-/// only for a bundle's required secret slots; the fleet-signed path does not
-/// yet check that referenced keystore secrets exist.
+/// admission by the client launch paths (`bind_approval`), and inside hostd for
+/// a bundle's required secret slots and, on every admission path, for the
+/// presence of each referenced keystore secret (`require_keystore_secrets`).
 pub(super) fn admit_host_interface(plan: &ExecutionPlan) -> Result<()> {
     use mvm_core::host_interface::{
         Assurance, HostInterface, LaunchRequest, local::LocalHostInterface, store,
@@ -49,6 +50,34 @@ pub(super) fn admit_host_interface(plan: &ExecutionPlan) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a plan referencing a keystore secret this host does not hold under
+/// the plan's tenant. Only names are listed; no value is read. A resolver that
+/// holds values off-host would have to change this check.
+pub(super) fn require_keystore_secrets(plan: &ExecutionPlan) -> Result<()> {
+    let mut wanted = plan
+        .secrets
+        .iter()
+        .filter_map(|binding| match &binding.source {
+            SecretSource::Keystore { address } => Some(address),
+            SecretSource::External { .. } => None,
+        })
+        .peekable();
+    if wanted.peek().is_none() {
+        return Ok(());
+    }
+    let tenant = &plan.tenant.0;
+    let stored = default_secret_store()
+        .list(tenant)
+        .with_context(|| format!("listing keystore secrets for tenant {tenant:?}"))?;
+    for address in wanted {
+        anyhow::ensure!(
+            stored.contains(address),
+            "secret {address:?} is missing from the keystore for tenant {tenant:?}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn mvm_home_path() -> std::path::PathBuf {
     std::path::PathBuf::from(mvm_core::config::mvm_home())
 }
@@ -63,7 +92,6 @@ pub(super) fn load_gate_and_admit(
     mvm_contract::protocol::mailbox::ExecutionEpoch,
     mvm_core::host_interface::epoch_gate::CommandGate,
 )> {
-    use anyhow::Context;
     let epoch = mvm_contract::protocol::mailbox::ExecutionEpoch::new(plan.execution_epoch)
         .context("the plan carries a zero execution epoch")?;
     let gate = mvm_core::host_interface::epoch_gate::CommandGate::load_at(home)?;

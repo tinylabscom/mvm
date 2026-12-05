@@ -74,7 +74,7 @@ Every entry, with what it keeps and why it exists:
 | Entry | Obligations retained | Reason / exit |
 | --- | --- | --- |
 | `arrayref` | `LICENSE`, `ORIGIN.toml` (revision and file digests) | Registry releases yanked; pins reviewed 0.3.9 for BLAKE3. Exit: registry package restored. |
-| `notify-8.2.0`, `io-extras-0.19.0` | Original license files (CC0 / `COPYRIGHT` and MIT/Apache), `windows-sys-range-patches.md` (digests, revisions) | Admit the already-locked `windows-sys` without replacing either crate. Exit: upstream range bump. |
+| `notify-8.2.0` | Original CC0 license file, `windows-sys-range-patches.md` (digest, revision) | Admit the already-locked `windows-sys` without replacing the crate. Exit: upstream range bump. |
 
 Consumers outside `Cargo.toml` that name these paths and so must change
 together with any move: `nix/lib/workspace-filter.nix`,

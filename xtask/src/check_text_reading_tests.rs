@@ -19,7 +19,7 @@ const ALLOWLIST: &str = "xtask/data/text-reading-tests.txt";
 fn reads_gate_text(text: &str) -> bool {
     let read = Regex::new(r"include_str!|read_to_string|fs::read\(").unwrap();
     let target =
-        Regex::new(r#""(?:\.\./)*(?:\.github/|Justfile|just/|scripts/|nix/|install\.sh)[^"\n]*""#)
+        Regex::new(r#""(?:\.\./)*(?:\.github/|Justfile|scripts/|nix/|install\.sh)[^"\n]*""#)
             .unwrap();
     let lines: Vec<&str> = text.lines().collect();
     (0..lines.len())

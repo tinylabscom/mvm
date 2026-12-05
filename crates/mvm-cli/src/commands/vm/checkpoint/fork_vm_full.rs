@@ -598,6 +598,7 @@ mod tests {
     use mvm_contract::plan::{SecretBinding, SecretSource};
     use mvm_contract::protocol::vm_backend::BackendKind;
     use mvm_core::checkpoint::{CheckpointClass, CheckpointMeta, ROOTFS_BLOB};
+    use mvm_core::crypto::secret_store::{FileSecretStore, SecretStore as _, default_secrets_dir};
     use mvm_hostd::keyholder::{BindingStore, FileBindingStore, SecretBindingMeta};
 
     struct TestAdmitted {
@@ -995,6 +996,13 @@ mod tests {
             let SecretSource::Keystore { address } = &binding.source else {
                 continue;
             };
+            FileSecretStore::with_dir(default_secrets_dir().unwrap())
+                .put(
+                    "local",
+                    address,
+                    &secrecy::SecretBox::new(Box::new("value".to_string())),
+                )
+                .unwrap();
             binding_store
                 .put(
                     "local",
@@ -1033,6 +1041,7 @@ mod tests {
         let mut env = mvm_core::util::test_env::TestEnv::new();
         let home = tempfile::tempdir().unwrap();
         env.isolate_mvm_home(home.path());
+        env.set(mvm_core::crypto::secret_store::BACKEND_ENV, "file");
 
         let declared = vec![SecretBinding {
             name: "STRIPE_KEY".to_string(),

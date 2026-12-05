@@ -175,7 +175,7 @@ jobs:
           # (example and conformance tests), and the flake and deny policy the
           # structure tests parse. Everything else under public/, specs/ and
           # the root markdown still skips the Rust lanes.
-          if grep -zE '^(crates/|src/|tests/|xtask/|scripts/|features/|schema/|model/|assets/|just/|third_party/|examples/|specs/adrs/|\.cargo/|\.config/|\.githooks/|\.github/actions/|\.github/scripts/|\.github/workflows/|nix/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|build\.rs$|install\.sh$|uninstall\.sh$|[Jj]ustfile$|flake\.(nix|lock)$|deny\.toml$|\.gitignore$|(AGENTS|CLAUDE|README|CONFORMANCE|SECURITY)\.md$|(AGENTS|CLAUDE)\.md\.sigstore\.json$|public/src/content/docs/(reference/performance|security/cve-demonstrations|contributing/development|contributing/ai-coding-workflow)\.md$)' "$CHANGED_FILE" >/dev/null; then
+          if grep -zE '^(crates/|src/|tests/|xtask/|scripts/|features/|schema/|model/|assets/|third_party/|examples/|specs/adrs/|\.cargo/|\.config/|\.githooks/|\.github/actions/|\.github/scripts/|\.github/workflows/|nix/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|install\.sh$|uninstall\.sh$|[Jj]ustfile$|flake\.(nix|lock)$|deny\.toml$|\.gitignore$|(AGENTS|CLAUDE|README|CONFORMANCE|SECURITY)\.md$|(AGENTS|CLAUDE)\.md\.sigstore\.json$|public/src/content/docs/(reference/performance|security/cve-demonstrations|contributing/development|contributing/ai-coding-workflow)\.md$)' "$CHANGED_FILE" >/dev/null; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"

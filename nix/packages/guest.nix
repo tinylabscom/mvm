@@ -1,13 +1,9 @@
 # The guest recipes: every derivation that compiles `mvm` source into a
 # binary or shared object that runs inside a guest.
 #
-# `nix/flake.nix` exports this set as `packages.<linux-system>.*`, and the
-# image flakes consume it from there rather than importing the recipe files.
-# The recipes live here, beside `Cargo.lock`, because they compile this
-# workspace; an image repository pins `mvm` and builds through these outputs.
-#
-# Each entry is called exactly as the image flakes called it before the
-# export existed, so moving a consumer onto this set changes no derivation.
+# `nix/flake.nix` exports this set as `packages.<linux-system>.*`. The
+# recipes live here, beside `Cargo.lock`, because they compile this
+# workspace.
 
 { pkgs
 , mvmSrc
@@ -60,8 +56,7 @@ in
   };
 
   # Guest GPU shims (libcuda.so.1 / libcudart.so / libnvidia-ml.so.1) as a
-  # single derivation per libc variant. mvm-images composes them into the
-  # runtime overlay; image composition is not owned here.
+  # single derivation per libc variant.
   mvm-gpu-shims-glibc = pkgs.callPackage ./mvm-gpu-shims.nix {
     inherit mvmSrc;
   };

@@ -13,8 +13,6 @@
 //!
 //!   cd nix && nix flake check --no-build
 //!
-//! Documented in `specs/runbooks/cross-platform-install.md`.
-//!
 //! Classification:
 //! - Owned gate: the `nix/` flake, profiles and package recipes. Nix is not
 //!   installed on the PR runners, so the `nix flake check` outcome is not

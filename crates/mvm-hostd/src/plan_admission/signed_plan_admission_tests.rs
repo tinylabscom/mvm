@@ -273,3 +273,34 @@ fn a_malformed_pin_refuses_admission() {
         .expect_err("a malformed pin must refuse admission");
     assert!(format!("{err:#}").contains("fleet-prod"), "got: {err:#}");
 }
+
+#[test]
+fn a_plan_referencing_a_missing_keystore_secret_is_refused_without_spending_its_nonce() {
+    let (mut env, _home) = host_pinning(vec![pin_for("fleet-prod", &fleet_key())]);
+    env.set(mvm_core::crypto::secret_store::BACKEND_ENV, "file");
+    let plan = PlanFixture::new()
+        .tenant("fleet-tenant")
+        .secrets(vec![mvm_core::plan::SecretBinding {
+            name: "API_KEY".into(),
+            source: mvm_core::plan::SecretSource::Keystore {
+                address: "openai".into(),
+            },
+            destinations: Vec::new(),
+            approval_required: false,
+        }])
+        .build();
+    let signed = signed_by_fleet(&plan);
+    let ledger = InMemoryNonceLedger::new();
+    let refused = |why: &str| {
+        let err = admit(&signed, &ledger).expect_err(why);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("secret \"openai\" is missing"), "{why}: {msg}");
+    };
+
+    refused("an empty keystore must refuse");
+    store_secret(&mut env, "local", "openai");
+    refused("another tenant's secret of the same name must not satisfy the plan");
+
+    store_secret(&mut env, "fleet-tenant", "openai");
+    admit(&signed, &ledger).expect("the refusals left the nonce unspent");
+}

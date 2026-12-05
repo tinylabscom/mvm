@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Run this checkout's mvmctl. Pairing with an mvm-images checkout is
-# automatic when one is available; a lone mvm checkout works on its own.
+# Run this checkout's mvmctl. A lone mvm checkout works on its own; pairing
+# with an mvm-images checkout is explicit, through MVM_IMAGES_DIR.
 #
 #   bin/dev machine run ...                     # solo: images resolve from the
 #                                               # released set pinned by
 #                                               # images.lock — no image
 #                                               # checkout needed
-#   MVM_IMAGES_DIR=../mvm-images bin/dev build image-set builder-vm
+#   MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set builder-vm
 #                                               # paired: build images from the
 #                                               # named checkout (strict)
 #
-# Selection: an explicit MVM_IMAGES_DIR always wins. Otherwise a sibling
-# mvm-images checkout next to this one is discovered and paired. With
-# neither, the pair is this checkout alone ("solo") and the selector stays
-# unset, so image resolution follows the released set — one clone of mvm is
-# a complete development environment.
+# Selection: only MVM_IMAGES_DIR names an image checkout; no sibling is
+# searched for. Without it the pair is this checkout alone ("solo") and image
+# resolution follows the released set, so one clone of mvm is a complete
+# development environment.
 #
-# The pair is this mvm checkout and, when present, the image checkout.
+# The pair is this mvm checkout and, when selected, the image checkout.
 # Everything mutable the pair needs is keyed by a digest of the two canonical
 # roots:
 #

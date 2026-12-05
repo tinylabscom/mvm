@@ -373,7 +373,7 @@ fn path_first_advice(base: &str) -> String {
 pub(crate) fn require_writable(dir: &Path, extra_env: &str) -> Result<()> {
     anyhow::ensure!(
         is_writable(dir),
-        "{} is not writable by this user, and mvmctl never elevates. Nothing was changed. \
+        "{} is not writable by this user, and this tool never elevates. Nothing was changed. \
          Install a copy you own instead:\n\n  {}",
         dir.display(),
         user_install_advice(Some(dir), extra_env),

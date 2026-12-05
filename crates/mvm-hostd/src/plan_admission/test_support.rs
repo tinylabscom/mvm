@@ -201,3 +201,19 @@ pub(super) fn admit_and_start(
         verified.as_ref(),
     )
 }
+
+/// Put a value in the isolated home's file-backed keystore, and pin the file
+/// backend so admission never consults the developer's OS keychain.
+pub(crate) fn store_secret(env: &mut TestEnv, tenant: &str, name: &str) {
+    use mvm_core::crypto::secret_store::{
+        BACKEND_ENV, FileSecretStore, SecretStore as _, default_secrets_dir,
+    };
+    env.set(BACKEND_ENV, "file");
+    FileSecretStore::with_dir(default_secrets_dir().expect("secrets dir"))
+        .put(
+            tenant,
+            name,
+            &secrecy::SecretBox::new(Box::new("value".to_string())),
+        )
+        .expect("store secret");
+}

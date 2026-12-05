@@ -281,7 +281,7 @@ rule true by construction: every guest piece ships with `mvmctl`, and
 `mvm-images` has no `mvm` input to change. `mvm-images` is entered
 deliberately, only for Linux-layer work (packages, kernels, the builder image,
 base root filesystems), and even then this repo stays the front door
-(`bin/dev build image-set`). The acceptance test is the one-clone bootstrap: a
+(`bin/dev dev image-set`). The acceptance test is the one-clone bootstrap: a
 contributor who clones only `mvm` and follows the quickstart never needs to
 know the image repository exists.
 

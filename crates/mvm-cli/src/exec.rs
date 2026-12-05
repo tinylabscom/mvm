@@ -1615,9 +1615,8 @@ mod tests {
         // The launch resolver validates $MVM_IMAGES_DIR even for a wasm module
         // (which uses none of its contents), and a concurrent doctor test
         // points it at a "missing" path to exercise the refusal. Hold the env
-        // guard and unset it: resolution then selects a sibling checkout or the
-        // released set, neither of which a wasm module reads — and is immune
-        // to an ambient MVM_IMAGES_DIR in the developer's shell.
+        // guard and unset it: resolution then selects the released set, and the
+        // test is immune to an ambient MVM_IMAGES_DIR in the developer's shell.
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.remove(mvm_build::image_source::MVM_IMAGES_DIR_ENV);
         let module_path = "/tmp/dummy.wasm";

@@ -452,7 +452,8 @@ The builder-VM and workload microVM kernels are slim custom Linux
 builds: one shared config plus a per-variant delta (the workload kernel
 adds dm-verity; the builder kernel adds the nix-build sandbox and
 egress-lockdown bits). The kernel flake lives in `mvm-images`, not in this
-repository, so a compile needs a selected or sibling `mvm-images` checkout.
+repository, so a compile needs an `mvm-images` checkout selected with
+`MVM_IMAGES_DIR`.
 Because the config is
 custom, `cache.nixos.org` has no substitute, so the first build on a
 fresh machine compiles the kernel from source. It can take several minutes

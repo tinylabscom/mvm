@@ -4,14 +4,14 @@ description: Point mvmctl at a local mvm-images checkout to build and boot image
 ---
 
 mvm's own system images — the builder VM, the default workload image, the
-rootless workload image, their profile-matched workload kernels, the guest
-runtime overlay, and the SDK sidecars — are built
-from the [mvm-images](https://github.com/tinylabscom/mvm-images)
-repository, not from the mvm checkout. Ordinarily a contributor build uses
-the image flakes still inside the mvm checkout, and release builds use
-published sets. This page is the third mode: you are **editing an image**
-and want `mvmctl` to build and boot exactly your working tree, with no
-release round-trip.
+rootless workload image, and their profile-matched workload kernels — are
+built from the [mvm-images](https://github.com/tinylabscom/mvm-images)
+repository, not from the mvm checkout. The guest runtime (runtime overlay,
+initramfs, SDK sidecars) ships with `mvmctl` and is assembled from the mvm
+checkout. Ordinarily every build uses the published image set `images.lock`
+pins. This page is the other mode: you are **editing an image** and want
+`mvmctl` to build and boot exactly your working tree, with no release
+round-trip.
 
 ## The one rule: name the checkout explicitly
 
@@ -24,8 +24,8 @@ export MVM_IMAGES_DIR=../mvm-images
 
 The path must be the root of a usable `mvm-images` checkout — a git
 checkout carrying the repository's layout markers as regular files. A path
-that is not one is an **error**, never a quiet fall back to the in-tree
-flakes or the published set. Unset the variable and everything returns to
+that is not one is an **error**, never a quiet fall back to the published
+set. Unset the variable and everything returns to
 the default behavior.
 
 Everything mutable is keyed by the pair of checkouts, so two pairs can work
@@ -57,33 +57,23 @@ the builder VM (never host Nix) and publishes it to the local image cache:
 MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set builder-vm
 MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set default-tenant
 MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set rootless-tenant
-MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set runtime-overlay
-```
-
-The SDK sidecars are attributes of the runtime-overlay role:
-
-```sh
-MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set runtime-overlay \
-  --attr sdk-sidecar-image        # glibc
-MVM_IMAGES_DIR=../mvm-images bin/dev dev image-set runtime-overlay \
-  --attr sdk-sidecar-image-musl   # musl
 ```
 
 An unchanged pair answers from the cache without booting anything; change
-either checkout and the affected target rebuilds. The `mvm-images`
-repository's own [justfile](https://github.com/tinylabscom/mvm-images)
-wraps the same operations from its side (`just image-set`, `just
-release-check`), plus the gates a release runs.
+either checkout and the affected target rebuilds. The gates a release runs
+live in the `mvm-images` repository
+([`just release-check`](https://github.com/tinylabscom/mvm-images)).
 
 ## What consumes the selection
 
-With `MVM_IMAGES_DIR` set, every image consumer builds from the checkout it
-names: the builder VM a build runs in, the profile-selected workload image
-and its matching kernel, the launch-time runtime overlay, and the SDK
-sidecars. Default and rootless kernels/rootfses are separate members of one
-atomic schema-v2 image set; a consumer selects both from the same generic
-profile and architecture. With the selector unset, each consumer keeps using
-the in-tree flakes or published artifacts, unchanged.
+With `MVM_IMAGES_DIR` set, image consumers build from the checkout it names:
+the profile-selected workload image and its matching kernel, and the builder VM
+when `MVM_ALLOW_LOCAL_BUILDER_BUILD=1` is also set. Default and rootless
+kernels/rootfses are separate members of one atomic schema-v2 image set; a
+consumer selects both from the same generic profile and architecture. The guest
+runtime is not an image-set member: `mvmctl dev runtime-overlay` and
+`mvmctl dev sdk-sidecar` assemble it. With the selector unset, each image
+consumer uses the published set.
 
 ## Trust tiers
 

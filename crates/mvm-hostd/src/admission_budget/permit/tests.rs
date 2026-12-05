@@ -1393,3 +1393,42 @@ fn a_spent_hold_whose_launcher_still_runs_is_never_retired() {
     );
     assert_refused_for_the_budget(home.path());
 }
+
+/// A home whose config sets a budget, and the path of that config.
+fn budgeted_config() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("config");
+    mvm_core::config::create_private_dir(&directory).unwrap();
+    let config = directory.join("config.toml");
+    atomic_io::write_private(&config, b"host_budget_memory_mib = 512\n").unwrap();
+    (home, config)
+}
+
+/// Saving the config replaces the file by rename. A reader that opened the old
+/// one just before holds a file with no link left, which is a replacement to
+/// follow rather than evidence to refuse.
+#[test]
+fn a_config_replaced_while_it_is_read_never_refuses_the_read() {
+    let (home, config) = budgeted_config();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 512\n")
+                    .unwrap();
+            }
+        });
+        let outcome = (0..20_000).try_for_each(|_| budget_at(home.path()).map(drop));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        outcome
+    });
+    outcome.expect("every read sees one whole config");
+}
+
+#[test]
+fn a_config_with_a_second_link_is_still_refused() {
+    let (home, config) = budgeted_config();
+    std::fs::hard_link(&config, home.path().join("second")).unwrap();
+    let error = budget_at(home.path()).expect_err("a second name can rewrite it");
+    assert!(format!("{error:#}").contains("single link"), "{error:#}");
+}
