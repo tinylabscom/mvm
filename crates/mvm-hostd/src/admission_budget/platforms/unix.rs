@@ -122,9 +122,9 @@ pub(super) fn owner_is_confirmed_dead(owner: &str) -> bool {
     let Some(record) = EndpointPid::parse(owner) else {
         return false;
     };
-    // SAFETY: signal zero only observes this positive process ID.
-    if unsafe { libc::kill(record.pid, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    // An exited child its parent has not reaped is dead too.
+    if !mvm_vmm::host::process_liveness::pid_is_alive(record.pid) {
+        return true;
     }
     let current = EndpointPid::of_child(record.pid as u32);
     matches!((record.started, current.started), (Some(old), Some(now)) if old != now)
@@ -147,10 +147,26 @@ pub(super) fn machine_is_confirmed_dead(directory: &Path) -> Result<bool> {
     Ok(found)
 }
 
+/// The bytes of `directory`'s `name` marker. A live-handoff child's marker is a
+/// link to the same-named marker of the standby parent whose VMM it took over:
+/// that one shape is followed, once, into a sibling state dir, and the file it
+/// names is read with the same no-follow and ownership checks. Any other link is
+/// read as itself, which the reader refuses.
+fn read_marker(directory: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = directory.join(name);
+    let parent = std::fs::read_link(&path).ok().filter(|target| {
+        target.file_name() == Some(name.as_ref())
+            && target.parent().is_some_and(|state| {
+                state.file_name().is_some() && state.parent() == directory.parent()
+            })
+    });
+    read_legacy(parent.as_deref().unwrap_or(&path), 256)
+}
+
 pub(super) fn machine_identity(directory: &Path) -> Result<Option<String>> {
     let mut found = None;
     for name in mvm_vmm::host::process_liveness::PID_FILE_NAMES {
-        let Some(bytes) = read_legacy(&directory.join(name), 256)? else {
+        let Some(bytes) = read_marker(directory, name)? else {
             continue;
         };
         let text = std::str::from_utf8(&bytes)?.trim();

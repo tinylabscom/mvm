@@ -47,8 +47,9 @@ pub struct OwnedClientBoot {
 thread_local! {
     static TRAP_OWNED_PREPARATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Stands in for a runtime that can prove neither stop nor child-free,
-    /// which no test can build without a native child.
-    static TRAP_OWNED_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// which no test can build without a native child. The value is whether
+    /// that runtime has seen its VMM process exit.
+    static TRAP_OWNED_RELEASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 impl OwnedClientBoot {
@@ -211,7 +212,7 @@ impl OwnedClientBoot {
     }
 
     /// Settle the host hold of a failed boot. Only for a caller holding the
-    /// original owner's stop or child-free proof.
+    /// original owner's stop or child-free proof, or its sight of the VMM's exit.
     fn settle_proven_stopped_hold(&self) {
         let Some(resources) = self.ordinary_budget_resources() else {
             return;
@@ -250,9 +251,35 @@ impl OwnedClientBoot {
         Ok(())
     }
 
-    pub(crate) fn quiesce(&mut self) -> Result<()> {
+    /// A runtime that cannot be stopped or released may still have lost its VMM.
+    /// Capacity follows the process; custody and runtime evidence stay retained.
+    fn settle_if_vmm_exited(&mut self) {
+        let exited = self
+            .custody
+            .as_mut()
+            .and_then(|group| group.runtime.as_mut())
+            .is_some_and(|runtime| runtime.vmm_exited());
         #[cfg(test)]
-        anyhow::ensure!(!TRAP_OWNED_RELEASE.get(), "runtime refused to stop");
+        let exited = TRAP_OWNED_RELEASE.get().unwrap_or(exited);
+        if exited {
+            self.settle_proven_stopped_hold();
+        }
+    }
+
+    pub(crate) fn quiesce(&mut self) -> Result<()> {
+        let stopped = self.stop_native();
+        if stopped.is_err() {
+            self.settle_if_vmm_exited();
+        }
+        stopped
+    }
+
+    fn stop_native(&mut self) -> Result<()> {
+        #[cfg(test)]
+        anyhow::ensure!(
+            TRAP_OWNED_RELEASE.get().is_none(),
+            "runtime refused to stop"
+        );
         if let Some(group) = self.custody.as_mut()
             && let Some(runtime) = group.runtime.as_mut()
         {
@@ -271,8 +298,16 @@ impl OwnedClientBoot {
     }
 
     fn release_native_if_child_free(&mut self) -> bool {
+        let released = self.try_release_native();
+        if !released {
+            self.settle_if_vmm_exited();
+        }
+        released
+    }
+
+    fn try_release_native(&mut self) -> bool {
         #[cfg(test)]
-        if TRAP_OWNED_RELEASE.get() {
+        if TRAP_OWNED_RELEASE.get().is_some() {
             return false;
         }
         if let Some(group) = self.custody.as_mut()
@@ -1521,14 +1556,43 @@ mod tests {
         for (how, release) in releases {
             let (home, _env) = budgeted_host();
             let failure = failed_after_spend(home.path(), "owned-first");
-            TRAP_OWNED_RELEASE.set(true);
+            TRAP_OWNED_RELEASE.set(Some(false));
             release(failure);
-            TRAP_OWNED_RELEASE.set(false);
+            TRAP_OWNED_RELEASE.set(None);
             assert!(
                 admit_whole_budget(home.path(), "owned-next").is_err(),
                 "{how}: an unproven stop must stay counted"
             );
         }
+    }
+
+    #[test]
+    fn a_runtime_that_refuses_release_after_its_vmm_exited_frees_the_budget() {
+        let releases: [(&str, Release); 3] = [
+            ("recorded failure", |mut failure| {
+                failure.emit_failed("backend-start");
+                std::mem::forget(failure);
+            }),
+            ("released error", |failure| {
+                std::mem::forget(failure.into_released_error().expect_err("custody kept"));
+            }),
+            ("retried stop", |mut failure| {
+                assert!(failure.retry_stop().is_err());
+                std::mem::forget(failure);
+            }),
+        ];
+        let mut held = Vec::new();
+        for (how, release) in releases {
+            let (home, _env) = budgeted_host();
+            let failure = failed_after_spend(home.path(), "owned-first");
+            TRAP_OWNED_RELEASE.set(Some(true));
+            release(failure);
+            TRAP_OWNED_RELEASE.set(None);
+            if let Err(error) = admit_whole_budget(home.path(), "owned-next") {
+                held.push(format!("{how}: {error:#}"));
+            }
+        }
+        assert!(held.is_empty(), "{held:#?}");
     }
 
     #[test]

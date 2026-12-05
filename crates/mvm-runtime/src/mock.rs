@@ -86,6 +86,8 @@ pub struct MockBackend {
     /// Test knob: make `apply_grants` fail, the way a backend does when the
     /// control it reads back cannot be resolved for a VM it just started.
     fail_apply_grants: bool,
+    /// Test knob: fail `start` with native custody of a child that may still run.
+    uncertain_native_start: bool,
     /// Test knob: refuse start unless the original signed bridge plan is on disk.
     require_bridge_plan: bool,
     /// Test knob: preload a paused child at refill, with this live process
@@ -278,6 +280,15 @@ impl MockBackend {
         self
     }
 
+    /// Test builder: fail `start` while the failure keeps a child that may
+    /// still run. The caller reaps it with
+    /// [`crate::backend::reap_uncertain_native_start_failure_for_test`].
+    #[cfg(unix)]
+    pub fn with_uncertain_native_start(mut self) -> Self {
+        self.uncertain_native_start = true;
+        self
+    }
+
     /// Test builder: require the signed bridge plan before backend start.
     pub fn with_required_bridge_plan(mut self) -> Self {
         self.require_bridge_plan = true;
@@ -366,6 +377,10 @@ impl VmBackend for MockBackend {
     }
 
     fn start_in_mode(&self, config: &VmStartConfig, _mode: StartMode) -> Result<VmId> {
+        #[cfg(unix)]
+        if self.uncertain_native_start {
+            return Err(crate::backend::uncertain_native_start_failure_for_test());
+        }
         if self.require_bridge_plan {
             let persisted = std::fs::read_to_string(
                 mvm_core::config::vm_state_dir(&config.name).join("plan.json"),

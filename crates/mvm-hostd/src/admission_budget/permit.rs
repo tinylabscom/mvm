@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use mvm_contract::grants::budget::{HostBudget, MachineCharge};
 use mvm_core::atomic_io;
 use mvm_core::plan::ExecutionPlan;
+use mvm_core::vm_backend::BackendKind;
 use serde::{Deserialize, Serialize};
 
 use super::charge_for;
@@ -120,6 +121,19 @@ impl HostBudgetPermit {
             drop_policy: DropPolicy::Retain,
             mode: PermitMode::UnboundedOrdinary { charge },
         })
+    }
+
+    /// A hold that reads no host budget, for tests that mint an admission
+    /// without a host of their own: a budget another test configured must not
+    /// decide whether this one can be built.
+    #[cfg(test)]
+    pub(crate) fn unbounded_for_test(charge: MachineCharge) -> Self {
+        Self {
+            home: PathBuf::from(mvm_core::config::mvm_home()),
+            id: uuid::Uuid::new_v4().to_string(),
+            drop_policy: DropPolicy::Retain,
+            mode: PermitMode::UnboundedOrdinary { charge },
+        }
     }
 
     /// Reserve the host's configured capacity before deriving an actor plan.
@@ -409,6 +423,16 @@ impl HostBudgetPermit {
         })
     }
 
+    /// [`Self::record_started`] for a start on `backend`. A wasm module runs to
+    /// completion inside the backend start, so there is no machine to charge and
+    /// the hold is settled instead.
+    pub fn record_started_on(&self, vm_name: &str, backend: BackendKind) -> Result<()> {
+        if backend == BackendKind::Wasm {
+            return self.settle_failed_launch(vm_name);
+        }
+        self.record_started(vm_name)
+    }
+
     /// Release a known pre-effect failure; never releases a dispatched hold.
     pub fn release_pre_dispatch(self) -> Result<()> {
         if matches!(self.mode, PermitMode::UnboundedOrdinary { .. }) {
@@ -462,7 +486,7 @@ impl HostBudgetPermit {
         })
     }
 
-    /// Settle an ordinary hold whose launch failed, by the ledger's own
+    /// Settle an ordinary hold whose launch failed or has already ended, by the ledger's own
     /// liveness rule: a launch that never dispatched holds nothing, a machine
     /// that cannot be running ([`may_be_live`]) is released, and one that may
     /// be keeps its charge, upgraded to `Running` when its process is provably

@@ -42,6 +42,14 @@ pub fn release_confirmed_start_failure(
     }
 }
 
+/// Whether a failed start's own custody still holds a VMM child that may be
+/// running. Every other failure leaves that question to the machine's markers.
+pub fn start_failure_may_hold_vmm(error: &mut anyhow::Error) -> bool {
+    error
+        .downcast_mut::<mvm_vmm::driver::hvf::ColdHvfBootFailure>()
+        .is_some_and(|failure| !failure.vmm_exited())
+}
+
 /// Synthetic unconfirmed native start custody for cross-crate lifecycle tests.
 #[cfg(all(feature = "test-support", unix))]
 #[doc(hidden)]

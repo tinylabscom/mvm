@@ -215,6 +215,8 @@ jobs:
         run: |
           cargo nextest run -p mvm-runtime --features wasm-backend -E 'test(/wasm/)'
           cargo nextest run -p mvm-hostd --features wasm-backend --test wasm_egress_witness
+          cargo nextest run -p mvm-hostd --features wasm-backend --lib -E 'test(/wasm/)'
+          cargo nextest run -p mvm-cli --features wasm-backend,test-support --lib -E 'test(/wasm/)'
 
       # End-user release builds enable an acquisition policy that contributor
       # builds deliberately omit: checkout proximity must never select a local
