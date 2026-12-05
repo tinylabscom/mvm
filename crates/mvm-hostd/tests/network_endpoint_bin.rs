@@ -1011,6 +1011,35 @@ fn a_kept_endpoint_serves_through_a_vmm_swap_and_stops_if_no_vmm_follows() {
 }
 
 #[test]
+fn signalling_a_keeper_during_a_vmm_swap_still_stops_its_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("vm");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let _swap = mvm_vmm::host::process_liveness::lock_vmm_swap(&state_dir).expect("swap lock");
+
+    let keeper = launch_from_a_launcher_that_exits(
+        dir.path(),
+        &[
+            std::ffi::OsStr::new(mvm_hostd::vm_lifetime::VM_LIFETIME_FLAG),
+            state_dir.as_os_str(),
+        ],
+    );
+    let _guard = KillPid(keeper);
+    let connector = dir.path().join("connector.sock");
+    assert!(connector_serving_settles_to(&connector, true));
+
+    // SAFETY: signalling the keeper this test started.
+    unsafe {
+        libc::kill(keeper, libc::SIGTERM);
+    }
+    assert!(
+        !connector_serving_settles_to(&connector, false),
+        "a swap in progress must not shield the endpoint from a stop"
+    );
+    assert!(!process_liveness_settles_to(keeper, false));
+}
+
+#[test]
 fn signalling_the_recorded_pid_stops_a_kept_endpoint() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("vm");

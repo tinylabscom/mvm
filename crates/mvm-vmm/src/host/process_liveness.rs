@@ -237,14 +237,22 @@ pub fn state_dir_has_vm_to_serve(state_dir: &Path) -> bool {
 }
 
 /// Probes without creating anything, so a removed VM's directory stays removed.
+/// Only a regular file counts, and neither a link nor a FIFO there is followed
+/// or waited on.
 fn vmm_swap_in_progress(state_dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let lock = state_dir.join(VMM_SWAP_LOCK).with_extension("lock");
-    std::fs::File::open(lock).is_ok_and(|file| {
-        matches!(
-            file.try_lock_shared(),
-            Err(std::fs::TryLockError::WouldBlock)
-        )
-    })
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(lock)
+        .is_ok_and(|file| {
+            file.metadata().is_ok_and(|meta| meta.is_file())
+                && matches!(
+                    file.try_lock_shared(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                )
+        })
 }
 
 /// The executable a live process is running, read from the kernel rather than
@@ -657,6 +665,38 @@ mod tests {
 
         std::fs::write(dir.path().join("fc.pid"), std::process::id().to_string()).expect("pid");
         assert!(state_dir_has_vm_to_serve(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_swap_lock_is_not_a_swap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let _held = lock_vmm_swap(elsewhere.path()).expect("lock");
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("vmm-swap.lock"),
+            dir.path().join("vmm-swap.lock"),
+        )
+        .expect("link");
+        assert!(!state_dir_has_vm_to_serve(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_as_the_swap_lock_neither_stalls_the_probe_nor_counts() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vmm-swap.lock");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: `c_path` is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (done, answer) = std::sync::mpsc::channel();
+        let state_dir = dir.path().to_path_buf();
+        std::thread::spawn(move || done.send(state_dir_has_vm_to_serve(&state_dir)));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(false)
+        );
     }
 
     #[test]

@@ -625,7 +625,7 @@ mod tests {
         (signing, verifying)
     }
 
-    async fn host_handshake<S>(
+    pub(super) async fn host_handshake<S>(
         stream: S,
         host_key: SigningKey,
     ) -> (S, mvm_core::net::session::Session)
@@ -645,7 +645,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn send_frame<S>(
+    pub(super) async fn send_frame<S>(
         stream: &mut S,
         session: &mut mvm_core::net::session::Session,
         opcode: Opcode,
@@ -801,7 +801,7 @@ mod tests {
         }
     }
 
-    async fn recv_frame<S>(
+    pub(super) async fn recv_frame<S>(
         stream: &mut S,
         session: &mut mvm_core::net::session::Session,
     ) -> Option<(Opcode, u32, u32, Vec<u8>)>
