@@ -75,8 +75,10 @@ refuses. Creating the machine again reattaches the same volume; a changed size
 is refused. Dropping a declaration detaches the volume and keeps it, and
 `machine rm` detaches the machine's declared volumes and keeps them too, so
 nothing here deletes data: `mvmctl machine volume` manages the volumes themselves.
-A volume is sealed again after it is attached; unlock it with
-`mvmctl machine volume unlock` before `machine start`. Every other command that builds
+A volume is sealed again after it is attached. `machine start` unlocks the
+machine's declared volumes just in time and seals them again when the machine
+stops or the start fails; a volume you attached by hand still has to be
+unlocked with `mvmctl machine volume unlock` first. Every other command that builds
 or launches from a manifest (`machine build`, `machine run`, `run` and the
 rest), and the SDK launch paths, refuse a manifest that declares volumes.
 

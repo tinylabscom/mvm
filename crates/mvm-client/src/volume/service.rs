@@ -509,16 +509,26 @@ impl LocalVolumeService {
 
         let mut catalog = lifecycle::recover_local_volume_catalog()?;
 
-        // Just-in-time unlock: decrypt locked managed volumes this launch
-        // references, remembering them so the final lease release re-seals
-        // them. Any later refusal in this resolution re-seals immediately.
+        // Just-in-time unlock: decrypt the locked managed volumes this launch
+        // references (all of them, or only the listed ones), remembering them
+        // so the final lease release re-seals them. Any later refusal in this
+        // resolution re-seals immediately.
         //
         // The unlocks run inside the resolution, so a refusal on the second
         // volume (its storage, its key) also re-seals the first.
         let mut jit_unlocked: Vec<String> = Vec::new();
         let resolution = (|| -> Result<LaunchPreparation> {
-            if request.unlock == UnlockPolicy::JustInTime {
+            let unlock_all = request.unlock == UnlockPolicy::JustInTime;
+            if unlock_all || !request.unlock_listed.is_empty() {
                 for (_, mount) in registry.iter() {
+                    if !unlock_all
+                        && !request
+                            .unlock_listed
+                            .iter()
+                            .any(|listed| listed.as_str() == mount.volume_name)
+                    {
+                        continue;
+                    }
                     let Some(entry) = catalog.get(&mount.volume_name) else {
                         continue;
                     };

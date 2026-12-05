@@ -5,6 +5,7 @@
 //! in these shapes. Inbound types are `deny_unknown_fields` so an unexpected
 //! field fails closed instead of being silently dropped.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -397,6 +398,7 @@ pub struct LaunchLeaseRequest {
     pub(crate) explicit: Vec<RuntimeVolume>,
     pub(crate) profile: AdmittedProfile,
     pub(crate) unlock: UnlockPolicy,
+    pub(crate) unlock_listed: BTreeSet<VolumeName>,
 }
 
 impl LaunchLeaseRequest {
@@ -409,6 +411,7 @@ impl LaunchLeaseRequest {
             explicit: Vec::new(),
             profile: AdmittedProfile::default(),
             unlock: UnlockPolicy::RequireUnlocked,
+            unlock_listed: BTreeSet::new(),
         })
     }
 }
@@ -420,6 +423,7 @@ pub struct LaunchLeaseRequestBuilder {
     explicit: Vec<RuntimeVolume>,
     profile: AdmittedProfile,
     unlock: UnlockPolicy,
+    unlock_listed: BTreeSet<VolumeName>,
 }
 
 impl LaunchLeaseRequestBuilder {
@@ -445,6 +449,14 @@ impl LaunchLeaseRequestBuilder {
         self
     }
 
+    /// Unlock these managed volumes just in time and re-seal them after the
+    /// final release, whatever the [`UnlockPolicy`] says about the others.
+    #[must_use]
+    pub fn unlock_just_in_time(mut self, volumes: BTreeSet<VolumeName>) -> Self {
+        self.unlock_listed = volumes;
+        self
+    }
+
     /// Build the request.
     #[must_use]
     pub fn build(self) -> LaunchLeaseRequest {
@@ -453,6 +465,7 @@ impl LaunchLeaseRequestBuilder {
             explicit: self.explicit,
             profile: self.profile,
             unlock: self.unlock,
+            unlock_listed: self.unlock_listed,
         }
     }
 }

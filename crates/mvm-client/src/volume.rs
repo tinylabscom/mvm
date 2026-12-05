@@ -965,6 +965,97 @@ mod tests {
         assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
     }
 
+    /// Register `name` at `guest` on `vm-1` while unlocked, then seal it.
+    fn attach_sealed(name: &str, guest: &str, access: AccessMode) {
+        service().unlock_volume(name).unwrap();
+        service()
+            .prepare_attachment(&attach("vm-1", name, guest, access))
+            .unwrap();
+        service().lock_volume(name).unwrap();
+    }
+
+    fn listed_launch(names: &[&str]) -> LaunchLeaseRequestBuilder {
+        let listed = names
+            .iter()
+            .map(|name| mvm_core::domain::volume::VolumeName::new(*name).unwrap())
+            .collect();
+        LaunchLeaseRequest::builder("vm-1")
+            .unwrap()
+            .unlock_just_in_time(listed)
+    }
+
+    #[test]
+    fn listed_locked_volume_unlocks_and_reseals_after_release() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+
+        let mut prepared = service()
+            .acquire_launch_lease(
+                &listed_launch(&["web_data"])
+                    .profile(RunProfile::Dev)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Unlocked);
+        assert_eq!(prepared.volumes.len(), 1);
+        prepared.commit();
+        drop(prepared);
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Unlocked);
+
+        let outcome = service().release_owner_leases("vm-1").unwrap();
+        assert_eq!(outcome.relocked, vec!["web_data".to_string()]);
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Locked);
+        assert!(!host_path("web_data").exists(), "plaintext artifact leaked");
+    }
+
+    #[test]
+    fn unlisted_locked_volume_still_refuses() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        home.create_block("manual", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+        attach_sealed("manual", "/work/manual", AccessMode::ReadOnly);
+
+        let err = service()
+            .acquire_launch_lease(
+                &listed_launch(&["web_data"])
+                    .profile(RunProfile::Dev)
+                    .build(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("(\"manual\") is locked"),
+            "got: {err:#}"
+        );
+        assert_eq!(managed_state("manual"), LocalVolumeState::Locked);
+        assert_eq!(
+            managed_state("web_data"),
+            LocalVolumeState::Locked,
+            "the refusal re-seals the listed volume it unlocked"
+        );
+        assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn later_refusal_reseals_listed_volumes() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+
+        // No profile: the writable attachment is refused after the unlock.
+        let err = service()
+            .acquire_launch_lease(&listed_launch(&["web_data"]).build())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not permit writable"),
+            "got: {err:#}"
+        );
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Locked);
+        assert!(!host_path("web_data").exists(), "plaintext artifact leaked");
+        assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
+    }
+
     #[test]
     fn detach_removes_the_registration_and_reports_it() {
         let home = TestVolumeHome::new();

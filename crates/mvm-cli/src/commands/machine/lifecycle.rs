@@ -433,6 +433,9 @@ pub(super) struct CliStartHost {
     /// writable `--mount` disk image is; a name that is not a profile admits
     /// nothing writable.
     profile: mvm_client::volume::AdmittedProfile,
+    /// The on-host names of the spec's declared volumes, which unlock just
+    /// in time for the launch.
+    declared_volumes: Vec<String>,
 }
 
 impl CliStartHost {
@@ -443,6 +446,7 @@ impl CliStartHost {
         Self {
             kernel_pinned,
             profile,
+            declared_volumes: spec.declared_volumes.clone(),
         }
     }
 }
@@ -491,10 +495,19 @@ impl mvm_client::launch::machine_start::StartHost for CliStartHost {
         volume_specs: &[String],
     ) -> Result<mvm_client::volume::LaunchPreparation> {
         let (volume_cfg, images) = build_machine_volume_cfg(volume_specs)?;
+        let declared = self
+            .declared_volumes
+            .iter()
+            .map(|volume| {
+                mvm_core::volume::VolumeName::new(volume)
+                    .with_context(|| format!("machine {name:?} declares volume {volume:?}"))
+            })
+            .collect::<Result<_>>()?;
         let mut preparation = crate::commands::vm::volume::merge_registered_volumes_for_launch(
             name,
             &volume_cfg,
             self.profile,
+            declared,
         )?;
         preparation.writable_images = images;
         Ok(preparation)

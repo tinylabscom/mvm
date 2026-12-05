@@ -4685,6 +4685,57 @@ fn machine_start_leases_a_writable_registered_volume_under_the_spec_profile() {
     }
 }
 
+/// `machine start` unlocks a locked volume the spec declares, and only that
+/// one: the same volume attached by hand keeps refusing while locked. A failed
+/// launch (here, the dropped uncommitted lease) seals it again.
+#[test]
+fn machine_start_unlocks_only_declared_volumes_just_in_time() {
+    use mvm_client::launch::machine_start::StartHost as _;
+    use mvm_client::volume::{EncryptionState, LocalVolumeService, VolumeService as _};
+
+    let _state = IsolatedMachineState::new();
+    register_writable_state_volume("web");
+    let volumes =
+        LocalVolumeService::with_host_encryption_probe(mvm_client::volume::probe_from_fn(|_| {
+            Ok(())
+        }));
+    volumes.lock_volume("state").expect("seal");
+    let encryption = || {
+        volumes
+            .describe_volume("state")
+            .expect("describe")
+            .encryption
+    };
+    assert_eq!(encryption(), EncryptionState::Locked);
+
+    let mut spec = spec_fixture("web");
+    spec.profile = "dev".to_string();
+    let message =
+        match super::lifecycle::CliStartHost::for_spec(&spec, false).prepare_volumes("web", &[]) {
+            Ok(_) => panic!("a hand-attached locked volume must refuse"),
+            Err(error) => format!("{error:#}"),
+        };
+    assert!(message.contains("is locked"), "{message}");
+
+    spec.declared_volumes = vec!["state".to_string()];
+    let started = std::time::Instant::now();
+    let prepared = super::lifecycle::CliStartHost::for_spec(&spec, false)
+        .prepare_volumes("web", &[])
+        .expect("declared volume unlocks just in time");
+    eprintln!(
+        "just-in-time unlock of a 3 MiB volume: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(prepared.volumes.len(), 1);
+    assert_eq!(encryption(), EncryptionState::Unlocked);
+    drop(prepared);
+    assert_eq!(
+        encryption(),
+        EncryptionState::Locked,
+        "an uncommitted launch seals it again"
+    );
+}
+
 /// A registration against a machine that already has a spec is checked
 /// against that spec's profile, so `restrictive` refuses `--rw` at
 /// registration rather than at the next start. Read-only stays accepted, and
