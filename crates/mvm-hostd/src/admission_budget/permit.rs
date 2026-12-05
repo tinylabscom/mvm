@@ -169,10 +169,6 @@ impl HostBudgetPermit {
                         (Ownership::Ordinary, Phase::Running { process }) => {
                             platform::owner_is_confirmed_dead(process)
                         }
-                        (Ownership::Ordinary, Phase::Dispatching) => {
-                            platform::owner_is_confirmed_dead(&record.owner)
-                                && abandoned_launch_is_over(home, &record.vm_name)
-                        }
                         _ => false,
                     };
                     dead.then(|| id.clone())
@@ -180,7 +176,7 @@ impl HostBudgetPermit {
                 .collect();
             for id in retired {
                 let record = &ledger.reservations[&id];
-                if matches!(record.phase, Phase::Dispatching | Phase::Running { .. }) {
+                if matches!(record.phase, Phase::Running { .. }) {
                     remove_legacy_charge(home, record)?;
                 }
                 ledger.reservations.remove(&id);
@@ -873,16 +869,6 @@ fn may_be_live(directory: &Path, name: &str) -> bool {
         Ok(dead) => !dead,
         Err(error) => unreadable(&error),
     }
-}
-
-/// Whether a spent hold whose launching process is gone left nothing that may
-/// run: no PID marker leaves its machine possibly running, and no detached
-/// launcher it recorded is still there to start one.
-fn abandoned_launch_is_over(home: &Path, name: &str) -> bool {
-    use mvm_vmm::host::process_liveness::{SCOPE_LAUNCHER_PID_FILE, pid_file_has_live_process};
-    let directory = mvm_core::config::vm_state_dir_at(home, name);
-    !may_be_live(&directory, name)
-        && !pid_file_has_live_process(&directory.join(SCOPE_LAUNCHER_PID_FILE))
 }
 
 /// Remove a retiring hold's legacy record, but only one that is provably its.

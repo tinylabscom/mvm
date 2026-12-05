@@ -1330,69 +1330,6 @@ fn a_running_hold_whose_vmm_exited_unreaped_is_retired() {
     vmm.wait().unwrap();
     next.unwrap();
 }
-/// A spent hold whose launching process has since exited without settling it.
-fn abandoned(home: &Path, name: &str) {
-    let permit = dispatched(home, name);
-    let owner = String::from_utf8(dead_marker()).unwrap();
-    permit
-        .mutate(|record| {
-            record.owner = owner;
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn an_abandoned_launch_with_no_machine_left_is_retired() {
-    let dead = String::from_utf8(dead_marker()).unwrap();
-    for left in [
-        &[][..],
-        &[("fc.pid", dead.as_str())],
-        &[
-            ("hvf.pid", dead.as_str()),
-            ("scope-launcher.pid", "2147483646"),
-        ],
-    ] {
-        let home = tempfile::tempdir().unwrap();
-        abandoned(home.path(), "first");
-        for (file, text) in left {
-            write_marker(home.path(), "first", file, text);
-        }
-        HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge())
-            .unwrap_or_else(|error| panic!("{left:?}: {error:#}"));
-    }
-}
-
-#[test]
-fn an_abandoned_launch_that_may_still_run_keeps_its_hold() {
-    let live = String::from_utf8(live_marker()).unwrap();
-    let own = std::process::id().to_string();
-    for (file, text) in [
-        ("hvf.pid", live.as_str()),
-        ("fc.pid", own.as_str()),
-        ("fc.pid", "not a pid"),
-        // A detached launcher that has yet to write its marker.
-        ("scope-launcher.pid", own.as_str()),
-    ] {
-        let home = tempfile::tempdir().unwrap();
-        abandoned(home.path(), "first");
-        write_marker(home.path(), "first", file, text);
-        assert_refused_for_the_budget(home.path());
-    }
-}
-
-#[test]
-fn a_spent_hold_whose_launcher_still_runs_is_never_retired() {
-    let home = tempfile::tempdir().unwrap();
-    drop(dispatched(home.path(), "first"));
-    write_marker(
-        home.path(),
-        "first",
-        "hvf.pid",
-        std::str::from_utf8(&dead_marker()).unwrap(),
-    );
-    assert_refused_for_the_budget(home.path());
-}
 
 /// A home whose config sets a budget, and the path of that config.
 fn budgeted_config() -> (tempfile::TempDir, std::path::PathBuf) {
