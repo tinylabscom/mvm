@@ -213,6 +213,40 @@ pub fn state_dir_has_live_process(dir: &Path) -> bool {
     live_process_pid_file(dir).is_some()
 }
 
+/// Lock file stem, in a VM's state directory, held while its VMM is replaced.
+const VMM_SWAP_LOCK: &str = "vmm-swap";
+
+/// Hold this from before the old VMM is stopped until the replacement is
+/// recorded, so [`state_dir_has_vm_to_serve`] does not read the gap between
+/// them as a stopped VM. The kernel releases it if the holder dies.
+///
+/// # Errors
+///
+/// When the lock file cannot be created or locked.
+pub fn lock_vmm_swap(state_dir: &Path) -> anyhow::Result<mvm_core::util::atomic_io::FileLock> {
+    mvm_core::util::atomic_io::FileLock::acquire(&state_dir.join(VMM_SWAP_LOCK))
+}
+
+/// Whether a per-VM helper still has a VM to serve: a live supervisor is
+/// recorded, or one is being swapped for another right now.
+pub fn state_dir_has_vm_to_serve(state_dir: &Path) -> bool {
+    state_dir_has_live_process(state_dir)
+        || vmm_swap_in_progress(state_dir)
+        // A swap that finished since the first look has recorded its VMM.
+        || state_dir_has_live_process(state_dir)
+}
+
+/// Probes without creating anything, so a removed VM's directory stays removed.
+fn vmm_swap_in_progress(state_dir: &Path) -> bool {
+    let lock = state_dir.join(VMM_SWAP_LOCK).with_extension("lock");
+    std::fs::File::open(lock).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
 /// The executable a live process is running, read from the kernel rather than
 /// from its argv, which a process may rewrite. `None` when the process is gone,
 /// when it belongs to a user this process may not inspect, or on a platform
@@ -609,6 +643,29 @@ fn inspect_then_kill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vm_between_two_vmms_is_still_one_to_serve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!state_dir_has_vm_to_serve(dir.path()));
+
+        let swap = lock_vmm_swap(dir.path()).expect("lock");
+        assert!(state_dir_has_vm_to_serve(dir.path()));
+        // The holder released it, or died: no VMM is recorded and none is coming.
+        drop(swap);
+        assert!(!state_dir_has_vm_to_serve(dir.path()));
+
+        std::fs::write(dir.path().join("fc.pid"), std::process::id().to_string()).expect("pid");
+        assert!(state_dir_has_vm_to_serve(dir.path()));
+    }
+
+    #[test]
+    fn asking_about_a_removed_vm_creates_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone");
+        assert!(!state_dir_has_vm_to_serve(&gone));
+        assert!(!gone.exists());
+    }
 
     /// 0 is the caller's own process group, 1 is init, and anything above
     /// `i32::MAX` wraps to a negative group target: none may reach `kill`.

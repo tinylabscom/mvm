@@ -976,6 +976,41 @@ fn a_kept_endpoint_serves_after_its_launcher_exits_until_its_vm_stops() {
 }
 
 #[test]
+fn a_kept_endpoint_serves_through_a_vmm_swap_and_stops_if_no_vmm_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("vm");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    // The gap in a restore: the old VMM is gone and no new one is recorded.
+    let swap = mvm_vmm::host::process_liveness::lock_vmm_swap(&state_dir).expect("swap lock");
+
+    let keeper = launch_from_a_launcher_that_exits(
+        dir.path(),
+        &[
+            std::ffi::OsStr::new(mvm_hostd::vm_lifetime::VM_LIFETIME_FLAG),
+            state_dir.as_os_str(),
+        ],
+    );
+    let _guard = KillPid(keeper);
+    let connector = dir.path().join("connector.sock");
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        connector_serving_settles_to(&connector, true),
+        "a swap in progress must not stop the endpoint"
+    );
+
+    drop(swap);
+    assert!(
+        !connector_serving_settles_to(&connector, false),
+        "a swap that ended with no VMM must stop the endpoint"
+    );
+    assert!(
+        !process_liveness_settles_to(keeper, false),
+        "the keeper exits with its endpoint"
+    );
+}
+
+#[test]
 fn signalling_the_recorded_pid_stops_a_kept_endpoint() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("vm");

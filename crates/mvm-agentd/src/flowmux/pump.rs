@@ -24,12 +24,13 @@ where
 {
     pub(super) async fn run(mut self) -> Result<(), FlowMuxError> {
         let outcome = self.run_until_closed().await;
-        self.fail_all("session closed");
         let reason: Arc<str> = match &outcome {
             Ok(()) => Arc::from("session closed"),
             Err(e) => Arc::from(e.to_string().as_str()),
         };
-        let _ = self.state_tx.send(SessionState::Dead(reason));
+        // Dead first, so a caller told of its failure never reads a live session.
+        let _ = self.state_tx.send(SessionState::Dead(Arc::clone(&reason)));
+        self.fail_all(&reason);
         outcome
     }
 
@@ -135,17 +136,17 @@ where
                 stream_id,
                 respond,
             } => {
-                self.do_open_tcp(payload, stream_id, respond).await;
+                self.do_open_tcp(payload, stream_id, respond).await?;
             }
             ClientRequest::OpenUdp { stream_id, respond } => {
-                self.do_open_udp(stream_id, respond).await;
+                self.do_open_udp(stream_id, respond).await?;
             }
             ClientRequest::Resolve {
                 stream_id,
                 query,
                 respond,
             } => {
-                self.do_resolve(stream_id, query, respond).await;
+                self.do_resolve(stream_id, query, respond).await?;
             }
             ClientRequest::SendData { stream_id, bytes } => {
                 self.send_data(stream_id, &bytes).await?;
@@ -182,7 +183,7 @@ where
         payload: Vec<u8>,
         stream_id: u32,
         respond: oneshot::Sender<Result<FlowMuxStream, FlowMuxError>>,
-    ) {
+    ) -> Result<(), FlowMuxError> {
         if self
             .validator
             .admit(&frame_facts(
@@ -194,7 +195,7 @@ where
             .is_err()
         {
             let _ = respond.send(Err(FlowMuxError::SessionClosed("invalid open".into())));
-            return;
+            return Ok(());
         }
 
         let (stream_event_tx, stream_event_rx) = mpsc::unbounded_channel();
@@ -207,18 +208,14 @@ where
             },
         );
 
-        if let Err(e) = self.write_frame(Opcode::OpenTcp, stream_id, &payload).await
-            && let Some(PendingOpen::Tcp { respond, .. }) = self.pending_opens.remove(&stream_id)
-        {
-            let _ = respond.send(Err(e));
-        }
+        self.write_frame(Opcode::OpenTcp, stream_id, &payload).await
     }
 
     async fn do_open_udp(
         &mut self,
         stream_id: u32,
         respond: oneshot::Sender<Result<FlowMuxUdpSocket, FlowMuxError>>,
-    ) {
+    ) -> Result<(), FlowMuxError> {
         if self
             .validator
             .admit(&frame_facts(
@@ -230,7 +227,7 @@ where
             .is_err()
         {
             let _ = respond.send(Err(FlowMuxError::SessionClosed("invalid open".into())));
-            return;
+            return Ok(());
         }
 
         let (udp_event_tx, udp_event_rx) = mpsc::unbounded_channel();
@@ -243,11 +240,7 @@ where
             },
         );
 
-        if let Err(e) = self.write_frame(Opcode::OpenUdp, stream_id, &[]).await
-            && let Some(PendingOpen::Udp { respond, .. }) = self.pending_opens.remove(&stream_id)
-        {
-            let _ = respond.send(Err(e));
-        }
+        self.write_frame(Opcode::OpenUdp, stream_id, &[]).await
     }
 
     async fn do_resolve(
@@ -255,7 +248,7 @@ where
         stream_id: u32,
         query: Vec<u8>,
         respond: oneshot::Sender<Result<Vec<u8>, FlowMuxError>>,
-    ) {
+    ) -> Result<(), FlowMuxError> {
         if self
             .validator
             .admit(&frame_facts(
@@ -267,16 +260,12 @@ where
             .is_err()
         {
             let _ = respond.send(Err(FlowMuxError::SessionClosed("invalid resolve".into())));
-            return;
+            return Ok(());
         }
 
         self.pending_resolves.insert(stream_id, respond);
 
-        if let Err(e) = self.write_frame(Opcode::Resolve, stream_id, &query).await
-            && let Some(respond) = self.pending_resolves.remove(&stream_id)
-        {
-            let _ = respond.send(Err(e));
-        }
+        self.write_frame(Opcode::Resolve, stream_id, &query).await
     }
 
     async fn handle_frame(
@@ -673,6 +662,8 @@ where
         self.write_frame(Opcode::CloseUdp, stream_id, &[]).await
     }
 
+    /// A frame that cannot be written ends the session: its callers propagate
+    /// this, and only a dead session is redialled.
     async fn write_frame(
         &mut self,
         opcode: Opcode,

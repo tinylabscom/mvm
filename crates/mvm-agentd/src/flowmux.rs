@@ -616,7 +616,7 @@ fn decode_ingress_mapping_id(payload: &[u8]) -> Option<u16> {
 mod tests {
     use super::*;
     use mvm_contract::protocol::network_flow::hello::BEHAVIOR_REVISION;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
     fn generate_keypair() -> (SigningKey, VerifyingKey) {
         let bytes: [u8; 32] = rand::random();
@@ -1456,6 +1456,104 @@ mod tests {
 
         let err = client.open_tcp("example.com:80").await.unwrap_err();
         assert!(matches!(err, FlowMuxError::SessionClosed(_)));
+    }
+
+    /// A transport whose write side can be broken while its read side stays
+    /// pending, as a restored guest's vsock socket does.
+    struct BreakableWrites {
+        inner: tokio::io::DuplexStream,
+        broken: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for BreakableWrites {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BreakableWrites {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// The reconnect owner redials only once a session is dead, so a request
+    /// that cannot be written has to end the session, whichever kind it is.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_written_marks_the_session_dead() {
+        for request in ["tcp", "udp", "resolve"] {
+            let (guest_stream, host_stream) = tokio::io::duplex(4096);
+            let (guest_key, _guest_anchor) = generate_keypair();
+            let (host_key, host_anchor) = generate_keypair();
+            let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let host = tokio::spawn(async move {
+                let (mut host_stream, mut host_session) =
+                    host_handshake(host_stream, host_key).await;
+                let (opcode, _sid, _len, _payload) =
+                    recv_frame(&mut host_stream, &mut host_session)
+                        .await
+                        .unwrap();
+                assert_eq!(opcode, Opcode::Hello);
+                send_frame(
+                    &mut host_stream,
+                    &mut host_session,
+                    Opcode::HelloAck,
+                    0,
+                    &Handshake::local("test-host").encode(),
+                )
+                .await;
+                // Held open, so the guest's read side never ends.
+                host_stream
+            });
+            let transport = BreakableWrites {
+                inner: guest_stream,
+                broken: Arc::clone(&broken),
+            };
+            let client = FlowMuxClient::connect(transport, guest_key, host_anchor)
+                .await
+                .expect("guest handshake");
+            let _host_stream = host.await.unwrap();
+            let mut state = client.state();
+            state
+                .wait_for(|state| *state == SessionState::Ready)
+                .await
+                .expect("session ready");
+
+            broken.store(true, Ordering::SeqCst);
+            let failed = match request {
+                "tcp" => client.open_tcp("example.com:80").await.is_err(),
+                "udp" => client.open_udp().await.is_err(),
+                _ => client.resolve("example.com", 1).await.is_err(),
+            };
+            assert!(failed, "{request}: the caller is told");
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                state.wait_for(|state| matches!(state, SessionState::Dead(_))),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{request}: the session stayed alive"))
+            .expect("state published");
+        }
     }
 
     /// How the host's session validator describes a frame the guest sent:
