@@ -42,6 +42,59 @@ explicit before the sandbox starts.
 Do not use a snapshot when a narrow output file is enough. Do not use a writable
 host share when a managed volume is enough.
 
+## Volumes declared in mvm.toml
+
+An image-backed `mvm.toml` can declare the machine's persistent volumes, so the
+state a project needs is part of its definition rather than a series of
+`volume` commands:
+
+```toml
+image = "alpine:3.20"
+cpus = 1
+mem = "512M"
+volumes = ["data:/data:1G"]   # NAME:/GUEST:SIZE
+```
+
+```sh
+mvmctl machine create web --manifest mvm.toml
+mvmctl machine start web
+```
+
+Each entry is `NAME:/GUEST:SIZE`, with no host path and no mode. `machine
+create` (or `machine start --manifest` when it creates the machine) makes each
+declared volume the encrypted managed volume `<machine>_<name>`, here
+`web_data`, and attaches it read-write at its guest path. The machine's profile
+must grant writable disk images, so `restrictive` refuses. Only `machine
+create` and `machine start --manifest` accept `volumes`; `machine build`,
+`machine run`, `run` and the SDK launch paths refuse a manifest that declares
+them.
+
+The volume's lifetime is not the machine's:
+
+- **Start and stop.** `machine start` unlocks the declared volumes just in
+  time and seals them again when the machine stops or the start fails (see
+  [Lifetimes](#lifetimes-unlock-attach-release-relock)). If a declared volume
+  has been detached by hand, `machine start` refuses until `machine start
+  --manifest` reattaches it.
+- **Edits.** Creating the machine again from the manifest reattaches the same
+  volume. A changed size is refused: a declared volume cannot grow or shrink.
+  Dropping a declaration detaches the volume and keeps it.
+- **Removal.** `machine rm` detaches the machine's declared volumes and keeps
+  them, so `machine create web --manifest mvm.toml` later gets the same data
+  back.
+- **Deletion.** Only `machine volume rm` deletes a volume and its data. It
+  asks on a terminal and refuses without one unless `--yes` is given:
+
+```sh
+mvmctl machine rm web --yes
+mvmctl machine volume rm web_data --yes
+```
+
+`volume rm` refuses while any machine declares the volume (also after a hand
+`volume unmount`), while it is attached or leased, while it has snapshots, and
+for host-backed volumes. See the
+[CLI reference](/reference/cli-commands/) for the full rules.
+
 ## Managed encrypted volume
 
 Create a managed local volume:
@@ -376,6 +429,8 @@ Before marking a stateful sandbox done:
 - stop compute with `mvmctl machine stop` when it no longer needs to run;
 - lock every managed volume;
 - remove mounts that are no longer needed;
+- delete volumes whose data is no longer needed with `mvmctl machine volume rm`
+  (`machine rm` keeps declared volumes);
 - delete snapshots that no longer have a recovery purpose;
 - rotate credentials if generated code had access to them;
 - store receipt/audit identifiers with the job record;

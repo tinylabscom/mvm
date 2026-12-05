@@ -129,6 +129,7 @@ image = "alpine:3.20"
 cpus = 2
 mem = "512M"
 net = false
+volumes = ["workspace:/work:2G"]
 ```
 
 ```bash
