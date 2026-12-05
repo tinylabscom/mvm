@@ -440,6 +440,8 @@ impl VolumeService for LocalVolumeService {
             .get(name)
             .with_context(|| format!("no managed local volume named {name:?}"))?
             .clone();
+        // Before anything else reads the recorded paths.
+        lifecycle::managed_artifacts(&entry)?;
         refuse_volume_in_use(&entry)?;
         lifecycle::delete_volume_locked(&mut catalog, name)
     }

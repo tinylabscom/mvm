@@ -9,7 +9,9 @@ use mvm_runtime::vm::volume_registry::{
     VolumeMountRegistry,
 };
 
-use super::dto::{AccessMode, AttachmentRequest, LaunchLeaseRequest};
+use super::dto::{
+    AccessMode, AttachmentRequest, CreateBlockVolumeRequest, LaunchLeaseRequest, UnlockPolicy,
+};
 use super::lifecycle;
 use super::service::VolumeService;
 use super::test_support::{TEST_VOLUME_MIB, TestVolumeHome, service};
@@ -159,7 +161,11 @@ fn delete_refuses_when_a_machine_spec_is_unreadable() {
     fs::create_dir_all(spec.parent().unwrap()).unwrap();
     fs::write(&spec, b"{not json").unwrap();
 
-    refusal("work");
+    let error = refusal("work");
+    assert!(
+        error.contains("machines/broken/machine.json"),
+        "names the spec: {error}"
+    );
     assert_kept("work");
 }
 
@@ -266,4 +272,118 @@ fn an_interrupted_delete_is_finished_by_recovery() {
 fn delete_of_an_unknown_volume_is_refused() {
     let _home = TestVolumeHome::new();
     assert!(refusal("nope").contains("no managed local volume"));
+}
+
+fn set_paths(name: &str, plaintext: &str, ciphertext: &str) {
+    let mut catalog = LocalVolumeCatalog::load().unwrap();
+    let entry = catalog.get_mut(name).unwrap();
+    entry.host_path = plaintext.into();
+    let LocalVolumeEncryption::MvmManaged(enc) = &mut entry.encryption else {
+        unreachable!()
+    };
+    enc.ciphertext_path = ciphertext.into();
+    catalog.save().unwrap();
+}
+
+#[test]
+fn delete_refuses_relative_and_dot_dot_paths() {
+    let home = TestVolumeHome::new();
+    home.create_block("work", TEST_VOLUME_MIB);
+    set_paths("work", "rel/unlocked/work.ext4", "rel/encrypted/work.mvve");
+    assert!(refusal("work").contains("not absolute and normalized"));
+
+    let root = home.path().join("volumes/x/../mvm-managed");
+    set_paths(
+        "work",
+        &root.join("unlocked/work.ext4").to_string_lossy(),
+        &root.join("encrypted/work.mvve").to_string_lossy(),
+    );
+    assert!(refusal("work").contains("not absolute and normalized"));
+    assert!(
+        home.path()
+            .join("volumes/mvm-managed/encrypted/work.mvve")
+            .is_file()
+    );
+}
+
+/// A managed volume under its own root whose `encrypted/` directory is read
+/// only, so its ciphertext cannot be unlinked, left in `Deleting`.
+fn stuck_deleting_volume(home: &TestVolumeHome) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let request = CreateBlockVolumeRequest::builder("stuck")
+        .unwrap()
+        .capacity_mib(TEST_VOLUME_MIB)
+        .root(home.path().join("stuck-root"))
+        .build()
+        .unwrap();
+    service().create_block_volume(&request).unwrap();
+    let mut catalog = LocalVolumeCatalog::load().unwrap();
+    lifecycle::set_local_volume_state(&mut catalog, "stuck", LocalVolumeState::Deleting).unwrap();
+    catalog.save().unwrap();
+    let dir = home.path().join("stuck-root/encrypted");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    dir
+}
+
+/// Restores write access so the temp home can be removed.
+struct Writable(PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn state(name: &str) -> LocalVolumeState {
+    match entry(name).encryption {
+        LocalVolumeEncryption::MvmManaged(enc) => enc.state,
+        LocalVolumeEncryption::HostBacked => panic!("expected mvm-managed encryption"),
+    }
+}
+
+#[test]
+fn a_stuck_deletion_does_not_block_other_volumes() {
+    let home = TestVolumeHome::new();
+    home.create_block("work", TEST_VOLUME_MIB);
+    let _writable = Writable(stuck_deleting_volume(&home));
+
+    service().unlock_volume("work").unwrap();
+    service().lock_volume("work").unwrap();
+    assert_eq!(state("work"), LocalVolumeState::Locked);
+
+    // The stuck one stays `Deleting`, is refused, and `rm` names the cause.
+    assert_eq!(state("stuck"), LocalVolumeState::Deleting);
+    let unlock = format!("{:#}", service().unlock_volume("stuck").unwrap_err());
+    assert!(unlock.contains("being deleted"), "{unlock}");
+    let lock = format!("{:#}", service().lock_volume("stuck").unwrap_err());
+    assert!(lock.contains("being deleted"), "{lock}");
+    let rm = refusal("stuck");
+    assert!(rm.contains("removing"), "{rm}");
+}
+
+#[test]
+fn a_stuck_deletion_does_not_stop_lease_release_resealing_another_volume() {
+    let home = TestVolumeHome::new();
+    home.create_block("work", TEST_VOLUME_MIB);
+    service().unlock_volume("work").unwrap();
+    service()
+        .prepare_attachment(&attach("vm-1", "work"))
+        .unwrap();
+    service().lock_volume("work").unwrap();
+    let launch = LaunchLeaseRequest::builder("vm-1")
+        .unwrap()
+        .profile(RunProfile::Dev)
+        .unlock(UnlockPolicy::JustInTime)
+        .build();
+    let mut prepared = service().acquire_launch_lease(&launch).unwrap();
+    prepared.commit();
+    drop(prepared);
+    assert_eq!(state("work"), LocalVolumeState::Unlocked);
+    let _writable = Writable(stuck_deleting_volume(&home));
+
+    let outcome = service().release_owner_leases("vm-1").unwrap();
+    assert_eq!(outcome.relocked, vec!["work".to_string()]);
+    assert_eq!(state("work"), LocalVolumeState::Locked);
+    assert!(!Path::new(&entry("work").host_path).exists());
 }
