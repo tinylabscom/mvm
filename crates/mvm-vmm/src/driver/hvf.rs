@@ -44,6 +44,7 @@ use mvm_core::checkpoint::{DeviceAnchors, HVF_FRAME_BLOB};
 
 mod cold_channel;
 mod failure_diagnostics;
+mod guest_flush;
 mod handoff_client;
 mod launch_policy;
 mod standby;
@@ -1364,6 +1365,10 @@ impl RunningVm for HvfRunningVm {
             .as_ref()
             .context("guest bridge requires original native child custody")?
             .validate_agent_bridge(stream)
+    }
+
+    fn prepare_stop(&self) -> Result<()> {
+        self.flush_guest_for_stop()
     }
 
     fn kill(&self) -> Result<()> {
