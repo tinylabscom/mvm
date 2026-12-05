@@ -27,23 +27,6 @@ enum Refusal {
     CleanupFailed(PathBuf),
 }
 
-// Only the first fields used here; clone3 accepts this prefix with size 88.
-#[repr(C)]
-#[derive(Default)]
-struct CloneArgs {
-    flags: u64,
-    pidfd: u64,
-    child_tid: u64,
-    parent_tid: u64,
-    exit_signal: u64,
-    stack: u64,
-    stack_size: u64,
-    tls: u64,
-    set_tid: u64,
-    set_tid_size: u64,
-    cgroup: u64,
-}
-
 fn pids_available(controllers: &str) -> Result<(), Refusal> {
     if controllers
         .split_ascii_whitespace()
@@ -261,12 +244,18 @@ fn birth(cgroup: &File, binary: &Path, socket: &Path) -> io::Result<(NativeChild
     let read_fd = reader.as_raw_fd();
     let write_fd = writer.as_raw_fd();
     let mut pidfd: libc::c_int = -1;
-    let args = CloneArgs {
+    let args = libc::clone_args {
         flags: CLONE_INTO_CGROUP | CLONE_PIDFD,
         pidfd: (&mut pidfd as *mut libc::c_int).addr() as u64,
+        child_tid: 0,
+        parent_tid: 0,
         exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
         cgroup: cgroup.as_raw_fd() as u64,
-        ..Default::default()
     };
     // SAFETY: fork-like clone3 (no CLONE_VM) duplicates memory. The child
     // executes only async-signal-safe execve/_exit with prebuilt C arguments;
@@ -274,8 +263,8 @@ fn birth(cgroup: &File, binary: &Path, socket: &Path) -> io::Result<(NativeChild
     let pid = unsafe {
         libc::syscall(
             libc::SYS_clone3,
-            &args as *const CloneArgs,
-            std::mem::size_of::<CloneArgs>(),
+            &args as *const libc::clone_args,
+            std::mem::size_of::<libc::clone_args>(),
         )
     };
     if pid == -1 {
