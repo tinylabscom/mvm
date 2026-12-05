@@ -30,7 +30,9 @@ pub(super) fn bind_process_to_socket(
 
 pub(super) fn require_guest_filesystem_flush(response: GuestResponse) -> Result<()> {
     match response {
-        GuestResponse::SleepPrepAck { success: true, .. } => Ok(()),
+        // An agent still awaiting activation has mounted nothing a workload
+        // could have written to.
+        GuestResponse::SleepPrepAck { success: true, .. } | GuestResponse::NotActivated => Ok(()),
         GuestResponse::SleepPrepAck {
             success: false,
             detail,
@@ -198,6 +200,20 @@ mod tests {
         )
         .inspect(|()| terminated = true);
         (result, resumed.get(), flushed.get(), terminated)
+    }
+
+    /// A failed activation whose rollback could not stop the VM leaves an agent
+    /// that refuses every verb; requiring a flush of it made it unstoppable.
+    #[test]
+    fn a_guest_that_was_never_activated_has_nothing_to_flush() {
+        require_guest_filesystem_flush(GuestResponse::NotActivated).unwrap();
+        assert!(
+            require_guest_filesystem_flush(GuestResponse::SleepPrepAck {
+                success: false,
+                detail: None,
+            })
+            .is_err()
+        );
     }
 
     #[test]
