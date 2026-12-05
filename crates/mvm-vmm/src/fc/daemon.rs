@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use tracing::instrument;
 
+use crate::host::process_liveness::SCOPE_LAUNCHER_PID_FILE;
 use crate::host::shell::{run_in_vm_visible, shell_quote};
 use crate::host::ui;
 
@@ -208,10 +209,6 @@ pub(crate) fn validate_required_scope(
     }
     Ok(())
 }
-
-/// The file the launch script records a scoped launcher's pid in, so the
-/// launch can fail if the service manager never creates the scope.
-pub(super) const SCOPE_LAUNCHER_PID_FILE: &str = "scope-launcher.pid";
 
 /// The file the launch body is written to, which its launcher's command line
 /// names until it becomes Firecracker.
@@ -564,17 +561,14 @@ fn launch_script(
             .map_or_else(|| abs_dir.to_string(), |p| p.display().to_string()),
     );
     let q_pid = shell_quote(&format!("{abs_dir}/fc.pid"));
-    // `$!` is the scope launcher itself, recorded so the caller can tell a
+    // `$!` is the detached launcher, scoped or not: how a failed start finds a
+    // shell that has not written its marker yet, and how a scoped one tells a
     // scope that was created from a service manager that never answered. It is
     // never used as Firecracker's pid; that marker is written from inside.
-    let record_launcher = if scope.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "echo $! > {}",
-            shell_quote(&format!("{abs_dir}/{SCOPE_LAUNCHER_PID_FILE}"))
-        )
-    };
+    let record_launcher = format!(
+        "echo $! > {}",
+        shell_quote(&format!("{abs_dir}/{SCOPE_LAUNCHER_PID_FILE}"))
+    );
     let marker_mode = if euid == 0 { "600" } else { "644" };
     // Publish identity markers with a same-directory rename so readers cannot
     // observe a truncated or empty pid while the detached process starts.
@@ -1335,7 +1329,12 @@ mod tests {
     fn an_unscoped_launch_line_carries_no_scope() {
         let script = firecracker_launch_script_as("/tmp/vm", "/tmp/vm/fc.socket", "", 1000);
         assert!(!script.contains("systemd-run"), "{script}");
-        assert!(!script.contains("scope-launcher.pid"), "{script}");
+        // A start that fails before the marker appears is cleaned up through
+        // this record, scoped or not.
+        assert!(
+            script.contains("echo $! > '/tmp/vm/scope-launcher.pid'"),
+            "{script}"
+        );
         assert!(script.contains("setsid nohup sh "), "{script}");
         assert!(
             script.contains(&format!("exec '{TEST_FIRECRACKER}'")),
@@ -1531,9 +1530,12 @@ mod tests {
     fn the_pid_marker_is_written_by_the_launched_process_not_the_caller() {
         let script = firecracker_launch_script_as("/tmp/vm", "/tmp/vm/fc.socket", "", 1000);
 
-        assert!(
-            !script.contains("echo $!"),
-            "$! does not survive a forking wrapper: {script}"
+        assert_eq!(
+            script.matches("$!").count(),
+            script
+                .matches("echo $! > '/tmp/vm/scope-launcher.pid'")
+                .count(),
+            "$! does not survive a forking wrapper, so it names only the launcher: {script}"
         );
         assert!(
             script.contains(r#"write_marker "$1" "$$" "644""#),

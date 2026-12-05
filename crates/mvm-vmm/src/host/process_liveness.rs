@@ -13,6 +13,10 @@ use super::network_endpoint_spawn::EndpointPid;
 /// copy of the list there would drift into reaping a live guest.
 pub const PID_FILE_NAMES: &[&str] = &["libkrun.pid", "hvf.pid", "fc.pid", "qemu.pid", "pid"];
 
+/// The pid of a detached Firecracker launcher, recorded before the process it
+/// becomes writes its own supervisor marker.
+pub const SCOPE_LAUNCHER_PID_FILE: &str = "scope-launcher.pid";
+
 /// `kill(pid, 0)` existence probe — delivers no signal, just checks the
 /// process is alive. `EPERM` is a positive existence result for a supervisor
 /// owned by another uid (notably root-owned Firecracker); only `ESRCH` means

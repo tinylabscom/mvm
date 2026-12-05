@@ -63,7 +63,10 @@ fn orphan_cleanup_script_at(dir: &str, proc_root: &str) -> String {
     let pid = q(&format!("{dir}/fc.pid"));
     let old_pid = q(&format!("{dir}/.fc-pid"));
     let identity = q(&format!("{dir}/{}", super::idle_pool::FC_IDENTITY_FILE));
-    let launcher = q(&format!("{dir}/{}", super::daemon::SCOPE_LAUNCHER_PID_FILE));
+    let launcher = q(&format!(
+        "{dir}/{}",
+        crate::host::process_liveness::SCOPE_LAUNCHER_PID_FILE
+    ));
     let launch_script = q(&format!("{dir}/{}", super::daemon::LAUNCH_SCRIPT_FILE));
     let proc_root = q(proc_root);
     let socket = q(&super::fc_api_socket_path(dir));
