@@ -547,7 +547,8 @@ mod tests {
         let error = resolve_manifest_arg(&dir.path().to_string_lossy())
             .expect_err("declared volumes are refused");
         assert!(
-            format!("{error:#}").contains("declared volumes are not supported yet"),
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
             "{error:#}"
         );
     }

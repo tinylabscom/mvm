@@ -552,7 +552,8 @@ impl Manifest {
     }
 
     /// Refuse declared volumes. Every path that builds or launches from a
-    /// manifest calls this: nothing creates or attaches them yet.
+    /// manifest calls this, except `machine create` and `machine start
+    /// --manifest`, which create and attach them.
     ///
     /// # Errors
     ///
@@ -560,7 +561,8 @@ impl Manifest {
     pub fn refuse_declared_volumes(&self, path: &Path) -> Result<()> {
         anyhow::ensure!(
             self.volumes.is_empty(),
-            "declared volumes are not supported yet; remove `volumes` from {}",
+            "declared volumes are attached only by `mvmctl machine create` (or `machine start \
+             --manifest`); remove `volumes` from {} to use it here",
             path.display()
         );
         Ok(())

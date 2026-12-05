@@ -423,6 +423,7 @@ fn assert_manifest_fixture_reaches_unknown_key_gate(mut sdk_args: Vec<String>) {
     };
     let err = args
         .into_spec()
+        .map(|(spec, _)| spec)
         .expect_err("CLI manifest parser must reject unknown SDK-provided keys");
     let chain = err
         .chain()
@@ -1193,6 +1194,7 @@ fn spec_fixture(name: &str) -> MachineSpec {
         mem_initial: None,
         profile: "standard".to_string(),
         volumes: vec![],
+        declared_volumes: Vec::new(),
         init: vec![],
         agent_verb: vec![],
         caller_commitment: None,
@@ -1710,26 +1712,79 @@ fn create_args_from_manifest(manifest: &Path, profile: Option<RunProfile>) -> Ma
     }
 }
 
-/// A declared volume that nothing would create or attach must not yield a
-/// machine without it.
-#[test]
-fn create_refuses_a_manifest_with_declared_volumes() {
-    let _state = IsolatedMachineState::new();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let manifest = dir.path().join("mvm.toml");
+/// The host volumes and attachments in this test's `MVM_HOME`.
+fn declared_volume_state(machine: &str) -> (Vec<mvm_client::volume::VolumeRecord>, Vec<String>) {
+    use mvm_client::volume::VolumeService as _;
+    let service = crate::commands::vm::volume::service();
+    let attachments = service
+        .list_attachments(machine)
+        .expect("attachments")
+        .into_iter()
+        .map(|record| format!("{}:{}", record.volume, record.guest_path))
+        .collect();
+    (service.list_volumes().expect("volumes"), attachments)
+}
+
+fn declared_volume_manifest(dir: &Path) -> PathBuf {
+    let manifest = dir.join("mvm.toml");
     std::fs::write(
         &manifest,
-        "image = \"alpine:latest\"\nvolumes = [\"work:/work:1G\"]\n",
+        "image = \"alpine:latest\"\nvolumes = [\"data:/data:3M\"]\n",
     )
     .expect("manifest");
-    let message = create_args_from_manifest(&manifest, None)
-        .into_spec()
-        .expect_err("declared volumes are refused")
-        .to_string();
-    assert!(
-        message.contains("declared volumes are not supported yet"),
-        "{message}"
+    manifest
+}
+
+/// `machine create` creates and attaches what the manifest declares, and
+/// `machine rm` detaches it but keeps the volume, so the same name created
+/// again gets the same data back.
+#[test]
+fn create_attaches_declared_volumes_and_rm_keeps_them() {
+    let _state = IsolatedMachineState::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = declared_volume_manifest(dir.path());
+
+    create_machine(create_args_from_manifest(&manifest, None)).expect("create");
+    assert_eq!(
+        load_machine_spec("web").expect("spec").declared_volumes,
+        ["web_data"]
     );
+    let (volumes, attachments) = declared_volume_state("web");
+    assert_eq!(attachments, ["web_data:/data"]);
+    let created_at = volumes[0].created_at.clone();
+
+    super::remove::remove_machine_spec("web", true).expect("rm");
+    let (volumes, attachments) = declared_volume_state("web");
+    assert!(attachments.is_empty(), "{attachments:?}");
+    assert_eq!(volumes.len(), 1, "rm keeps the volume");
+
+    create_machine(create_args_from_manifest(&manifest, None)).expect("create again");
+    let (volumes, attachments) = declared_volume_state("web");
+    assert_eq!(attachments, ["web_data:/data"]);
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].created_at, created_at);
+}
+
+/// A profile that grants no writable disk image refuses declared volumes,
+/// and the refusal leaves neither a machine nor a volume behind.
+#[test]
+fn create_with_declared_volumes_under_restrictive_leaves_nothing() {
+    let _state = IsolatedMachineState::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = declared_volume_manifest(dir.path());
+
+    let message = format!(
+        "{:#}",
+        create_machine(create_args_from_manifest(
+            &manifest,
+            Some(RunProfile::Restrictive)
+        ))
+        .expect_err("restrictive refuses a writable volume")
+    );
+    assert!(message.contains("does not permit writable"), "{message}");
+    assert!(load_machine_spec("web").is_err(), "no machine is left");
+    let (volumes, attachments) = declared_volume_state("web");
+    assert!(volumes.is_empty() && attachments.is_empty());
 }
 
 #[test]
@@ -1753,6 +1808,7 @@ rules = [{ method = "GET", path = "/repos/org/**", outcome = "allow" }]
 
     let spec = create_args_from_manifest(&manifest, None)
         .into_spec()
+        .map(|(spec, _)| spec)
         .expect("persistent route spec");
     assert_eq!(spec.allow_host, vec!["api.github.com:443"]);
     assert_eq!(spec.routes.len(), 1);
@@ -2544,6 +2600,7 @@ fn mark_machine_started_sets_digest_and_timestamp() {
         mem_initial: None,
         profile: "standard".to_string(),
         volumes: Vec::new(),
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -2583,7 +2640,7 @@ fn create_persists_machine_spec_under_data_dir() {
         force: false,
         json: false,
     };
-    let spec = args.into_spec().expect("spec");
+    let spec = args.into_spec().map(|(spec, _)| spec).expect("spec");
     save_machine_spec(&spec, false).expect("save");
 
     let path = config::machine_spec_path("web");
@@ -2619,6 +2676,7 @@ fn create_auto_generates_a_name_when_omitted() {
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect("auto-named spec");
     // A generated name is present and passes the same validation as an
     // explicit one, so a subsequent `start`/`ls`/`rm` can reference it.
@@ -2671,6 +2729,7 @@ init = ["pip install -r requirements.txt"]
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect("manifest-backed spec");
 
     assert_eq!(spec.image.as_deref(), Some("python:3.12-alpine"));
@@ -2719,6 +2778,7 @@ fn create_uses_composed_launch_defaults_without_widening_policy() {
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect("manifest-backed spec");
 
     assert_eq!(spec.cpus, 1);
@@ -2752,6 +2812,7 @@ fn create_rejects_flake_backed_manifest_for_machine_specs() {
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect_err("flake manifest rejected");
     assert!(
         err.to_string()
@@ -2789,6 +2850,7 @@ fn create_defaults_to_dev_profile_when_manifest_declares_dev_init() {
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect("CLI-created machines default to dev");
     assert_eq!(spec.profile, "dev");
 
@@ -2813,6 +2875,7 @@ fn create_defaults_to_dev_profile_when_manifest_declares_dev_init() {
         json: false,
     }
     .into_spec()
+    .map(|(spec, _)| spec)
     .expect_err("explicit standard profile should refuse dev.init");
     assert!(
         err.to_string()
@@ -2844,6 +2907,7 @@ fn machine_start_receipt_input_redacts_host_paths_and_surfaces_policy() {
         mem_initial: Some("512M".to_string()),
         profile: "dev".to_string(),
         volumes: vec!["/Users/example/src:/work:rw".to_string()],
+        declared_volumes: Vec::new(),
         init: vec!["pip install -r requirements.txt".to_string()],
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -2944,6 +3008,7 @@ fn machine_start_preflight_reports_uniform_l4_enforcement_for_oci_allow_host() {
         mem_initial: None,
         profile: "dev".to_string(),
         volumes: Vec::new(),
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -2990,7 +3055,10 @@ fn create_rejects_unsafe_machine_name() {
         force: false,
         json: false,
     };
-    let err = args.into_spec().expect_err("unsafe name rejected");
+    let err = args
+        .into_spec()
+        .map(|(spec, _)| spec)
+        .expect_err("unsafe name rejected");
     assert!(err.to_string().contains("machine name ID"));
 }
 
@@ -3019,6 +3087,7 @@ fn create_refuses_overwrite_without_force() {
         mem_initial: None,
         profile: "standard".to_string(),
         volumes: Vec::new(),
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -3061,6 +3130,7 @@ fn remove_machine_spec_requires_confirmation_and_deletes_dir() {
         mem_initial: None,
         profile: "standard".to_string(),
         volumes: Vec::new(),
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -3105,6 +3175,7 @@ fn seed_machine_spec(name: &str) {
         mem_initial: None,
         profile: "standard".to_string(),
         volumes: Vec::new(),
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -3795,6 +3866,7 @@ fn reconfigure_spec_fixture() -> MachineSpec {
         mem_initial: None,
         profile: "standard".into(),
         volumes: vec!["/data:/data:ro".into()],
+        declared_volumes: Vec::new(),
         init: vec![],
         agent_verb: vec![],
         caller_commitment: None,
@@ -4199,7 +4271,7 @@ allow_hosts = ["api.example.com:443"]
         MachineAction::Create(c) => c,
         other => panic!("expected create action, got {other:?}"),
     };
-    let spec = args.into_spec().expect("spec");
+    let spec = args.into_spec().map(|(spec, _)| spec).expect("spec");
     let grants = spec.grants.expect("the manifest's grants were persisted");
     assert_eq!(
         grants.cpu,
@@ -4250,6 +4322,7 @@ allow_hosts = ["api.example.com:443"]
     };
     let grants = args
         .into_spec()
+        .map(|(spec, _)| spec)
         .expect("spec")
         .grants
         .expect("something was granted");
@@ -4437,6 +4510,31 @@ fn start_parser_rejects_image_and_manifest_together() {
     assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
+/// `machine start --manifest` records the declared host names in the spec it
+/// would create and hands the declarations on; with no source it leaves the
+/// machine's attachments alone.
+#[test]
+fn start_resolver_carries_declared_volumes() {
+    let _state = IsolatedMachineState::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = declared_volume_manifest(dir.path());
+    let args = start_args_with_create_flags(
+        "web",
+        MachineStartCreateFlags {
+            manifest: Some(manifest.display().to_string()),
+            ..MachineStartCreateFlags::default()
+        },
+    );
+    let (spec, _, declared) = super::lifecycle::resolve_start_spec(&args).expect("resolve");
+    assert_eq!(spec.declared_volumes, ["web_data"]);
+    assert_eq!(declared.expect("a source").len(), 1);
+
+    save_machine_spec(&spec, false).expect("save");
+    let plain = start_args_with_create_flags("web", MachineStartCreateFlags::default());
+    let (_, _, declared) = super::lifecycle::resolve_start_spec(&plain).expect("reuse");
+    assert!(declared.is_none());
+}
+
 #[test]
 fn start_resolver_creates_missing_machine_when_source_given() {
     let _state = IsolatedMachineState::new();
@@ -4451,7 +4549,7 @@ fn start_resolver_creates_missing_machine_when_source_given() {
             ..MachineStartCreateFlags::default()
         },
     );
-    let (spec, action) = super::lifecycle::resolve_start_spec(&args).expect("create on start");
+    let (spec, action, _) = super::lifecycle::resolve_start_spec(&args).expect("create on start");
     assert_eq!(action, super::SpecReconcile::Create);
     assert_eq!(spec.name, "web");
     assert_eq!(spec.image.as_deref(), Some("nginx"));
@@ -4465,7 +4563,7 @@ fn start_resolver_reuses_existing_machine_without_source_flags() {
     let existing = spec_fixture("web");
     save_machine_spec(&existing, false).expect("save existing");
     let args = start_args_with_create_flags("web", MachineStartCreateFlags::default());
-    let (spec, action) = super::lifecycle::resolve_start_spec(&args).expect("reuse existing");
+    let (spec, action, _) = super::lifecycle::resolve_start_spec(&args).expect("reuse existing");
     assert_eq!(action, super::SpecReconcile::Reuse);
     assert_eq!(spec, existing);
 }
@@ -4514,7 +4612,7 @@ fn start_resolver_recreates_with_force() {
             ..MachineStartCreateFlags::default()
         },
     );
-    let (spec, action) = super::lifecycle::resolve_start_spec(&args).expect("force recreate");
+    let (spec, action, _) = super::lifecycle::resolve_start_spec(&args).expect("force recreate");
     match action {
         super::SpecReconcile::Recreate { changed } => {
             assert!(changed.contains("source"), "changed: {changed}");
@@ -4691,7 +4789,13 @@ fn a_projects_allow_list_takes_effect_through_every_verb() {
         MachineAction::Create(args) => args,
         other => panic!("expected create action, got {other:?}"),
     };
-    let through_create = sorted(create.into_spec().expect("spec").allow_host);
+    let through_create = sorted(
+        create
+            .into_spec()
+            .map(|(spec, _)| spec)
+            .expect("spec")
+            .allow_host,
+    );
 
     assert!(
         through_run.contains(&"api.example.com:443".to_string()),

@@ -43,7 +43,7 @@ directory is not automatically mounted into the guest.
 | `net` | Request the built-in development network preset when `true`; `false` is the default. |
 | `[network].allow_hosts` | Name specific outbound destinations instead of relying on the preset. |
 | `[policy].profile`, `[policy].include` | Select an authored profile and compose reusable groups or verified pack policy. |
-| `volumes` | Declare persistent volumes as `NAME:/GUEST:SIZE`. They are not supported yet: every command that builds or launches from the manifest refuses it. |
+| `volumes` | Declare persistent volumes as `NAME:/GUEST:SIZE`. `machine create` creates and attaches them read-write; every other command that builds or launches from the manifest refuses it. |
 
 The root `profile` key selects a **flake package**, not the `--profile`
 run security tier or the authored `[policy].profile`. Unknown keys are

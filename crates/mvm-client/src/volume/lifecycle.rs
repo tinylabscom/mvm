@@ -133,22 +133,12 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("creating {} privately", path.display()))
 }
 
-/// Volume-name shape check for creation. Names stay short and conservative
-/// because they are persisted as registry and lease identifiers.
+/// Volume-name shape check: the same rule as [`VolumeName`], so a name the
+/// request builders accept is one the catalog accepts.
+///
+/// [`VolumeName`]: mvm_core::domain::volume::VolumeName
 pub(crate) fn validate_volume_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 32 {
-        bail!("volume name length {} outside [1, 32]", name.len());
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        bail!("volume name {name:?} must be lowercase alphanumeric + hyphens");
-    }
-    if name.starts_with('-') {
-        bail!("volume name {name:?} must not start with a hyphen");
-    }
-    Ok(())
+    mvm_core::domain::volume::VolumeName::new(name).map(drop)
 }
 
 fn validate_materialized_volume(entry: &LocalVolumeEntry) -> Result<()> {

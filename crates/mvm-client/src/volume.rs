@@ -1563,40 +1563,6 @@ mod tests {
     }
 
     #[test]
-    fn ad_hoc_image_attachment_refuses_invalid_volume_names() {
-        let home = TestVolumeHome::new();
-        let source_dir = home.path().join("adhoc-source");
-        fs::create_dir(&source_dir).unwrap();
-        let image = home.path().join("adhoc.ext4");
-        create_ext4_image(&image, TEST_VOLUME_MIB);
-        let svc = service();
-
-        // Accepted by the general name type but too loose for the conservative
-        // local-volume identity rule.
-        for name in ["input_data", &"a".repeat(33)] {
-            let request = AttachmentRequest::builder("vm-1", name)
-                .unwrap()
-                .guest_path("/work/input")
-                .profile(RunProfile::Dev)
-                .build()
-                .unwrap();
-            let err = svc
-                .prepare_ad_hoc_snapshot_attachment(
-                    &request,
-                    &source_dir,
-                    &image,
-                    "0000000000000000000000000000000000000000000000000000000000000000",
-                    TEST_VOLUME_MIB,
-                )
-                .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("volume name"),
-                "expected a volume-name refusal for {name:?}, got: {err:#}"
-            );
-        }
-    }
-
-    #[test]
     fn launch_reprobes_ad_hoc_image_attachments() {
         let home = TestVolumeHome::new();
         let source_dir = home.path().join("adhoc-source");

@@ -66,10 +66,19 @@ Each `volumes` entry declares a persistent volume as `NAME:/GUEST:SIZE`. It
 takes no host path and no mode. The guest path must pass the guest mount
 allow-list (for example `/work` or `/data`), the size must be at least 1 MiB,
 names and guest paths must be unique, and one guest path cannot sit inside
-another. Declared volumes are not created or attached yet, so every command
-that builds or launches from a manifest (`machine build`, `machine run`,
-`machine create`, `machine start --manifest` and the rest), and the SDK
-launch paths, refuse a manifest that has any.
+another.
+
+`machine create` (and `machine start --manifest`) creates each declared volume
+on the host as the encrypted managed volume `<machine>_<name>`, for example `web_data`, and attaches it read-write at
+its guest path. The profile must grant writable disk images, so `restrictive`
+refuses. Creating the machine again reattaches the same volume; a changed size
+is refused. Dropping a declaration detaches the volume and keeps it, and
+`machine rm` detaches the machine's declared volumes and keeps them too, so
+nothing here deletes data: `mvmctl machine volume` manages the volumes themselves.
+A volume is sealed again after it is attached; unlock it with
+`mvmctl machine volume unlock` before `machine start`. Every other command that builds
+or launches from a manifest (`machine build`, `machine run`, `run` and the
+rest), and the SDK launch paths, refuse a manifest that declares volumes.
 
 Each field's owner:
 
@@ -84,7 +93,7 @@ Each field's owner:
 | `gpu` | mvmctl — enable the remoted CUDA/NVML plane | Optional |
 | `gpu_device` | mvmctl — pin the VM to one host GPU ordinal | Optional; implies `gpu = true` |
 | `[dev].init` | mvmctl — future dev-only init hook | Parsed, start fails closed today |
-| `volumes` | mvmctl — declared persistent volumes | Optional; builds and launches refuse them today |
+| `volumes` | mvmctl — declared persistent volumes | Optional; only `machine create` and `machine start --manifest` accept them |
 | `[policy]` | mvmctl — the authored policy profile and groups a run of this project resolves; `--policy` replaces it. See [Policy and profiles](/guides/policy-and-profiles/) | Optional |
 | `name` | mvmctl — display in `ls`, optional S3 channel key | Optional |
 

@@ -264,12 +264,12 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
 /// doctor` reports from: managed volume plaintext and a directory snapshotted
 /// by `--host` are both checked before anything is written or read.
 #[cfg(not(test))]
-fn service() -> LocalVolumeService {
+pub(in crate::commands) fn service() -> LocalVolumeService {
     LocalVolumeService::with_system_host_encryption_probe()
 }
 
 #[cfg(test)]
-fn service() -> LocalVolumeService {
+pub(in crate::commands) fn service() -> LocalVolumeService {
     LocalVolumeService::with_host_encryption_probe(mvm_client::volume::probe_from_fn(|_| Ok(())))
 }
 

@@ -415,7 +415,8 @@ mod tests {
         let error = supported_project_policy(Path::new("/project/mvm.toml"), &manifest)
             .expect_err("declared volumes are refused");
         assert!(
-            format!("{error:#}").contains("declared volumes are not supported yet"),
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
             "{error:#}"
         );
     }

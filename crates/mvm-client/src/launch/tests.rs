@@ -1054,6 +1054,7 @@ async fn start_refuses_spec_shapes_the_in_process_backend_cannot_honor() {
         mem_initial: None,
         profile: "standard".into(),
         volumes: vec!["/h:/data".into()],
+        declared_volumes: Vec::new(),
         init: vec![],
         agent_verb: vec![],
         workload_dir: None,

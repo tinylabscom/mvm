@@ -78,15 +78,21 @@ pub(super) fn run_restart(cmd: MachineStartCmd) -> Result<()> {
     Ok(())
 }
 
+/// The volumes a `machine start` source declares: `None` when no source was
+/// given, so the machine's attachments are left as they are.
+pub(super) type StartDeclaredVolumes = Option<Vec<mvm_core::manifest::DeclaredVolume>>;
+
 /// Resolve the spec for `machine start`. If the machine does not exist and a
 /// source is provided (`--image` or `--manifest`), the spec is created on
 /// demand. If it exists and flags are provided, the configs are reconciled.
-pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec, SpecReconcile)> {
+pub(super) fn resolve_start_spec(
+    args: &MachineStartArgs,
+) -> Result<(MachineSpec, SpecReconcile, StartDeclaredVolumes)> {
     let existing = load_machine_spec(&args.name).ok();
     let has_source = args.create_flags.image.is_some() || args.create_flags.manifest.is_some();
     if !has_source {
         return match existing {
-            Some(spec) => Ok((spec, SpecReconcile::Reuse)),
+            Some(spec) => Ok((spec, SpecReconcile::Reuse, None)),
             None => anyhow::bail!(
                 "machine {name:?} does not exist.
                  Run `mvmctl machine ps` to list machines,
@@ -105,7 +111,10 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
     let init = workflow
         .map(|workflow| workflow.init.clone())
         .unwrap_or_default();
-    let desired = build_machine_spec(MachineSpecInputs {
+    let declared = workflow
+        .map(|workflow| workflow.volumes.clone())
+        .unwrap_or_default();
+    let mut desired = build_machine_spec(MachineSpecInputs {
         name: &args.name,
         image: args.create_flags.image.as_deref(),
         net: args.create_flags.net,
@@ -131,6 +140,7 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
         policy: &args.create_flags.policy,
         project: manifest_source.as_ref().map(|source| &source.project),
     })?;
+    desired.declared_volumes = super::declared_volumes::host_names(&args.name, &declared)?;
     let action = reconcile_machine_spec(existing.as_ref(), &desired, args.create_flags.force)?;
     let spec = match action {
         SpecReconcile::Reuse => {
@@ -138,7 +148,7 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
         }
         SpecReconcile::Create | SpecReconcile::Recreate { .. } => desired,
     };
-    Ok((spec, action))
+    Ok((spec, action, Some(declared)))
 }
 
 pub(super) fn start_machine(args: MachineStartArgs) -> Result<()> {
@@ -259,7 +269,7 @@ fn start_machine_inner(
     args: MachineStartArgs,
     lifecycle: Option<&MachineLifecycleLock>,
 ) -> Result<Option<PendingMachineStart>> {
-    let (spec, action) = resolve_start_spec(&args)?;
+    let (spec, action, declared) = resolve_start_spec(&args)?;
     let barrier = mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()?;
     mvm_client::policy_profiles::coordinator::validate_machine_spec_generation(&spec, &barrier)?;
     if args.dry_run {
@@ -296,10 +306,14 @@ fn start_machine_inner(
             }
         }
     }
+    let previous = load_machine_spec(&args.name).ok();
     match action {
         SpecReconcile::Create => save_machine_spec(&spec, false)?,
         SpecReconcile::Recreate { .. } => overwrite_machine_spec(&spec)?,
         SpecReconcile::Reuse => {}
+    }
+    if let Some(declared) = declared {
+        super::declared_volumes::attach_or_restore(&spec, previous.as_ref(), &declared)?;
     }
     enforce_dev_init_profile(&spec.profile, &spec.init)?;
     enforce_persisted_volume_profile(&spec.profile, &spec.volumes)?;

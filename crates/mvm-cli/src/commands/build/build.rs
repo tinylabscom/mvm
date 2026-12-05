@@ -941,7 +941,8 @@ mod tests {
             .expect("manifest");
         let error = build_manifest_to_slot(&manifest).expect_err("declared volumes are refused");
         assert!(
-            format!("{error:#}").contains("declared volumes are not supported yet"),
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
             "{error:#}"
         );
     }

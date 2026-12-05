@@ -442,6 +442,7 @@ mod tests {
             mem_initial: None,
             profile: "standard".to_string(),
             volumes: vec![],
+            declared_volumes: Vec::new(),
             init: vec![],
             agent_verb: vec![],
             caller_commitment: None,

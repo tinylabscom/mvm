@@ -21,7 +21,6 @@ pub(super) fn load_machine_manifest_source(arg: &Path) -> Result<MachineManifest
         .with_context(|| format!("resolving machine manifest {}", arg.display()))?;
     let manifest = Manifest::read_file(&manifest_path)
         .with_context(|| format!("reading machine manifest {}", manifest_path.display()))?;
-    manifest.refuse_declared_volumes(&manifest_path)?;
     let routes = manifest.network.routes.clone();
     let workflow = manifest.machine_workflow().ok_or_else(|| {
         anyhow!(

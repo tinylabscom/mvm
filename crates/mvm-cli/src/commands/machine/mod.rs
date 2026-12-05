@@ -16,6 +16,7 @@
 
 mod checkpoint;
 mod create_policy;
+mod declared_volumes;
 pub(crate) mod lifecycle;
 mod list;
 mod mailbox;
@@ -41,7 +42,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mvm_contract::policy::routes::EgressRoute;
-use mvm_core::manifest::ManifestMachineWorkflow;
+use mvm_core::manifest::{DeclaredVolume, ManifestMachineWorkflow};
 use mvm_core::user_config::MvmConfig;
 use mvm_core::{config, naming};
 
@@ -741,6 +742,7 @@ fn machine_run_spec(
         mem_initial: None,
         profile,
         volumes: machine_run_volume_specs(args)?,
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: args.run.agent_verb.clone(),
         caller_commitment: args.run.caller_commitment.clone(),
@@ -1290,6 +1292,7 @@ fn build_machine_spec(inputs: MachineSpecInputs<'_>) -> Result<MachineSpec> {
         mem_initial,
         profile: profile_name,
         volumes: inputs.volumes.to_vec(),
+        declared_volumes: Vec::new(),
         init: inputs.init.to_vec(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -1304,7 +1307,8 @@ fn build_machine_spec(inputs: MachineSpecInputs<'_>) -> Result<MachineSpec> {
 }
 
 impl MachineCreateArgs {
-    fn into_spec(self) -> Result<MachineSpec> {
+    /// The spec to save, and the volumes its manifest declares.
+    fn into_spec(self) -> Result<(MachineSpec, Vec<DeclaredVolume>)> {
         // Auto-generate a name when `NAME` is omitted, mirroring `machine run
         // -d` (`create_machine` prints the chosen name).
         let name = match self.name {
@@ -1327,7 +1331,10 @@ impl MachineCreateArgs {
         let init = workflow
             .map(|workflow| workflow.init.clone())
             .unwrap_or_default();
-        build_machine_spec(MachineSpecInputs {
+        let declared = workflow
+            .map(|workflow| workflow.volumes.clone())
+            .unwrap_or_default();
+        let mut spec = build_machine_spec(MachineSpecInputs {
             name: &name,
             image: self.image.as_deref(),
             net: self.net,
@@ -1352,7 +1359,9 @@ impl MachineCreateArgs {
             init: &init,
             policy: &self.policy,
             project: manifest_source.as_ref().map(|source| &source.project),
-        })
+        })?;
+        spec.declared_volumes = declared_volumes::host_names(&name, &declared)?;
+        Ok((spec, declared))
     }
 }
 

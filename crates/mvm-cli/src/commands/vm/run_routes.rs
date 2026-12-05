@@ -127,7 +127,8 @@ mod tests {
                     .expect_err("declared volumes are refused")
                     .to_string();
                 assert!(
-                    message.contains("declared volumes are not supported yet"),
+                    message
+                        .contains("declared volumes are attached only by `mvmctl machine create`"),
                     "{message}"
                 );
             }
