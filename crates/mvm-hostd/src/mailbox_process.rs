@@ -675,7 +675,7 @@ fn run_retention_pass(service: &DurableMailboxService, retention: &AtomicBool) -
 }
 
 fn vm_is_alive(state_dir: &Path) -> bool {
-    mvm_vmm::host::process_liveness::state_dir_has_live_process(state_dir)
+    mvm_vmm::host::process_liveness::state_dir_has_vm_to_serve(state_dir)
 }
 
 /// Set by SIGTERM in the helper process.

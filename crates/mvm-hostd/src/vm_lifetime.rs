@@ -13,7 +13,7 @@
 //! the keeper starts the real endpoint as its own child, so the endpoint's
 //! parent-death watch now follows the keeper, and the keeper stays until the
 //! launcher has gone *and* no VM process is recorded live in the VM's state
-//! directory. Everything that already signals the endpoint by its pid file —
+//! directory, nor being swapped for another by a restore. Everything that already signals the endpoint by its pid file —
 //! the stop path, a failed launch's rollback — signals the keeper, whose death
 //! takes the endpoint with it.
 //!
@@ -81,7 +81,7 @@ pub fn keep_endpoint_for_vm(mut endpoint: Command, vm_state_dir: &Path) -> i32 {
         &Probes {
             launcher_alive: &move || launcher_is_alive(launcher),
             vm_alive: &move || {
-                mvm_vmm::host::process_liveness::state_dir_has_live_process(&state_dir)
+                mvm_vmm::host::process_liveness::state_dir_has_vm_to_serve(&state_dir)
             },
         },
         POLL_INTERVAL,

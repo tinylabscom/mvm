@@ -305,6 +305,10 @@ impl FirecrackerIO {
                 .context("preparing the parent's recorded drive paths for a fork load")?;
         }
 
+        // Between the old VMM's stop and the replacement's pid record, the
+        // VM's helpers must not take the machine for stopped.
+        let _swap = crate::host::process_liveness::lock_vmm_swap(vm_dir)?;
+
         // A live old VMM authenticates its recipe before a strict stop. With
         // no VMM at all, only a genuinely fresh restore may use the paused
         // capture/relock sequence below; an unexplained pid marker fails closed.
@@ -805,6 +809,48 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(std::fs::read(&scope).unwrap(), b"old.scope");
+    }
+
+    #[test]
+    fn a_restore_holds_the_swap_lock_while_no_vmm_is_recorded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scratch = crate::driver::socket_tempdir();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        mvm_core::spawn_scope::pretend_mechanism_present(&mut env, scratch.path()).unwrap();
+        let vm = scratch.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let snapshot = scratch.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join(MEM_FILENAME), b"x").unwrap();
+        let served = Arc::new(AtomicBool::new(false));
+        let _guard = crate::host::shell::mock::install_handler({
+            let (served, vm) = (Arc::clone(&served), vm.clone());
+            move |_| {
+                served.store(
+                    crate::host::process_liveness::state_dir_has_vm_to_serve(&vm),
+                    Ordering::SeqCst,
+                );
+                crate::host::shell::mock::MockResponse {
+                    exit_code: 1,
+                    stdout: String::new(),
+                }
+            }
+        });
+
+        FirecrackerIO::new(vm.join("fc.socket"))
+            .load_snapshot_inner(&snapshot, None)
+            .expect_err("the replacement never starts");
+
+        assert!(
+            served.load(Ordering::SeqCst),
+            "helpers must keep serving while the replacement starts"
+        );
+        assert!(
+            !crate::host::process_liveness::state_dir_has_vm_to_serve(&vm),
+            "a restore that failed leaves nothing to serve"
+        );
     }
 
     #[test]
