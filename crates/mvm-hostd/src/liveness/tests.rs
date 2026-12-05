@@ -563,6 +563,50 @@ impl WorkloadAuthority for ReadOnly {
 }
 
 #[test]
+fn quarantine_wins_if_it_lands_after_the_expiry_read() {
+    struct QuarantineBeforeReplace(OwnedWorkloadStore);
+
+    impl WorkloadAuthority for QuarantineBeforeReplace {
+        fn ledger(&self) -> Result<WorkloadLedger> {
+            self.0.ledger()
+        }
+
+        fn commit(
+            &self,
+            change: &WorkloadChange,
+        ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+            if matches!(change, WorkloadChange::Fence { .. }) {
+                anyhow::bail!("fence refused");
+            }
+            self.0.commit(&WorkloadChange::Quarantine {
+                workload: "controller".into(),
+            })?;
+            self.0.commit(change)
+        }
+    }
+
+    for has_standby in [false, true] {
+        let host = Host::admitted();
+        if has_standby {
+            admit_standby(&host);
+        }
+        host.signal("controller", 1).unwrap();
+        host.clock.advance_ms(i64::from(PERIOD_MS));
+
+        let pass = host
+            .deadlines()
+            .expire(&QuarantineBeforeReplace(host.store()))
+            .unwrap();
+        let after = entry(&host);
+        assert!(after.quarantined, "standby: {has_standby}");
+        assert_eq!(after.epoch, epoch(1));
+        assert_eq!(after.standby.is_some(), has_standby);
+        assert!(pass.expired.is_empty());
+        assert!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).is_empty());
+    }
+}
+
+#[test]
 fn a_unit_with_a_standby_that_takes_neither_commit_stays_due() {
     let host = Host::admitted();
     admit_standby(&host);

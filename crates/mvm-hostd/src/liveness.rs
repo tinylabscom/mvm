@@ -48,7 +48,7 @@ use mvm_contract::timestamp::UtcTimestamp;
 use mvm_core::atomic_io::{self, FileLock};
 use mvm_core::host_interface::Denial;
 use mvm_core::host_interface::epoch_gate::{CommandGate, admitted_standby};
-use mvm_core::host_interface::workload::{WorkloadChange, WorkloadLedger};
+use mvm_core::host_interface::workload::{WorkloadChange, WorkloadEntry, WorkloadLedger};
 use mvm_core::plan::{TenantId, WorkloadId};
 use mvm_core::protocol::lifecycle_audit::{LifecycleEvent, LifecycleLabel, LifecycleLabels};
 use mvm_core::time::Clock;
@@ -346,8 +346,7 @@ impl LivenessDeadlines<'_> {
                         },
                     );
                     store(&path, &deadlines)?;
-                    let has_standby = admitted_standby(record.entry(&unit)).is_some();
-                    commit_expiry(authority, &unit, watched.epoch, has_standby)?
+                    commit_expiry(authority, &unit, record.entry(&unit))?
                 }
                 // Fenced by an earlier pass that stopped before its report.
                 Err(Denial::StaleEpoch { .. } | Denial::EpochFenced(_))
@@ -534,10 +533,10 @@ impl LivenessSignals<'_> {
 fn commit_expiry(
     authority: &dyn WorkloadAuthority,
     unit: &str,
-    epoch: ExecutionEpoch,
-    has_standby: bool,
+    expected: WorkloadEntry,
 ) -> Result<ExecutionEpoch> {
-    if has_standby {
+    let epoch = expected.epoch;
+    if admitted_standby(expected).is_some() {
         match authority.commit(&WorkloadChange::Fence {
             workload: unit.to_string(),
             from_epoch: epoch,
@@ -563,9 +562,11 @@ fn commit_expiry(
         }
     }
     let commit = authority
-        .commit(&WorkloadChange::Replace {
+        // Keep the pre-expiry observation: a quarantine committed since then
+        // must win even when the active epoch number has not changed.
+        .commit(&WorkloadChange::ReplaceObserved {
             workload: unit.to_string(),
-            from_epoch: epoch,
+            expected,
         })
         .with_context(|| format!("fencing unit {unit}"))?;
     Ok(commit.entry.epoch)

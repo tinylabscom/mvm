@@ -323,9 +323,9 @@ impl WorkloadStore {
         let _lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let mut canonical = self.load_canonical()?;
         let (workload, from_epoch) = match change {
-            WorkloadChange::Quarantine { workload } | WorkloadChange::Promote { workload, .. } => {
-                (workload, None)
-            }
+            WorkloadChange::Quarantine { workload }
+            | WorkloadChange::ReplaceObserved { workload, .. }
+            | WorkloadChange::Promote { workload, .. } => (workload, None),
             WorkloadChange::Replace {
                 workload,
                 from_epoch,
@@ -342,6 +342,12 @@ impl WorkloadStore {
         };
         validate_name(workload)?;
         let entry = canonical.workloads.entry(workload);
+        if let WorkloadChange::ReplaceObserved { expected, .. } = change {
+            ensure!(
+                entry == *expected,
+                "workload {workload} changed after replacement was prepared"
+            );
+        }
         if let Some(from_epoch) = from_epoch {
             ensure!(
                 entry.epoch == from_epoch,
@@ -374,7 +380,7 @@ impl WorkloadStore {
         ensure!(known || canonical.workloads.len() < capacity, full);
         match change {
             WorkloadChange::Quarantine { .. } => canonical.workloads.quarantine(workload),
-            WorkloadChange::Replace { .. } => {
+            WorkloadChange::Replace { .. } | WorkloadChange::ReplaceObserved { .. } => {
                 canonical.workloads.replace(workload)?;
             }
             WorkloadChange::AdmitStandby { self_promotes, .. } => {
@@ -399,7 +405,9 @@ impl WorkloadStore {
         // A standby or a fence grows even a known entry, so neither may use the reserve.
         let may_use_reserve = match change {
             WorkloadChange::Quarantine { .. } => true,
-            WorkloadChange::Replace { .. } | WorkloadChange::Promote { .. } => known,
+            WorkloadChange::Replace { .. }
+            | WorkloadChange::ReplaceObserved { .. }
+            | WorkloadChange::Promote { .. } => known,
             WorkloadChange::AdmitStandby { .. } | WorkloadChange::Fence { .. } => false,
         };
         let limit = if may_use_reserve {

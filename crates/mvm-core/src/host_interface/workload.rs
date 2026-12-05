@@ -125,6 +125,11 @@ pub enum WorkloadChange {
         workload: String,
         from_epoch: ExecutionEpoch,
     },
+    /// Replace only the exact entry used to authorize or prepare the replacement.
+    ReplaceObserved {
+        workload: String,
+        expected: WorkloadEntry,
+    },
     /// Admit a standby only if the workload is still at `from_epoch`.
     AdmitStandby {
         workload: String,
@@ -659,6 +664,20 @@ mod tests {
             q
         );
         for (kind, change) in [
+            (
+                "replace_observed",
+                WorkloadChange::ReplaceObserved {
+                    workload: "a".into(),
+                    expected: WorkloadEntry {
+                        quarantined: true,
+                        standby: Some(Standby {
+                            epoch: e(2),
+                            self_promotes: false,
+                        }),
+                        ..WorkloadEntry::default()
+                    },
+                },
+            ),
             (
                 "admit_standby",
                 WorkloadChange::AdmitStandby {

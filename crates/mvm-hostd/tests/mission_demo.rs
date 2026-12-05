@@ -559,6 +559,7 @@ fn contain_terminate_and_rebuild() {
             "plan.admission_refused", // secret outside the lease
             "workload.quarantined",
             "plan.admission_refused", // relaunch while quarantined
+            "workload.replace_authorized",
             "workload.replaced",
             "plan.admitted",
             "plan.launched",
