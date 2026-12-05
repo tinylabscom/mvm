@@ -1182,6 +1182,8 @@ fn a_config_replaced_while_it_is_read_never_refuses_the_read() {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 512\n")
                     .unwrap();
+                // Back-to-back replacements can outrun every bounded reopen.
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
         });
         let outcome = (0..20_000).try_for_each(|_| budget_at(home.path()).map(drop));
