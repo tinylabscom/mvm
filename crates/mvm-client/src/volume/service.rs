@@ -435,7 +435,17 @@ impl VolumeService for LocalVolumeService {
         lifecycle::validate_volume_name(name)
             .with_context(|| format!("invalid volume name: {name:?}"))?;
         let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
+        let was_deleting = matches!(
+            mvm_runtime::vm::volume_registry::LocalVolumeCatalog::load()?
+                .get(name)
+                .map(|entry| &entry.encryption),
+            Some(LocalVolumeEncryption::MvmManaged(enc)) if enc.state == LocalVolumeState::Deleting
+        );
         let mut catalog = lifecycle::recover_local_volume_catalog()?;
+        // Recovery finished (and audited) the deletion this call asked for.
+        if was_deleting && catalog.get(name).is_none() {
+            return Ok(());
+        }
         let entry = catalog
             .get(name)
             .with_context(|| format!("no managed local volume named {name:?}"))?

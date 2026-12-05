@@ -268,6 +268,44 @@ fn an_interrupted_delete_is_finished_by_recovery() {
     drop(home);
 }
 
+fn delete_audit_count() -> usize {
+    fs::read_to_string(mvm_core::policy::audit::default_audit_log())
+        .unwrap_or_default()
+        .matches("\"volume_delete\"")
+        .count()
+}
+
+#[test]
+fn rerunning_rm_after_a_stuck_deletion_succeeds_and_audits_once() {
+    let home = TestVolumeHome::new();
+    let writable = Writable(stuck_deleting_volume(&home));
+    assert!(refusal("stuck").contains("removing"));
+    assert_eq!(delete_audit_count(), 0);
+
+    // The cause is fixed; the rerun's recovery finishes the deletion.
+    drop(writable);
+    service().delete_volume("stuck").unwrap();
+
+    assert!(LocalVolumeCatalog::load().unwrap().get("stuck").is_none());
+    assert!(!home.path().join("stuck-root/encrypted/stuck.mvve").exists());
+    assert_eq!(delete_audit_count(), 1);
+}
+
+#[test]
+fn an_interrupted_delete_finished_by_recovery_is_audited() {
+    let home = TestVolumeHome::new();
+    home.create_block("work", TEST_VOLUME_MIB);
+    let mut catalog = LocalVolumeCatalog::load().unwrap();
+    lifecycle::set_local_volume_state(&mut catalog, "work", LocalVolumeState::Deleting).unwrap();
+    catalog.save().unwrap();
+
+    assert!(service().describe_volume("work").is_err());
+    assert_eq!(delete_audit_count(), 1);
+    // A later rm of the same name is an unknown volume, not a second audit.
+    assert!(refusal("work").contains("no managed local volume"));
+    assert_eq!(delete_audit_count(), 1);
+}
+
 #[test]
 fn delete_of_an_unknown_volume_is_refused() {
     let _home = TestVolumeHome::new();

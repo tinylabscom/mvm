@@ -2708,9 +2708,10 @@ machine spec declares it (also after a hand `volume unmount`), while it has
 snapshots, and whenever one of those records cannot be read. It deletes only
 the volume's own files under its managed root, never through a symlink, and
 refuses host-backed volumes: their host data is not mvm's to delete. An
-interrupted deletion is finished by the next volume operation; if its files
-still cannot be removed, the volume stays refused for every other command
-until `volume rm` is rerun and reports why.
+interrupted deletion is finished, and its `volume_delete` event recorded, by
+the next volume operation; if its files still cannot be removed, the volume
+stays refused for every other command until `volume rm` is rerun and reports
+why. A rerun that finishes the deletion succeeds.
 
 Ad-hoc `--host` mounts and `--host-backed` managed volumes keep the previous
 host-backed model: the exact host directory must live on encrypted backing

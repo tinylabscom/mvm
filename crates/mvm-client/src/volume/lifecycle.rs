@@ -206,6 +206,7 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
     let mut catalog = LocalVolumeCatalog::load()?;
     let names = catalog.volumes.keys().cloned().collect::<Vec<_>>();
     let mut changed = false;
+    let mut deleted = Vec::new();
 
     for name in names {
         let entry = catalog
@@ -289,6 +290,7 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
             LocalVolumeState::Deleting => match remove_managed_artifacts(&entry) {
                 Ok(()) => {
                     catalog.volumes.remove(&name);
+                    deleted.push((name, encryption.ciphertext_path.clone()));
                     changed = true;
                 }
                 Err(error) => tracing::warn!(
@@ -301,6 +303,13 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
     }
     if changed {
         catalog.save()?;
+    }
+    // After the save, so a failed save cannot audit a deletion twice.
+    for (name, ciphertext) in deleted {
+        mvm_core::audit_emit!(
+            VolumeDelete,
+            "volume={name} ciphertext={ciphertext} state=deleted"
+        );
     }
     Ok(catalog)
 }
