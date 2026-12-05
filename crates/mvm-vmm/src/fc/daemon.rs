@@ -211,7 +211,11 @@ pub(crate) fn validate_required_scope(
 
 /// The file the launch script records a scoped launcher's pid in, so the
 /// launch can fail if the service manager never creates the scope.
-const SCOPE_LAUNCHER_PID_FILE: &str = "scope-launcher.pid";
+pub(super) const SCOPE_LAUNCHER_PID_FILE: &str = "scope-launcher.pid";
+
+/// The file the launch body is written to, which its launcher's command line
+/// names until it becomes Firecracker.
+pub(super) const LAUNCH_SCRIPT_FILE: &str = "launch.sh";
 
 /// Make the VM's socket directory ours before Firecracker binds in it.
 ///
@@ -595,7 +599,7 @@ fn launch_script(
     // The body lives in a script file and the `systemd-run` line carries only
     // its path: some systemd releases rewrite `$` inside the command line, and
     // the file keeps every `$` out of it.
-    let script_path = format!("{abs_dir}/launch.sh");
+    let script_path = format!("{abs_dir}/{LAUNCH_SCRIPT_FILE}");
     let q_script = shell_quote(&script_path);
     let (body, args) = match identity_file {
         None => (

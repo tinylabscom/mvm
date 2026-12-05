@@ -63,6 +63,8 @@ fn orphan_cleanup_script_at(dir: &str, proc_root: &str) -> String {
     let pid = q(&format!("{dir}/fc.pid"));
     let old_pid = q(&format!("{dir}/.fc-pid"));
     let identity = q(&format!("{dir}/{}", super::idle_pool::FC_IDENTITY_FILE));
+    let launcher = q(&format!("{dir}/{}", super::daemon::SCOPE_LAUNCHER_PID_FILE));
+    let launch_script = q(&format!("{dir}/{}", super::daemon::LAUNCH_SCRIPT_FILE));
     let proc_root = q(proc_root);
     let socket = q(&super::fc_api_socket_path(dir));
     // A pid marker is a bare number that may have been recycled, so only the
@@ -87,6 +89,14 @@ fn orphan_cleanup_script_at(dir: &str, proc_root: &str) -> String {
                         sleep 0.05
                     done
                 }}
+                # A launcher still running this dir's launch script has yet to
+                # exec Firecracker, and may not have written a marker. Stopped
+                # first, so the markers read below are final.
+                if [ -f {launcher} ]; then
+                    l=$(cat {launcher})
+                    tr '\0' '\n' <{proc_root}/"$l"/cmdline 2>/dev/null |
+                        grep -qxF -- {launch_script} && kill -9 "$l" 2>/dev/null
+                fi
                 if [ -f {pid} ]; then
                     reap "$(cat {pid})" && rm -f {pid}
                 elif [ -f {old_pid} ]; then
@@ -326,6 +336,42 @@ mod script_tests {
         }
     }
 
+    /// Between the detached spawn and the pid marker, the launcher pid is the
+    /// only trace of a script that will still exec Firecracker.
+    #[test]
+    fn the_orphan_cleanup_stops_a_launcher_that_has_not_written_its_marker() {
+        for (script_dir, stopped) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = stubborn_child(dir.path());
+            let pid = child.id();
+            let proc_root = proc_with_start(dir.path(), pid, 200);
+            let script = if script_dir {
+                dir.path().join("launch.sh")
+            } else {
+                dir.path().join("other/launch.sh")
+            };
+            std::fs::write(
+                Path::new(&proc_root).join(pid.to_string()).join("cmdline"),
+                format!("sh\0{}\0/v/fc.pid\0", script.display()),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("scope-launcher.pid"), format!("{pid}\n")).unwrap();
+
+            clean_up(dir.path(), &proc_root);
+            // `SIGKILL` is delivered asynchronously.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut exited = child.try_wait().unwrap().is_some();
+            while stopped && !exited && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                exited = child.try_wait().unwrap().is_some();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+
+            assert_eq!(exited, stopped, "launcher of this dir: {script_dir}");
+        }
+    }
+
     #[test]
     fn the_orphan_cleanup_removes_the_marker_once_the_confirmed_process_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -403,6 +449,8 @@ mod script_tests {
                 shell_quote(&format!("{v}/fc.pid")),
                 shell_quote(&format!("{v}/.fc-pid")),
                 shell_quote(&format!("{v}/fc.identity")),
+                shell_quote(&format!("{v}/scope-launcher.pid")),
+                shell_quote(&format!("{v}/launch.sh")),
                 shell_quote(&crate::fc::fc_api_socket_path(v)),
             ] {
                 assert!(rest.contains(&part), "{part} missing from {script}");
