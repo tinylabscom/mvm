@@ -51,7 +51,8 @@ pub(super) fn admit_host_interface(plan: &ExecutionPlan) -> Result<()> {
 }
 
 /// Refuse a plan referencing a keystore secret this host does not hold under
-/// the plan's tenant. Only names are listed; no value is read.
+/// the plan's tenant. Only names are listed; no value is read. A resolver that
+/// holds values off-host would have to change this check.
 pub(super) fn require_keystore_secrets(plan: &ExecutionPlan) -> Result<()> {
     let mut wanted = plan
         .secrets
