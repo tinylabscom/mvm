@@ -492,6 +492,10 @@ fn standard_extra() -> &'static [&'static str] {
         "fstatfs",
         "fsync",
         "fdatasync",
+        // Whole-filesystem flushes. Like `fsync`, they only write back dirty
+        // data the kernel already holds; coreutils `sync` calls them.
+        "sync",
+        "syncfs",
     ]
 }
 
@@ -688,6 +692,31 @@ mod tests {
         let minimal = SeccompTier::Minimal.syscalls();
         for name in ["rt_sigsuspend", "restart_syscall"] {
             assert!(minimal.contains(&name), "minimal must grant {name}");
+        }
+    }
+
+    /// Every tier that grants `fsync` also grants `sync` and `syncfs`, and no
+    /// other tier does. `sync(2)` returns nothing, so coreutils `sync` exits 0
+    /// when the filter refuses it and the workload's writes stay unflushed.
+    #[test]
+    fn every_tier_with_fsync_grants_whole_filesystem_flushes() {
+        for tier in SeccompTier::ALL {
+            let syscalls = tier.syscalls();
+            let has_fsync = syscalls.contains(&"fsync");
+            for name in ["sync", "syncfs"] {
+                assert_eq!(
+                    syscalls.contains(&name),
+                    has_fsync,
+                    "{tier}: {name} must be granted exactly where fsync is"
+                );
+            }
+        }
+        for tier in [
+            SeccompTier::Standard,
+            SeccompTier::Vsock,
+            SeccompTier::Network,
+        ] {
+            assert!(tier.syscalls().contains(&"sync"), "{tier} must grant sync");
         }
     }
 
