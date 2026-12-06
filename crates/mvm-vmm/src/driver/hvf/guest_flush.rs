@@ -214,14 +214,18 @@ mod tests {
         ));
     }
 
-    /// An agent whose activation never arrived has mounted nothing a workload
-    /// wrote to, and answers every verb with `NotActivated`.
+    /// `NotActivated` is what an older guest runtime also said while it was
+    /// mounting, so it is not an acknowledgement and the stop is refused.
     #[test]
-    fn a_guest_that_was_never_activated_lets_the_stop_proceed() {
+    fn a_bare_not_activated_answer_fails_the_stop() {
         let dir = crate::driver::socket_tempdir();
         let socket = dir.path().join("agent.sock");
         let agent = fake_agent(&socket, Some(GuestResponse::NotActivated));
-        flush_with(&socket, Duration::from_secs(5)).unwrap();
+        let error = flush_with(&socket, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("older guest runtime"),
+            "{error:#}"
+        );
         agent.join().unwrap();
     }
 

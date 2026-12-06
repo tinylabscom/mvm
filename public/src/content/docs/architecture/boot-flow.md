@@ -87,7 +87,10 @@ is actually booted.
 While in PID-1 initramfs mode, the dispatcher enforces a hard gate:
 
 - **Only `ActivateEnvironment` is accepted.**
-- Every other operational verb is refused with `NotActivated`.
+- Every other operational verb is refused with `NotActivated`, except the
+  stop-time flush (`SleepPrep`). A stopping host needs a positive answer, so
+  before activation the agent syncs and acknowledges it; while activation is
+  being applied it refuses the flush with a `SleepPrepAck` that says so.
 - If activation fails, the agent stays in `Failed` and reports the reason on
   subsequent requests.
 
