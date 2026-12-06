@@ -740,7 +740,9 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased | Takeover | Carried if eligible, else finished unavailable; supervision class returns to pending, never delivered, attempts kept |
 | Leased | Committed reply | Finished (replied) |
 | Pending held, or awaiting reply | Committed reply | Finished (replied) |
-| Awaiting reply | Takeover | Carried if eligible and no handover is used, else finished unavailable |
+| Awaiting reply | Takeover | Carried if eligible and no handover is used; else finished unavailable if never carried, finished (given up) if already carried |
+| Carried, no permit yet | Committed reply | Refused (not live): the old epoch's permits died at takeover |
+| Leased, a cast or a call whose permit allows no reply | Committed reply | Refused (reply not allowed) |
 | Awaiting reply | The replier's boot ends | Unchanged until a committed reply or expiry |
 | Carried, no permit yet | Permit to the promoted copy | Leased, carried |
 | Carried, no permit yet | Takeover | Unchanged |
@@ -752,7 +754,10 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased, carried | Retry later, refused, deadline, boot end or takeover | Finished (given up, or dead-lettered if refused); a carried message has no attempts remaining, and unavailable applies only to a message never carried |
 | Any unfinished | Expiry | Finished (expired) |
 | Any unfinished | Permission revoked or expired | Finished (permission stopped); no further permit is issued. A permit already issued stays valid to its deadline, which the handling-time ceiling bounds |
-| Finished | Anything | Unchanged. No permit is ever issued again |
+| Finished | Anything | Unchanged and no effect, except a late reply or a late acknowledgement, which is refused and audited. No permit is ever issued again |
+| Supervision class, leased with its attempt cap used | Takeover | Finished (given up): no attempt remains to return it to |
+
+For a supervision message, "pending, held" in the table means pending, never delivered, with the held epoch cleared, as stated below. A permit is refused when the host's time is at or after the core's expiry or when its deadline would pass the expiry. A deadline is not due until the host's time reaches the deadline plus the doubt margin; before that an acknowledgement still wins and a deadline event is refused as not due.
 
 Extension: after a still-working acknowledgement the guest sends a new receive
 request for the same core, and the authority answers with a second permit for
