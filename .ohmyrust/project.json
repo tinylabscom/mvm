@@ -1,0 +1,7 @@
+{
+  "workspace": true,
+  "lints": "workspace",
+  "linker": null,
+  "ci": null,
+  "waivers": []
+}

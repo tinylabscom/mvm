@@ -134,6 +134,38 @@ the former `rustPlatform` and `clippy` arguments from first-party recipes.
 Pin changes select new derivations; existing Nix store outputs remain immutable.
 Third-party nixpkgs/libkrun builds are not part of this first-party compiler pin.
 
+## Oh My Rust (optional)
+
+[ohmyrust](https://github.com/agnogad/ohmyrust) supplements the MVM Rust
+toolchain with an environment check and a static audit. It requires Node.js 18+
+and isn't needed to build, test, or run MVM. If it isn't already installed,
+clone it outside the MVM checkout and install it to the shared agent directory:
+
+```bash
+git clone https://github.com/agnogad/ohmyrust.git &&
+git -C ohmyrust checkout --detach 8eb89b3aae5e000929a833edf1868db6f6f077e1 &&
+node ohmyrust/bin/install.js --target agents
+```
+
+From the MVM worktree, check the toolchain and look for conflicting compiler wrappers:
+
+```bash
+node "$HOME/.agents/skills/ohmyrust/scripts/ohmyrust.mjs" doctor --cwd "$PWD"
+```
+
+To run the static audit manually:
+
+```bash
+node "$HOME/.agents/skills/ohmyrust/scripts/ohmyrust.mjs" audit --cwd "$PWD"
+```
+
+Run the audit in a fresh worktree if possible. It reads `.ohmyrust/project.json`
+and scans vendored code as well as any downloaded Rust sources under
+`.mvm-test/cargo`. Existing findings can make it exit nonzero; review them before
+acting on them. Do not run `ohmyrust init --apply` or use its `gate` in place of
+MVM validation: the workspace lint policy, linker settings, `Justfile`, and CI
+checks remain authoritative.
+
 ### Do I need to install libkrun?
 
 No. Neither a downloaded release nor a standard source build installs, links,

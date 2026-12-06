@@ -514,6 +514,10 @@ Lean on fewer dependencies, always. A new crate needs a reason in the PR.
 
 ## Rust best practices
 
+The [Development Guide](public/src/content/docs/contributing/development.md#oh-my-rust-optional)
+documents optional ohmyrust diagnostics. They do not replace the workspace
+lints or the checks in the Definition of Done.
+
 [External best-practices guide](https://gist.github.com/auser/c3161f55a8393faa8af5ddda68c6befa);
 where this file states a stricter rule (clippy, `unwrap()`, reuse-first), this
 file governs.
