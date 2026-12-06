@@ -5,8 +5,8 @@ Validation: none — nothing here is implemented, accepted or wire-visible, and 
 
 Status: Proposed, 2026-12-04. The maintainer raised compromised-host
 mitigation and the post-quantum requirement and asked for the plan; the text
-added for both has not been reviewed by them. Six independent reviews were
-answered; the changes answering the sixth have not been reviewed. ADR-057
+added for both has not been reviewed by them. Seven independent reviews were
+answered; the changes answering the seventh have not been reviewed. ADR-057
 ("Proposed amendment: the V3 envelope") records the decisions; this document
 turns them into a buildable design. Where the two disagree, ADR-057 wins and
 the difference is a defect here. Tracks #4622, #5255, #4629 and #5544.
@@ -116,7 +116,10 @@ The authority takes principal, boot and epoch from the launch-bound channel the
 request arrives on and refuses an enrollment that differs. It accepts one first
 enrollment per boot. A rotation is a rotation request in the same boot,
 signed by the previously enrolled signing key and answered by a new challenge
-for the new keys, so an application started afterwards cannot enroll. A restart of the guest mailbox service is a new boot. A principal's
+for the new keys, so an application started afterwards cannot enroll. A restart of the guest mailbox service does not start a new boot: the boot value
+changes only with the VM's own boot, so no further enrollment is accepted for that
+boot and the mailbox is unavailable until the VM reboots, which is the price of
+keeping an application from enrolling. A principal's
 role comes from the plan; an enrollment for a role the plan does not list for that
 principal, or from a fenced or superseded epoch, is refused.
 
@@ -133,7 +136,11 @@ seeing a record, not at a time the record states. A record first seen by the
 verifier after its certificate has expired or been retired is refused; a repeat of
 a record the verifier already holds durably, such as a retried receipt or a
 forwarded disposition, is judged at its first-seen time and still verifies. A
-directory is judged at the verifier's current time. Retiring a leaked key is a
+directory is judged at the verifier's current time. A guest or device takes its time
+as its floor plus the monotonic time since the floor was set. A forwarder whose
+signed disposition has aged past its certificate re-signs the same decision under
+its current key, with the same core digest and a new issued time. Routine
+rotation never sets retires-up-to. Retiring a leaked key is a
 new certificate whose retires-up-to reaches its generation, so records signed
 under it and first seen afterwards are refused. Certificates are kept until the
 last record under them has expired plus the retention window. A
@@ -376,7 +383,7 @@ lands, or the post-quantum claims check fails.
 | 19 | generation statement | Long-term authority key | 512 |
 | 20 | revocation snapshot | Authorization-domain authority | 4,096 |
 | 21 | recovery effective | Authority working key | 256 |
-| 22 | rotation request | Previously enrolled signing key | 1,792 |
+| 22 | rotation request | Current enrolled signing key | 1,792 |
 | 23 | approval answer | Device signing key | 512 |
 
 Widths: host identity, plan identity, box identity and every principal, mailbox,
@@ -417,10 +424,11 @@ the same sender and ordering scope get their first permits in sequence order
 (not finishing order). A gap blocks later ones until it is filled or the
 ordering gap wait passes, a host setting with no built-in value; a message that
 arrives after its gap was passed is refused. Replies take no part in ordering.
-Sequences start at 1 in each boot; the next expected is one above the highest
-filled; the gap wait starts when the first later message is accepted behind the
-gap; a message finished in any way fills its slot. A sender has at most 64 live
-ordering scopes, and one more is refused. Result parts after part 0 take no
+Sequences start at 1 in each boot and a scope is keyed by (sender, boot, scope); the
+next expected is the lowest unfilled; the gap wait starts when the first later message is accepted behind the
+gap; a message finished in any way fills its slot. A scope is live while it has an
+unfinished message or until retention ends, scopes of an earlier boot do not count,
+and a sender has at most 64 live scopes; one more is refused. Result parts after part 0 take no
 part in ordering.
 
 Message identity is (sender principal, message ID). The same identity with the
@@ -456,7 +464,8 @@ forwarded reply, the mailbox of the call the reply answers. A recovery-effective
 record is signed by a working key and chains to a pinned long-term key. Any other certificate is
 refused. Acknowledgements are signed by the receiving guest, not an authority.
 
-A lock is accepted only for a principal the core lists, under a role the core
+A lock is accepted only for a principal the core lists (for a reply, or one the
+call's permit named), under a role the core
 lists for it (or the standby role of a listed active principal when none was
 enrolled at acceptance), from the core's sender or the plan's keeper, for a current
 key in the directory (or the plan's keeper or investigator key), on an
@@ -508,8 +517,9 @@ a core digest the guest asks for the next message.
 (1,216).
 
 **Rotation request:** mailbox; principal; boot; counter (8); nonce; new signing public key
-(32); new key-agreement public key (1,216). The counter must exceed the last one seen for that boot, so a replayed request
-is refused. It is signed by the current enrolled signing key for that boot, not by
+(32); new key-agreement public key (1,216). The counter, journaled by the authority, must exceed the last one seen for that boot,
+so a replayed request is refused; a new valid request replaces the outstanding
+challenge. It is signed by the current enrolled signing key for that boot, not by
 a retiring one, and answered by a challenge for the new keys.
 
 **Generation statement:** host identity; tenant; mailbox; nonce; current
@@ -573,7 +583,8 @@ public key (32); issued (8).
 **Recovery cancellation:** box identity; recovery digest.
 
 **Approval answer:** mailbox; device principal; box call digest (32); approval core
-digest (32); operation ID (32); decision (1: approve 1, deny 2); answered (8).
+digest (32); operation ID (32); typed request digest (32); decision (1: approve 1,
+deny 2); answered (8).
 
 **Manifest:** result ID; part count (2, 1 to 256); total bytes (8); whole-result
 digest; list of part body commitments.
@@ -586,7 +597,8 @@ directory record, and the reply core must list exactly those readers; a permit
 that allows a reply lists at least one. For a reply the permit's recorded reader
 set, plus the caller's investigator list, replaces the derivation check, and a
 lock for a principal that permit named is accepted even when the reply core does
-not list it, so the caller's authority fills any later difference with added locks. A reply
+not list it, so the replier adds locks for any later difference. The permit's caller readers include the caller's investigators and are at most 18 in all, and a plan that could
+exceed that is refused. A reply
 core names the call's core digest as in-reply-to and the permit's digest as its
 capability ID. The replier submits it to the call's authority, which accepts it
 while the call is not expired or finished, the replier's epoch is current and the
@@ -614,7 +626,7 @@ at its expiry finishes expired, with its disposition.
 
 The unit is one unit of delivery state, that of part 0. The guest receives one
 permit, for part 0, and under that permit fetches each other part from the
-authority by part number, at most three times each, counted in volatile state per permit and part. A fetch
+authority by part number, at most three times each, counted in volatile state per permit and part (an authority restart resets it, and counters of ended boots are purged after retention). A fetch
 returns a part the sender already signed, changes no durable state and is not
 audited singly, and a refused fetch counts in a refusal aggregate; each part adds
 one audit entry (accepted), reserved with part 0. The permit's handling time
@@ -673,7 +685,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased | Takeover | Carried if eligible, else finished unavailable; supervision class returns to pending, never delivered, attempts kept |
 | Leased | Committed reply | Finished (replied) |
 | Pending held, or awaiting reply | Committed reply | Finished (replied) |
-| Awaiting reply | Takeover | Carried if eligible and no handover is used, else finished unavailable; a supervision call stays awaiting its reply |
+| Awaiting reply | Takeover | Carried if eligible and no handover is used, else finished unavailable |
 | Awaiting reply | The replier's boot ends | Unchanged until a committed reply or expiry |
 | Carried, no permit yet | Permit to the promoted copy | Leased, carried |
 | Carried, no permit yet | Takeover | Unchanged |
@@ -699,8 +711,9 @@ the first final acknowledgement for a lease wins.
 
 Redelivery without an acknowledgement is allowed only for a core marked safe to
 repeat (supervision cores always are). A message returned to pending keeps its
-attempts, its held epoch is cleared durably, and its next permit carries the
-next attempt number. That applies to calls and casts alike, after a deadline, a guest reboot
+attempts and its next permit carries the next attempt number; a supervision
+message's held epoch is cleared durably, and any other message stays held by its
+epoch. That applies to calls and casts alike, after a deadline, a guest reboot
 or a restore. A reboot, restore or fork starts a new boot with new keys and a new
 enrollment; two clones never share a boot, a signing key or a permit.
 
@@ -720,7 +733,11 @@ A permit answers one signed receive request and names its digest; the same reque
 sent again gets the same permit back. The authority refuses a request whose counter does not exceed the highest it has seen
 for that principal and boot, except an exact repeat of the latest request, which
 returns the original answer, including 'no message'; so a replay never gets a new
-permit and the memory is one counter and one answer. A guest keeps one request
+permit and the memory is one counter and one answer. A principal's first receive request of a session, and its first after an authority
+restart, carries as its nonce the digest of the secret from a challenge the
+authority issued for that boot, and the authority refuses any other first
+request; so a captured old request cannot start a session or evict one, and cannot
+draw a permit after a restart. A guest keeps one request
 outstanding at a time and fetches parts one after another. The counter's
 high-water is carried in the permit's audit entry, so it survives an authority
 restart; a 'no message' answer is not journaled, and a captured request newer
@@ -805,7 +822,7 @@ guest key age and message count; whether attested enrollment is required;
 keeper choice, its public keys and any hardware
 requirement; the principals and their roles; investigator readers and keys; supervisor principals; the key
 retirement window; and, for a sandbox, the pinned owner key, the sandbox
-supervisor, the approval rate and expiry per box and the floor of the recovery waiting period. Call: this replaces the
+supervisor, its approvable actions, the approval rate and expiry per box and the floor of the recovery waiting period. Call: this replaces the
 `service_blind` selector on the current grant, which has never admitted a
 launch, instead of giving its two commitments a new meaning.
 
@@ -933,18 +950,31 @@ core, gets the fixed frame "the agent's own words", and the content type
 `mvm.approval` is refused in any other class. Devices are added by the owner's signed roster, which is the owner's
 act and not delegation by the box.
 
-For an approval, the box's typed request is a call to the sandbox supervisor,
-which checks it against the plan's approvable actions and the approval rate,
-issues one approval core per operation ID naming the devices as readers, and
-refuses a second. A device answers with an approval answer (record 23), signed by
-its own key over the box's call digest, the approval core digest, the operation ID
-and its decision. The authority commits one answer per operation ID after checking
-the device's right, then replies to the box's call with a reply core, signed as
-the supervisor, whose sealed body holds the approval answer. The box checks the
-device's signature against the roster and the digests against its request, so the
-supervisor never re-signs a device's consent. A core whose sender is the
-supervisor principal is verified under the destination authority's working key
-and its certificate, not under the directory.
+For an approval, the box sends a call of class sandbox question (5), content type
+`mvm.approval-request`, to the sandbox supervisor; its body is the typed request
+(an action code and a target). The supervisor checks it against the plan's
+approvable actions and the approval rate, and issues one approval core per
+operation ID while none is live, naming the devices as readers; the same
+operation ID may be sent again after the earlier request expired unanswered. The
+approval core carries a digest of the typed request (action code, target,
+operation ID), which each device computes again from what it shows. The
+supervisor fills the core's sender boot and epoch with its own current service
+boot and epoch, its sequence from a per-authority counter, the scope `approval`,
+and the plan's supervisor capability.
+
+A device answers with an approval answer (record 23), signed by its own key over
+the box's call digest, the approval core digest, the operation ID, the typed
+request digest and its decision. Before committing the authority checks that the
+approval core and the box's call are live, that the device holds a live permit for
+the approval core and still has the right, and then commits one answer per
+operation ID. The approval core is finished replied, naming the digest of the
+reply core below; if the authority stops between the two commits, recovery
+completes the reply from the committed answer. The authority replies to the box's call with a reply core, signed as the
+supervisor, whose sealed body holds the approval answer. The box checks the
+device's signature against the roster and the typed request digest against its
+own request, so the supervisor never re-signs a device's consent. A core whose
+sender is the supervisor principal is verified under the destination authority's
+working key and its certificate, not under the directory.
 
 A question is a call from the box listing the permitted devices as readers. A
 message whose readers are devices is not leased: the authority issues each device
