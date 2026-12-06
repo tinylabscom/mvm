@@ -37,6 +37,10 @@ impl AuditEmitter {
     pub fn emit_admitted(&self, plan: &ExecutionPlan, signer_id: &str) -> Result<()> {
         let mut labels = vec![
             ("workload".to_string(), plan.workload.0.clone()),
+            (
+                "execution_epoch".to_string(),
+                plan.execution_epoch.to_string(),
+            ),
             ("signer_id".to_string(), signer_id.to_string()),
             ("authorizer_principal".to_string(), signer_id.to_string()),
             (
