@@ -25,6 +25,9 @@ use mvm_hostd::supervisor::endpoint::network_endpoint::{
 use secrecy::SecretBox;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mvm-network-endpoint");
+// Gate probes evaluate policy without dialing. Use TEST-NET-1 so endpoint
+// startup doesn't need to resolve a public hostname.
+const GATE_PROBE_FIXTURE_HOST: &str = "192.0.2.1";
 
 #[path = "network_endpoint_bin/audit.rs"]
 mod audit;
@@ -378,7 +381,7 @@ fn gate_probe_control_serves_wire_and_flowmux_without_creating_a_guest_session()
             gate_probe_socket: Some(probe.clone()),
             session_marker: Some(marker.clone()),
             network_policy: Some(mvm_core::network_policy::NetworkPolicy::allow_list(vec![
-                mvm_core::network_policy::HostPort::new("example.com", 443),
+                mvm_core::network_policy::HostPort::new(GATE_PROBE_FIXTURE_HOST, 443),
             ])),
             flowmux_identity: Some(FlowMuxIdentity {
                 session_id: "gate-probe".into(),
@@ -419,12 +422,12 @@ fn gate_probe_control_serves_wire_and_flowmux_without_creating_a_guest_session()
         let request = GateProbeRequest {
             samples: vec![
                 GateProbeSample {
-                    host: "example.com".into(),
+                    host: GATE_PROBE_FIXTURE_HOST.into(),
                     port: 443,
                     expect: GateProbeExpect::Admit,
                 },
                 GateProbeSample {
-                    host: "example.com".into(),
+                    host: GATE_PROBE_FIXTURE_HOST.into(),
                     port: 80,
                     expect: GateProbeExpect::Deny,
                 },
@@ -874,7 +877,7 @@ fn detached_allow_host_flowmux_endpoint_keeps_gate_control_until_stop() {
         egress_mode: EgressMode::FlowMux,
         gate_probe_socket: Some(control.clone()),
         network_policy: Some(mvm_core::network_policy::NetworkPolicy::allow_list(vec![
-            mvm_core::network_policy::HostPort::new("example.com", 443),
+            mvm_core::network_policy::HostPort::new(GATE_PROBE_FIXTURE_HOST, 443),
         ])),
         flowmux_identity: Some(FlowMuxIdentity {
             session_id: "detached-gate".into(),
@@ -906,7 +909,7 @@ fn detached_allow_host_flowmux_endpoint_keeps_gate_control_until_stop() {
         &mut stream,
         &GateProbeRequest {
             samples: vec![GateProbeSample {
-                host: "example.com".into(),
+                host: GATE_PROBE_FIXTURE_HOST.into(),
                 port: 443,
                 expect: GateProbeExpect::Admit,
             }],

@@ -222,6 +222,41 @@ fn signed_layers_narrow_resources_and_secret_destinations_without_new_grants() {
 }
 
 #[test]
+fn max_cpus_is_the_tightest_declared_ceiling_across_layers() {
+    // Exhaust the combinations, including missing, equal, and boundary limits.
+    let limits = [None, Some(1), Some(2), Some(3), Some(u32::MAX)];
+    for project in limits {
+        for user in limits {
+            for pack in limits {
+                let layers = [
+                    ("project", LayerOrigin::Project, project),
+                    ("user", LayerOrigin::User, user),
+                    ("pack", LayerOrigin::Pack, pack),
+                ]
+                .map(|(label, origin, max_cpus)| Layer {
+                    label: label.to_string(),
+                    file: None,
+                    origin,
+                    body: PolicyBody {
+                        resources: ResourcesSection {
+                            max_cpus,
+                            ..ResourcesSection::default()
+                        },
+                        ..PolicyBody::default()
+                    },
+                });
+                let expected = [project, user, pack].into_iter().flatten().min();
+                assert_eq!(
+                    merged(&layers).policy.resources.max_cpus,
+                    expected,
+                    "project={project:?}, user={user:?}, pack={pack:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_wildcard_deny_covers_subdomains_and_a_port_deny_only_its_port() {
     let resolved = merged(&[user(
         "a",

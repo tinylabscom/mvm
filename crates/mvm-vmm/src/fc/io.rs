@@ -819,6 +819,8 @@ mod tests {
         let scratch = crate::driver::socket_tempdir();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         mvm_core::spawn_scope::pretend_mechanism_present(&mut env, scratch.path()).unwrap();
+        // The shell mock intercepts launch; only executable resolution is real.
+        env.set(crate::fc::binary::OVERRIDE_ENV, "/bin/sh");
         let vm = scratch.path().join("vm");
         std::fs::create_dir(&vm).unwrap();
         let snapshot = scratch.path().join("snapshot");
