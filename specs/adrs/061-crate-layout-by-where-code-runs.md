@@ -1033,8 +1033,93 @@ plan, or write the audit chain — machine-checked by
   regaining an async runtime dependency they don't need.
 - **Per-VM tier.** `mvm-hostd`'s libkrun and HVF supervisor targets run one
   process per guest VM, confining a VMM-level compromise to that one VM.
-  Firecracker is driven directly and has no separate gateway/supervisor
-  process.
+  Firecracker is currently driven directly and has no separate
+  gateway/supervisor process.
+
+##### Firecracker lifecycle owner amendment — 2026-12-04
+
+For detached production Firecracker workloads, the invoking CLI or Studio
+process cannot remain the original owner after it exits. The owner therefore
+chooses one persistent, invoking-user process per VM to create Firecracker and
+retain the original native handle. Both frontends use the same typed
+`mvm-client` lifecycle; neither replays CLI arguments, reconstructs custody
+from a PID or delegates lifecycle authority to the network endpoint, broker
+or host agent. Disconnect before an explicit detach commit requests bounded
+cancellation; after activation, readiness and accounting permit detach to
+commit, a frontend disconnect leaves that VM with its owner. A transient
+invocation keeps its owner until terminal cleanup. A restart requires a fresh
+admitted plan, epoch and owner; a lost owner is not reconstructed. This changes
+the target Firecracker process model above, not the current runtime. The
+preparatory boundary and its operation semantics live in
+[`fc-lifecycle-owner.md`](../contracts/fc-lifecycle-owner.md); #6234 tracks
+the implementation review and qualification.
+
+The audit-failure stop is a narrow operation on that original owner. The
+bound endpoint counts consecutive failed required journal appends across its
+sessions; a successful append resets only the streak, not sticky incomplete
+evidence or a stop intent already latched. A suppressed repeat is not an
+append. On the third failure for a production workload, the endpoint reports
+one latched threshold over a narrowly authenticated, one-way channel bound
+to the admitted tenant, workload, plan, execution epoch, owner incarnation
+and native generation. The endpoint can report its own audit health, not
+command arbitrary stops or hold the controlling principal's key. The owner
+verifies the report and stops and reaps the original VM and closes its effect
+holders. Sending a report, losing its acknowledgement or finding a persisted
+PID is not proof of a stop. Failed health persistence, notification delivery,
+endpoint death, owner death and failed cleanup must leave an explicit unknown
+or quarantined outcome; the design must prove that effects close and the VM
+stops under those failures before claiming the production guarantee. A later
+successful append or duplicate report cannot cancel a latched stop.
+Development workloads continue with incomplete evidence.
+
+The owner also has one separately monitored, invoking-user per-VM watchdog.
+Its owner-death observer and generation-scoped cgroup kill handle are confirmed
+armed **before Firecracker is created**; a previously born idle or warm VM
+cannot acquire that custody retroactively. If the watchdog is lost before
+birth, refuse; after birth, the owner attempts a bounded stop through its
+original handle and closes effect holders. Unconfirmed cessation or cleanup
+remains unknown and quarantined. Neither a watchdog notification nor a cgroup
+kill request is evidence of original-process exit, reap, effect-holder cleanup
+or successful audit closure. Parent-death signaling may add defense in depth but
+is not this guarantee by itself. Once this owner path is implemented, a new
+production launch will refuse before native birth when the required delegated
+cgroup, birth-time placement, original handle or watchdog arming is unavailable;
+there is no PID-marker or detached-shell fallback on that path. This is
+conditional unsupported-host behavior, not a blanket refusal on healthy hosts.
+Today’s direct-drive production path remains unchanged and does not satisfy
+the stop guarantee. The watchdog's own failure, simultaneous loss, cold/warm
+latency and per-VM density cost still need a native witness and security review
+before any stop claim.
+
+The owner and watchdog remain keyless. A separate invoking-user host-tier
+key-holder must survive frontend detach and retain the existing admission and
+tenant-audit signing authority. Its bounded, operation-scoped interface runs
+the existing admission path once, records canonical lifecycle and closure
+events from retained binding, and refuses unknown or conflicting outcomes;
+it is not a raw-signing oracle or a second policy authority. The trusted
+launcher binds each role's verified executable identity and inherited
+connection to the exact operation. Later controlling-principal requests
+still need fresh, connection-bound cryptographic proof; UID and a private
+socket alone are insufficient. This chooses the existing compromised-workload,
+trusted-host threat model, **not** resistance to a malicious process already
+running as the invoking host user. Once implemented, production refuses
+before birth if the reviewed holder or role identity cannot be established;
+today's direct-drive runtime remains unchanged. The current signer-helper
+protocol and `AuditEmitter` handoff do not already implement this boundary.
+
+Review the owner's executable/source/signing identity, independently scoped
+key-holder operations, same-principal control authentication, birth-time
+containment and owner-death recovery before wiring the new role. Refuse a
+requested guarantee before boot when those prerequisites are unavailable;
+do not silently substitute a backend. Host-interface authorization first
+and actual bound-journal readiness later must refer to the same admitted
+plan. When no network endpoint is needed, the launch owner must still
+establish that later journal witness before cold boot or warm activation;
+an endpoint handshake or policy-time assertion cannot stand in for it.
+Both stages count in cold and warm latency. #5538 owns the stop, preflight
+and real-backend witnesses; #5510 owns density and admission-inclusive
+latency measurement. No owner process, stop guarantee or live witness is
+shipped by this decision.
 
 ##### Cold HVF invocation owner (removed direction)
 
