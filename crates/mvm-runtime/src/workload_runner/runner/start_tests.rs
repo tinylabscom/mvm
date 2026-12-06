@@ -2106,3 +2106,87 @@ fn start_workload_without_dev_console_carries_only_four_vsock_entries() {
         "sealed prod boot must carry no console listeners"
     );
 }
+
+/// A stop the guest refuses to flush for changes nothing on the host: the
+/// helpers keep running, the mailbox epoch secret is still there, the console
+/// is still followed, the runtime evidence is untouched and the lifecycle lease
+/// is free again. The same stop succeeds once the guest can flush, and only
+/// then is any of it released.
+#[test]
+#[cfg(unix)]
+fn a_refused_flush_leaves_the_machine_intact_and_the_stop_retryable() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_env, _home) = isolated_runtime_home();
+    let id = VmId("flush-refused".into());
+    let state_dir = vm_state_dir(&id.0);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let secret = mvm_core::config::vm_mailbox_secret_at(&state_dir);
+    std::fs::write(&secret, b"epoch secret").unwrap();
+    let mut helper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let helper_pid = state_dir.join(mvm_vmm::host::vm_helpers::MAILBOX_PID_FILE);
+    std::fs::write(&helper_pid, helper.id().to_string()).unwrap();
+    drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(&id.0).unwrap());
+    let evidence = mvm_core::config::runtime_evidence_root().join(&id.0);
+    assert!(evidence.is_dir());
+
+    let streamer = Arc::new(RecordingConsoleStreamer::default());
+    let runner = WorkloadRunner::new(
+        MockDriver::default().refusing_guest_flush(),
+        RecordingSpawner::new("/run/ep.sock"),
+        RecordingBrokerRegistrar::new(),
+    )
+    .with_console_streamer(streamer.clone());
+
+    let refused = runner.stop(&id).unwrap_err();
+    assert!(format!("{refused:#}").contains("flush"), "{refused:#}");
+    assert!(runner.driver.killed_vms().is_empty());
+    assert!(helper.try_wait().unwrap().is_none(), "helper was reaped");
+    assert!(helper_pid.exists());
+    assert_eq!(std::fs::read(&secret).unwrap(), b"epoch secret");
+    assert!(streamer.stopped.lock().unwrap().is_empty());
+    assert!(evidence.is_dir());
+    drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(&id.0).unwrap());
+
+    runner.driver.allow_guest_flush();
+    runner.stop(&id).expect("the retried stop succeeds");
+    assert_eq!(runner.driver.killed_vms(), vec![id.0.clone()]);
+    helper.wait().unwrap();
+    assert!(!helper_pid.exists());
+    assert!(!secret.exists());
+    assert_eq!(
+        streamer.stopped.lock().unwrap().as_slice(),
+        ["flush-refused"]
+    );
+}
+
+/// Cleanup follows a confirmed stop: when termination itself fails, the
+/// helpers and the console are left for the retry.
+#[test]
+#[cfg(unix)]
+fn a_failed_termination_releases_nothing() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_env, _home) = isolated_runtime_home();
+    let id = VmId("kill-failed".into());
+    let state_dir = vm_state_dir(&id.0);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let secret = mvm_core::config::vm_mailbox_secret_at(&state_dir);
+    std::fs::write(&secret, b"epoch secret").unwrap();
+    let streamer = Arc::new(RecordingConsoleStreamer::default());
+    let runner = WorkloadRunner::new(
+        MockDriver::default().with_failing_kill(),
+        RecordingSpawner::new("/run/ep.sock"),
+        RecordingBrokerRegistrar::new(),
+    )
+    .with_console_streamer(streamer.clone());
+
+    assert!(runner.stop(&id).is_err());
+    assert!(secret.exists());
+    assert!(streamer.stopped.lock().unwrap().is_empty());
+}

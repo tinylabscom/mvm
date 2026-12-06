@@ -114,6 +114,9 @@ pub struct MockDriver {
     /// Names of the VMs whose guest a stop asked to prepare (resume and
     /// flush), so a test can prove a stop that must not touch the guest did not.
     prepared: Arc<Mutex<Vec<String>>>,
+    /// Whether the guest refuses the stop-time flush. Shared with every handle
+    /// so a test can let a later stop of the same VM succeed.
+    refuse_flush: Arc<std::sync::atomic::AtomicBool>,
     /// Bytes a killed VM appends to its own console capture before it goes,
     /// modelling the guest's last words: a shutdown trace, a panic, whatever
     /// the kernel prints on the way down. Empty by default, because most
@@ -164,6 +167,7 @@ impl MockDriver {
             delivered_identities: Arc::new(Mutex::new(Vec::new())),
             killed: Arc::new(Mutex::new(Vec::new())),
             prepared: Arc::new(Mutex::new(Vec::new())),
+            refuse_flush: Arc::default(),
             dying_console_output: Vec::new(),
             fail_kill: false,
             refuse_attach: false,
@@ -205,6 +209,21 @@ impl MockDriver {
     pub fn refusing_attach(mut self) -> Self {
         self.refuse_attach = true;
         self
+    }
+
+    /// Make every guest refuse the stop-time flush until
+    /// [`Self::allow_guest_flush`], as a guest whose agent cannot answer does.
+    #[must_use]
+    pub fn refusing_guest_flush(self) -> Self {
+        self.refuse_flush
+            .store(true, std::sync::atomic::Ordering::Release);
+        self
+    }
+
+    /// Let guests acknowledge the stop-time flush again.
+    pub fn allow_guest_flush(&self) {
+        self.refuse_flush
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Make termination fail without recording the VM as killed.
@@ -434,6 +453,7 @@ impl VmmDriver for MockDriver {
             guest_ends: Arc::clone(&self.guest_ends),
             killed: Arc::clone(&self.killed),
             prepared: Arc::clone(&self.prepared),
+            refuse_flush: Arc::clone(&self.refuse_flush),
             dying_console_output: self.dying_console_output.clone(),
             fail_kill: self.fail_kill,
         }))
@@ -541,6 +561,7 @@ impl VmmDriver for MockDriver {
             guest_ends: Arc::clone(&self.guest_ends),
             killed: Arc::clone(&self.killed),
             prepared: Arc::clone(&self.prepared),
+            refuse_flush: Arc::clone(&self.refuse_flush),
             dying_console_output: self.dying_console_output.clone(),
             fail_kill: self.fail_kill,
         }))
@@ -609,6 +630,7 @@ pub struct MockRunningVm {
     guest_ends: GuestEnds,
     killed: Arc<Mutex<Vec<String>>>,
     prepared: Arc<Mutex<Vec<String>>>,
+    refuse_flush: Arc<std::sync::atomic::AtomicBool>,
     dying_console_output: Vec<u8>,
     fail_kill: bool,
 }
@@ -653,6 +675,9 @@ impl RunningVm for MockRunningVm {
     }
     fn prepare_stop(&self) -> Result<()> {
         self.prepared.lock().unwrap().push(self.id.0.clone());
+        if self.refuse_flush.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("mock guest did not acknowledge the stop-time filesystem flush");
+        }
         Ok(())
     }
     fn pause(&self) -> Result<()> {

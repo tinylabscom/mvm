@@ -181,23 +181,23 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
             require_restart_instance(vm.as_ref(), expected)?;
         }
 
+        // Nothing above changed host state, and neither does a refused flush
+        // or a failed termination: the helpers, the console and every record
+        // stay in place and the stop can be retried.
+        let kill_started = Instant::now();
+        let stopped = flush_then_terminate(vm.as_ref(), flush)?;
+        let driver_detail = stopped.timing;
+        let driver_kill = kill_started.elapsed();
+
+        // The instance is confirmed stopped; only now release what served it.
         let endpoint_started = Instant::now();
         let state_dir = vm_state_dir(&id.0);
         mvm_vmm::host::vm_helpers::reap_vm_host_helpers(&state_dir, &id.0);
         let endpoint_reaping = endpoint_started.elapsed();
 
-        let kill_started = Instant::now();
-        let kill_result = flush_then_terminate(vm.as_ref(), flush);
-        let driver_detail = match &kill_result {
-            Ok(detail) => detail.timing,
-            Err(_) => None,
-        };
-        let driver_kill = kill_started.elapsed();
-
         let console_started = Instant::now();
         self.console_streamer.stop(&id.0);
         let console_cleanup = console_started.elapsed();
-        let stopped = kill_result?;
         // The boot this record named has ended; a later boot of the same
         // machine must not inherit its unit.
         if let Err(e) = mvm_core::spawn_scope::clear_placement_owner(&state_dir) {
