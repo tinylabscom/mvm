@@ -512,7 +512,7 @@ observed (8); authority generation (4).
 **Permit:** receive request digest; core digest; receipt digest; receiver
 principal; role (1); boot; epoch (8); reader key identifier; sender enrollment
 digest; directory version (8); capability ID; attempt (1); handover (1); issued
-(8); deadline (8); one reply allowed (1; 1 exactly when the core is a call whose capability may reply); caller readers (list of principal,
+(8); deadline (8); one reply allowed (1; 1 exactly when the core is a call and its capability's operations include reply, bit 2); caller readers (list of principal,
 role; empty unless a reply is allowed); authority generation (4). The deadline is
 the earliest of issued plus the handling time, the core's expiry and the
 capability's expiry.
@@ -668,7 +668,7 @@ a delivery from the bundle alone.
 | Kind | Name | Body |
 | --- | --- | --- |
 | 1 | receive request | a receive request record |
-| 2 | delivery bundle | permit (2-byte length, record); envelope (4-byte length); sender's directory record (2-byte length, record); certificates (1-byte count, at most 4, each 2-byte length and record) |
+| 2 | delivery bundle | permit (2-byte length, record); envelope (4-byte length); sender's directory record (2-byte length, record); certificates (1-byte count, 0 to 4, each 2-byte length and record) |
 | 3 | no message | the request's digest (32) |
 | 4 | part fetch | permit digest (32); part number (2) |
 | 5 | part | the part's envelope (4-byte length) |
@@ -682,7 +682,7 @@ Refusal reasons: malformed 1, unauthorized 2, stale counter 3, expired 4, over a
 limit 5, unavailable 6, snapshot stale 7, not live 8, wrong epoch 9. A session
 challenge is requested by the guest or device, answered once, sealed to its
 key-agreement key with a secret independent of the enrollment secret, and counts
-as the one outstanding challenge for its slot. A part fetch is refused after the
+as the one outstanding challenge for its slot. The envelope in a part frame (kind 5) is for a core numbered above 0. A part fetch is refused after the
 permit's deadline, a takeover, a finish or a permission stop.
 
 ### Order of checks on untrusted input
