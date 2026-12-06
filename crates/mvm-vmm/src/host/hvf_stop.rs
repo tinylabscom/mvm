@@ -2,6 +2,11 @@
 //!
 //! No operation here reads a PID file, sends a numeric signal, removes state,
 //! or substitutes an acknowledgment/EOF for a process-exit event.
+//!
+//! Two proofs leave this module. [`ConfirmedExit`] needs both the observed
+//! exit of the connected or owned supervisor and its signed finalization.
+//! [`FinalizedInstance`] is the finalization alone, for a caller that holds
+//! no lifetime to observe: it proves the guest ended, never the process exit.
 
 use std::os::unix::net::UnixStream;
 use std::process::Child;
@@ -24,6 +29,7 @@ use super::process_exit::{
 /// A fresh challenge has bound this connection to the armed observer.
 pub struct ConnectedInstance {
     stream: UnixStream,
+    peer_pid: libc::pid_t,
     observer: ProcessExitObserver,
     instance: HvfInstance,
     connection_nonce: [u8; 32],
@@ -55,6 +61,10 @@ impl ConfirmedExit {
 impl ConnectedInstance {
     pub fn instance(&self) -> &HvfInstance {
         &self.instance
+    }
+    /// The process that answered this connection's fresh challenge.
+    pub fn peer_pid(&self) -> libc::pid_t {
+        self.peer_pid
     }
     pub fn connect(vm: &str) -> Result<Self> {
         let instance = wire::read_instance(vm)?;
@@ -102,6 +112,7 @@ impl ConnectedInstance {
         let connection_nonce = verify_challenge(&challenge, &root, &instance, &client_nonce)?;
         Ok(Self {
             stream,
+            peer_pid: pid,
             observer,
             instance,
             connection_nonce,
@@ -438,22 +449,56 @@ fn describe_supervisor_progress(dir: &std::path::Path) -> String {
     )
 }
 
+/// The supervisor of exactly this instance published its signed finalization,
+/// which it does only once its guest has stopped for good.
+///
+/// This is the one terminal proof a stop may act on. It says the guest is
+/// over; it does not say the supervisor process has exited, so it never
+/// stands in for a [`ConfirmedExit`], which also requires the observed exit.
+#[derive(Debug)]
+pub struct FinalizedInstance {
+    instance: HvfInstance,
+}
+
+impl FinalizedInstance {
+    /// Verify the finalization on disk against the operator root, for
+    /// `instance` and no other boot of the same name.
+    pub fn verify(instance: &HvfInstance) -> Result<Self> {
+        let (_, root) = wire::existing_operator()?;
+        Self::verify_under(instance.clone(), &root)
+    }
+
+    fn verify_under(instance: HvfInstance, root: &VerifyingKey) -> Result<Self> {
+        let terminal: SignedControl =
+            wire::read_record(&wire::state_dir(&instance.vm_id)?.join(wire::FINALIZED_FILE))?;
+        verify_finalized(&terminal, root, &instance)?;
+        ensure!(
+            wire::read_instance(&instance.vm_id)? == instance,
+            "HVF ownership changed before cleanup"
+        );
+        Ok(Self { instance })
+    }
+
+    /// The instance whose guest this proves stopped.
+    pub fn instance(&self) -> &HvfInstance {
+        &self.instance
+    }
+}
+
+/// Callers have already observed the supervisor's exit through the lifetime
+/// they hold; the finalization completes the proof.
 fn terminal_proof(
     instance: HvfInstance,
     root: &VerifyingKey,
     dispatch: Duration,
     exit_wait: Duration,
 ) -> Result<ConfirmedExit> {
-    let terminal: SignedControl =
-        wire::read_record(&wire::state_dir(&instance.vm_id)?.join(wire::FINALIZED_FILE))?;
-    verify_finalized(&terminal, root, &instance)?;
-    let proof = ConfirmedExit {
-        instance,
+    let finalized = FinalizedInstance::verify_under(instance, root)?;
+    Ok(ConfirmedExit {
+        instance: finalized.instance,
         dispatch,
         exit_wait,
-    };
-    proof.verify_current()?;
-    Ok(proof)
+    })
 }
 
 fn write_verified_stop(

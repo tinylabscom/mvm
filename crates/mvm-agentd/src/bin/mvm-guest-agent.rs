@@ -439,14 +439,48 @@ fn handle_client_operations(
         // failure the agent stays in `Failed` and reports the reason.
         if operations.requires_activation() {
             match boot_state.activation_state() {
-                ActivationState::Awaiting | ActivationState::Activating
+                // A stopping host needs a positive answer that nothing is left
+                // unflushed, and `NotActivated` is not one: an older agent
+                // said it while mounting too. Before activation nothing a
+                // workload wrote is mounted, so sync and acknowledge. An agent
+                // applying its activation, or one whose state cannot be read,
+                // refuses the flush instead.
+                Some(ActivationState::Awaiting)
+                    if matches!(req, GuestRequest::SleepPrep { .. }) =>
+                {
+                    let synced = matches!(
+                        operations.sync_filesystems(),
+                        GuestResponse::FilesystemsSynced
+                    );
+                    let resp = GuestResponse::SleepPrepAck {
+                        success: synced,
+                        detail: Some("no environment was activated; filesystems synced".into()),
+                    };
+                    send_authenticated_response(&mut file, &mut session, &resp);
+                    return;
+                }
+                activation @ (Some(ActivationState::Activating) | None)
+                    if matches!(req, GuestRequest::SleepPrep { .. }) =>
+                {
+                    let detail = match activation {
+                        Some(_) => "activation is in progress",
+                        None => "the activation state is unreadable",
+                    };
+                    let resp = GuestResponse::SleepPrepAck {
+                        success: false,
+                        detail: Some(detail.to_string()),
+                    };
+                    send_authenticated_response(&mut file, &mut session, &resp);
+                    return;
+                }
+                Some(ActivationState::Awaiting | ActivationState::Activating) | None
                     if !matches!(req, GuestRequest::ActivateEnvironment { .. }) =>
                 {
                     let resp = GuestResponse::NotActivated;
                     send_authenticated_response(&mut file, &mut session, &resp);
                     return;
                 }
-                ActivationState::Failed { ref message } => {
+                Some(ActivationState::Failed { ref message }) => {
                     let resp = GuestResponse::ActivateEnvironmentError {
                         message: message.clone(),
                     };
@@ -867,7 +901,7 @@ fn serve_until_activated(listener: &AgentListener, server: &GuestServer) -> bool
         server.handle_inline(cfd, connection_guard);
         if matches!(
             server.boot_state.activation_state(),
-            ActivationState::Activated
+            Some(ActivationState::Activated)
         ) {
             return true;
         }
@@ -1344,6 +1378,98 @@ mod tests {
             stdin: None,
             timeout_secs: Some(1),
         }
+    }
+
+    fn stop_flush() -> GuestRequest {
+        GuestRequest::SleepPrep {
+            drain_timeout_secs: 1,
+        }
+    }
+
+    fn refuses_the_flush(response: &GuestResponse) -> bool {
+        matches!(response, GuestResponse::SleepPrepAck { success: false, .. })
+    }
+
+    fn refusal_detail(response: &GuestResponse) -> &str {
+        match response {
+            GuestResponse::SleepPrepAck {
+                success: false,
+                detail: Some(detail),
+            } => detail,
+            other => panic!("not a refused flush: {other:?}"),
+        }
+    }
+
+    /// A host that stops a guest needs a positive, authenticated answer that
+    /// nothing is left unflushed. An agent still awaiting activation gives
+    /// one by syncing; `NotActivated` is never the answer to a flush, because
+    /// an older agent also said it while it was mounting.
+    #[test]
+    fn a_flush_before_any_activation_is_synced_and_acknowledged() {
+        let mut awaiting = DispatchFixture::start(AgentProfile::Dev, dispatch_effects());
+        let response = awaiting.call(&stop_flush());
+        assert!(
+            matches!(response, GuestResponse::SleepPrepAck { success: true, .. }),
+            "{response:?}"
+        );
+        assert_eq!(awaiting.finish(), ["sync"]);
+    }
+
+    /// Activation in progress and a failed activation each refuse the flush,
+    /// and say which of the two it was.
+    #[test]
+    fn a_flush_during_or_after_a_failed_activation_is_refused_distinctly() {
+        let mut activating = DispatchFixture::start(AgentProfile::Dev, dispatch_effects());
+        activating.boot.set_activation(ActivationState::Activating);
+        let response = activating.call(&stop_flush());
+        assert!(refuses_the_flush(&response), "{response:?}");
+        assert!(refusal_detail(&response).contains("in progress"));
+        assert!(activating.finish().is_empty());
+
+        let mut failed = DispatchFixture::start(AgentProfile::Dev, dispatch_effects());
+        failed.boot.set_activation(ActivationState::Failed {
+            message: "mount failed".into(),
+        });
+        assert!(matches!(
+            failed.call(&stop_flush()),
+            GuestResponse::ActivateEnvironmentError { message } if message == "mount failed"
+        ));
+        assert!(failed.finish().is_empty());
+    }
+
+    /// A poisoned boot state reads as unknown, never as "still awaiting": an
+    /// activated guest whose state can no longer be read must not be stopped
+    /// as though it had mounted nothing.
+    #[test]
+    fn a_flush_is_refused_when_the_activation_state_is_unreadable() {
+        let mut fixture = DispatchFixture::start(AgentProfile::Dev, dispatch_effects());
+        fixture.boot.set_activation(ActivationState::Activated);
+        let boot = Arc::clone(&fixture.boot);
+        std::thread::spawn(move || {
+            let _held = boot.inner.lock().unwrap();
+            panic!("poison the boot state");
+        })
+        .join()
+        .unwrap_err();
+        let response = fixture.call(&stop_flush());
+        assert!(refuses_the_flush(&response), "{response:?}");
+        assert!(refusal_detail(&response).contains("unreadable"));
+        assert!(fixture.finish().is_empty());
+
+        // Every other verb stays closed, as it is before activation.
+        let mut fixture = DispatchFixture::start(AgentProfile::Dev, dispatch_effects());
+        let boot = Arc::clone(&fixture.boot);
+        std::thread::spawn(move || {
+            let _held = boot.inner.lock().unwrap();
+            panic!("poison the boot state");
+        })
+        .join()
+        .unwrap_err();
+        assert!(matches!(
+            fixture.call(&dispatch_exec()),
+            GuestResponse::NotActivated
+        ));
+        assert!(fixture.finish().is_empty());
     }
 
     #[test]

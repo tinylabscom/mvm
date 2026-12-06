@@ -2106,3 +2106,304 @@ fn start_workload_without_dev_console_carries_only_four_vsock_entries() {
         "sealed prod boot must carry no console listeners"
     );
 }
+
+/// A stop the guest refuses to flush for changes nothing on the host: the
+/// helpers keep running, the mailbox epoch secret is still there, the console
+/// is still followed, the runtime evidence is untouched and the lifecycle lease
+/// is free again. The same stop succeeds once the guest can flush, and only
+/// then is any of it released.
+#[test]
+#[cfg(unix)]
+fn a_refused_flush_leaves_the_machine_intact_and_the_stop_retryable() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_env, _home) = isolated_runtime_home();
+    let id = VmId("flush-refused".into());
+    let state_dir = vm_state_dir(&id.0);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let secret = mvm_core::config::vm_mailbox_secret_at(&state_dir);
+    std::fs::write(&secret, b"epoch secret").unwrap();
+    let mut helper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let helper_pid = state_dir.join(mvm_vmm::host::vm_helpers::MAILBOX_PID_FILE);
+    std::fs::write(&helper_pid, helper.id().to_string()).unwrap();
+    drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(&id.0).unwrap());
+    let evidence = mvm_core::config::runtime_evidence_root().join(&id.0);
+    assert!(evidence.is_dir());
+
+    let streamer = Arc::new(RecordingConsoleStreamer::default());
+    let runner = WorkloadRunner::new(
+        MockDriver::default().refusing_guest_flush(),
+        RecordingSpawner::new("/run/ep.sock"),
+        RecordingBrokerRegistrar::new(),
+    )
+    .with_console_streamer(streamer.clone());
+
+    let refused = runner.stop(&id).unwrap_err();
+    assert!(format!("{refused:#}").contains("flush"), "{refused:#}");
+    assert!(runner.driver.killed_vms().is_empty());
+    assert!(helper.try_wait().unwrap().is_none(), "helper was reaped");
+    assert!(helper_pid.exists());
+    assert_eq!(std::fs::read(&secret).unwrap(), b"epoch secret");
+    assert!(streamer.stopped.lock().unwrap().is_empty());
+    assert!(evidence.is_dir());
+    drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(&id.0).unwrap());
+
+    runner.driver.allow_guest_flush();
+    runner.stop(&id).expect("the retried stop succeeds");
+    assert_eq!(runner.driver.killed_vms(), vec![id.0.clone()]);
+    helper.wait().unwrap();
+    assert!(!helper_pid.exists());
+    assert!(!secret.exists());
+    assert_eq!(
+        streamer.stopped.lock().unwrap().as_slice(),
+        ["flush-refused"]
+    );
+}
+
+/// Cleanup follows a confirmed stop: when termination itself fails, the
+/// helpers and the console are left for the retry.
+#[test]
+#[cfg(unix)]
+fn a_failed_termination_releases_nothing() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_env, _home) = isolated_runtime_home();
+    let id = VmId("kill-failed".into());
+    let state_dir = vm_state_dir(&id.0);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let secret = mvm_core::config::vm_mailbox_secret_at(&state_dir);
+    std::fs::write(&secret, b"epoch secret").unwrap();
+    let streamer = Arc::new(RecordingConsoleStreamer::default());
+    let runner = WorkloadRunner::new(
+        MockDriver::default().with_failing_kill(),
+        RecordingSpawner::new("/run/ep.sock"),
+        RecordingBrokerRegistrar::new(),
+    )
+    .with_console_streamer(streamer.clone());
+
+    assert!(runner.stop(&id).is_err());
+    assert!(secret.exists());
+    assert!(streamer.stopped.lock().unwrap().is_empty());
+}
+
+/// Stops of an HVF instance whose supervisor is no longer there to ask.
+// The attribute is what tells the spawn-inventory gate that the fixture's
+// processes are test-only; the file-level one is not enough for it.
+#[cfg(test)]
+#[cfg(unix)]
+mod hvf_stop_proof {
+    use super::*;
+
+    /// What the supervisor of one HVF boot left under an isolated home, with a
+    /// helper and a console still serving it.
+    struct LeftByAnHvfSupervisor {
+        _env: TestEnv,
+        _home: tempfile::TempDir,
+        id: VmId,
+        instance: mvm_core::protocol::hvf_control::HvfInstance,
+        helper: std::process::Child,
+        helper_pid: std::path::PathBuf,
+        secret: std::path::PathBuf,
+        evidence: std::path::PathBuf,
+        streamer: Arc<RecordingConsoleStreamer>,
+        runner: WorkloadRunner<HvfDriver, RecordingSpawner, RecordingBrokerRegistrar>,
+    }
+
+    impl LeftByAnHvfSupervisor {
+        /// Record `vm`'s instance and a pid file naming a process that has exited.
+        /// With `finalized` the supervisor's signed finalization is there too;
+        /// without it there is only a control socket nothing listens on.
+        fn new(vm: &str, finalized: bool) -> Self {
+            use mvm_core::protocol::broker_control::{self, ControlRequest};
+            use mvm_core::protocol::hvf_control::{HvfInstance, HvfInstanceControl};
+            use mvm_vmm::host::hvf_control_transport as wire;
+
+            // Short enough that the control socket binds inside the home.
+            let home = tempfile::Builder::new()
+                .prefix("mvm-sock-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let mut env = TestEnv::new();
+            env.isolate_mvm_home(home.path());
+            let id = VmId(vm.into());
+            let state_dir = vm_state_dir(vm);
+            mvm_core::config::create_private_dir(&state_dir).unwrap();
+            let (secret_key, public_key) = wire::root_paths().unwrap();
+            mvm_core::config::create_private_dir(secret_key.parent().unwrap()).unwrap();
+            let (key, _) =
+                mvm_core::crypto::ed25519_keypair::load_or_init(&secret_key, &public_key).unwrap();
+            let instance = HvfInstance {
+                vm_id: vm.into(),
+                boot_nonce: [4; 32],
+            };
+            std::fs::write(
+                state_dir.join(wire::INSTANCE_FILE),
+                serde_json::to_vec(&instance).unwrap(),
+            )
+            .unwrap();
+            if finalized {
+                let signed = broker_control::sign(
+                    ControlRequest::HvfInstanceV1(HvfInstanceControl::Finalized {
+                        instance: instance.clone(),
+                    }),
+                    &key.to_bytes(),
+                )
+                .unwrap();
+                std::fs::write(
+                    state_dir.join(wire::FINALIZED_FILE),
+                    serde_json::to_vec(&signed).unwrap(),
+                )
+                .unwrap();
+            } else {
+                drop(wire::bind(vm).unwrap());
+            }
+            let mut exited = std::process::Command::new("true").spawn().unwrap();
+            exited.wait().unwrap();
+            std::fs::write(state_dir.join("hvf.pid"), exited.id().to_string()).unwrap();
+
+            let secret = mvm_core::config::vm_mailbox_secret_at(&state_dir);
+            std::fs::write(&secret, b"epoch secret").unwrap();
+            let helper = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let helper_pid = state_dir.join(mvm_vmm::host::vm_helpers::MAILBOX_PID_FILE);
+            std::fs::write(&helper_pid, helper.id().to_string()).unwrap();
+            drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(vm).unwrap());
+            let evidence = mvm_core::config::runtime_evidence_root().join(vm);
+            let streamer = Arc::new(RecordingConsoleStreamer::default());
+            let runner = WorkloadRunner::new(
+                HvfDriver::new(),
+                RecordingSpawner::new("/run/ep.sock"),
+                RecordingBrokerRegistrar::new(),
+            )
+            .with_console_streamer(streamer.clone());
+            Self {
+                _env: env,
+                _home: home,
+                id,
+                instance,
+                helper,
+                helper_pid,
+                secret,
+                evidence,
+                streamer,
+                runner,
+            }
+        }
+
+        /// Nothing a stop owns was released, and the lifecycle lease is free.
+        fn assert_nothing_released(&mut self) {
+            assert!(self.helper.try_wait().unwrap().is_none(), "helper reaped");
+            assert!(self.helper_pid.exists());
+            assert_eq!(std::fs::read(&self.secret).unwrap(), b"epoch secret");
+            assert!(self.streamer.stopped.lock().unwrap().is_empty());
+            assert!(self.evidence.is_dir());
+            assert!(vm_state_dir(&self.id.0).join("hvf.pid").exists());
+            drop(crate::runtime_evidence::RuntimeLifecycleLease::acquire(&self.id.0).unwrap());
+        }
+    }
+
+    impl Drop for LeftByAnHvfSupervisor {
+        fn drop(&mut self) {
+            let _ = self.helper.kill();
+            let _ = self.helper.wait();
+        }
+    }
+
+    /// A control socket that refuses connections beside a dead recorded pid is not
+    /// proof that this boot ended: the pid file names a process, not an instance.
+    /// Every stop of it refuses, and the helpers, the mailbox secret, the console,
+    /// the evidence and the lease all stay.
+    #[test]
+    fn a_refused_control_socket_and_a_dead_recorded_pid_refuse_the_stop_and_release_nothing() {
+        let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut left = LeftByAnHvfSupervisor::new("hvf-crashed", false);
+        // A plain stop and the quarantine stop are refused by the driver, which
+        // names the containment route. A pinned stop is refused earlier, when
+        // the instance it names cannot be authenticated.
+        type Stop = fn(&LeftByAnHvfSupervisor) -> Result<()>;
+        let stops: [(Stop, &str); 4] = [
+            (|left| left.runner.stop(&left.id), "machine quarantine"),
+            (
+                |left| left.runner.abort_start(&left.id),
+                "machine quarantine",
+            ),
+            (
+                |left| left.runner.stop_hvf_instance(&left.instance).map(drop),
+                "could not be authenticated",
+            ),
+            (
+                |left| {
+                    left.runner
+                        .stop_unresponsive_hvf_instance(&left.instance)
+                        .map(drop)
+                },
+                "could not be authenticated",
+            ),
+        ];
+        for (stop, reason) in stops {
+            let refused = format!("{:#}", stop(&left).expect_err("the stop is refused"));
+            assert!(refused.contains(reason), "{refused}");
+            left.assert_nothing_released();
+        }
+        assert!(left.runner.status(&left.id).is_err());
+    }
+
+    /// The supervisor's signed finalization for exactly this boot is the proof
+    /// that it ended, so the stop reports it already stopped and releases what
+    /// served it.
+    #[test]
+    fn a_finalized_hvf_instance_is_already_stopped_and_cleaned_up() {
+        let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut left = LeftByAnHvfSupervisor::new("hvf-finalized", true);
+        left.runner.stop(&left.id).expect("already stopped");
+        left.helper.wait().unwrap();
+        assert!(!left.helper_pid.exists());
+        assert!(!left.secret.exists());
+        assert_eq!(
+            left.streamer.stopped.lock().unwrap().as_slice(),
+            ["hvf-finalized"]
+        );
+    }
+
+    /// A finalization proves the guest ended, not that the supervisor's exit was
+    /// observed, so it cannot release the kernel generation the instance holds.
+    /// The stop is refused before anything else is released.
+    #[test]
+    fn a_finalized_hvf_instance_holding_a_kernel_generation_is_refused_before_cleanup() {
+        let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut left = LeftByAnHvfSupervisor::new("hvf-kernel", true);
+        let record = crate::runtime_evidence::RuntimeLifecycleLease::acquire(&left.id.0)
+            .unwrap()
+            .canonical_kernel_record();
+        std::fs::write(
+            &record,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "vm": left.id.0,
+                "generation": "generation",
+                "device": 0,
+                "inode": 0,
+                "instance": left.instance,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let refused = format!("{:#}", left.runner.stop(&left.id).unwrap_err());
+        assert!(refused.contains("kernel generation"), "{refused}");
+        assert!(record.exists());
+        left.assert_nothing_released();
+    }
+}
