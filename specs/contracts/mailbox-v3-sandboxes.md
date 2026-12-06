@@ -45,10 +45,11 @@ from a removed device finishes permission stopped.
 An approval request is composed by the host, not by the box. A sandbox plan names
 one host supervision principal as the box's sandbox supervisor, which makes
 supervision class acceptable on V3 for that box without a signed topology. The
-box supplies a typed request: an action code (2) and a target, at most 256 bytes
-of printable ASCII (0x20 to 0x7e) that the host normalises. The sandbox
+host composes a typed request: an action code (2) and a target, at most 256 bytes
+of printable ASCII (0x20 to 0x7e), a target outside its grammar or length is
+denied unasked rather than truncated. The sandbox
 supervisor signs a supervision-class core, content type `mvm.approval`, whose
-body renders that request and the question's operation ID. The action codes are
+body renders that request and its operation ID. The action codes are
 fixed by the sandbox work and the box cannot add one; none exists until that
 registry does, so no approval can be sent before then. The registry gives each code
 a grammar for its target. A device renders the approval itself from the typed
@@ -64,31 +65,46 @@ core, gets the fixed frame "the agent's own words", and the content type
 `mvm.approval` is refused in any other class. Devices are added by the owner's signed roster, which is the owner's
 act and not delegation by the box.
 
-For an approval, the box sends a call of class sandbox question (5), content type
-`mvm.approval-request`, to the sandbox supervisor; its body is the typed request
-(an action code and a target). The supervisor checks it against the plan's
-approvable actions and the approval rate, and issues one approval core per
-operation ID while none is live, naming the devices as readers; the same
-operation ID may be sent again after the earlier request expired unanswered. The
-approval core carries a digest of the typed request (action code, target,
-operation ID), which each device computes again from what it shows. The
-supervisor fills the core's sender boot and epoch with its own current service
-boot and epoch, its sequence from a per-authority counter, the scope `approval`,
-and the plan's supervisor capability.
+Host-originated approvals are the only kind in the first registry. The host
+component that holds the request an action asks about (for example the per-VM
+network endpoint holding a flow) composes the typed request from what it holds,
+never from a box message, and hands it to the sandbox supervisor; the guest is
+never told. The supervisor checks it against the plan's approvable actions and
+the approval rate and issues one approval core per operation ID while none is
+live, naming the devices as readers. The operation ID is the SHA-256 of
+`"mvm.approval.operation" || box identity || the host component's approval
+identifier`, so it is unique per box across restarts of that component. The
+approval core's expiry is the plan's approval expiry, and an approval answered
+after it is refused. The core carries a digest of the typed request (action code,
+target, operation ID), which each device computes again from what it shows, and a
+device refuses and does not show a target that fails its code's grammar, so the
+approval expires denied. The supervisor fills the core's sender boot and epoch
+with its own current service boot and epoch, its sequence from a per-authority
+counter, the scope `approval`, and the plan's supervisor capability.
 
 A device answers with an approval answer (record 23), signed by its own key over
-the box's call digest, the approval core digest, the operation ID, the typed
-request digest and its decision. Before committing the authority checks that the
-approval core and the box's call are live, that the device holds a live permit for
-the approval core and still has the right, and then commits one answer per
-operation ID. The approval core is finished replied, naming the digest of the
-reply core below; if the authority stops between the two commits, recovery
-completes the reply from the committed answer. The authority replies to the box's call with a reply core, signed as the
-supervisor, whose sealed body holds the approval answer. The box checks the
+the box call digest (all zero for a host-originated approval), the approval core
+digest, the operation ID, the typed request digest and its decision. Answering an
+approval needs the approve right (rights bit 4), separate from answer, which only
+answers the box's questions. Before committing the authority checks that the
+approval core is live, that the device holds a live permit for it and holds the
+approve right in the current roster, and then commits one answer per operation
+ID. The approval core is finished replied. The authority returns the committed
+answer to the host component that requested the approval, which verifies the
 device's signature against the roster and the typed request digest against its
-own request, so the supervisor never re-signs a device's consent. A core whose
-sender is the supervisor principal is verified under the destination authority's
-working key and its certificate, not under the directory.
+own request and enforces the decision; the supervisor never re-signs a device's
+consent. A core whose sender is the supervisor principal is verified under the
+destination authority's working key and its certificate, not under the directory.
+
+Box-originated approvals are reserved for a later code whose enforcer is inside
+the guest but outside the agent, and no code uses them. The box would send a call
+of class sandbox question (5), content type `mvm.approval-request`, whose body is
+the typed request; the supervisor would issue the approval core as above; the
+answer record would carry the call's digest; the authority would reply to the
+box's call with a reply core, signed as the supervisor, whose sealed body holds
+the approval answer; and the box would check the device's signature against the
+roster. If the authority stops between the two commits, recovery completes the
+reply from the committed answer.
 
 A question is a call from the box listing the permitted devices as readers. A
 message whose readers are devices is not leased: the authority issues each device

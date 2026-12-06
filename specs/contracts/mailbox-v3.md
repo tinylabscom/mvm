@@ -406,7 +406,7 @@ ephemeral 1, local durable 2, witnessed durable 3. Acknowledgement: processed 1,
 retry later 2, refused for good 3, still working 4. Disposition: expired 1,
 unavailable 2, given up 3, permission stopped 4, dead-lettered 5, late 6,
 replied 7, processed 8. Encapsulation: `0x647a` 1. Rights bits: send 0, task 1, answer 2,
-read 3. Reason codes: none 0, takeover 1, attempts exhausted 2, revoked 3,
+read 3, approve 4. Reason codes: none 0, takeover 1, attempts exhausted 2, revoked 3,
 capability expired 4, sender gone 5, no keeper 6, clock unknown 7, handler 8,
 lock limit 9. Operations bits: send 0, receive 1, reply 2, monitor 3, administer
 4. Kinds bits: call 0, cast 1, reply 2. Classes bits: bit n is class n+1.
@@ -591,7 +591,8 @@ public key (32); issued (8).
 
 **Recovery cancellation:** box identity; recovery digest.
 
-**Approval answer:** mailbox; device principal; box call digest (32); approval core
+**Approval answer:** mailbox; device principal; box call digest (32; all zero for an
+approval the host requested without a call from the box); approval core
 digest (32); operation ID (32); typed request digest (32); decision (1: approve 1,
 deny 2); answered (8).
 
