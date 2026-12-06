@@ -63,7 +63,8 @@ supervisor signs a supervision-class core, content type `mvm.approval`, whose
 body is the typed request bytes: action code (2), target length (2), target,
 operation ID (32). The typed request digest is the SHA-256 of
 `"mvm.approval.request"` followed by those bytes. Targets never contain a double
-quote or a backslash. The action codes are
+quote or a backslash, and are 1 to 256 bytes. An action code is any 2-byte value
+except 0, which is refused. The action codes are
 fixed by the sandbox work and the box cannot add one; none exists until that
 registry does, so no approval can be sent before then. The registry gives each code
 a grammar for its target. A device renders the approval itself from the typed

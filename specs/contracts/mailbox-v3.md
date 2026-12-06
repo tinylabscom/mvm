@@ -687,6 +687,12 @@ a delivery from the bundle alone.
 | 13 | statement request | a nonce (32) the requester chose; answered by kind 12 holding a generation statement |
 | 14 | committed-answer pull | an operation ID (32); answered by kind 12 holding the approval answer, or kind 3 |
 
+A record submission (kind 11) may hold any defined record type; the authority checks the
+type against the submitter. Kind 3 answering a committed-answer pull carries the
+operation ID in place of a request digest. A session challenge request is 96 bytes
+for a guest and 160 for a device; a decoder accepts exactly those two, and the
+authority refuses an unsigned one from a device or a signed one from a guest.
+
 Refusal reasons: malformed 1, unauthorized 2, stale counter 3, expired 4, over a
 limit 5, unavailable 6, snapshot stale 7, not live 8, wrong epoch 9. A session
 challenge is requested by the guest or device, answered once, sealed to its
