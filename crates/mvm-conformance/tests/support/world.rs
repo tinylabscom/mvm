@@ -351,9 +351,8 @@ pub struct CliWorld {
     pub hvf_ckpt_store: Option<CheckpointStore>,
     /// The sealed record a scenario classifies or tries to restore.
     pub hvf_ckpt_meta: Option<CheckpointMeta>,
-    /// The digest the scenario's signed-chain double reports, or `None` for a
-    /// checkpoint no signed audit entry covers.
-    pub hvf_anchor: Option<Option<mvm_core::checkpoint::CheckpointDigest>>,
+    /// The refusal the scenario's checkpoint must be loaded with.
+    pub hvf_refusal: Option<&'static str>,
     /// Scratch directory backing the warm-snapshot scenarios: holds the
     /// snapshot store root, the synthetic template rootfs artifact, and
     /// every materialized instance path.

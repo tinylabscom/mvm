@@ -14,13 +14,13 @@ const TEST_SNAPSHOT_KEY_HEX: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 /// An isolated mvm home with a snapshot key, so a mock pause can seal.
-struct Host {
+pub(super) struct Host {
     _env: TestEnv,
     _home: tempfile::TempDir,
 }
 
 impl Host {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
         let mut env = TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -36,7 +36,7 @@ impl Host {
 }
 
 /// A registered mock machine `name`, sealed with `permits` unless `None`.
-fn machine(name: &str, permits: Option<SealedTransitions>) -> MachineId {
+pub(super) fn machine(name: &str, permits: Option<SealedTransitions>) -> MachineId {
     std::fs::create_dir_all(mvm_runtime::MockBackend::vm_dir(name)).unwrap();
     let registry_path = mvm_runtime::vm::name_registry::registry_path();
     let mut registry = VmNameRegistry::load(&registry_path).unwrap();
@@ -67,7 +67,7 @@ fn set_paused(name: &str, paused: bool) {
     registry.save(&registry_path).unwrap();
 }
 
-fn is_paused(name: &str) -> bool {
+pub(super) fn is_paused(name: &str) -> bool {
     VmNameRegistry::load(&mvm_runtime::vm::name_registry::registry_path())
         .unwrap()
         .lookup(name)

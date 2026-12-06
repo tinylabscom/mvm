@@ -58,6 +58,9 @@ pub fn prepare_vm_full_fork(
     store: &CheckpointStore,
     request: VmFullForkRequest<'_>,
 ) -> Result<PreparedVmFullFork> {
+    mvm_runtime::vm::admission::refuse_taken_name(&mvm_core::config::vm_state_dir(
+        &request.child_name,
+    ))?;
     let anchor = SignedChainAnchor::load().context("loading fork runtime audit chain")?;
     let expected_parent = store.read_meta(request.checkpoint)?;
     let source = mvm_hostd::plan_admission::verify_vm_full_fork_source(
@@ -68,7 +71,10 @@ pub fn prepare_vm_full_fork(
     )
     .context("authenticating inherited runtime metadata before admission")?;
     let backend_kind = backend_for_origin(source.origin())?;
-    let parent_plan = crate::audit::chain::plan_persist::read_plan(&expected_parent.vm_name).ok();
+    let parent_plan = source.parent_plan().cloned();
+    if let Some(plan) = &parent_plan {
+        require_captured_plan(&anchor, &expected_parent, plan)?;
+    }
     let generation_assets =
         crate::policy_profiles::coordinator::restore_plan(&expected_parent.vm_name)?
             .into_iter()
@@ -90,12 +96,7 @@ pub fn prepare_vm_full_fork(
         .flatten()
         .map(|verb| verb.as_str().to_string())
         .collect::<Vec<_>>();
-    let restrict_agent_verbs = restrict_agent_verbs(
-        request.intent,
-        &anchor,
-        &expected_parent,
-        parent_plan.as_ref(),
-    )?;
+    let restrict_agent_verbs = restrict_agent_verbs(request.intent, parent_plan.as_ref())?;
     let parent_bundle = crate::admission::InheritedBundle::of_parent_vm(&expected_parent.vm_name)?;
     let tenant = resolve_tenant();
     validate_secret_policy(
@@ -203,6 +204,7 @@ impl PreparedVmFullFork {
     }
 
     /// Spend admission and dispatch the restorer fixed by authenticated origin.
+    /// A returned child has acknowledged its post-restore renewal.
     pub fn dispatch(self) -> VmFullForkDispatch {
         let Self {
             store,
@@ -223,14 +225,10 @@ impl PreparedVmFullFork {
                 &store,
                 &mvm_runtime::firecracker::FcForkRestorer,
                 &anchor,
-                &mvm_runtime::microvm::stop_vm,
             ),
-            Some(VmFullOrigin::Hvf) => bound.dispatch_hvf(
-                &store,
-                &mvm_runtime::hvf_restore::HvfForkRestorer,
-                &anchor,
-                &stop_hvf_child,
-            ),
+            Some(VmFullOrigin::Hvf) => {
+                bound.dispatch_hvf(&store, &mvm_runtime::hvf_restore::HvfForkRestorer, &anchor)
+            }
             Some(VmFullOrigin::Retired) | None => {
                 unreachable!("source verification refuses unsupported full-VM backend origins")
             }
@@ -270,14 +268,6 @@ fn backend_for_origin(origin: Option<VmFullOrigin>) -> Result<BackendKind> {
             bail!("checkpoint has no supported authenticated runtime backend identity")
         }
     }
-}
-
-fn stop_hvf_child(name: &str) -> Result<()> {
-    let backend = crate::AnyBackend::for_started_vm(name)
-        .with_context(|| format!("no backend claims restored child '{name}'"))?;
-    backend
-        .stop(&mvm_core::vm_backend::VmId(name.to_string()))
-        .map(|_| ())
 }
 
 fn inherited_runtime_config(
@@ -354,24 +344,35 @@ fn validate_secret_policy(
     Ok(())
 }
 
-fn restrict_agent_verbs(
-    intent: VmFullForkIntent,
+/// The child inherits authority from the parent's plan on record, so that must
+/// be the plan the checkpoint was captured under: a parent relaunched since
+/// holds one that never produced the saved memory.
+fn require_captured_plan(
     anchor: &SignedChainAnchor,
     parent: &CheckpointMeta,
+    plan: &mvm_core::plan::ExecutionPlan,
+) -> Result<()> {
+    mvm_core::plan::verify_plan_id(plan).context("verifying the parent plan's content id")?;
+    let recorded = anchor
+        .checkpoint_plan_id(parent)?
+        .context("the checkpoint has no signed plan identity")?;
+    anyhow::ensure!(
+        plan.plan_id.0 == recorded,
+        "the plan on record for {:?} is not the one the checkpoint was captured under; the \
+         machine has been relaunched since, so fork a checkpoint of its current launch",
+        parent.vm_name
+    );
+    Ok(())
+}
+
+fn restrict_agent_verbs(
+    intent: VmFullForkIntent,
     parent_plan: Option<&mvm_core::plan::ExecutionPlan>,
 ) -> Result<bool> {
     match intent {
         VmFullForkIntent::Ordinary => Ok(true),
         VmFullForkIntent::Replay => {
-            let recorded_plan_id = anchor
-                .checkpoint_plan_id(parent)?
-                .context("replay source checkpoint has no signed plan identity")?;
             let source = parent_plan.context("reading replay source plan")?;
-            mvm_core::plan::verify_plan_id(source)
-                .context("verifying replay source plan content id")?;
-            if source.plan_id.0 != recorded_plan_id {
-                bail!("replay source plan differs from the signed checkpoint creation entry");
-            }
             if source.agent_verbs.is_some() {
                 bail!("replay source has an attenuated agent-verb grant; exec is not authorized");
             }
@@ -476,6 +477,19 @@ mod tests {
         CheckpointStore,
         CheckpointMeta,
     ) {
+        fixture_running("parent-vm")
+    }
+
+    /// A captured parent whose admitted plan names workload `unit`.
+    fn fixture_running(
+        unit: &str,
+    ) -> (
+        mvm_core::util::test_env::TestEnv,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        CheckpointStore,
+        CheckpointMeta,
+    ) {
         let home = tempfile::tempdir().unwrap();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(home.path());
@@ -501,7 +515,7 @@ mod tests {
         let emitter = crate::audit::chain::emitter::AuditEmitter::new(signer.signing).unwrap();
         let mut plan = mvm_core::plan::test_support::PlanFixture::new()
             .tenant("local")
-            .workload("parent-vm")
+            .workload(unit)
             .build();
         plan.plan_id = mvm_core::plan::compute_plan_id(&plan);
         crate::audit::chain::plan_persist::write_plan(&meta.vm_name, &plan).unwrap();
@@ -524,6 +538,111 @@ mod tests {
         }
     }
 
+    fn contain(home: &std::path::Path, change: mvm_core::host_interface::workload::WorkloadChange) {
+        mvm_hostd::policy_generation::workload_store::OwnedWorkloadStore::open(home)
+            .unwrap()
+            .commit(&change)
+            .unwrap();
+    }
+
+    fn quarantine_of(workload: &str) -> mvm_core::host_interface::workload::WorkloadChange {
+        mvm_core::host_interface::workload::WorkloadChange::Quarantine {
+            workload: workload.into(),
+        }
+    }
+
+    fn refused_preparation(
+        store: &CheckpointStore,
+        meta: &CheckpointMeta,
+        root: &std::path::Path,
+    ) -> String {
+        let error = prepare_vm_full_fork(store, request(meta, root))
+            .err()
+            .expect("the contained parent's saved memory must not run again");
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn a_parent_relaunched_since_the_capture_is_not_forked() {
+        let (_env, _home, root, store, meta) = fixture();
+        let mut relaunched = mvm_core::plan::test_support::PlanFixture::new()
+            .tenant("local")
+            .workload("parent-vm")
+            .build();
+        relaunched.resources.mem_mib += 1;
+        relaunched.plan_id = mvm_core::plan::compute_plan_id(&relaunched);
+        crate::audit::chain::plan_persist::write_plan(&meta.vm_name, &relaunched).unwrap();
+        let error = refused_preparation(&store, &meta, root.path());
+        assert!(error.contains("captured under"), "{error}");
+    }
+
+    #[test]
+    fn a_stopped_parent_with_no_plan_on_record_still_forks() {
+        let (_env, _home, root, store, meta) = fixture();
+        std::fs::remove_file(crate::audit::chain::plan_persist::plan_path(&meta.vm_name).unwrap())
+            .unwrap();
+        prepare_vm_full_fork(&store, request(&meta, root.path())).expect("nothing to inherit");
+    }
+
+    #[test]
+    fn a_replaced_parent_is_not_forked() {
+        let (_env, home, root, store, meta) = fixture();
+        contain(
+            home.path(),
+            mvm_core::host_interface::workload::WorkloadChange::Replace {
+                workload: "parent-vm".into(),
+                from_epoch: mvm_contract::protocol::mailbox::ExecutionEpoch::FIRST,
+            },
+        );
+        let error = refused_preparation(&store, &meta, root.path());
+        assert!(error.contains("epoch"), "{error}");
+    }
+
+    #[test]
+    fn a_parent_whose_plan_workload_is_quarantined_is_not_forked() {
+        let (_env, home, root, store, meta) = fixture_running("fleet-unit");
+        contain(home.path(), quarantine_of("fleet-unit"));
+        let error = refused_preparation(&store, &meta, root.path());
+        assert!(error.contains("quarantined"), "{error}");
+    }
+
+    #[test]
+    fn a_parent_quarantined_while_its_child_starts_stops_the_child() {
+        for during_acknowledge in [false, true] {
+            let (_env, home, root, store, meta) = fixture();
+            let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+            let quarantine_parent = || contain(home.path(), quarantine_of("parent-vm"));
+            let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+                write_pid_marker(home.path(), child.vm_name, &dead_marker());
+                if !during_acknowledge {
+                    quarantine_parent();
+                }
+                Ok(())
+            };
+            let stops = std::cell::RefCell::new(Vec::new());
+            let dispatched = bound.dispatch_test_hvf_with(
+                &store,
+                &anchor,
+                mvm_hostd::plan_admission::TestForkHooks {
+                    restorer: &restorer,
+                    acknowledge: &|_| {
+                        if during_acknowledge {
+                            quarantine_parent();
+                        }
+                        Ok(())
+                    },
+                    stop_child: &|name| {
+                        stops.borrow_mut().push(name.to_string());
+                        Ok(())
+                    },
+                },
+            );
+            let error = dispatched.result.expect_err("a contained parent");
+            assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+            assert_eq!(stops.into_inner(), ["child-vm"], "{during_acknowledge}");
+        }
+    }
+
     #[test]
     fn facade_binds_fresh_child_to_authenticated_source_and_backend() {
         let (_env, _home, root, store, meta) = fixture();
@@ -541,6 +660,23 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn a_quarantined_parent_is_not_forked() {
+        let (_env, home, root, store, meta) = fixture();
+        mvm_hostd::policy_generation::workload_store::OwnedWorkloadStore::open(home.path())
+            .unwrap()
+            .commit(
+                &mvm_core::host_interface::workload::WorkloadChange::Quarantine {
+                    workload: "parent-vm".into(),
+                },
+            )
+            .unwrap();
+        let error = prepare_vm_full_fork(&store, request(&meta, root.path()))
+            .err()
+            .expect("a quarantined parent's saved memory must not run again");
+        assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
     }
 
     #[test]
@@ -605,12 +741,8 @@ mod tests {
         } = prepared;
         let crate::admission::AdmissionContext { admitted, .. } = admission;
         let bound = source.bind_child(admitted, params);
-        let dispatched = bound.dispatch_firecracker(
-            &store,
-            &mvm_runtime::firecracker::FcForkRestorer,
-            &anchor,
-            &|_| Ok(()),
-        );
+        let dispatched =
+            bound.dispatch_firecracker(&store, &mvm_runtime::firecracker::FcForkRestorer, &anchor);
         let error = dispatched.result.expect_err("backend mismatch must refuse");
         assert!(
             error.to_string().contains("restorer for the wrong backend"),
@@ -980,6 +1112,473 @@ mod tests {
     #[test]
     fn a_fork_whose_charge_cannot_be_recorded_releases_its_charge() {
         fork_failing_with(LaunchFailure::ChargeRecordUnwritable);
+    }
+
+    #[test]
+    fn a_fork_whose_guest_never_acknowledges_is_stopped_and_not_handed_back() {
+        use std::cell::RefCell;
+
+        let (_env, home, root, store, meta) = fixture();
+        configure_host_budget(home.path(), BUDGET_MIB);
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            write_pid_marker(home.path(), child.vm_name, &dead_marker());
+            Ok(())
+        };
+        let stops = RefCell::new(Vec::new());
+        let dispatched = bound.dispatch_test_hvf_with(
+            &store,
+            &anchor,
+            mvm_hostd::plan_admission::TestForkHooks {
+                restorer: &restorer,
+                acknowledge: &|_| anyhow::bail!("guest did not acknowledge PostRestore"),
+                stop_child: &|name| {
+                    stops.borrow_mut().push(name.to_string());
+                    Ok(())
+                },
+            },
+        );
+        let error = dispatched.result.expect_err("an unreseeded child");
+        assert!(
+            format!("{error:#}").contains("did not acknowledge"),
+            "{error:#}"
+        );
+        assert!(
+            error
+                .downcast_ref::<mvm_hostd::plan_admission::ForkPostRestoreRefused>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(stops.into_inner(), ["child-vm"]);
+        assert!(host_admits(BUDGET_MIB), "the stopped child holds nothing");
+    }
+
+    /// Where a test delivers the interrupt in a fork.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ForkCancelAt {
+        BeforeDispatch,
+        /// The restorer publishes its child and returns it.
+        Restored,
+        /// The restorer is cut short with its child still running.
+        RestoreCutShort,
+        /// The restorer is cut short before any pid is published.
+        BeforePublish,
+        Acknowledge,
+        /// As `Restored`, and the child's stop cannot be confirmed.
+        StopUnconfirmed,
+        /// The restorer's own teardown could not confirm the VMM it launched,
+        /// which has published no pid.
+        LauncherUnpublished,
+    }
+
+    /// The fork observes an interrupt itself: it starts nothing more, stops
+    /// what it started, settles its hold and records what it can confirm.
+    #[test]
+    fn an_interrupted_fork_tears_itself_down_at_every_stage() {
+        use ForkCancelAt::*;
+        for at in [
+            BeforeDispatch,
+            Restored,
+            RestoreCutShort,
+            BeforePublish,
+            Acknowledge,
+            StopUnconfirmed,
+            LauncherUnpublished,
+        ] {
+            let (_env, home, root, store, meta) = fixture();
+            configure_host_budget(home.path(), BUDGET_MIB);
+            let (bound, store, anchor, memory_mib) = bound_fork(&store, &meta, root.path());
+            let state = mvm_core::config::vm_state_dir("child-vm");
+            let _owner = mvm_core::util::cancel::own();
+            let interrupt = mvm_core::util::cancel::requester();
+            let on_acknowledge = mvm_core::util::cancel::requester();
+            let started = std::cell::Cell::new(false);
+            let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+                started.set(true);
+                if !matches!(at, BeforePublish | LauncherUnpublished) {
+                    write_pid_marker(home.path(), child.vm_name, &live_marker());
+                }
+                if at != Acknowledge {
+                    interrupt(2);
+                }
+                if at == LauncherUnpublished {
+                    return Err(anyhow::anyhow!("cut short")
+                        .context(mvm_vmm::snapshot::StopUnconfirmed("no pid yet".into())));
+                }
+                anyhow::ensure!(!matches!(at, RestoreCutShort | BeforePublish), "cut short");
+                Ok(())
+            };
+            if at == BeforeDispatch {
+                mvm_core::util::cancel::requester()(15);
+            }
+            let acknowledged = std::cell::Cell::new(false);
+            let stops = std::cell::Cell::new(0);
+            let dispatched = bound.dispatch_test_hvf_with(
+                &store,
+                &anchor,
+                mvm_hostd::plan_admission::TestForkHooks {
+                    restorer: &restorer,
+                    acknowledge: &|_| {
+                        acknowledged.set(true);
+                        on_acknowledge(2);
+                        Ok(())
+                    },
+                    stop_child: &|_| {
+                        stops.set(stops.get() + 1);
+                        anyhow::ensure!(at != StopUnconfirmed, "stop not confirmed");
+                        let _ = std::fs::remove_file(state.join("hvf.pid"));
+                        Ok(())
+                    },
+                },
+            );
+            let error = dispatched.result.expect_err("an interrupted fork");
+            assert_eq!(started.get(), at != BeforeDispatch, "{at:?}: {error:#}");
+            assert_eq!(acknowledged.get(), at == Acknowledge, "{at:?}");
+            assert_eq!(stops.get(), u32::from(at != BeforeDispatch), "{at:?}");
+            assert!(
+                store
+                    .read_meta(&CheckpointId::new("child-checkpoint"))
+                    .is_err(),
+                "{at:?}: no child is recorded"
+            );
+            let outcome = match at {
+                BeforeDispatch => "no child was started",
+                Restored | RestoreCutShort | Acknowledge => "the child was stopped",
+                BeforePublish => "no running child was found",
+                StopUnconfirmed | LauncherUnpublished => "stopping the child failed",
+            };
+            let log = std::fs::read_to_string(mvm_core::policy::audit::default_audit_log())
+                .unwrap_or_default();
+            assert!(
+                log.contains("resume_refused") && log.contains(outcome),
+                "{at:?}: {log}"
+            );
+            assert_eq!(
+                log.contains("the child was stopped"),
+                matches!(at, Restored | RestoreCutShort | Acknowledge),
+                "{at:?}: {log}"
+            );
+            drop(dispatched.admitted);
+            assert_eq!(
+                root.path()
+                    .join("child-vm")
+                    .join(mvm_core::checkpoint::ROOTFS_BLOB)
+                    .exists(),
+                at != BeforeDispatch,
+                "{at:?}: nothing is materialized once interrupted"
+            );
+            if at == LauncherUnpublished {
+                let error = mvm_runtime::vm::admission::retire_stale_fork_mark(&state)
+                    .expect_err("the launcher may still publish");
+                assert!(format!("{error:#}").contains("may still be starting"));
+            }
+            if matches!(at, StopUnconfirmed | LauncherUnpublished) {
+                assert!(mvm_runtime::vm::admission::is_unconfirmed_fork(&state));
+                assert_headroom(BUDGET_MIB - memory_mib);
+            } else {
+                assert_headroom(BUDGET_MIB);
+            }
+        }
+    }
+
+    /// A restore whose own teardown could not confirm its launch keeps the
+    /// young mark and the charge with no interrupt involved.
+    #[test]
+    fn an_errored_restore_with_an_unpublished_launcher_keeps_its_mark_and_hold() {
+        let (_env, home, root, store, meta) = fixture();
+        configure_host_budget(home.path(), BUDGET_MIB);
+        let (bound, store, anchor, memory_mib) = bound_fork(&store, &meta, root.path());
+        let state = mvm_core::config::vm_state_dir("child-vm");
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            Err(anyhow::anyhow!("load failed")
+                .context(mvm_vmm::snapshot::StopUnconfirmed("no pid yet".into())))
+        };
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| Ok(()));
+        dispatched.result.expect_err("the restore failed");
+        drop(dispatched.admitted);
+        assert!(mvm_runtime::vm::admission::unpublished_fork_may_start(
+            &state
+        ));
+        assert_headroom(BUDGET_MIB - memory_mib);
+    }
+
+    /// Asked as soon as the child's lock is held, before anything under the
+    /// name is retired or written.
+    #[test]
+    fn a_fork_interrupted_while_it_waits_for_its_lock_touches_nothing() {
+        let (_env, _home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        let state = mvm_core::config::vm_state_dir("child-vm");
+        mvm_runtime::vm::admission::record_unacknowledged_fork(&state).unwrap();
+        mvm_runtime::vm::admission::record_returned_fork_restore(&state).unwrap();
+        std::fs::write(state.join("mem.bin"), b"an earlier child").unwrap();
+        let _owner = mvm_core::util::cancel::own();
+        mvm_core::util::cancel::requester()(2);
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| panic!("not restored");
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| Ok(()));
+        dispatched.result.expect_err("interrupted");
+        assert!(mvm_runtime::vm::admission::is_unconfirmed_fork(&state));
+        assert!(state.join("mem.bin").exists());
+        let log = std::fs::read_to_string(mvm_core::policy::audit::default_audit_log()).unwrap();
+        assert!(log.contains("no child was started"), "{log}");
+    }
+
+    /// A young mark may cover a VMM that has not published its pid.
+    #[test]
+    fn a_fork_onto_a_young_fork_mark_is_refused_and_keeps_it() {
+        let (_env, _home, root, store, meta) = fixture();
+        let state = mvm_core::config::vm_state_dir("child-vm");
+        let (bound, bound_store, anchor, _) = bound_fork(&store, &meta, root.path());
+        mvm_runtime::vm::admission::record_unacknowledged_fork(&state).unwrap();
+        std::fs::write(state.join("mem.bin"), b"parent memory").unwrap();
+
+        let error = refused_preparation(&store, &meta, root.path());
+        assert!(error.contains("may still be starting"), "{error}");
+
+        let restored = std::cell::Cell::new(false);
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            restored.set(true);
+            Ok(())
+        };
+        let dispatched = bound.dispatch_test_hvf(&bound_store, &restorer, &anchor, &|_| Ok(()));
+        let error = dispatched.result.expect_err("the name is not free");
+        assert!(
+            format!("{error:#}").contains("may still be starting"),
+            "{error:#}"
+        );
+        assert!(!restored.get());
+        assert!(mvm_runtime::vm::admission::is_unconfirmed_fork(&state));
+        assert!(state.join("mem.bin").exists());
+    }
+
+    #[test]
+    fn a_fork_child_stays_marked_and_locked_until_its_guest_acknowledges() {
+        let (_env, home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        let state = mvm_core::config::vm_state_dir_at(home.path(), "child-vm");
+        let marker = state.join(mvm_runtime::vm::admission::UNACKNOWLEDGED_FORK_MARKER);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let observe = |at: &'static str| {
+            let free = mvm_runtime::vm::instance_snapshot::try_lock_resume("child-vm")
+                .unwrap()
+                .is_some();
+            let recorded = store
+                .read_meta(&CheckpointId::new("child-checkpoint"))
+                .is_ok();
+            seen.borrow_mut()
+                .push((at, marker.exists(), free, recorded));
+        };
+        let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            observe("restore");
+            write_pid_marker(home.path(), child.vm_name, &live_marker());
+            Ok(())
+        };
+        let dispatched = bound.dispatch_test_hvf_with(
+            &store,
+            &anchor,
+            mvm_hostd::plan_admission::TestForkHooks {
+                restorer: &restorer,
+                acknowledge: &|_| {
+                    observe("acknowledge");
+                    Ok(())
+                },
+                stop_child: &|_| Ok(()),
+            },
+        );
+        dispatched.result.expect("acknowledged");
+        assert_eq!(
+            seen.into_inner(),
+            [
+                ("restore", true, false, false),
+                ("acknowledge", true, false, false)
+            ],
+            "(at, marked, lock free, child recorded)"
+        );
+        assert!(!marker.exists());
+        assert!(
+            store
+                .read_meta(&CheckpointId::new("child-checkpoint"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_unacknowledged_child_gets_no_checkpoint_record_and_keeps_no_mark_once_stopped() {
+        for stop_confirmed in [true, false] {
+            let (_env, home, root, store, meta) = fixture();
+            let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+            let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+                write_pid_marker(home.path(), child.vm_name, &dead_marker());
+                Ok(())
+            };
+            let dispatched = bound.dispatch_test_hvf_with(
+                &store,
+                &anchor,
+                mvm_hostd::plan_admission::TestForkHooks {
+                    restorer: &restorer,
+                    acknowledge: &|_| anyhow::bail!("guest did not acknowledge PostRestore"),
+                    stop_child: &|_| {
+                        anyhow::ensure!(stop_confirmed, "stop not confirmed");
+                        Ok(())
+                    },
+                },
+            );
+            assert!(dispatched.result.is_err());
+            assert!(
+                store
+                    .read_meta(&CheckpointId::new("child-checkpoint"))
+                    .is_err()
+            );
+            assert_eq!(
+                mvm_core::config::vm_state_dir_at(home.path(), "child-vm")
+                    .join(mvm_runtime::vm::admission::UNACKNOWLEDGED_FORK_MARKER)
+                    .exists(),
+                !stop_confirmed,
+                "reconcile retries only an unconfirmed stop"
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_that_reuses_a_failed_forks_name_survives_reconcile() {
+        use mvm_runtime::vm::reconcile::{ConvergeOpts, FsReconcileActions, FsRuntimeView, sweep};
+
+        let (_env, home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| -> Result<()> {
+            anyhow::bail!("restore failed before any VMM")
+        };
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| Ok(()));
+        assert!(dispatched.result.is_err());
+
+        // What every cold launch does before it starts a VMM under the name.
+        let launch =
+            mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire("child-vm").unwrap();
+        launch.require_cold_state().expect("the name is free");
+        write_pid_marker(home.path(), "child-vm", &live_marker());
+        drop(launch);
+
+        let vms = home.path().join("vms");
+        let report = sweep(
+            &mut mvm_runtime::vm::name_registry::VmNameRegistry::default(),
+            &FsRuntimeView::new(&vms),
+            &FsReconcileActions::new(&vms)
+                .with_stop_fork(|_| anyhow::bail!("an unrelated machine must not be stopped")),
+            &ConvergeOpts::default(),
+        );
+        assert!(report.unacknowledged_fork_stopped.is_empty(), "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn a_name_whose_unconfirmed_fork_still_runs_is_not_taken_over() {
+        let (_env, home, _root, _store, _meta) = fixture();
+        let state = mvm_core::config::vm_state_dir_at(home.path(), "child-vm");
+        mvm_runtime::vm::admission::record_unacknowledged_fork(&state).unwrap();
+        write_pid_marker(home.path(), "child-vm", &live_marker());
+        let launch =
+            mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire("child-vm").unwrap();
+        let error = launch.require_cold_state().expect_err("still running");
+        assert!(
+            format!("{error:#}").contains("unconfirmed fork"),
+            "{error:#}"
+        );
+        assert!(
+            state
+                .join(mvm_runtime::vm::admission::UNACKNOWLEDGED_FORK_MARKER)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_parent_quarantined_before_dispatch_never_has_its_memory_loaded() {
+        let (_env, home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        contain(home.path(), quarantine_of("parent-vm"));
+        let restored = std::cell::Cell::new(false);
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            restored.set(true);
+            Ok(())
+        };
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| Ok(()));
+        let error = dispatched.result.expect_err("a contained parent");
+        assert!(format!("{error:#}").contains("quarantined"), "{error:#}");
+        assert!(!restored.get(), "no vCPU runs a contained parent's memory");
+        assert!(
+            !mvm_runtime::vm::admission::is_unconfirmed_fork(&mvm_core::config::vm_state_dir_at(
+                home.path(),
+                "child-vm"
+            )),
+            "nothing was started, so nothing is left marked"
+        );
+    }
+
+    #[test]
+    fn a_fork_onto_a_running_machines_name_touches_nothing() {
+        let (_env, home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        write_pid_marker(home.path(), "child-vm", &live_marker());
+        let state = mvm_core::config::vm_state_dir_at(home.path(), "child-vm");
+        let restored = std::cell::Cell::new(false);
+        let restorer = |_: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            restored.set(true);
+            Ok(())
+        };
+        let stopped = std::cell::Cell::new(false);
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| {
+            stopped.set(true);
+            Ok(())
+        });
+        let error = dispatched.result.expect_err("the name is taken");
+        assert!(
+            format!("{error:#}").contains("a machine is running"),
+            "{error:#}"
+        );
+        assert!(!restored.get() && !stopped.get());
+        assert!(!mvm_runtime::vm::admission::is_unconfirmed_fork(&state));
+        assert!(!root.path().join("child-vm").exists(), "nothing was cloned");
+    }
+
+    #[test]
+    fn preparing_a_fork_onto_a_running_machines_name_writes_nothing_there() {
+        let (_env, home, root, store, meta) = fixture();
+        write_pid_marker(home.path(), "child-vm", &live_marker());
+        let state = mvm_core::config::vm_state_dir_at(home.path(), "child-vm");
+        let before = std::fs::read_dir(&state).unwrap().count();
+        let error = prepare_vm_full_fork(&store, request(&meta, root.path()))
+            .err()
+            .expect("the name is taken");
+        assert!(
+            format!("{error:#}").contains("a machine is running"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), before);
+    }
+
+    #[test]
+    fn a_child_that_cannot_be_stopped_after_a_commit_failure_is_re_marked() {
+        let (_env, home, root, store, meta) = fixture();
+        let (bound, store, anchor, _) = bound_fork(&store, &meta, root.path());
+        let state = mvm_core::config::vm_state_dir("child-vm");
+        let record = store.root().join("child-checkpoint");
+        let restorer = |child: &mvm_runtime::checkpoint::RestoredChild<'_>| {
+            write_pid_marker(home.path(), child.vm_name, &live_marker());
+            // A file where the child's record directory goes: the commit,
+            // which runs after the mark is cleared, fails.
+            std::fs::write(&record, b"")?;
+            Ok(())
+        };
+        let dispatched = bound.dispatch_test_hvf(&store, &restorer, &anchor, &|_| {
+            anyhow::bail!("stop not confirmed")
+        });
+        let error = dispatched.result.expect_err("the commit fails");
+        assert!(
+            error
+                .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert!(mvm_runtime::vm::admission::is_unconfirmed_fork(&state));
     }
 
     #[test]

@@ -124,7 +124,7 @@ const PRIMITIVES: &[Primitive] = &[
             SNAPSHOT,
             "crates/mvm-vmm/src/post_restore.rs",
             "crates/mvm-vmm/src/fc/snapshot.rs",
-            "crates/mvm-cli/src/commands/vm/checkpoint/fork_vm_full.rs",
+            "crates/mvm-hostd/src/plan_admission/fork_post_restore.rs",
         ],
     },
 ];

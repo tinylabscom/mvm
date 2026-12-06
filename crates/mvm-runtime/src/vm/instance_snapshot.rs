@@ -301,9 +301,9 @@ fn resume_lock_path(instance_dir: &Path) -> PathBuf {
 /// A resume holds it from before the snapshot is restored until its guest is
 /// admitted or refused. That keeps a second resume from restoring over a
 /// guest the first is still admitting, and lets a reconcile tell a resume in
-/// progress from one whose process died. A checkpoint restore holds it the
-/// same way while it fills the machine's state dir, and a stop or reconcile
-/// takes it before removing that dir.
+/// progress from one whose process died. A full-VM fork holds its child's the
+/// same way until the child is confirmed or stopped, and a stop or reconcile
+/// takes it before removing a state dir.
 pub fn lock_resume(vm_name: &str) -> Result<mvm_core::util::atomic_io::FileLock> {
     let path = resume_lock_path(&mvm_core::config::instance_dir(vm_name));
     mvm_core::util::atomic_io::FileLock::acquire(&path)
@@ -320,7 +320,7 @@ pub struct MachineLifecycleLock {
 }
 
 impl MachineLifecycleLock {
-    /// Serialize with start, stop, pause and checkpoint restore for this name.
+    /// Serialize with start, stop, pause and fork for this name.
     pub fn acquire(name: &str) -> Result<Self> {
         mvm_core::naming::validate_vm_name(name)?;
         Ok(Self {
@@ -352,9 +352,11 @@ impl MachineLifecycleLock {
         Ok(())
     }
 
-    /// Refuse a cold launch over a reserved or previously claimed warm child.
+    /// Refuse a cold launch over a reserved or previously claimed warm child,
+    /// and retire the mark a dead fork left under this name.
     pub fn require_cold_state(&self) -> Result<()> {
-        super::name_custody::NameCustody::require_cold_state(&self.name)
+        super::name_custody::NameCustody::require_cold_state(&self.name)?;
+        super::admission::retire_stale_fork_mark(&mvm_core::config::vm_state_dir(&self.name))
     }
 
     /// Authenticate a committed child before ordinary persistent lifecycle actions.
@@ -552,24 +554,25 @@ pub fn verify_and_resume_from_dir<IO: SnapshotIO + ?Sized>(
     reclaim_abandoned_staging(dir.parent().unwrap_or(dir));
     let staged = stage_artifacts_for_load(dir)
         .with_context(|| format!("decrypting snapshot artifacts at {}", dir.display()))?;
-    // An interrupt exits without running destructors, so the staging
-    // directory would outlive it; remove it from the interrupt path too.
-    let _remove_on_interrupt = staged.as_ref().map(|staged| {
-        let path = staged.path().to_path_buf();
-        crate::interrupt_cleanup::on_interrupt("restore staging", move || {
-            let _ = std::fs::remove_dir_all(&path);
-        })
-    });
-    let load_dir = staged.as_ref().map_or(dir, |staged| staged.path());
+    let load_dir = staged.as_ref().map_or(dir, |staged| staged.dir.path());
+    // Asked before the load replaces the paused VMM.
+    mvm_core::util::cancel::check()?;
 
     mvm_vmm::snapshot::guarded_load_resume_with(io, load_dir, || {
         crate::checkpoint::runtime_binding::verify_capture(
             sidecar.runtime_launch_binding.as_ref(),
             &io.runtime_artifacts()?,
         )
-    })?;
+    })
+    .map_err(LoadBegan)?;
     Ok(sidecar)
 }
+
+/// Marks a restore failure from the load onwards: before it, no VMM was acted
+/// on.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct LoadBegan(anyhow::Error);
 
 /// Load a sealed snapshot at `dir` into a fresh VMM, then run the no-NIC
 /// device-model guard strictly between load and resume — resuming vCPUs only
@@ -594,6 +597,7 @@ pub fn verify_and_resume_from_dir<IO: SnapshotIO + ?Sized>(
 // depending on this crate. Re-exported here at its original paths.
 // The Firecracker SnapshotIO moved to the backend that implements it;
 // re-exported here so callers keep resolving it at its original path.
+pub use mvm_vmm::driver::fc::HeldGuestDials;
 pub use mvm_vmm::fc::io::FirecrackerIO;
 pub use mvm_vmm::snapshot::{
     CannedIO, SnapshotIO, assert_vsock_only_device_model, guarded_fork_load_paused,
@@ -631,6 +635,36 @@ fn encrypt_artifacts(dir: &Path, key: &SnapshotKey) -> Result<()> {
     Ok(())
 }
 
+/// A restore's staging directory, removed on drop and, since a process that
+/// exits on an interrupt runs no destructors, by an interrupt cleanup
+/// registered before any plaintext is written into it. A resume that owns its
+/// cancellation drops it; the cleanup is for the exit that gives up on one.
+struct RestoreStaging {
+    dir: tempfile::TempDir,
+    _remove_on_interrupt: crate::interrupt_cleanup::InterruptCleanup,
+}
+
+impl RestoreStaging {
+    fn new(dir: tempfile::TempDir) -> Self {
+        let path = dir.path().to_path_buf();
+        let remove = crate::interrupt_cleanup::on_interrupt("restore staging", move || {
+            // Moved aside first: the thread still writing then fails to open a
+            // new file by path instead of adding one behind the removal.
+            let aside = path.with_extension("interrupted");
+            let doomed = if std::fs::rename(&path, &aside).is_ok() {
+                aside
+            } else {
+                path
+            };
+            let _ = std::fs::remove_dir_all(doomed);
+        });
+        Self {
+            dir,
+            _remove_on_interrupt: remove,
+        }
+    }
+}
+
 /// Prefix of the private directory a restore decrypts sealed artifacts into.
 /// The owning process's pid follows it, so a directory left behind by a
 /// process that died mid-restore can be told from one still in use.
@@ -656,7 +690,15 @@ const RESTORE_STAGING_PREFIX: &str = ".restore-";
 /// artifacts are unencrypted (downgrade attack or a snapshot sealed before
 /// encryption was required); set `MVM_ALLOW_UNENCRYPTED_SNAPSHOT=1` to resume
 /// such a snapshot once.
-fn stage_artifacts_for_load(dir: &Path) -> Result<Option<tempfile::TempDir>> {
+fn stage_artifacts_for_load(dir: &Path) -> Result<Option<RestoreStaging>> {
+    stage_artifacts_with(dir, &snapshot_encryption::decrypt_file_in_place)
+}
+
+/// [`stage_artifacts_for_load`] with the decryption of each copy injected.
+fn stage_artifacts_with(
+    dir: &Path,
+    decrypt: &dyn Fn(&Path, &[u8]) -> Result<()>,
+) -> Result<Option<RestoreStaging>> {
     let dek_opt = match admit_host_snapshot_key() {
         Ok(key) => Some(key),
         Err(SnapshotKeyError::Missing) => None,
@@ -705,14 +747,16 @@ fn stage_artifacts_for_load(dir: &Path) -> Result<Option<tempfile::TempDir>> {
     let parent = dir.parent().unwrap_or(dir);
     let staged = crate::private_staging::create(parent, RESTORE_STAGING_PREFIX)
         .context("creating a restore staging directory")?;
+    let staged = RestoreStaging::new(staged);
     for (name, is_encrypted) in present {
-        let copy = staged.path().join(name);
+        mvm_core::util::cancel::check()?;
+        let copy = staged.dir.path().join(name);
         std::fs::copy(dir.join(name), &copy)
             .with_context(|| format!("staging {name} for restore"))?;
         std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .with_context(|| format!("restricting {}", copy.display()))?;
         if is_encrypted {
-            snapshot_encryption::decrypt_file_in_place(&copy, dek.expose())
+            decrypt(&copy, dek.expose())
                 .with_context(|| format!("decrypting {}", dir.join(name).display()))?;
         }
     }
@@ -1575,6 +1619,45 @@ mod tests {
         seal_under_host_key("vm-int", &canned()).unwrap();
         verify_and_resume("vm-int", &InterruptedLoad(canned())).expect_err("interrupted");
         assert!(staging_dirs("vm-int").is_empty(), "no plaintext left");
+    }
+
+    /// An interrupt during decryption must find the plaintext already
+    /// registered for removal.
+    #[test]
+    fn an_interrupt_mid_decryption_removes_the_plaintext() {
+        let mut g = DataDirGuard::new();
+        g.env.set(SNAPSHOT_TENANT_KEY_ENV, TEST_DEK_HEX);
+        seal_under_host_key("vm-dec", &canned()).unwrap();
+        let staged = stage_artifacts_with(&snapshot_dir("vm-dec"), &|copy, _| {
+            std::fs::write(copy.with_extension("dec.tmp"), b"guest memory")?;
+            crate::interrupt_cleanup::run_all();
+            assert!(staging_dirs("vm-dec").is_empty(), "no plaintext left");
+            bail!("the process would have exited")
+        });
+        assert!(staged.is_err());
+    }
+
+    /// A resume that owns its cancellation stops between artifacts, drops the
+    /// staging itself and never loads.
+    #[test]
+    fn a_cancellation_mid_decryption_stops_there_and_loads_nothing() {
+        let mut g = DataDirGuard::new();
+        g.env.set(SNAPSHOT_TENANT_KEY_ENV, TEST_DEK_HEX);
+        seal_under_host_key("vm-cancel", &canned()).unwrap();
+        let _owner = mvm_core::util::cancel::own();
+        let interrupt = mvm_core::util::cancel::requester();
+        let decrypted = std::cell::Cell::new(0);
+        let staged = stage_artifacts_with(&snapshot_dir("vm-cancel"), &|_, _| {
+            decrypted.set(decrypted.get() + 1);
+            interrupt(2);
+            Ok(())
+        });
+        assert!(staged.is_err());
+        assert_eq!(decrypted.get(), 1, "nothing more is decrypted");
+        assert!(staging_dirs("vm-cancel").is_empty(), "no plaintext left");
+        let io = canned();
+        verify_and_resume("vm-cancel", &io).expect_err("cancelled");
+        assert!(io.calls().is_empty(), "{:?}", io.calls());
     }
 
     /// Abandoned staging is removed on every restore, not only on one that

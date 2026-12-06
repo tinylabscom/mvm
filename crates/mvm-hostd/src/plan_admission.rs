@@ -59,6 +59,7 @@ mod containment_recheck;
 mod display_grants;
 mod extension_packs;
 mod final_gates;
+mod fork_post_restore;
 mod fs_quick;
 mod grant_validation;
 mod host_gates;
@@ -108,9 +109,13 @@ pub use mvm_core::time::{Clock, SystemClock};
 pub use nonce_ledger::InMemoryNonceLedger;
 pub(crate) use operator_trial::OperatorTrialDispatchUncertain;
 pub use registry_pack::{BuiltPackBootCheck, PreparedBuiltPackRuntime, prepare_built_pack_start};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use restore::TestForkHooks;
 pub use restore::{
     RetainedVmFullFork, VerifiedVmFullForkSource, VmFullForkDispatch, verify_vm_full_fork_source,
 };
+pub use rollback::ForkPostRestoreRefused;
 pub use rollback::{
     HostBudgetRefused, UndoLaunchFailure, apply_admitted_grants_or_undo_launch,
     apply_persistent_grants_or_undo_launch, record_charge_or_undo_launch,

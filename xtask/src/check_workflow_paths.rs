@@ -2359,6 +2359,8 @@ mod tests {
                 // Enabled through mvm-client's dev-dependency so its retained
                 // fork containment tests exercise the private test restorer.
                 "crates/mvm-hostd/src/plan_admission/retained_vm_full.rs",
+                // Re-exports that restorer test seam, for the same lane.
+                "crates/mvm-hostd/src/plan_admission.rs",
                 "tests/audit_emissions_live.rs",
             ]
             .iter()

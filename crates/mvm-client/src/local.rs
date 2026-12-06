@@ -17,6 +17,8 @@
 mod capture_recovery;
 pub(crate) mod oci;
 mod resume;
+#[cfg(all(test, feature = "test-support"))]
+mod resume_ledger_tests;
 mod rootfs;
 #[cfg(test)]
 mod rootfs_tests;
@@ -51,13 +53,15 @@ use mvm_core::client::{
     MvmClient, MvmError, Result, TelemetryReadRequest, TelemetryReadResponse, TelemetryStatus,
 };
 use mvm_core::config::vm_state_dir;
+use mvm_core::util::cancel;
 use mvm_hostd::seal_gate::Mutation;
 #[cfg(feature = "test-support")]
 use mvm_runtime::vm::instance_snapshot::CannedIO;
 use mvm_runtime::vm::instance_snapshot::{
-    FirecrackerIO, POST_RESTORE_READY_TIMEOUT, PostRestoreOutcome, PostRestoreSignal, SnapshotIO,
-    VsockPostRestoreSignal, VsockPrimedSignalSource, admit_host_snapshot_key, await_primed_barrier,
-    describe_missing_reseed, pause_and_seal, signal_post_restore, verify_and_resume,
+    FirecrackerIO, HeldGuestDials, LoadBegan, POST_RESTORE_READY_TIMEOUT, PostRestoreOutcome,
+    PostRestoreSignal, SnapshotIO, VsockPostRestoreSignal, VsockPrimedSignalSource,
+    admit_host_snapshot_key, await_primed_barrier, describe_missing_reseed, pause_and_seal,
+    signal_post_restore, verify_and_resume,
 };
 use mvm_runtime::vm::name_registry::VmNameRegistry;
 
@@ -243,9 +247,11 @@ impl LocalBackend {
 
 /// Restore a machine's sealed snapshot and admit its guest, or refuse it.
 ///
-/// From just before the restore until the guest is admitted or refused, an
-/// interrupt runs a cleanup that stops the restored VMM and records the
-/// refusal. The guest is admitted by recording `fc.admitted` next to its
+/// An interrupt requested before the admission is observed here, between stages
+/// and during the guest's exchange, and settled by this thread; one requested
+/// after it is not asked about, so the records are completed.
+///
+/// The guest is admitted by recording `fc.admitted` next to its
 /// `fc.pid`, and only then is the machine marked resumed; the admission record
 /// is what reconcile trusts, so a failed registry write cannot make an admitted
 /// guest look unadmitted.
@@ -254,21 +260,37 @@ fn resume_sealed<S: PostRestoreSignal + Send + 'static>(
     io: &dyn SnapshotIO,
     signal: S,
     timeouts: AdmissionTimeouts,
+    touched: &std::cell::Cell<bool>,
 ) -> Result<(mvm_core::crypto::snapshot_hmac::IntegritySidecar, String)> {
     // Only a machine the registry records as paused is restored. A running
     // machine would lose everything since its last pause to an old snapshot,
     // and a machine reconcile cannot see as paused could not be found and
     // stopped if this process died before admitting its guest.
     require_registry_paused(name)?;
-    let claim = AdmissionClaim::default();
-    let _interrupt = arm_interrupted_admission(name, &claim);
+    if cancel::requested().is_some() {
+        return Err(cancel_resume(name, None, || io.teardown_paused()));
+    }
+    let state_dir = vm_state_dir(name);
+    // The restored guest runs on reused random state until it confirms a
+    // reseed, so none of the channels it dials is reachable before then. Every
+    // failure leaves them that way.
+    let channels = HeldGuestDials::hold(&state_dir)
+        .map_err(|error| backend_err(format!("refusing to resume VM {name:?}: {error:#}")))?;
+    // From here a failure can leave vCPUs running: a resume request that
+    // reports an error may have taken effect, and stopping the VMM after it can
+    // fail too.
+    touched.set(true);
     // The replay-refusal gate: `verify_and_resume` rejects a snapshot whose
     // epoch is below the persisted high-water mark before restoring anything.
     // Called unchanged — this is the security property of resume.
-    let sidecar = verify_and_resume(name, io)
-        .map_err(|e| backend_err(format!("resuming VM {name:?}: {e:#}")))?;
+    let restored = verify_and_resume(name, io);
+    if cancel::requested().is_some() {
+        return Err(cancel_resume(name, Some(restored.map(drop)), || {
+            io.teardown_paused()
+        }));
+    }
+    let sidecar = restored.map_err(|e| backend_err(format!("resuming VM {name:?}: {e:#}")))?;
 
-    let state_dir = vm_state_dir(name);
     // The pause marker names the process the restore just replaced; it no
     // longer describes this VM.
     if let Err(error) = mvm_runtime::vm::admission::clear_paused(&state_dir) {
@@ -278,8 +300,15 @@ fn resume_sealed<S: PostRestoreSignal + Send + 'static>(
         name,
         signal,
         timeouts,
-        &claim,
-        || mvm_runtime::vm::admission::record_admitted(&state_dir),
+        || {
+            mvm_runtime::vm::admission::record_admitted(&state_dir)?;
+            channels.release().inspect_err(|_| {
+                if let Err(error) = mvm_runtime::vm::admission::withdraw_admission(&state_dir) {
+                    tracing::warn!(vm = %name, error = %format!("{error:#}"),
+                        "could not withdraw a refused guest's admission");
+                }
+            })
+        },
         || io.teardown_paused(),
     )?;
     mark_resumed_after_restore(name, " and its guest reseeded and was admitted")?;
@@ -332,77 +361,6 @@ fn require_registry_paused(name: &str) -> Result<()> {
     }
 }
 
-/// Who settled a resume's admission first: the resume, or an interrupt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Decision {
-    Pending,
-    Admitted,
-    Refused,
-}
-
-/// The one decision a resume's admission ends in, shared between the resume
-/// and its interrupt cleanup so exactly one of them acts: an interrupt after
-/// the admission stops nothing, and a refusal is recorded once.
-#[derive(Clone)]
-struct AdmissionClaim(std::sync::Arc<std::sync::Mutex<Decision>>);
-
-impl Default for AdmissionClaim {
-    fn default() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(
-            Decision::Pending,
-        )))
-    }
-}
-
-impl AdmissionClaim {
-    fn decision(&self) -> std::sync::MutexGuard<'_, Decision> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Settle the admission as refused. `true` if this call settled it, and
-    /// its caller now owns stopping the VMM and recording the refusal.
-    fn refuse(&self) -> bool {
-        let mut decision = self.decision();
-        if *decision != Decision::Pending {
-            return false;
-        }
-        *decision = Decision::Refused;
-        true
-    }
-
-    /// Settle the admission as admitted once `record` has recorded it.
-    /// `Ok(false)` if an interrupt refused it first. A failed `record` leaves
-    /// it pending and returns the error. The decision is held while `record`
-    /// runs, so an interrupt cannot land between the record and the decision.
-    fn admit(&self, record: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<bool> {
-        let mut decision = self.decision();
-        if *decision != Decision::Pending {
-            return Ok(false);
-        }
-        record()?;
-        *decision = Decision::Admitted;
-        Ok(true)
-    }
-}
-
-/// Register the interrupt cleanup for a resume whose admission `claim`
-/// tracks. It stops the restored VMM and records the refusal only if the
-/// admission is still pending when the interrupt arrives.
-fn arm_interrupted_admission(
-    name: &str,
-    claim: &AdmissionClaim,
-) -> mvm_runtime::interrupt_cleanup::InterruptCleanup {
-    let owned = name.to_string();
-    let claim = claim.clone();
-    mvm_runtime::interrupt_cleanup::on_interrupt(&format!("resume of {name}"), move || {
-        if claim.refuse() {
-            stop_interrupted_admission(&owned);
-        }
-    })
-}
-
 /// Deliver the post-restore signal to a resumed guest and admit the resume only
 /// if the guest confirms it reseeded; otherwise stop its VMM and refuse.
 ///
@@ -428,7 +386,6 @@ fn admit_resumed_guest<S: PostRestoreSignal + Send + 'static>(
     name: &str,
     signal: S,
     timeouts: AdmissionTimeouts,
-    claim: &AdmissionClaim,
     record_admission: impl FnOnce() -> anyhow::Result<()>,
     stop: impl FnOnce() -> anyhow::Result<()>,
 ) -> Result<String> {
@@ -441,29 +398,54 @@ fn admit_resumed_guest<S: PostRestoreSignal + Send + 'static>(
         verb = "post-restore",
     );
     let delivered = signal_within(name, signal, timeouts);
+    // The last point it is asked: past the record below the guest is admitted.
+    if cancel::requested().is_some() {
+        return Err(refuse_resume(name, INTERRUPTED_RESUME, stop));
+    }
     let why = match resume_reseed_verdict(delivered) {
-        Ok(summary) => match claim.admit(record_admission) {
-            Ok(true) => return Ok(summary),
-            Ok(false) => return Err(interrupted_resume(name)),
+        Ok(summary) => match record_admission() {
+            Ok(()) => return Ok(summary),
             Err(error) => {
                 format!("the guest reseeded, but its admission could not be recorded ({error:#})")
             }
         },
         Err(why) => why,
     };
-    if claim.refuse() {
-        Err(refuse_resume(name, &why, stop))
-    } else {
-        Err(interrupted_resume(name))
-    }
+    Err(refuse_resume(name, &why, stop))
 }
 
-/// The error a resume returns when its interrupt cleanup settled the
-/// admission first; that cleanup already stopped the VMM and recorded it.
-fn interrupted_resume(name: &str) -> MvmError {
-    backend_err(format!(
-        "the resume of VM {name:?} was interrupted; its VMM was stopped and the refusal recorded"
-    ))
+/// The reason audited for a resume interrupted before its admission.
+const INTERRUPTED_RESUME: &str = "the resume was interrupted before the guest was admitted";
+
+/// Settle a resume that observed an interrupt before or around its restore;
+/// `restored` is how the restore ended, if it started. Until its load began
+/// nothing acted on a VMM; from there on `stop` ends what it started and says
+/// whether it could.
+fn cancel_resume(
+    name: &str,
+    restored: Option<anyhow::Result<()>>,
+    stop: impl FnOnce() -> anyhow::Result<()>,
+) -> MvmError {
+    let load_began = restored.as_ref().is_some_and(|restored| match restored {
+        Ok(()) => true,
+        Err(error) => error.downcast_ref::<LoadBegan>().is_some(),
+    });
+    let failure = restored
+        .and_then(std::result::Result::err)
+        .filter(|error| !error.root_cause().is::<cancel::Cancelled>());
+    let why = match failure {
+        Some(error) => format!("{INTERRUPTED_RESUME}; the restore also failed ({error:#})"),
+        None => INTERRUPTED_RESUME.to_string(),
+    };
+    if load_began {
+        refuse_resume(name, &why, stop)
+    } else {
+        record_refusal(
+            name,
+            &why,
+            "nothing was loaded and the paused VMM was not touched",
+        )
+    }
 }
 
 /// How long a resumed guest has to confirm its reseed: `ready` for its agent
@@ -498,35 +480,33 @@ fn signal_within<S: PostRestoreSignal + Send + 'static>(
 ) -> anyhow::Result<PostRestoreOutcome> {
     let (sender, outcome) = std::sync::mpsc::channel();
     let owned = name.to_string();
+    let inherit = cancel::inherit();
     std::thread::Builder::new()
         .name("post-restore".to_string())
         .spawn(move || {
+            inherit();
             // The receiver is gone once the deadline has passed; the late
             // outcome has nowhere to go and is dropped.
             let _ = sender.send(signal_post_restore(&owned, &signal, timeouts.ready));
         })
         .map_err(|error| anyhow::anyhow!("starting the post-restore exchange: {error}"))?;
     let deadline = timeouts.deadline();
-    outcome.recv_timeout(deadline).unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
+    let until = std::time::Instant::now() + deadline;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if let Ok(outcome) = outcome.recv_timeout(left.min(CANCEL_POLL)) {
+            return outcome;
+        }
+        cancel::check()?;
+        anyhow::ensure!(
+            !left.is_zero(),
             "the guest did not answer the post-restore signal within {deadline:?}"
-        ))
-    })
+        );
+    }
 }
 
-/// The interrupt cleanup for a resume in flight: stop the restored VMM, keep
-/// the machine paused, and record the refusal, as a refused admission does.
-fn stop_interrupted_admission(name: &str) {
-    let stop = || -> anyhow::Result<()> {
-        let vm_dir = mvm_runtime::microvm::resolve_running_vm_dir(name)?;
-        FirecrackerIO::new(firecracker_socket(&vm_dir)).teardown_paused()
-    };
-    let _ = refuse_resume(
-        name,
-        "the resume was interrupted before the guest confirmed a reseed",
-        stop,
-    );
-}
+/// How often a wait for the guest looks for an interrupt.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The resume summary if the guest confirmed a reseed, or why it did not.
 fn resume_reseed_verdict(
@@ -545,7 +525,7 @@ fn resume_reseed_verdict(
     }
 }
 
-/// Refuse a resume whose guest did not reseed: stop its VMM with `stop`, mark
+/// Refuse a resume that may have started its guest: stop its VMM with `stop`, mark
 /// the machine paused again, and record the refusal under its own audit kind.
 ///
 /// The sealed snapshot is not touched, so the resume can be retried; the retry
@@ -555,14 +535,22 @@ fn refuse_resume(name: &str, why: &str, stop: impl FnOnce() -> anyhow::Result<()
         Ok(()) => "its VMM was stopped".to_string(),
         Err(error) => format!("stopping its VMM also failed ({error:#}); stop it before retrying"),
     };
+    record_refusal(
+        name,
+        why,
+        &format!("{stopped}, and any sealed snapshot is kept"),
+    )
+}
+
+/// Mark `name` paused again and record why its resume was refused and what
+/// became of its VMM.
+fn record_refusal(name: &str, why: &str, vmm: &str) -> MvmError {
     let kept_paused = match set_registry_paused(name, true) {
         Ok(()) => String::new(),
         Err(error) => format!(" (marking it paused also failed: {error})"),
     };
-    let refusal = format!(
-        "refusing to resume VM {name:?}: {why}; {stopped}, and its sealed snapshot is kept{kept_paused}"
-    );
-    tracing::warn!(vm = %name, detail = %refusal, "refused a resume whose guest did not reseed");
+    let refusal = format!("refusing to resume VM {name:?}: {why}; {vmm}{kept_paused}");
+    tracing::warn!(vm = %name, detail = %refusal, "refused a resume");
     mvm_core::audit_emit!(ResumeRefused, vm: name, "{refusal}");
     backend_err(refusal)
 }
@@ -697,16 +685,12 @@ pub(crate) async fn machine_lifecycle(
 
 /// Remove a stopped machine's runtime state directory.
 ///
-/// A stop that leaves it behind leaves whatever the last run put there, and a
-/// same-identity checkpoint restore rebuilds that directory by cloning the
-/// checkpoint's files into it, so a leftover `rootfs.ext4` from the previous
-/// restore makes the next one fail with `File exists`. The reconcile pass that
-/// would otherwise reap it runs only on the next state-touching command, and a
-/// checkpoint restore is not one.
+/// A stop that leaves it behind leaves whatever the last run put there for the
+/// next machine under the name, until a later reconcile pass reaps it.
 ///
 /// The directory stays when something still owns it: a supervisor that
-/// survived the stop, or a restore of the same machine in another process,
-/// which holds the machine's lifecycle lock while it fills the directory.
+/// survived the stop, or another process holding the machine's lifecycle lock
+/// while it fills the directory.
 ///
 /// It also stays for a transient run whose exit has not been reported yet. A
 /// transient reports its exit by reading `workload.exit` from this directory
@@ -1260,11 +1244,22 @@ impl MvmClient for LocalBackend {
         // `warm` routes through the backend's live-memory warm-start path (fails
         // closed on a disk-only backend); the default plain path verifies +
         // restores the sealed snapshot and signals the guest.
-        let outcome = if opts.warm {
-            self.warm_resume(&backend, &id.0)
-        } else {
-            self.plain_resume(&backend, &id.0)
-        }?;
+        let plan = resume::persisted_plan(&id.0)?;
+        // From here to the wake record an interrupt is only a request, which
+        // this thread observes and settles itself.
+        let _owner = cancel::own();
+        let outcome = resume::resume_under_ledger(
+            &id.0,
+            plan.as_ref(),
+            |touched| {
+                if opts.warm {
+                    self.warm_resume(&backend, &id.0, touched)
+                } else {
+                    self.plain_resume(&backend, &id.0, touched)
+                }
+            },
+            || backend.abort_start(&VmId(id.0.clone())).map(drop),
+        )?;
         // Recorded here rather than by each caller, so a resume from any
         // surface leaves the same entry, carrying the reseed outcome.
         let detail = wake_audit_detail(opts.warm, backend.kind().as_str(), &outcome);
@@ -1398,6 +1393,8 @@ mod tests {
     #[cfg(feature = "test-support")]
     use mvm_core::util::test_env::TestEnv;
 
+    #[cfg(feature = "test-support")]
+    use mvm_core::util::cancel;
     use mvm_runtime::vm::instance_snapshot::ReseedShortfall;
 
     /// Point `MVM_HOME` at `home` and select the published guest runtime, the
@@ -1658,7 +1655,6 @@ mod tests {
             "vm-a",
             guest,
             QUICK,
-            &AdmissionClaim::default(),
             || Ok(()),
             || {
                 stopped.set(true);
@@ -1729,62 +1725,387 @@ mod tests {
         std::fs::read_to_string(mvm_core::policy::audit::default_audit_log()).unwrap_or_default()
     }
 
-    /// An interrupt while a resume is admitting its guest runs the cleanup
-    /// the resume armed: the machine is left paused and the refusal is
-    /// recorded, exactly as a refused admission would be.
+    /// Where a test delivers the interrupt in a sealed resume.
+    #[cfg(feature = "test-support")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CancelAt {
+        BeforeRestore,
+        LoadPaused,
+        RuntimeArtifacts,
+        DeviceModel,
+        Resume,
+        ProbeReady,
+        PostRestore,
+    }
+
+    /// A snapshot IO and guest that interrupt the resume at one point.
+    #[cfg(feature = "test-support")]
+    struct Interrupting {
+        inner: CannedIO,
+        at: CancelAt,
+        cancel: Box<dyn Fn(i32) + Send>,
+        teardown_fails: bool,
+    }
+
+    #[cfg(feature = "test-support")]
+    impl Interrupting {
+        fn reach(&self, here: CancelAt) {
+            if self.at == here {
+                (self.cancel)(libc::SIGINT);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    impl SnapshotIO for Interrupting {
+        fn create_snapshot(&self, dir: &Path) -> anyhow::Result<()> {
+            self.inner.create_snapshot(dir)
+        }
+        fn runtime_artifacts(
+            &self,
+        ) -> anyhow::Result<mvm_vmm::runtime_artifacts::RuntimeArtifacts> {
+            self.reach(CancelAt::RuntimeArtifacts);
+            self.inner.runtime_artifacts()
+        }
+        fn load_snapshot_paused(&self, dir: &Path) -> anyhow::Result<()> {
+            self.reach(CancelAt::LoadPaused);
+            self.inner.load_snapshot_paused(dir)
+        }
+        fn load_snapshot_for_fork_paused(&self, dir: &Path) -> anyhow::Result<()> {
+            self.inner.load_snapshot_for_fork_paused(dir)
+        }
+        fn restored_network_interface_count(&self) -> anyhow::Result<usize> {
+            self.reach(CancelAt::DeviceModel);
+            self.inner.restored_network_interface_count()
+        }
+        fn resume(&self) -> anyhow::Result<()> {
+            self.reach(CancelAt::Resume);
+            self.inner.resume()
+        }
+        fn teardown_paused(&self) -> anyhow::Result<()> {
+            self.inner.teardown_paused()?;
+            anyhow::ensure!(!self.teardown_fails, "still running");
+            Ok(())
+        }
+    }
+
+    /// A guest that reseeds, interrupting the resume while it is asked.
+    #[cfg(feature = "test-support")]
+    struct InterruptingGuest {
+        at: CancelAt,
+        cancel: Box<dyn Fn(i32) + Send + Sync>,
+    }
+
+    #[cfg(feature = "test-support")]
+    impl PostRestoreSignal for InterruptingGuest {
+        fn probe_ready(&self, _: &str) -> bool {
+            if self.at == CancelAt::ProbeReady {
+                (self.cancel)(libc::SIGINT);
+                return false;
+            }
+            true
+        }
+        fn post_restore(&self, _: &str) -> anyhow::Result<PostRestoreOutcome> {
+            if self.at == CancelAt::PostRestore {
+                (self.cancel)(libc::SIGINT);
+            }
+            Guest::Reseeded.post_restore("")
+        }
+    }
+
+    /// Resume a freshly sealed machine `name`, interrupted at `at`.
+    #[cfg(feature = "test-support")]
+    fn interrupted_at(
+        name: &str,
+        at: CancelAt,
+        teardown_fails: bool,
+    ) -> (Result<String>, Vec<&'static str>) {
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+        sealed_with_egress(name, &canned);
+        let sealed_calls = canned.calls().len();
+        let _owner = cancel::own();
+        let io = Interrupting {
+            inner: canned,
+            at,
+            cancel: Box::new(cancel::requester()),
+            teardown_fails,
+        };
+        let on_guest = std::sync::Mutex::new(cancel::requester());
+        let guest = InterruptingGuest {
+            at,
+            cancel: Box::new(move |signal| (on_guest.lock().unwrap())(signal)),
+        };
+        if at == CancelAt::BeforeRestore {
+            cancel::requester()(libc::SIGTERM);
+        }
+        let result =
+            resume_sealed(name, &io, guest, QUICK, &Default::default()).map(|(_, reseed)| reseed);
+        (result, io.inner.calls()[sealed_calls..].to_vec())
+    }
+
+    /// An interrupt at any stage before the admission is observed by the
+    /// resume itself, which starts nothing more, undoes what it started and
+    /// records the refusal.
     #[test]
     #[cfg(feature = "test-support")]
-    fn an_interrupt_during_admission_stops_and_records_the_resume() {
+    fn an_interrupted_resume_tears_itself_down_at_every_stage() {
+        use CancelAt::*;
         let _data = IsolatedDataDir::new();
-        let registry_path = register("vm-int");
-        let claim = AdmissionClaim::default();
-        let _armed = arm_interrupted_admission("vm-int", &claim);
-        let processed = mvm_runtime::interrupt_cleanup::run_all();
-        assert!(processed.contains(&"resume of vm-int".to_string()));
-        assert!(is_paused(&registry_path, "vm-int"), "left paused");
-        let log = audit_log();
-        assert!(log.contains("\"resume_refused\""), "{log}");
-        assert!(log.contains("interrupted"), "{log}");
+        let cases: [(CancelAt, &[&str]); 7] = [
+            (BeforeRestore, &[]),
+            (
+                LoadPaused,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "teardown_paused",
+                    "teardown_paused",
+                ],
+            ),
+            (
+                RuntimeArtifacts,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "teardown_paused",
+                    "teardown_paused",
+                ],
+            ),
+            (
+                DeviceModel,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "teardown_paused",
+                    "teardown_paused",
+                ],
+            ),
+            (
+                Resume,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "resume",
+                    "teardown_paused",
+                ],
+            ),
+            (
+                ProbeReady,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "resume",
+                    "teardown_paused",
+                ],
+            ),
+            (
+                PostRestore,
+                &[
+                    "load_paused",
+                    "restored_device_model",
+                    "resume",
+                    "teardown_paused",
+                ],
+            ),
+        ];
+        for (at, calls) in cases {
+            let name = format!("vm-{at:?}").to_lowercase();
+            let (result, seen) = interrupted_at(&name, at, false);
+            let refusal = result
+                .expect_err("an interrupted resume admits nothing")
+                .to_string();
+            assert_eq!(seen, calls, "{at:?}");
+            assert!(refusal.contains("interrupted"), "{at:?}: {refusal}");
+            assert_eq!(
+                refusal.contains("its VMM was stopped"),
+                at != BeforeRestore,
+                "{at:?}: {refusal}"
+            );
+            assert_eq!(
+                refusal.contains("the paused VMM was not touched"),
+                at == BeforeRestore,
+                "{at:?}: {refusal}"
+            );
+            let state_dir = vm_state_dir(&name);
+            assert!(!state_dir.join("fc.admitted").exists(), "{at:?}");
+            assert!(
+                is_paused(&mvm_runtime::vm::name_registry::registry_path(), &name),
+                "{at:?}"
+            );
+            let log = audit_log();
+            assert!(
+                log.lines()
+                    .any(|line| line.contains("resume_refused") && line.contains(&name)),
+                "{at:?}: {log}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn an_interrupted_resume_never_claims_a_stop_it_cannot_confirm() {
+        let _data = IsolatedDataDir::new();
+        let (result, _) = interrupted_at("vm-unconfirmed", CancelAt::PostRestore, true);
+        let refusal = result.expect_err("refused").to_string();
         assert!(
-            !claim.refuse(),
-            "the interrupt settled it; no second refusal"
+            refusal.contains("stopping its VMM also failed"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("its VMM was stopped"), "{refusal}");
+    }
+
+    /// A guest whose agent answers only after the resume gave up on it,
+    /// counting what is still sent to it.
+    #[cfg(feature = "test-support")]
+    struct SlowGuest {
+        interrupt: std::sync::Mutex<Box<dyn Fn(i32) + Send>>,
+        probes: std::sync::atomic::AtomicUsize,
+        sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "test-support")]
+    impl PostRestoreSignal for SlowGuest {
+        fn probe_ready(&self, _: &str) -> bool {
+            if self
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                (self.interrupt.lock().unwrap())(libc::SIGINT);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            true
+        }
+        fn post_restore(&self, _: &str) -> anyhow::Result<PostRestoreOutcome> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Guest::Reseeded.post_restore("")
+        }
+    }
+
+    /// The exchange runs on its own thread, which has to see the interrupt
+    /// too, or it sends to a guest the resume has already given up on.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn an_abandoned_exchange_sends_nothing_after_an_interrupt() {
+        let _owner = cancel::own();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guest = SlowGuest {
+            interrupt: std::sync::Mutex::new(Box::new(cancel::requester())),
+            probes: Default::default(),
+            sent: std::sync::Arc::clone(&sent),
+        };
+        let timeouts = AdmissionTimeouts {
+            ready: std::time::Duration::from_secs(2),
+            reply: std::time::Duration::from_secs(2),
+        };
+        signal_within("vm-a", guest, timeouts).expect_err("interrupted");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A load that fails for its own reason while an interrupt arrives, with
+    /// the paused marker still naming a live process and a stop that fails.
+    #[cfg(feature = "test-support")]
+    struct FailingLoad(CannedIO, Box<dyn Fn(i32) + Send>);
+
+    #[cfg(feature = "test-support")]
+    impl SnapshotIO for FailingLoad {
+        fn create_snapshot(&self, dir: &Path) -> anyhow::Result<()> {
+            self.0.create_snapshot(dir)
+        }
+        fn load_snapshot_paused(&self, _: &Path) -> anyhow::Result<()> {
+            (self.1)(libc::SIGINT);
+            anyhow::bail!("stopping paused Firecracker before snapshot restore: refused")
+        }
+        fn load_snapshot_for_fork_paused(&self, dir: &Path) -> anyhow::Result<()> {
+            self.0.load_snapshot_for_fork_paused(dir)
+        }
+        fn restored_network_interface_count(&self) -> anyhow::Result<usize> {
+            self.0.restored_network_interface_count()
+        }
+        fn resume(&self) -> anyhow::Result<()> {
+            self.0.resume()
+        }
+        fn teardown_paused(&self) -> anyhow::Result<()> {
+            anyhow::bail!("the old writer is still running")
+        }
+    }
+
+    /// Once the load began, the paused VMM may have been acted on: the refusal
+    /// says what the stop could confirm and keeps the restore's own error.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn an_interrupt_keeps_the_restore_error_and_claims_nothing_untouched() {
+        let _data = IsolatedDataDir::new();
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+        sealed_with_egress("vm-halfway", &canned);
+        mvm_runtime::vm::admission::record_paused(&vm_state_dir("vm-halfway")).unwrap();
+        let _owner = cancel::own();
+        let io = FailingLoad(canned, Box::new(cancel::requester()));
+        let refusal = resume_sealed(
+            "vm-halfway",
+            &io,
+            Guest::Reseeded,
+            QUICK,
+            &Default::default(),
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(!refusal.contains("not touched"), "{refusal}");
+        assert!(
+            refusal.contains("stopping its VMM also failed"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("before snapshot restore: refused"),
+            "{refusal}"
         );
     }
 
-    /// An interrupt that lands after the guest was admitted, but before the
-    /// resume withdrew its cleanup, stops nothing and records nothing.
+    /// A resume already interrupted when it reaches the ledger starts nothing.
     #[test]
     #[cfg(feature = "test-support")]
-    fn an_interrupt_after_admission_leaves_the_guest_running() {
+    fn a_resume_interrupted_before_it_starts_runs_nothing() {
         let _data = IsolatedDataDir::new();
-        let registry_path = register("vm-late");
-        let claim = AdmissionClaim::default();
-        let _armed = arm_interrupted_admission("vm-late", &claim);
-        assert!(claim.admit(|| Ok(())).expect("admitted"));
-        mvm_runtime::interrupt_cleanup::run_all();
-        assert!(!is_paused(&registry_path, "vm-late"), "not refused");
+        let _owner = cancel::own();
+        cancel::requester()(libc::SIGINT);
+        let error = resume::resume_under_ledger(
+            "vm-early",
+            None,
+            |_| panic!("nothing starts"),
+            || panic!("nothing to stop"),
+        )
+        .expect_err("interrupted");
+        assert!(error.to_string().contains("before it started"), "{error}");
+        assert!(audit_log().contains("before it started"));
+    }
+
+    /// Once the admission is recorded the resume no longer asks, so every
+    /// record of the running guest is completed.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn an_interrupt_after_the_admission_leaves_every_record_complete() {
+        let _data = IsolatedDataDir::new();
+        register("vm-late");
+        let _owner = cancel::own();
+        let interrupt = cancel::requester();
+        let stopped = std::cell::Cell::new(false);
+        admit_resumed_guest(
+            "vm-late",
+            Guest::Reseeded,
+            QUICK,
+            || {
+                interrupt(libc::SIGINT);
+                Ok(())
+            },
+            || {
+                stopped.set(true);
+                Ok(())
+            },
+        )
+        .expect("the committed admission stands");
+        assert!(!stopped.get());
         assert!(!audit_log().contains("\"resume_refused\""));
-    }
-
-    #[test]
-    fn an_admission_is_settled_exactly_once() {
-        let claim = AdmissionClaim::default();
-        assert!(claim.refuse(), "the first refusal settles it");
-        assert!(!claim.refuse(), "a second refusal is not recorded again");
-        assert!(
-            !claim.admit(|| Ok(())).expect("no error"),
-            "refused stays refused"
-        );
-
-        let admitted = AdmissionClaim::default();
-        assert!(admitted.admit(|| Ok(())).expect("admitted"));
-        assert!(!admitted.refuse(), "an admitted guest is not refused");
-
-        let unrecorded = AdmissionClaim::default();
-        unrecorded
-            .admit(|| anyhow::bail!("disk full"))
-            .expect_err("a failed record is not an admission");
-        assert!(unrecorded.refuse(), "and it can still be refused");
     }
 
     /// A guest that reseeded but whose admission could not be recorded is
@@ -1798,7 +2119,6 @@ mod tests {
             "vm-rec",
             Guest::Reseeded,
             QUICK,
-            &AdmissionClaim::default(),
             || anyhow::bail!("no space left on device"),
             || Ok(()),
         )
@@ -1819,18 +2139,30 @@ mod tests {
             .expect("sealed");
         let before = canned.calls().len();
 
-        let unregistered = resume_sealed("vm-run", &canned, Guest::Reseeded, QUICK)
-            .expect_err("no record")
-            .to_string();
+        let unregistered = resume_sealed(
+            "vm-run",
+            &canned,
+            Guest::Reseeded,
+            QUICK,
+            &Default::default(),
+        )
+        .expect_err("no record")
+        .to_string();
         assert!(
             unregistered.contains("no registry record"),
             "{unregistered}"
         );
 
         register("vm-run");
-        let running = resume_sealed("vm-run", &canned, Guest::Reseeded, QUICK)
-            .expect_err("not paused")
-            .to_string();
+        let running = resume_sealed(
+            "vm-run",
+            &canned,
+            Guest::Reseeded,
+            QUICK,
+            &Default::default(),
+        )
+        .expect_err("not paused")
+        .to_string();
         assert!(running.contains("is not paused"), "{running}");
         assert_eq!(canned.calls().len(), before, "nothing was loaded");
     }
@@ -1868,69 +2200,216 @@ mod tests {
             .expect("the pause completes once the resume is done");
     }
 
-    /// Answers the post-restore signal as a guest that reseeded, recording
-    /// which interrupt cleanups were registered while it was being asked.
+    /// A sealed resume records the admission next to `fc.pid` and marks the
+    /// machine resumed, registering nothing for a signal handler to run.
+    #[test]
     #[cfg(feature = "test-support")]
-    struct CleanupObservingGuest(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    fn a_sealed_resume_records_its_admission() {
+        let _data = IsolatedDataDir::new();
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+        sealed_with_egress("vm-seal", &canned);
+        let (_, reseed) = resume_sealed(
+            "vm-seal",
+            &canned,
+            Guest::Reseeded,
+            QUICK,
+            &Default::default(),
+        )
+        .expect("admitted");
+        assert_eq!(reseed, "VMGenID rotated");
+        assert!(vm_state_dir("vm-seal").join("fc.admitted").exists());
+        assert!(!is_paused(
+            &mvm_runtime::vm::name_registry::registry_path(),
+            "vm-seal"
+        ));
+    }
+
+    /// A guest that records whether its egress endpoint could be dialled
+    /// while it was still being asked to reseed.
+    #[cfg(feature = "test-support")]
+    struct EgressObservingGuest {
+        link: PathBuf,
+        answer: Guest,
+        dialable: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+    }
 
     #[cfg(feature = "test-support")]
-    impl PostRestoreSignal for CleanupObservingGuest {
+    impl PostRestoreSignal for EgressObservingGuest {
         fn probe_ready(&self, _: &str) -> bool {
             true
         }
         fn post_restore(&self, _: &str) -> anyhow::Result<PostRestoreOutcome> {
-            *self.0.lock().unwrap() = mvm_runtime::interrupt_cleanup::pending();
+            *self.dialable.lock().unwrap() = Some(self.link.is_symlink());
+            self.answer.post_restore("")
+        }
+    }
+
+    /// A sealed, paused Firecracker-shaped machine whose guest can dial its
+    /// egress endpoint, and the link it dials through.
+    #[cfg(feature = "test-support")]
+    fn sealed_with_egress(name: &str, io: &CannedIO) -> PathBuf {
+        register(name);
+        mvm_runtime::vm::instance_snapshot::pause_and_seal(name, io, &test_snapshot_key())
+            .expect("sealed");
+        let state_dir = vm_state_dir(name);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("fc.pid"), std::process::id().to_string()).unwrap();
+        set_registry_paused(name, true).unwrap();
+        let link = PathBuf::from(format!(
+            "{}_{}",
+            mvm_runtime::microvm::firecracker_vsock_uds_path(&state_dir.to_string_lossy()),
+            mvm_agentd::vsock::EGRESS_PORT
+        ));
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/run/egress.sock", &link).unwrap();
+        link
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn a_sealed_resume_gives_back_egress_only_after_the_reseed_is_confirmed() {
+        let _data = IsolatedDataDir::new();
+        for (name, answer, admitted) in [
+            ("vm-egress-ok", Guest::Reseeded, true),
+            ("vm-egress-no", Guest::NoAck, false),
+        ] {
+            let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+            let link = sealed_with_egress(name, &canned);
+            let dialable = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let guest = EgressObservingGuest {
+                link: link.clone(),
+                answer,
+                dialable: std::sync::Arc::clone(&dialable),
+            };
+            let result = resume_sealed(name, &canned, guest, QUICK, &Default::default());
+            assert_eq!(result.is_ok(), admitted, "{name}");
+            assert_eq!(
+                *dialable.lock().unwrap(),
+                Some(false),
+                "{name}: no egress while unadmitted"
+            );
+            assert_eq!(link.is_symlink(), admitted, "{name}");
+        }
+    }
+
+    /// The broker, and any other channel the guest dials, is a way to cause
+    /// effects too.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn a_sealed_resume_holds_every_channel_the_guest_dials() {
+        let _data = IsolatedDataDir::new();
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+        let egress = sealed_with_egress("vm-broker", &canned);
+        let broker = PathBuf::from(egress.to_str().unwrap().replace(
+            &format!("_{}", mvm_agentd::vsock::EGRESS_PORT),
+            &format!("_{}", mvm_agentd::vsock::BROKER_PORT),
+        ));
+        std::os::unix::fs::symlink("/run/broker.sock", &broker).unwrap();
+        let dialable = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let guest = EgressObservingGuest {
+            link: broker.clone(),
+            answer: Guest::Reseeded,
+            dialable: std::sync::Arc::clone(&dialable),
+        };
+        resume_sealed("vm-broker", &canned, guest, QUICK, &Default::default()).expect("admitted");
+        assert_eq!(*dialable.lock().unwrap(), Some(false));
+        assert!(
+            broker.is_symlink() && egress.is_symlink(),
+            "both given back"
+        );
+    }
+
+    /// Answers as a reseeded guest after putting a directory where the held
+    /// route has to go back.
+    #[cfg(feature = "test-support")]
+    struct ObstructingGuest(PathBuf);
+
+    #[cfg(feature = "test-support")]
+    impl PostRestoreSignal for ObstructingGuest {
+        fn probe_ready(&self, _: &str) -> bool {
+            true
+        }
+        fn post_restore(&self, _: &str) -> anyhow::Result<PostRestoreOutcome> {
+            std::fs::create_dir_all(self.0.join("occupied"))?;
             Guest::Reseeded.post_restore("")
         }
     }
 
-    /// A sealed resume keeps its interrupt cleanup armed while the guest is
-    /// being admitted, records the admission next to `fc.pid`, marks the
-    /// machine resumed, and withdraws the cleanup once it returns.
     #[test]
     #[cfg(feature = "test-support")]
-    fn a_sealed_resume_is_interruptible_until_it_admits_its_guest() {
+    fn a_resume_whose_routes_cannot_be_given_back_leaves_no_admission() {
         let _data = IsolatedDataDir::new();
-        let registry_path = register("vm-seal");
         let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
-        mvm_runtime::vm::instance_snapshot::pause_and_seal(
-            "vm-seal",
+        let link = sealed_with_egress("vm-stuck-release", &canned);
+        resume_sealed(
+            "vm-stuck-release",
             &canned,
-            &test_snapshot_key(),
-        )
-        .expect("sealed");
-        let state_dir = vm_state_dir("vm-seal");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("fc.pid"), std::process::id().to_string()).unwrap();
-        set_registry_paused("vm-seal", true).unwrap();
-
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (_, reseed) = resume_sealed(
-            "vm-seal",
-            &canned,
-            CleanupObservingGuest(std::sync::Arc::clone(&seen)),
+            ObstructingGuest(link),
             QUICK,
+            &Default::default(),
         )
-        .expect("admitted");
-        assert_eq!(reseed, "VMGenID rotated");
+        .expect_err("the route could not be given back");
         assert!(
-            seen.lock()
-                .unwrap()
-                .contains(&"resume of vm-seal".to_string()),
-            "an interrupt during admission would have stopped the VMM"
+            !vm_state_dir("vm-stuck-release")
+                .join("fc.admitted")
+                .exists(),
+            "a refused guest is not recorded as admitted"
         );
-        assert!(
-            !mvm_runtime::interrupt_cleanup::pending().contains(&"resume of vm-seal".to_string()),
-            "the cleanup is withdrawn once the guest is admitted"
-        );
-        assert!(
-            state_dir.join("fc.admitted").exists(),
-            "the admission is recorded"
-        );
-        assert!(
-            !is_paused(&registry_path, "vm-seal"),
-            "and the machine is resumed"
-        );
+    }
+
+    /// A resume request that reports failure may still have started the vCPUs,
+    /// so a quarantine committed meanwhile has to stop the VM.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn a_resume_failing_once_vcpus_started_still_stops_a_quarantined_machine() {
+        let data = IsolatedDataDir::new();
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec()).with_failing_resume();
+        sealed_with_egress("vm-half-started", &canned);
+        let stopped = std::cell::Cell::new(false);
+        let error = resume::resume_under_ledger(
+            "vm-half-started",
+            None,
+            |touched| {
+                mvm_hostd::policy_generation::workload_store::OwnedWorkloadStore::open(data.path())
+                    .unwrap()
+                    .commit(
+                        &mvm_core::host_interface::workload::WorkloadChange::Quarantine {
+                            workload: "vm-half-started".into(),
+                        },
+                    )
+                    .unwrap();
+                resume_sealed("vm-half-started", &canned, Guest::Reseeded, QUICK, touched)?;
+                Ok(ResumeOutcome::default())
+            },
+            || {
+                stopped.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("the resume failed");
+        assert!(canned.calls().contains(&"resume"), "{:?}", canned.calls());
+        assert!(stopped.get(), "{error}");
+        assert!(error.to_string().contains("quarantined"), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn a_sealed_resume_that_cannot_hold_egress_restores_nothing() {
+        let _data = IsolatedDataDir::new();
+        let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+        let link = sealed_with_egress("vm-egress-stuck", &canned);
+        // A non-empty directory where the held link goes cannot be replaced.
+        let held = PathBuf::from(format!("{}.held", link.display()));
+        std::fs::create_dir_all(held.join("occupied")).unwrap();
+        resume_sealed(
+            "vm-egress-stuck",
+            &canned,
+            Guest::Reseeded,
+            QUICK,
+            &Default::default(),
+        )
+        .expect_err("egress could not be held");
+        assert!(!canned.calls().contains(&"resume"), "{:?}", canned.calls());
     }
 
     #[test]
@@ -1941,7 +2420,6 @@ mod tests {
             "vm-a",
             Guest::NoAck,
             QUICK,
-            &AdmissionClaim::default(),
             || Ok(()),
             || anyhow::bail!("still running after SIGTERM and SIGKILL"),
         )
@@ -2435,77 +2913,14 @@ mod tests {
             .expect("stopping an absent machine is Ok");
     }
 
-    /// Lay out a vm_full checkpoint's content dir the way a same-identity
-    /// restore reads it.
-    #[cfg(feature = "test-support")]
-    fn checkpoint_content(root: &Path) -> PathBuf {
-        let content = root.join("checkpoint-content");
-        std::fs::create_dir_all(&content).unwrap();
-        std::fs::write(content.join("rootfs.ext4"), b"rootfs").unwrap();
-        std::fs::write(content.join("memory.bin"), b"ram").unwrap();
-        content
-    }
-
-    /// Restore `name` from `content` through the real HVF restore seam. It
-    /// clones every blob into the state dir before it looks for a supervisor
-    /// to launch, and the fixture has nothing to launch, so it always fails;
-    /// the returned error says whether the clone got through. `File exists`
-    /// means a leftover from the previous run was in the way.
-    #[cfg(feature = "test-support")]
-    fn restore_into(name: &str, content: &Path) -> String {
-        use mvm_runtime::checkpoint::VmFullRestore as _;
-        let error = mvm_runtime::hvf_restore::HvfVmFullRestore
-            .restore(
-                name,
-                &content.join("rootfs.ext4"),
-                &content.join("memory.bin"),
-                &content.join("machine-id"),
-                None,
-                &[],
-            )
-            .expect_err("the fixture has no launch config to boot from");
-        format!("{error:#}")
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "test-support")]
-    async fn stop_restore_stop_restore_needs_no_second_stop() {
-        let data = IsolatedDataDir::new();
-        let content = checkpoint_content(data.path());
-        let be = LocalBackend::with_hypervisor("mock");
-        let name = "restored-machine";
-        let state_dir = vm_state_dir(name);
-
-        for round in 1..=3 {
-            let restored = restore_into(name, &content);
-            assert!(
-                !restored.contains("File exists"),
-                "restore {round} must clone into a clean state dir: {restored}"
-            );
-            assert!(
-                state_dir.join("rootfs.ext4").is_file(),
-                "restore {round} must get as far as cloning the rootfs: {restored}"
-            );
-
-            be.stop_machine(&MachineId(name.into()))
-                .await
-                .expect("stop");
-            assert!(
-                !state_dir.exists(),
-                "stop {round} must remove {}",
-                state_dir.display()
-            );
-        }
-    }
-
     #[tokio::test]
     #[cfg(feature = "test-support")]
     async fn stop_waits_for_a_restore_transition_before_removing_its_state() {
-        let data = IsolatedDataDir::new();
-        let content = checkpoint_content(data.path());
+        let _data = IsolatedDataDir::new();
         let be = LocalBackend::with_hypervisor("mock");
         let name = "restoring-machine";
-        restore_into(name, &content);
+        std::fs::create_dir_all(vm_state_dir(name)).unwrap();
+        std::fs::write(vm_state_dir(name).join("rootfs.ext4"), b"rootfs").unwrap();
 
         let restore = mvm_runtime::vm::instance_snapshot::lock_resume(name).unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();

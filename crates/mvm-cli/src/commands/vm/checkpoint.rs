@@ -94,7 +94,8 @@ pub(in crate::commands) enum CheckpointCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Resume a VM from a vm_full checkpoint (same identity).
+    /// Not available for now: restore into the original machine is refused.
+    /// Use `fork` to run a checkpoint in a new machine.
     Restore {
         /// Checkpoint id to restore.
         id: String,
@@ -214,7 +215,7 @@ pub(in crate::commands) fn run_checkpoint(_cli: &Cli, args: CheckpointArgs) -> R
             CheckpointClassArg::FsQuick => create(&name, tag, json),
             CheckpointClassArg::VmFull => create_vm_full(&name, tag, json),
         },
-        CheckpointCmd::Restore { id, json } => restore(&id, json),
+        CheckpointCmd::Restore { id, .. } => restore(&id),
         CheckpointCmd::Ls { json } => ls(json),
         CheckpointCmd::Rm { id, json } => rm(&id, json),
         CheckpointCmd::Fork {
@@ -663,101 +664,11 @@ fn rm(id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to restore a machine that is a topology unit with a liveness
-/// period. The unit is looked up under the tenant and workload of the plan the
-/// machine last ran, and under `tenant` and its own name when none is cached.
-fn refuse_unwatched_restore(
-    vm_name: &str,
-    prior_plan: Option<&mvm_core::plan::ExecutionPlan>,
-    tenant: &str,
-) -> Result<()> {
-    let (tenant, unit) = match prior_plan {
-        Some(plan) => (plan.tenant.clone(), plan.workload.clone()),
-        None => (
-            mvm_core::plan::TenantId(tenant.to_string()),
-            mvm_core::plan::WorkloadId(vm_name.to_string()),
-        ),
-    };
-    mvm_client::checkpoint::refuse_unwatched_resume(&tenant, &unit, None)
-        .with_context(|| format!("cannot restore '{vm_name}' under its own identity"))
-}
-
-/// JSON shape of a completed same-identity restore.
-#[derive(Serialize)]
-struct CheckpointRestoreJson<'a> {
-    schema_version: u8,
-    action: &'static str,
-    id: &'a CheckpointId,
-    vm_name: &'a str,
-}
-
-/// `mvmctl vm checkpoint restore <id>`: same-identity resume of a vm_full
-/// checkpoint.
-///
-/// The checkpoint is verified against the signed audit chain before a single
-/// byte is cloned, so a restore can never bring back a record that was edited
-/// after it was audited. The VM comes back under its own name from its own
-/// clone of the sealed content — the immutable checkpoint bytes are never
-/// booted against, because a resumed guest writes through to its rootfs.
-fn restore(id: &str, json: bool) -> Result<()> {
-    let id = validated_checkpoint_id(id)?;
-    let store = CheckpointStore::open();
-    let meta = store
-        .read_meta(&id)
-        .with_context(|| format!("reading checkpoint {}", id.as_str()))?;
-    if meta.class != CheckpointClass::VmFull {
-        bail!(
-            "checkpoint '{}' is class fs_quick; restore applies to vm_full checkpoints \
-             (fork an fs_quick checkpoint instead)",
-            id.as_str()
-        );
-    }
-    let _activation_barrier =
-        mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()?;
-    mvm_client::policy_profiles::coordinator::recover_workload_ledger()?;
-    if cfg!(target_os = "linux") {
-        mvm_client::policy_profiles::coordinator::ensure_if_activated()?;
-    }
-    let prior_plan = mvm_client::policy_profiles::coordinator::restore_plan(&meta.vm_name)?;
-    let tenant = crate::commands::vm::tenant_resolution::resolve_tenant(None);
-    refuse_unwatched_restore(&meta.vm_name, prior_plan.as_ref(), &tenant)?;
-    // Held until the restored supervisor is up. Until then the target's state
-    // dir has no live owner and no registry record, so this lock is what keeps
-    // a stop or reconcile in another process from deleting it mid-restore,
-    // and what makes this restore wait for a stop that is still removing it.
-    let _lifecycle = mvm_client::checkpoint::lock_resume(&meta.vm_name)?;
-    if vm_is_running(&meta.vm_name) {
-        bail!(
-            "cannot restore into '{}': it is still running; stop it first",
-            meta.vm_name
-        );
-    }
-    let anchor = SignedChainAnchor::load()
-        .context("loading the signed audit chain to verify the restore source")?;
-    mvm_client::checkpoint::restore_vm_full_checkpoint(
-        &store,
-        id.clone(),
-        &meta.vm_name,
-        tenant,
-        &anchor,
-    )
-    .with_context(|| format!("restoring checkpoint {}", id.as_str()))?;
-
-    if json {
-        crate::json_out::emit_json(&CheckpointRestoreJson {
-            schema_version: 1,
-            action: "restore",
-            id: &id,
-            vm_name: &meta.vm_name,
-        })?;
-    } else {
-        ui::success(&format!(
-            "restored {} into vm '{}'",
-            id.as_str(),
-            meta.vm_name
-        ));
-    }
-    Ok(())
+/// `mvmctl vm checkpoint restore <id>`: restore a vm_full checkpoint into the
+/// machine it was captured from. The operation's owner refuses it for now;
+/// `fork` is the way to run a checkpoint.
+fn restore(id: &str) -> Result<()> {
+    mvm_client::checkpoint::restore_vm_full_checkpoint(&validated_checkpoint_id(id)?)
 }
 
 /// Inputs for [`fork`].
@@ -1043,22 +954,6 @@ fn boot_forked_child(
 /// Returns `Some(envelope)` when the sidecar is present and parses correctly;
 /// `None` on any error (absent file, malformed JSON) — grant-less is the safe
 /// default when the sidecar is missing.
-fn read_grant_envelope_for(
-    vm_name: &str,
-) -> Option<mvm_core::protocol::vm_backend::VerbGrantEnvelope> {
-    let path = mvm_core::config::vm_state_dir(vm_name).join("verb-grant.json");
-    let bytes = std::fs::read(&path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn grant_predecessor_from_vm_name(vm_name: &str) -> Option<(String, mvm_core::plan::Nonce)> {
-    let envelope = read_grant_envelope_for(vm_name)?;
-    Some((
-        envelope.grant.session_id,
-        mvm_core::plan::Nonce::from_hex(&envelope.plan_nonce_hex).ok()?,
-    ))
-}
-
 /// Read the parent checkpoint's source VM plan and return the agent-verb
 /// override it was admitted with. Forks inherit the parent's explicit
 /// `--agent-verb` list so that a child of an unsealed image can still be
@@ -1246,67 +1141,6 @@ mod tests {
     use mvm_core::plan::{SecretBinding, SecretSource};
     use mvm_hostd::keyholder::{BindingStore, FileBindingStore, SecretBindingMeta};
     use mvm_runtime::checkpoint::{CheckpointChainAnchor, verify_lineage};
-
-    /// A same-identity restore starts a supervisor with no plan, so a unit
-    /// whose topology declares a liveness period would run with nothing
-    /// holding its deadline.
-    #[test]
-    fn restoring_a_unit_with_a_liveness_period_under_its_own_identity_is_refused() {
-        use mvm_hostd::topology_admission::{
-            HostCpus, TopologyAdmissionRequest, admit_topology, sign_topology_as_host,
-        };
-
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let home = tempfile::tempdir().unwrap();
-        env.isolate_mvm_home(home.path());
-        let mut watched = crate::bench::fit::tests::unit("watched", 1, 64, 64, &[]);
-        watched.liveness_period_ms = std::num::NonZeroU32::new(5_000);
-        // Units sort by name.
-        let topology = crate::bench::fit::tests::topology(
-            vec![
-                crate::bench::fit::tests::unit("plain", 1, 64, 64, &[]),
-                watched,
-            ],
-            Vec::new(),
-        );
-        let signer = mvm_hostd::audit::host_keypair::load_or_init().unwrap();
-        let emitter = mvm_hostd::audit::emitter::AuditEmitter::new(signer.signing).unwrap();
-        admit_topology(&TopologyAdmissionRequest {
-            tenant: &topology.tenant,
-            signed: &sign_topology_as_host(&topology, None).unwrap(),
-            backend: mvm_core::vm_backend::BackendKind::Hvf,
-            measured_failover: None,
-            host_cpus: &HostCpus {
-                scope_cpuset: false,
-                online: None,
-                isolated: None,
-                live: Vec::new(),
-            },
-            clock: &mvm_core::time::SystemClock,
-            host_signer_keys_dir: None,
-            emitter: &emitter,
-            witness: Some(&mvm_hostd::audit::witness::FileWitnessSink::new(
-                emitter.audit_dir().join("witness.jsonl"),
-            )),
-        })
-        .expect("HVF holds a liveness deadline");
-        let tenant = topology.tenant.0.as_str();
-
-        let error = refuse_unwatched_restore("watched", None, tenant).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("cannot restore 'watched'"), "{message}");
-        assert!(message.contains("5000 ms liveness period"), "{message}");
-        refuse_unwatched_restore("plain", None, tenant).expect("no period to hold");
-        refuse_unwatched_restore("watched", None, "another-tenant").expect("no topology");
-
-        // The plan the machine last ran names its tenant and unit, whatever
-        // the caller resolved.
-        let plan = mvm_core::plan::test_support::PlanFixture::new()
-            .tenant(tenant)
-            .workload("watched")
-            .build();
-        assert!(refuse_unwatched_restore("renamed", Some(&plan), "another-tenant").is_err());
-    }
 
     #[cfg(unix)]
     mod fs_quick_client_delegation {
@@ -2621,102 +2455,6 @@ mod tests {
             parent_id.as_str(),
             "checkpoint id and vm_name are different; the old heuristic was wrong"
         );
-    }
-
-    // ── read_grant_envelope_for ───────────────────────────────────────────────
-
-    /// A vm name with no state dir returns None without panicking.
-    #[test]
-    fn read_grant_envelope_for_returns_none_when_absent() {
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let tmp = tempfile::tempdir().unwrap();
-        env.isolate_mvm_home(tmp.path());
-
-        let result = read_grant_envelope_for("no-such-vm-read-grant-test");
-        assert!(result.is_none());
-    }
-
-    /// When a verb-grant.json sidecar is present and valid JSON, the function
-    /// returns Some with the deserialized envelope.
-    #[test]
-    fn read_grant_envelope_for_returns_some_when_sidecar_present() {
-        use mvm_core::protocol::vm_backend::VerbGrantEnvelope;
-
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let tmp = tempfile::tempdir().unwrap();
-        env.isolate_mvm_home(tmp.path());
-
-        let vm_name = "test-fork-grant-read-sidecar";
-        let state_dir = mvm_core::config::vm_state_dir(vm_name);
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        // Build a minimal VerbGrant and wrap it in an envelope. The sig field
-        // is not verified here (we test the file-read path, not crypto).
-        let grant = mvm_core::plan::VerbGrant {
-            session_id: "test-session".into(),
-            plan_nonce: mvm_core::plan::Nonce::from_bytes([1u8; 16]),
-            not_after: mvm_core::util::time::utc_timestamp_now()
-                .checked_add_secs(3600)
-                .unwrap(),
-            verbs: vec![],
-            drive: None,
-            application_terminal: None,
-            sig: vec![0u8; 64],
-        };
-        let envelope = VerbGrantEnvelope {
-            pubkey_hex: "aa".repeat(32),
-            plan_nonce_hex: "bb".repeat(16),
-            predecessor_session_id: None,
-            predecessor_plan_nonce_hex: None,
-            grant,
-        };
-        let json = serde_json::to_vec(&envelope).unwrap();
-        std::fs::write(state_dir.join("verb-grant.json"), &json).unwrap();
-
-        let result = read_grant_envelope_for(vm_name);
-        assert!(result.is_some(), "should read back the written sidecar");
-        let got = result.unwrap();
-        assert_eq!(got.pubkey_hex, envelope.pubkey_hex);
-        assert_eq!(got.plan_nonce_hex, envelope.plan_nonce_hex);
-    }
-
-    #[test]
-    fn grant_predecessor_from_vm_name_reads_session_and_nonce() {
-        use mvm_core::protocol::vm_backend::VerbGrantEnvelope;
-
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        let tmp = tempfile::tempdir().unwrap();
-        env.isolate_mvm_home(tmp.path());
-
-        let vm_name = "test-fork-grant-predecessor";
-        let state_dir = mvm_core::config::vm_state_dir(vm_name);
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let nonce = mvm_core::plan::Nonce::from_bytes([7u8; 16]);
-        let envelope = VerbGrantEnvelope {
-            pubkey_hex: "aa".repeat(32),
-            plan_nonce_hex: nonce.as_hex().to_string(),
-            predecessor_session_id: None,
-            predecessor_plan_nonce_hex: None,
-            grant: mvm_core::plan::VerbGrant {
-                session_id: "parent-session".into(),
-                plan_nonce: nonce.clone(),
-                not_after: mvm_core::util::time::utc_timestamp_now()
-                    .checked_add_secs(3600)
-                    .unwrap(),
-                verbs: vec![],
-                drive: None,
-                application_terminal: None,
-                sig: vec![0u8; 64],
-            },
-        };
-        let json = serde_json::to_vec(&envelope).unwrap();
-        std::fs::write(state_dir.join("verb-grant.json"), &json).unwrap();
-
-        let (session_id, predecessor_nonce) =
-            grant_predecessor_from_vm_name(vm_name).expect("must read predecessor");
-        assert_eq!(session_id, "parent-session");
-        assert_eq!(predecessor_nonce, nonce);
     }
 
     // ── vm_full fork: --cpus/--memory refused ────────────────────────────────

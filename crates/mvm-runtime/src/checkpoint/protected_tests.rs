@@ -111,6 +111,39 @@ fn capture_quick(
     )
 }
 
+/// A materialization asks between blobs, in both storage layouts.
+#[test]
+fn a_cancelled_materialization_writes_no_further_blob() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, store) in [
+        ("protected", protected_store(&tmp.path().join("protected"))),
+        ("plain", CheckpointStore::at(tmp.path().join("plain"))),
+    ] {
+        let rootfs = write_rootfs(&tmp.path().join(format!("{name}-src")), 3);
+        let domain = if name == "protected" {
+            CheckpointKeyDomain::tenant("acme").unwrap()
+        } else {
+            CheckpointKeyDomain::host()
+        };
+        let meta = capture_quick(&store, &rootfs, name, domain).unwrap();
+        let destination = tmp.path().join(format!("{name}-out"));
+        let scratch = tmp.path().join(format!("{name}-scratch"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let _owner = mvm_core::util::cancel::own();
+        mvm_core::util::cancel::requester()(2);
+        materialize_checkpoint_blobs(&store, &meta, &destination).expect_err(name);
+        materialized_source(&store, &meta, "rootfs.ext4", &scratch).expect_err(name);
+        for blob in &meta.content {
+            assert!(
+                !destination.join(&blob.name).exists(),
+                "{name}: {}",
+                blob.name
+            );
+        }
+        assert!(!scratch.join("rootfs.ext4").exists(), "{name}");
+    }
+}
+
 struct MarkedControl {
     rootfs: PathBuf,
     config: PathBuf,
@@ -750,95 +783,6 @@ fn a_protected_fs_quick_checkpoint_forks_to_the_captured_bytes() {
         materialized_blob_sha256(&store, &parent, "rootfs.ext4").unwrap(),
         hex::encode(sha2::Sha256::digest(marked_bytes(13)))
     );
-}
-
-/// The rootfs and memory bytes, manifest, and staging dir a restore saw.
-type SeenRestoreInputs = (Vec<u8>, Vec<u8>, Vec<ContentBlob>, PathBuf);
-
-#[derive(Default)]
-struct SeenRestore {
-    seen: RefCell<Option<SeenRestoreInputs>>,
-}
-
-impl VmFullRestore for SeenRestore {
-    fn restore(
-        &self,
-        _target_vm: &str,
-        rootfs_src: &Path,
-        memory: &Path,
-        machine_id: &Path,
-        config_src: Option<&Path>,
-        content: &[ContentBlob],
-    ) -> Result<()> {
-        assert_eq!(
-            std::fs::read(machine_id).unwrap(),
-            [MARKER, b"machine-id"].concat()
-        );
-        let config: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(config_src.expect("the launch config is staged")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            config["marker"].as_str().unwrap().as_bytes(),
-            [MARKER, b"config"].concat().as_slice()
-        );
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let staging = rootfs_src.parent().unwrap();
-            let mode = std::fs::metadata(staging).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "plaintext is opened only into private staging");
-        }
-        *self.seen.borrow_mut() = Some((
-            std::fs::read(rootfs_src).unwrap(),
-            std::fs::read(memory).unwrap(),
-            content.to_vec(),
-            rootfs_src.parent().unwrap().to_path_buf(),
-        ));
-        Ok(())
-    }
-}
-
-#[test]
-fn a_protected_vm_full_checkpoint_restores_from_private_staging_it_then_removes() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Forks and restores take the activation barrier under MVM_HOME.
-    let mut env = mvm_core::util::test_env::TestEnv::new();
-    env.isolate_mvm_home(tmp.path().join("home"));
-    let store = protected_store(&tmp.path().join("store"));
-    let meta = capture_full(&store, &tmp.path().join("vm"), "full");
-    let restorer = SeenRestore::default();
-    restore_checkpoint(
-        &store,
-        RestoreParams {
-            checkpoint: meta.id.clone(),
-            target_vm: "vm-full".into(),
-            tenant: "local".into(),
-        },
-        &restorer,
-        &Audited,
-    )
-    .unwrap();
-    let (rootfs, memory, content, scratch) = restorer.seen.borrow_mut().take().unwrap();
-    assert_eq!(rootfs, marked_bytes(1));
-    assert_eq!(memory, marked_bytes(9));
-    assert!(
-        scratch.starts_with(store.root()),
-        "staging lives with the store"
-    );
-    assert!(
-        !scratch.exists(),
-        "the restore removed its plaintext staging"
-    );
-    // A backend that verifies on load is handed the plaintext digests.
-    let frame = content
-        .iter()
-        .find(|blob| blob.name == mvm_core::checkpoint::HVF_FRAME_BLOB)
-        .unwrap();
-    assert_eq!(
-        frame.sha256,
-        hex::encode(sha2::Sha256::digest([MARKER, b"frame"].concat()))
-    );
-    assert!(!store.root().join(chunks::MATERIALIZATIONS_DIR).exists());
 }
 
 #[test]

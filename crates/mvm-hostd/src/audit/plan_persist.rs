@@ -1,6 +1,6 @@
 //! Persist the admitted `ExecutionPlan` into the per-VM state dir at
 //! boot so out-of-process lifecycle verbs (`checkpoint create`,
-//! `checkpoint restore`, `pause`/`resume`) can rehydrate the plan and
+//! `checkpoint fork`, `pause`/`resume`) can rehydrate the plan and
 //! bind audit-chain entries to the same `plan_id` the launch admitted
 //! under.
 //!
