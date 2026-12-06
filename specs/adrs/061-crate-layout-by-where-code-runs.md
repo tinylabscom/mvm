@@ -1107,6 +1107,19 @@ before birth if the reviewed holder or role identity cannot be established;
 today's direct-drive runtime remains unchanged. The current signer-helper
 protocol and `AuditEmitter` handoff do not already implement this boundary.
 
+Linux later control uses an explicitly enrolled, per-installation Ed25519
+credential in invoking-user private storage, distinct from plan and audit
+keys. CLI and Studio sign fresh, connection-bound lifecycle challenges; the
+key-holder checks the enrolled principal and operation binding. Existing
+Linux `caller_identity` deliberately refuses file custody, so this requires
+a new reviewed, purpose-separated implementation rather than a silent
+fallback. Missing, conflicting or insecurely stored credentials refuse
+new production birth; loss after birth cannot authorize later control or
+reconstruct the original owner. The trusted host keeps the credential
+outside workload-visible storage and services; owner-only directories and
+mode 0600 restrict host filesystem access, not malicious same-UID processes.
+The protocol and native custody are still unimplemented.
+
 Review the owner's executable/source/signing identity, independently scoped
 key-holder operations, same-principal control authentication, birth-time
 containment and owner-death recovery before wiring the new role. Refuse a

@@ -81,11 +81,34 @@ after owner loss is outside this API.
 ## Authentication and key custody prerequisites
 
 Same UID, a private socket and knowledge of the generation are insufficient.
-Enroll the controlling principal under independently authorized policy at start.
+At each operation's Start, bind the existing controlling principal's public key
+under independently authorized policy; Start is not credential installation.
 Later control requires fresh proof by that same principal over the actual
 connection, challenge, tenant, operation/request digest, plan/configuration,
 owner incarnation, native generation, verb and sequence. No delegated recovery,
 socket forwarding or plaintext bearer state is proposed.
+
+For Linux, the approved control-purpose credential is a separate,
+per-installation Ed25519 key explicitly enrolled by the invoking user and
+stored in invoking-user private storage (mode 0600, beneath owner-only
+directories). This is **not** a fallback from the existing macOS
+`caller_identity` implementation, a plan signer, an audit signer or a key
+the owner/watchdog may receive. Explicit first-time installation enrollment
+may create the credential once; a second enrollment with a conflicting key
+refuses rather than replacing it. Each Start and reconnect must use the
+existing credential and must not create, repair, rotate or re-enroll it.
+A missing, unreadable, symlinked or insecurely owned credential at Start
+refuses a new production birth. File and directory
+creation, mode/owner checks, durability, key zeroization and concurrent
+enrollment need a reviewed Linux implementation and tests before use.
+CLI and Studio must prove possession through fresh, purpose-separated signatures
+over the actual connection challenge; the key-holder verifies the enrolled
+public key and phase-appropriate binding, not a bare UID or socket path.
+The credential remains usable across frontend exit and later control, but
+loss or ambiguity refuses later control without changing the operation's
+public-key pin. The trusted host keeps the credential outside workload-visible
+storage and services; owner-only directories and mode 0600 restrict host
+filesystem access, not malicious same-UID processes.
 
 Bindings are phase-appropriate: before admission/birth, Observe and cancellation
 bind the original request and owner incarnation, without inventing an admitted
