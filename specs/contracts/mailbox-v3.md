@@ -154,6 +154,10 @@ the time is signed under, so one signed far-future time cannot raise its floor. 
 generation in its statement, so a retired key cannot be introduced to a fresh
 boot.
 
+A supervision-class core from a sandbox supervisor is signed by the destination authority's
+working key, not by an enrolled sender key, and needs no directory entry; this is
+the one exception to the sender-signature rule.
+
 Every sender is a principal with a home mailbox and enrolls with that mailbox's
 authority. A destination authority obtains the sender's directory record from
 that authority, verifies it against a long-term key the destination's signed plan
@@ -405,7 +409,7 @@ critical 1, supervision 2. Receipt outcome: accepted 1, duplicate 2 (returned on
 ephemeral 1, local durable 2, witnessed durable 3. Acknowledgement: processed 1,
 retry later 2, refused for good 3, still working 4. Disposition: expired 1,
 unavailable 2, given up 3, permission stopped 4, dead-lettered 5, late 6,
-replied 7, processed 8. Encapsulation: `0x647a` 1. Rights bits: send 0, task 1, answer 2,
+replied 7, processed 8, answered 9. Encapsulation: `0x647a` 1. Rights bits: send 0, task 1, answer 2,
 read 3, approve 4. Reason codes: none 0, takeover 1, attempts exhausted 2, revoked 3,
 capability expired 4, sender gone 5, no keeper 6, clock unknown 7, handler 8,
 lock limit 9. Operations bits: send 0, receive 1, reply 2, monitor 3, administer
@@ -430,7 +434,7 @@ and reservations last until that expiry plus the retention window. Messages with
 the same sender and ordering scope get their first permits in sequence order
 (not finishing order). A gap blocks later ones until it is filled or the
 ordering gap wait passes, a host setting with no built-in value; passing the gap marks its slots skipped, so
-the expected number advances, and a message that arrives for a skipped slot is refused. Replies take no part in ordering.
+the expected number advances, and a message that arrives for a skipped slot is refused. Replies and supervision approvals take no part in ordering.
 Sequences start at 1 in each boot and a scope is keyed by (sender, boot, scope); the
 next expected is the lowest unfilled; the gap wait starts when the first later message is accepted behind the
 gap; a message finished in any way fills its slot. A scope is live while it has an
@@ -676,8 +680,12 @@ a delivery from the bundle alone.
 | 6 | refusal | the request's digest (32); reason (2) |
 | 7 | certificate request | key identifier (32); generation (4) |
 | 8 | certificate | a working-key certificate record |
-| 9 | session challenge request | mailbox; principal; boot (32 each) |
+| 9 | session challenge request | mailbox; principal; boot (32 each); for a device also a signature (64) by its signing key over `"mvm.mailbox.v3.session" || those 96 bytes` |
 | 10 | session challenge | a challenge record |
+| 11 | record submission | a record (4-byte length), submitted by a guest, device or host component; answered by kind 12 or kind 6 |
+| 12 | record delivery | a record (4-byte length): a receipt, roster, owner recovery, recovery cancellation, recovery effective, generation statement or approval answer |
+| 13 | statement request | a nonce (32) the requester chose; answered by kind 12 holding a generation statement |
+| 14 | committed-answer pull | an operation ID (32); answered by kind 12 holding the approval answer, or kind 3 |
 
 Refusal reasons: malformed 1, unauthorized 2, stale counter 3, expired 4, over a
 limit 5, unavailable 6, snapshot stale 7, not live 8, wrong epoch 9. A session
@@ -734,7 +742,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased, carried | Still working | Leased, carried; the extension is used once |
 | Any unfinished | Permit while the snapshot is stale | None is issued; expiry still applies |
 | Pending, never delivered | Permit while an earlier sequence is open | None is issued until the gap is filled or the ordering gap wait passes |
-| Pending, readers are devices | Permit to a device | Unchanged: at most two per device, no lease; an answer commit finishes it (replied) |
+| Pending, readers are devices | Permit to a device | Unchanged: at most two per device, no lease; an answer commit finishes it: replied for a question, answered for an approval |
 | Leased, carried | Retry later, refused, deadline, boot end or takeover | Finished (given up, or dead-lettered if refused); a carried message has no attempts remaining, and unavailable applies only to a message never carried |
 | Any unfinished | Expiry | Finished (expired) |
 | Any unfinished | Permission revoked or expired | Finished (permission stopped); no further permit is issued. A permit already issued stays valid to its deadline, which the handling-time ceiling bounds |
@@ -760,7 +768,7 @@ enrollment; two clones never share a boot, a signing key or a permit.
 
 Refusal before acceptance consumes no identity and creates no state. Supervision
 messages are the exception to the carry rules: at takeover they stay pending for
-the new copy, take no handover, and end only by processing, refusal, expiry, or the lower of the capability's attempt limit and 3,
+the new copy, take no handover, and end only by processing, refusal, expiry, or the lower of the capability's attempt limit and 3 (a message whose readers are devices is exempt and uses only its per-device bound),
 counted cumulatively for the message across permits and takeovers;
 a newly current controller also reconciles from the host's epoch record.
 
@@ -901,7 +909,7 @@ critical availability depends on the domain authority refreshing it.
 | Device message, per device reader | permit digest | 2 permits and 2 acknowledgement outcomes (4) |
 
 Not per message: working key issued or retired (generation); enrollment (boot
-and key); roster and recovery change (version); clock refusal and ordinary
+and key); roster and recovery change (version; each submitted, cancelled, effective or refused recovery, each accepted or refused roster, and each refused approval answer is a chain entry of its own); clock refusal and ordinary
 refusals (aggregated).
 
 Every conditional path is either a row above or a refusal aggregate; none is
