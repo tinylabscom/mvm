@@ -770,7 +770,7 @@ mod tests {
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "trap '' TERM; : > '{}'; while :; do sleep 1; done",
+                "trap '' TERM; : > '{}'; exec sleep 30",
                 ready.display()
             ))
             .spawn()
