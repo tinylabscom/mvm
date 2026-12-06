@@ -113,6 +113,17 @@ impl LocalBackend {
         }
     }
 
+    /// Client over a caller-configured mock backend.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_mock(mock: mvm_runtime::MockBackend) -> Self {
+        Self {
+            backend: AnyBackend::Mock(mock),
+            secret_service: None,
+            command_starter: std::sync::Arc::new(crate::launch::detached::GuestAgentStarter),
+        }
+    }
+
     /// Client bound to the backend that actually started `vm`, falling back to
     /// the host default when the VM has left no marker.
     ///
@@ -770,20 +781,53 @@ impl LocalBackend {
 
     /// Stop while the caller retains the machine's lifecycle transition.
     ///
-    /// An automatic restart supplies the exact authenticated instance; a
-    /// mismatch refuses before helpers, volume leases or successor state change.
+    /// `expected` says only which instance is meant: a mismatch refuses before
+    /// helpers, volume leases or successor state change. It asks nothing less
+    /// of the guest, which must acknowledge its flush as for any other stop.
     pub fn stop_machine_in_lifecycle(
         &self,
         id: &MachineId,
         lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
         expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
     ) -> Result<()> {
+        self.stop_instance_in_lifecycle(
+            id,
+            lifecycle,
+            expected,
+            mvm_runtime::workload_runner::GuestFlush::Required,
+        )
+    }
+
+    /// Stop the instance a health probe found unresponsive, so it can be
+    /// restarted. Its agent may be what stopped answering, so the flush is
+    /// asked for but a guest that cannot acknowledge it is stopped anyway.
+    pub fn stop_unresponsive_machine_in_lifecycle(
+        &self,
+        id: &MachineId,
+        lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
+        unresponsive: &mvm_core::protocol::hvf_control::HvfInstance,
+    ) -> Result<()> {
+        self.stop_instance_in_lifecycle(
+            id,
+            lifecycle,
+            Some(unresponsive),
+            mvm_runtime::workload_runner::GuestFlush::BestEffort,
+        )
+    }
+
+    fn stop_instance_in_lifecycle(
+        &self,
+        id: &MachineId,
+        lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
+        expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
+        flush: mvm_runtime::workload_runner::GuestFlush,
+    ) -> Result<()> {
         lifecycle.require_name(&id.0).map_err(backend_err)?;
         if let Some(expected) = expected
             && expected.vm_id != id.0
         {
             return Err(backend_err(
-                "health restart instance names a different machine",
+                "the expected instance names a different machine",
             ));
         }
         self.stop_in_lifecycle_with(
@@ -791,12 +835,7 @@ impl LocalBackend {
             lifecycle,
             expected.is_none(),
             |backend, vid| match expected {
-                // A health restart recovers a guest whose agent stopped
-                // answering; requiring its flush would leave it running.
-                Some(expected) => backend.stop_hvf_instance(
-                    expected,
-                    mvm_runtime::workload_runner::GuestFlush::BestEffort,
-                ),
+                Some(expected) => backend.stop_hvf_instance(expected, flush),
                 None => backend.stop(vid),
             },
         )

@@ -73,6 +73,9 @@ pub struct MockBackend {
     supports_standby: bool,
     /// Test knob: make `stop` fail, to exercise error-surfacing paths.
     fail_stop: bool,
+    /// Test knob: the guest cannot acknowledge a stop-time flush, so a stop
+    /// that requires one is refused.
+    unflushable_guest: bool,
     /// Test knob: make `spawn_standby` fail even when `supports_standby` is
     /// set, so a warm-pool caller's failure-counting path is exercisable
     /// against the same hermetic double the success path uses.
@@ -237,6 +240,28 @@ impl MockBackend {
     pub fn with_failing_stop(mut self) -> Self {
         self.fail_stop = true;
         self
+    }
+
+    /// Test builder: a guest whose agent cannot answer the stop-time flush.
+    pub fn with_unflushable_guest(mut self) -> Self {
+        self.unflushable_guest = true;
+        self
+    }
+
+    /// Stop the instance `expected` names the way a runner does: a guest that
+    /// cannot flush refuses a stop that requires its acknowledgement.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn stop_instance(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+        flush: crate::workload_runner::GuestFlush,
+    ) -> Result<()> {
+        let id = VmId(expected.vm_id.clone());
+        match flush {
+            crate::workload_runner::GuestFlush::Required => VmBackend::stop(self, &id),
+            crate::workload_runner::GuestFlush::BestEffort
+            | crate::workload_runner::GuestFlush::Skip => self.stop_recorded(&id, None),
+        }
     }
 
     /// Test builder: make every `spawn_standby` return a `SpawnFailed` error
@@ -547,6 +572,13 @@ impl VmBackend for MockBackend {
     }
 
     fn stop(&self, id: &VmId) -> Result<()> {
+        if self.unflushable_guest {
+            bail!("mock guest did not acknowledge the stop-time filesystem flush");
+        }
+        self.stop_recorded(id, None)
+    }
+
+    fn abort_start(&self, id: &VmId) -> Result<()> {
         self.stop_recorded(id, None)
     }
 

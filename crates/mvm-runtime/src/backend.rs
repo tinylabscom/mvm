@@ -1113,6 +1113,8 @@ impl AnyBackend {
         match self {
             Self::Hvf(runner) => runner.stop_hvf_instance(expected, flush).map(Some),
             Self::AppleContainer(backend) => backend.stop_hvf_instance(expected, flush).map(Some),
+            #[cfg(feature = "test-support")]
+            Self::Mock(backend) => backend.stop_instance(expected, flush).map(|()| None),
             _ => {
                 anyhow::bail!("health restart cancelled: backend has no authenticated HVF instance")
             }
