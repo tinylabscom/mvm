@@ -1446,9 +1446,10 @@ is on its volume before the VM goes. It then confirms the supervisor's actual
 process exit and successful finalization before cleanup.
 
 On HVF `machine stop` refuses, exits non-zero and releases nothing when it
-cannot prove the stop is safe. The machine, its helpers, its console, its
-volume leases and its runtime and session evidence all stay as they were. It
-refuses when:
+cannot prove the stop is safe. A refusal releases no helper and no volume
+lease and deletes no retained evidence; readiness and audit records may change,
+and for an unpinned attach the error may end the console follower. It refuses
+when:
 
 - the guest does not acknowledge the flush in time, or refuses it;
 - the guest is still applying its activation, cannot read its own activation
@@ -1470,6 +1471,10 @@ refuses when:
 Firecracker asks for the same flush and judges the guest's answer the same
 way, including the bare `NotActivated` case.
 
+`machine stop --all` reports and refuses per machine and is not transactional:
+some machines may stop while others refuse, and the command exits non-zero if
+any refused.
+
 A refused stop is safe to repeat: fix what the error names and run
 `machine stop` again. When the guest cannot be made to answer,
 `machine quarantine <name>` is the containment route. It records the
@@ -1482,7 +1487,8 @@ for the same reason, the workload stays quarantined, and the error says so.
 When the supervisor's signed finalization for exactly this boot is on disk, the
 guest has already stopped for good: `machine stop` skips the flush, reports
 `machine <name> is already stopped`, cleans up and exits 0, so repeating a stop
-is safe. Older HVF instances without this control protocol require separate
+is safe. That holds only when no retained kernel generation still needs an
+observed exit; when one does, the stop refuses with everything intact. Older HVF instances without this control protocol require separate
 operator recovery; there is no PID-based stop fallback. An owned launch can
 prove its normal exit after its endpoint closes; a later detached client
 cannot reconstruct that proof from a PID file.
