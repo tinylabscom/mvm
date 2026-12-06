@@ -124,8 +124,8 @@ mvmctl machine fork alpine-dev --branch feature-x
 mvmctl machine restore ckpt-alpine-dev-1720000000 --as alpine-dev-from-checkpoint
 ```
 
-For explicit control over class selection or same-identity restore, the
-lower-level `machine checkpoint` surface remains available.
+For explicit control over class selection, the lower-level `machine checkpoint`
+surface remains available.
 
 ## Read This Before Depending On A Capability
 

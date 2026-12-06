@@ -2270,8 +2270,45 @@ into a fresh child VM. Both capture/branch through the consolidated
 `VmBackend`/checkpoint seam and deliver a new identity, authority, and
 per-instance secrets; the parent carries no workload authority into the child.
 Use `--as <name>` for an explicit child name or `--branch <slug>` for an
-auto-generated dev-sandbox name. The lower-level `machine checkpoint fork` and
-`machine checkpoint restore` surfaces remain available for power users.
+auto-generated dev-sandbox name. A `vm_full` fork is refused while the parent
+machine has a plan on record other than the one the checkpoint was captured
+under, which is the case once it has been relaunched; fork a checkpoint of its
+current launch instead. That comparison, the check for dropped secrets and the
+inherited bundle pin all read the parent's plan on record: when there is none,
+as after the parent machine has been removed, such a fork is admitted without
+them and the child inherits no bundle pin, while a quarantined or replaced
+parent is still refused. A `vm_full` fork reports success, and records the
+child, only after the child's guest confirms it rotated its identity and
+resynced its clock; a child that does not is stopped. The child's vCPUs run
+before that confirmation. A fork interrupted by Ctrl-C, SIGTERM or SIGHUP
+before its child is confirmed starts nothing more, stops what it started and
+records a `resume_refused` entry in the local audit log saying what it could
+confirm. An interrupt after that confirmation lets the fork finish its records,
+and `mvmctl` still exits with 128 plus the signal. A second signal, or sixty
+seconds without the fork finishing, ends `mvmctl` at once and leaves the rest
+to reconcile; on that path the child's host-budget hold stays charged. A fork
+interrupted before its restored child is confirmed running leaves a mark that
+blocks a launch under that name for ten minutes even when nothing is alive,
+after which reconcile retires it. A fork that fails while restoring or recording its child removes
+the saved memory and device state in the child's state directory, whether or
+not the child's stop is confirmed, so the parent's memory is not left on disk.
+A fork that fails after that and a reconcile pass remove them only once the stop
+is confirmed. A child whose VMM no longer
+answers its control channel is not force-killed: the failure is reported as
+unconfirmed, the child is marked unconfirmed so that reconcile tries again,
+and its host-budget hold is kept, also after a later pass confirms the stop.
+Once the process is gone and ten minutes have passed since it was marked,
+reconcile removes the mark and any saved memory still there. A launch or a fork
+under that name is refused while the child runs, and for ten minutes while the
+mark may still cover a VMM that is starting; after that it removes the mark and
+the saved memory itself. An interrupted fork whose child is confirmed gone
+releases its host-budget hold. If `mvmctl` is killed outright, is interrupted
+twice or crashes, or a stop cannot be confirmed, the child can keep running
+until the reconcile pass of a later state-touching command finds it unconfirmed
+and stops it, and a hold left while the child was being started stays charged.
+The lower-level `machine checkpoint fork` surface remains available for power
+users; `machine checkpoint restore` (into the original machine) is refused for
+now.
 
 ## Sandbox State
 
@@ -2301,7 +2338,7 @@ silently selecting a weaker tier.
 | Command                                                                                      | Description                                                                                                                                                                                                                                                                   |
 | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mvmctl machine checkpoint create <name> [--class fs-quick\|vm-full] [--tag <tag>] [--json]` | Capture a checkpoint. `--class vm-full` saves full machine state (memory + disk) via HVF's `saveMachineStateToURL`. Records content hash in the audit chain.                                                                                                                  |
-| `mvmctl machine checkpoint restore <checkpoint> [--json]`                                    | Restore a previously created `vm_full` checkpoint into the original VM identity. Re-hashes content against the recorded metadata before loading.                                                                                                                              |
+| `mvmctl machine checkpoint restore <checkpoint> [--json]`                                    | Refused for now: restoring a `vm_full` checkpoint into its original machine would skip admission and reseed. Fork it instead.                                                                                                                                                 |
 | `mvmctl machine checkpoint fork <checkpoint> [--new-id <name>] [--boot] [--json]`            | Restore a checkpoint into a new VM identity (new name, separate audit lineage). `vm_full` forks auto-boot; `fs_quick` forks boot only with `--boot`.                                                                                                                          |
 | `mvmctl machine checkpoint ls [--json]`                                                      | List checkpoints.                                                                                                                                                                                                                                                             |
 | `mvmctl machine checkpoint diff <a> <b> [--json]`                                            | Compare two checkpoint metadata/content manifests.                                                                                                                                                                                                                            |
