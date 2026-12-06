@@ -829,7 +829,8 @@ both.
   as ADR-064 section 5 allows (across hosts, its lease has lapsed), the gate
   moves the epoch, the old permits die, then the promoted copy may receive
   permits.
-- Eligibility to be carried, following ADR-064 section 5: a call needs its core
+- Eligibility to be carried. For a call this follows ADR-064 section 5; the cast
+  rule is this contract's own, scoped to V3, and ADR-064 does not require it: a call needs its core
   (bit 1, which implies safe to repeat), the capability and the signed plan to
   allow it (ADR-057 D4); a cast needs the same three and is safe to repeat. A
   reply or result part is never carried: one leased, held or awaiting at takeover
