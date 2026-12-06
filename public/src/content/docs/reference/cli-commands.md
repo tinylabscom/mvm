@@ -2289,7 +2289,10 @@ seconds without the fork finishing, ends `mvmctl` at once and leaves the rest
 to reconcile; on that path the child's host-budget hold stays charged. A fork
 interrupted before its restored child is confirmed running leaves a mark that
 blocks a launch under that name for ten minutes even when nothing is alive,
-after which reconcile retires it. A fork that fails while restoring or recording its child removes
+after which reconcile retires it. The same holds for a fork whose restore
+failed (without an interrupt) after its VMM was killed before publishing its
+pid: a second fork or a cold start under the name is refused for about ten
+minutes. A fork that fails while restoring or recording its child removes
 the saved memory and device state in the child's state directory, whether or
 not the child's stop is confirmed, so the parent's memory is not left on disk.
 A fork that fails after that and a reconcile pass remove them only once the stop

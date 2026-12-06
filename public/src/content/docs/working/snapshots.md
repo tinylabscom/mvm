@@ -155,8 +155,10 @@ What a refusal does and does not undo:
 - **It cannot reach the host over a channel it dials during that window.** The
   routes to the per-VM network endpoint, the broker and any other service the
   host bridges for the guest are moved aside before the restore and put back
-  only once the guest's admission is recorded; a refused or interrupted resume
-  leaves them aside. This covers a sealed `resume`, not `resume --warm`. The
+  only once the guest's admission is recorded; a resume refused after its
+  snapshot was loaded leaves them aside, and one refused before any load puts
+  them back. This covers the bridged services of a sealed `resume`, not
+  `resume --warm`, and not the workload-exit capture listener. The
   channels the host dials into the guest, the reseed exchange among them, stay
   open.
 - **An admitted guest also runs briefly on the old state**, between its vCPUs

@@ -538,8 +538,8 @@ plan's unit and epoch or is refused:
 - A warm claim of a resident HVF standby: the standby's supervisor, which
   booted with no plan, starts it from the claiming plan carried in the signed
   handoff, before the claim commits; a timer it cannot start fails the claim.
-- A same-identity restore of a checkpoint: refused for every machine, so none
-  starts without a plan to hold its deadline.
+- A same-identity restore of a checkpoint: refused, so a checkpoint restore
+  never starts a machine without a plan to hold its deadline.
 - A pause on HVF leaves the supervisor running, so a paused unit that misses
   its deadline is fenced like any other silent unit.
 

@@ -161,9 +161,22 @@ pub fn wait_released(bound: Duration) -> bool {
 mod tests {
     use super::*;
 
+    /// The registry is process-wide; each test holds this and starts from a
+    /// clean one, so they hold under plain `cargo test` as under nextest.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn isolated() -> MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut registry = registry();
+        registry.owners.clear();
+        registry.delivered = 0;
+        guard
+    }
+
     /// Guards dropped out of order leave the thread owning nothing stale.
     #[test]
     fn guards_dropped_out_of_order_restore_a_sane_state() {
+        let _serial = isolated();
         let outer = own();
         let inner = own();
         drop(outer);
@@ -174,9 +187,10 @@ mod tests {
         assert!(!wait_released(Duration::ZERO));
     }
 
-    /// One test: [`request`] reaches every owner in the process.
+    /// [`request`] reaches every owner in the process, and no thread without one.
     #[test]
     fn a_request_reaches_owners_and_nothing_else() {
+        let _serial = isolated();
         assert!(!request(2), "nobody to wait for");
         assert_eq!(delivered(), Some(2), "but the signal was still delivered");
         requester()(2);

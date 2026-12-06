@@ -38,7 +38,7 @@ impl HeldGuestDials {
     }
 
     /// Give the guest its channels back.
-    pub fn release(self) -> Result<()> {
+    pub fn release(&self) -> Result<()> {
         move_links(&self.runtime_dir, |name| {
             name.strip_suffix(HELD_SUFFIX)
                 .filter(|link| is_guest_dial_name(link))

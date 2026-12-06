@@ -564,7 +564,7 @@ pub fn verify_and_resume_from_dir<IO: SnapshotIO + ?Sized>(
             &io.runtime_artifacts()?,
         )
     })
-    .map_err(LoadBegan)?;
+    .map_err(LoadBegan::new)?;
     Ok(sidecar)
 }
 
@@ -573,6 +573,18 @@ pub fn verify_and_resume_from_dir<IO: SnapshotIO + ?Sized>(
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct LoadBegan(anyhow::Error);
+
+impl LoadBegan {
+    /// Mark `error` as one that ended a restore from its load onwards.
+    pub fn new(error: anyhow::Error) -> Self {
+        Self(error)
+    }
+
+    /// The failure the restore ended in.
+    pub fn inner(&self) -> &anyhow::Error {
+        &self.0
+    }
+}
 
 /// Load a sealed snapshot at `dir` into a fresh VMM, then run the no-NIC
 /// device-model guard strictly between load and resume — resuming vCPUs only

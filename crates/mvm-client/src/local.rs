@@ -284,6 +284,14 @@ fn resume_sealed<S: PostRestoreSignal + Send + 'static>(
     // epoch is below the persisted high-water mark before restoring anything.
     // Called unchanged — this is the security property of resume.
     let restored = verify_and_resume(name, io);
+    // Refused before any VMM was loaded, so no guest ran: its channels go back.
+    if restored
+        .as_ref()
+        .is_err_and(|error| error.downcast_ref::<LoadBegan>().is_none())
+        && let Err(error) = channels.release()
+    {
+        tracing::warn!(vm = %name, error = %format!("{error:#}"), "could not restore the guest's channels");
+    }
     if cancel::requested().is_some() {
         return Err(cancel_resume(name, Some(restored.map(drop)), || {
             io.teardown_paused()
@@ -417,6 +425,15 @@ fn admit_resumed_guest<S: PostRestoreSignal + Send + 'static>(
 /// The reason audited for a resume interrupted before its admission.
 const INTERRUPTED_RESUME: &str = "the resume was interrupted before the guest was admitted";
 
+/// Whether `error` is the cancellation itself, also inside a [`LoadBegan`].
+fn is_cancelled(error: &anyhow::Error) -> bool {
+    let bare = |error: &anyhow::Error| error.chain().any(|link| link.is::<cancel::Cancelled>());
+    bare(error)
+        || error
+            .downcast_ref::<LoadBegan>()
+            .is_some_and(|began| bare(began.inner()))
+}
+
 /// Settle a resume that observed an interrupt before or around its restore;
 /// `restored` is how the restore ended, if it started. Until its load began
 /// nothing acted on a VMM; from there on `stop` ends what it started and says
@@ -432,7 +449,7 @@ fn cancel_resume(
     });
     let failure = restored
         .and_then(std::result::Result::err)
-        .filter(|error| !error.root_cause().is::<cancel::Cancelled>());
+        .filter(|error| !is_cancelled(error));
     let why = match failure {
         Some(error) => format!("{INTERRUPTED_RESUME}; the restore also failed ({error:#})"),
         None => INTERRUPTED_RESUME.to_string(),
@@ -1939,6 +1956,41 @@ mod tests {
                 "{at:?}: {log}"
             );
         }
+    }
+
+    /// Channels held for a resume that is refused before anything loads go back.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn a_resume_stopped_before_any_load_gives_its_channels_back() {
+        let _data = IsolatedDataDir::new();
+        for (name, interrupt) in [("vm-held-cut", true), ("vm-held-refused", false)] {
+            let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+            let link = sealed_with_egress(name, &canned);
+            let _owner = cancel::own();
+            if interrupt {
+                cancel::requester()(libc::SIGINT);
+            } else {
+                // The sealed snapshot is gone: refused before the load.
+                std::fs::remove_dir_all(mvm_runtime::vm::instance_snapshot::snapshot_dir(name))
+                    .unwrap();
+            }
+            resume_sealed(name, &canned, Guest::Reseeded, QUICK, &Default::default())
+                .expect_err(name);
+            assert!(!canned.calls().contains(&"load_paused"), "{name}");
+            assert!(link.is_symlink(), "{name}: the dial link is back");
+        }
+    }
+
+    /// A cancellation inside a load marker is still a cancellation.
+    #[test]
+    fn a_cancellation_inside_a_load_marker_is_still_one() {
+        let error = anyhow::Error::new(LoadBegan::new(anyhow::Error::new(cancel::Cancelled {
+            signal: 2,
+        })));
+        assert!(is_cancelled(&error));
+        assert!(!is_cancelled(&anyhow::Error::new(LoadBegan::new(
+            anyhow::anyhow!("x")
+        ))));
     }
 
     #[test]
