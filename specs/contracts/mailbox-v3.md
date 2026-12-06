@@ -182,6 +182,58 @@ attested enrollment is built and witnessed on real hardware.
   types, suites, algorithms, reason codes or reserved bits are refused.
 - Every length is checked against its bound before allocation.
 - Times are milliseconds since the Unix epoch, in 8 bytes.
+- A nonce in a request or statement is 32 bytes, like an identifier. Only the
+  body's AEAD nonce is 12 bytes.
+- A record's maximum in the table of record types covers the whole record: the
+  common prefix, every field and the signature.
+- A lock list is ordered by (principal, role, key identifier). A required reader
+  is covered when a lock names the same principal and the same role; a standby
+  lock for a listed active principal names the standby role.
+- Bounds on lists: suites 1 to 8; caller readers in a permit 0 to 18; content
+  types 1 to 32; revocation IDs 0 to 64, ascending by value; directory entries 1
+  to 18; devices 0 to 16; a result manifest holds exactly one commitment per
+  part.
+- The receipt's readers-present set is 3 bytes: bit 0 is the most significant
+  bit of the first byte and stands for the first reader in core list order. Bits
+  past the reader count must be zero.
+- The padded body size is the smallest power of two from 1 KiB to 2 MiB that
+  holds the plaintext. Any other size is refused.
+- A reader lock's boot is absent exactly when its role is keeper or
+  investigator, and present for every other role.
+- Value relations a decoder refuses: a permit's deadline is after its issued
+  time; a certificate expires after its not-before time; a revocation snapshot
+  expires after it is issued; a recovery takes effect after it started; an owner
+  recovery names a new owner different from the old; attempts in a permit and in
+  a capability are 1 to 8; a capability's minimum epoch is not above its maximum
+  and its expiry is after its not-before time; a capability's maximum padded
+  body size is a power of two from 1 KiB to 2 MiB.
+- The envelope maximum is 2,202,010 bytes. A manifest carries the common prefix
+  (type 12) and is unsigned. The digest of an unsigned record is the SHA-256 of
+  all its bytes.
+- Directory entries ascend by (principal, role). Content types and revocation
+  IDs ascend bytewise.
+- In every set of operations, kinds, classes and rights, bit n has the value
+  1 << n. Only the receipt's readers-present set numbers from the most
+  significant bit.
+- The encapsulated key in a lock or a challenge is exactly 1,120 bytes.
+- A supported-suites list advertises: unknown values in it are kept. Refusing
+  unknown suites applies only to the suite in the common prefix.
+- Cross-field rules: result part 0 carries no part-0 digest, and later parts
+  carry one; a reply digest is present exactly for the replied outcome; caller
+  readers are empty unless a reply is allowed. A decoder does not forbid
+  in-reply-to or return mailbox on other kinds; policy checks their meaning.
+- Strict signature verification refuses a small-order public key, a small-order
+  R and a non-canonical S.
+- A decoder looking at a receipt alone cannot check unused readers-present bits;
+  the caller holding the core checks them. Content-type bytes are 0x20 to 0x7e.
+  Whether a priority fits a class is policy's check, not the decoder's.
+- A receipt's standby-absent byte and a permit's handover byte are 0 or 1; any
+  other value is refused. A receipt's hosts-holding byte accepts any value, and
+  policy checks it against the tier. An enrollment's attestation type is any
+  2-byte value, kept opaque and never trusted by the decoder. A result's part
+  count is 1 to 256 and counts the data parts only; part 0 is the manifest, so
+  a part number runs from 0 to the count, and the manifest holds one commitment
+  for each of parts 1 to the count.
 
 ### Common prefix and signatures
 
@@ -233,19 +285,31 @@ audited, and `x-wing` states that it matches draft 06, so its combiner must be
 checked against draft 11's vectors. Fallback: assemble the combiner over
 `libcrux-ml-kem`, which carries more `unsafe` code.
 
-Checked on 2026-12-05: draft 11 (23 September 2026) is the latest revision. Its
-first test vector (seed, encapsulation seed, shared secret) is identical to the
-one in `x-wing` 0.1.1's test file, and that crate's own known-answer test passes
-on all three vectors in it. The remaining two vectors of the draft's file were
-not compared with the crate's, and the draft's change log was only partly read:
-a later revision changes how many bits are requested from SHAKE-256, which the
-crate's passing vectors suggest does not alter the output. Compare all three
-vectors byte for byte, and read the full change log, before adopting.
+Checked on 2026-12-05: draft 11 (23 September 2026) is the latest revision. All
+three test vectors in the draft's text (seed, encapsulation seed, shared secret,
+public key and ciphertext, every byte) equal the vectors in `x-wing` 0.1.1's
+test file, and that crate's own known-answer test passes on them. The draft's
+full change log since revision 06 holds notation and encoding changes only: it
+requests bits instead of bytes from SHAKE-256, adds an ASN.1 module and fixes a
+PEM header. The combiner (SHA3-256 over the ML-KEM secret, X25519 secret, X25519
+ciphertext, X25519 public key and the 6-byte label `5c2e2f2f5e5c`) is
+unchanged. The comparison used a script over the draft's text and the draft
+repository's vector file as fetched on that date.
 
-Gate: adoption still needs the draft 11 vectors compared in full, a
-constant-time and implicit-rejection check on the wasm build, and review by a
-cryptographer of how the protocol binds the output. The security posture document must be rewritten
-when the dependency lands, or the post-quantum claims check fails.
+Implicit rejection checked on 2026-12-05, natively and on `wasm32-wasip1` under
+a wasm runtime: for each of the three vectors, ciphertexts with one bit flipped
+at seven positions (both key-agreement parts) decapsulate without an error to a
+32-byte secret that is deterministic, differs from the real secret and differs
+from every other corruption. In `ml-kem` 0.3.4 the re-encryption comparison and
+the choice between the real and the rejection secret use constant-time
+operations (`ct_eq`, `ct_select` in `decapsulation_key.rs`). That is a reading
+of the source, not a timing measurement, and a wasm engine compiles to native
+code that may not keep it.
+
+Gate: adoption still needs a timing check or a cryptographer's statement for
+the wasm build, and review by a cryptographer of how the protocol binds the
+output. The security posture document must be rewritten when the dependency
+lands, or the post-quantum claims check fails.
 
 ### Records
 
