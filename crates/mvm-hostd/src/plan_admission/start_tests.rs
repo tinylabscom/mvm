@@ -726,6 +726,7 @@ fn owned_entrypoint_refuses_a_mock_without_spending_or_losing_admission() {
         &mut admitted,
         &mut config,
         None,
+        None,
         &mut built,
         &mut runtime,
     )
@@ -743,6 +744,49 @@ fn owned_entrypoint_refuses_a_mock_without_spending_or_losing_admission() {
     })
     .expect("pre-dispatch refusal must not spend the original admission");
     assert_eq!(started.vm_id.0, "owned-refuses-mock");
+}
+
+#[test]
+fn owned_entrypoint_requires_no_endpoint_journal_before_spending_or_activating() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
+    let mut config = VmStartConfig {
+        name: "owned-journal-required".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let mut admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Prod, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("admitted before the required readiness check");
+    let original_id = admitted.plan_id().clone();
+    let (mut built, mut runtime) = (None, None);
+    let error = start_owned_entrypoint(
+        &backend,
+        &mut admitted,
+        &mut config,
+        None,
+        None,
+        &mut built,
+        &mut runtime,
+    )
+    .expect_err("missing journal must refuse the owned boot");
+    assert!(
+        format!("{error:#}").contains("no audit emitter"),
+        "{error:#}"
+    );
+    assert_eq!(admitted.plan_id(), &original_id);
+    assert!(
+        !admitted.dispatched,
+        "a refused boot keeps its one-use authority"
+    );
+    assert!(runtime.is_none(), "no native child may be activated");
 }
 
 fn owned_hvf_admission(name: &str, keys: &std::path::Path) -> (VmStartConfig, AdmittedPlan) {
@@ -770,8 +814,16 @@ fn start_owned_without_images(
 ) -> anyhow::Error {
     let backend = mvm_runtime::AnyBackend::from_hypervisor("hvf");
     let (mut built, mut runtime) = (None, None);
-    let error = start_owned_entrypoint(&backend, admitted, config, None, &mut built, &mut runtime)
-        .expect_err("no native images were prepared");
+    let error = start_owned_entrypoint(
+        &backend,
+        admitted,
+        config,
+        None,
+        None,
+        &mut built,
+        &mut runtime,
+    )
+    .expect_err("no native images were prepared");
     assert!(runtime.is_none(), "{error:#}");
     error
 }
@@ -1574,7 +1626,7 @@ fn a_warm_claim_under_a_host_budget_spends_the_hold_it_later_charges() {
         preloaded_child_lifecycle: None,
     };
     let handle = selected_parent_handle(&parent_checkpoint);
-    let claimed = claim_cli_transient(&backend, admitted, config, None, &ctx, &handle)
+    let claimed = claim_cli_transient(&backend, admitted, config, None, None, &ctx, &handle)
         .expect("mock warm claim");
     let WarmClaimDispatch::Claimed(owned) = claimed else {
         panic!("the mock claim was lost");
@@ -1643,12 +1695,23 @@ fn lost_reservation_then_cold_dispatch(home: &std::path::Path) {
         |_| Ok(None),
         |_, runtime| {
             assert!(runtime.is_none(), "fixture has no selected release runtime");
-            Ok(persistent_boundary_admission(
-                name,
-                &backend,
-                keys.path(),
+            let admitted = admit_for_run(
+                &fixture_input(name),
+                &SystemClock,
+                &InMemoryNonceLedger::new(),
+                Some(keys.path()),
+                None,
+                RunPosture::on_backend(Variant::Prod, backend.kind()),
+            )?;
+            let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+                SigningKey::from_bytes(&[42; 32]),
                 audit.path(),
-            ))
+            )?;
+            Ok(LaunchAdmission {
+                admitted,
+                emitter,
+                continuation: (),
+            })
         },
     )
     .expect("prepare CLI cold");
@@ -1688,6 +1751,16 @@ fn lost_reservation_then_cold_dispatch(home: &std::path::Path) {
     assert_eq!(
         started.expect("restored capability cold-dispatches").0,
         name
+    );
+    let chain = std::fs::read_to_string(audit.path().join("local.jsonl"))
+        .expect("warm attempt and cold fallback share the journal");
+    assert_eq!(chain.matches("audit.journal.ready").count(), 2, "{chain}");
+    assert!(
+        chain
+            .lines()
+            .filter(|line| line.contains("audit.journal.ready"))
+            .all(|line| line.contains(&plan_id.0)),
+        "{chain}"
     );
     backend
         .stop(&VmId(name.into()))
@@ -3658,6 +3731,251 @@ fn a_best_effort_admission_record_does_not_stop_the_boot() {
 }
 
 #[test]
+fn no_endpoint_required_readiness_is_plan_and_epoch_bound() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("mock");
+    let config = VmStartConfig {
+        name: "journal-ready".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Prod, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("one admission");
+    let audit_dir = dir.path().join("audit");
+    let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+        SigningKey::from_bytes(&[45; 32]),
+        &audit_dir,
+    )
+    .unwrap();
+    crate::audit::durability::record_admission(
+        Some(&emitter),
+        admitted.plan(),
+        admitted.signer_id(),
+        crate::audit::durability::AuditDurability::Required,
+    )
+    .unwrap();
+    let expected_plan_id = admitted.plan_id().clone();
+    let expected_epoch = admitted.plan().execution_epoch.to_string();
+    start_admitted(StartAdmittedParams {
+        backend: &backend,
+        admitted,
+        config,
+        emitter: Some(&emitter),
+        assurance: None,
+    })
+    .expect("boot after durable readiness append");
+    let entries = crate::audit::audit_file::verify_audit_chain_entries(
+        &audit_dir.join("local.jsonl"),
+        &emitter.verifying_key(),
+    )
+    .unwrap();
+    let ready: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.event == "audit.journal.ready")
+        .collect();
+    assert_eq!(ready.len(), 1, "{entries:?}");
+    assert_eq!(ready[0].plan_id, expected_plan_id);
+    assert_eq!(ready[0].labels["execution_epoch"], expected_epoch);
+}
+
+#[test]
+fn no_endpoint_required_readiness_refuses_missing_or_failed_emitter_before_boot() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("mock");
+    let config = VmStartConfig {
+        name: "journal-refused".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    for missing in [true, false] {
+        let admitted = admit_for_run(
+            &fixture_input(&config.name),
+            &SystemClock,
+            &InMemoryNonceLedger::new(),
+            Some(dir.path()),
+            None,
+            RunPosture::on_backend(Variant::Prod, backend.kind()).with_runtime(Some(&config)),
+        )
+        .expect("one admission");
+        let audit_dir = dir.path().join("audit");
+        let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+            SigningKey::from_bytes(&[45; 32]),
+            &audit_dir,
+        )
+        .unwrap();
+        if !missing {
+            crate::audit::durability::record_admission(
+                Some(&emitter),
+                admitted.plan(),
+                admitted.signer_id(),
+                crate::audit::durability::AuditDurability::Required,
+            )
+            .expect("admission was durable before the journal became unavailable");
+            std::fs::rename(
+                audit_dir.join("local.jsonl"),
+                audit_dir.join("prior-admission.jsonl"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(audit_dir.join("local.jsonl")).unwrap();
+        }
+        let err = start_admitted(StartAdmittedParams {
+            backend: &backend,
+            admitted,
+            config: config.clone(),
+            emitter: (!missing).then_some(&emitter),
+            assurance: None,
+        })
+        .expect_err("required posture must refuse");
+        assert!(format!("{err:#}").contains("journal"), "{err:#}");
+        assert!(backend.list().unwrap().is_empty());
+        if !missing {
+            std::fs::remove_dir(audit_dir.join("local.jsonl")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn no_endpoint_readiness_refuses_an_open_audit_batch_before_boot() {
+    let (_env, _home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("mock");
+    let config = VmStartConfig {
+        name: "journal-batch-open".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Prod, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("one admission");
+    let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+        SigningKey::from_bytes(&[45; 32]),
+        &dir.path().join("audit"),
+    )
+    .unwrap();
+    let error = emitter
+        .batched(|| {
+            start_admitted(StartAdmittedParams {
+                backend: &backend,
+                admitted,
+                config,
+                emitter: Some(&emitter),
+                assurance: None,
+            })
+            .map(|_| ())
+        })
+        .expect_err("a deferred readiness write cannot authorize boot");
+    assert!(
+        format!("{error:#}").contains("nested atomic durability batches"),
+        "{error:#}"
+    );
+    assert!(backend.list().unwrap().is_empty(), "no VM was dispatched");
+}
+
+#[test]
+fn no_endpoint_warm_claim_refuses_failed_journal_before_fork() {
+    let (_env, home) = host_with_ceiling(Default::default());
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mvm_runtime::AnyBackend::from_hypervisor("mock");
+    let config = VmStartConfig {
+        name: "img".into(),
+        rootfs_path: "/store/rootfs.ext4".into(),
+        ..Default::default()
+    };
+    let admitted = admit_for_run(
+        &fixture_input(&config.name),
+        &SystemClock,
+        &InMemoryNonceLedger::new(),
+        Some(dir.path()),
+        None,
+        RunPosture::on_backend(Variant::Prod, backend.kind()).with_runtime(Some(&config)),
+    )
+    .expect("one admission");
+    let audit_dir = dir.path().join("audit");
+    let emitter = crate::audit::emitter::AuditEmitter::with_dir(
+        SigningKey::from_bytes(&[45; 32]),
+        &audit_dir,
+    )
+    .unwrap();
+    crate::audit::durability::record_admission(
+        Some(&emitter),
+        admitted.plan(),
+        admitted.signer_id(),
+        crate::audit::durability::AuditDurability::Required,
+    )
+    .expect("admitted before the journal fails");
+    std::fs::rename(
+        audit_dir.join("local.jsonl"),
+        audit_dir.join("prior-admission.jsonl"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(audit_dir.join("local.jsonl")).unwrap();
+    let pool = mvm_runtime::standby_pool::SupervisorStandbyPool::at(home.path().join("pool"));
+    let checkpoints = mvm_runtime::checkpoint::CheckpointStore::at(home.path().join("checkpoints"));
+    let snapshots = mvm_fs::snapshot_store::FsSnapshotStore::new(home.path().join("snapshots"))
+        .expect("snapshot store");
+    let parent_checkpoint = mvm_core::checkpoint::CheckpointId::new("parent");
+    let registry_path = home.path().join("names.json");
+    let ctx = mvm_runtime::workload_runner::ClaimContext {
+        pool: &pool,
+        checkpoints: &checkpoints,
+        snapshots: &snapshots,
+        anchor: &NoAnchor,
+        parent_checkpoint: &parent_checkpoint,
+        registry_path: &registry_path,
+        grant_issuer: None,
+        preloaded_child_lifecycle: None,
+    };
+    let handle = mvm_core::vm_backend::StandbyHandle {
+        id: "standby-preloaded".into(),
+        template_id: None,
+        control_socket: String::new(),
+        pid: 0,
+        kernel_sha256: String::new(),
+        vcpus: 1,
+        mem_mib: 128,
+        binding_nonce: String::new(),
+        spawned_unix_secs: 0,
+        state: mvm_core::vm_backend::StandbyState::Idle,
+        image_sha256: None,
+        root_strategy: Default::default(),
+        parent_checkpoint: Some(parent_checkpoint.to_string()),
+        preloaded_child_vm_name: Some("vm-preloaded".into()),
+        vsock_egress: false,
+    };
+    let err = claim_cli_transient(
+        &backend,
+        admitted,
+        config,
+        None,
+        Some(&emitter),
+        &ctx,
+        &handle,
+    )
+    .err()
+    .expect("journal failure must refuse warm fork");
+    assert!(
+        format!("{err:#}").contains("journal readiness append"),
+        "{err:#}"
+    );
+    assert!(backend.list().unwrap().is_empty(), "no warm child booted");
+}
+
+#[test]
 fn admit_and_start_refuses_unadmitted_volume_before_boot() {
     use mvm_core::vm_backend::{VmVolume, VmVolumeKind};
     let (_env, _home) = host_with_ceiling(Default::default());
@@ -4080,7 +4398,8 @@ fn a_placed_launch_never_claims_a_warm_standby() {
         preloaded_child_vm_name: Some("vm-preloaded".into()),
         vsock_egress: false,
     };
-    let Err(error) = claim_cli_transient(&backend, admitted, config, None, &ctx, &handle) else {
+    let Err(error) = claim_cli_transient(&backend, admitted, config, None, None, &ctx, &handle)
+    else {
         panic!("a placed launch claimed a warm standby");
     };
     assert!(

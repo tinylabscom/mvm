@@ -369,6 +369,20 @@ standby, or `mode=cold` with a `cold_reason` of `no_standby_ready`, `named`,
 An admission writes its burst of entries and syncs them once before the boot
 proceeds.
 
+For a sealed production or signed-release workload without a serving native
+network endpoint, the host also appends a plan- and epoch-bound
+`audit.journal.ready` record before cold boot or warm activation. On actor
+launches this precedes the final caller `before_dispatch` gate: the record
+attests journal readiness, not that every later launch check passed. A failed
+required append refuses dispatch. Native endpoint paths use the serving
+endpoint's bound sink to probe the journal before it reports ready; portable
+backends get the host append rather than borrowing that native path.
+Development admission remains best-effort. Neither readiness probe proves
+that later writes will succeed or that an audit failure will stop the VM.
+The required append also syncs the journal's directory and its ancestors;
+production launch refuses if the host cannot open an ancestor for that sync.
+Provision `MVM_HOME` under directories the invoking user can open and sync.
+
 This is deliberately not "fsync every entry". Measured on 1 KiB appends:
 
 | Host                       | Append only | Append + fsync |

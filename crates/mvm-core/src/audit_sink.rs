@@ -105,7 +105,9 @@ pub trait AuditSink: Send + Sync {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditHealth {
+    /// Consecutive failed journal writes; other incomplete evidence leaves this unchanged.
     pub consecutive_write_failures: u64,
+    /// Refused records or unknown evidence, including non-journal failures.
     pub write_failures: u64,
     pub denials_suppressed: u64,
 }
@@ -116,9 +118,14 @@ impl AuditHealth {
         self.consecutive_write_failures = 0;
     }
 
-    /// Record a missing decision without allowing counters to wrap to healthy.
+    /// Record a failed journal write without allowing counters to wrap to healthy.
     pub fn record_failure(&mut self) {
         self.consecutive_write_failures = self.consecutive_write_failures.saturating_add(1);
+        self.record_incomplete();
+    }
+
+    /// Mark missing or unknown evidence without attributing it to a journal append.
+    pub fn record_incomplete(&mut self) {
         self.write_failures = self.write_failures.saturating_add(1);
     }
 

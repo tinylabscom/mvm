@@ -224,6 +224,10 @@ pub enum AuditError {
     #[error("audit signer not wired (Noop slot)")]
     NotWired,
 
+    /// The journal could not be read or authenticated before this entry was written.
+    #[error("audit stream could not be read or verified before append: {0}")]
+    BeforeAppend(String),
+
     #[error("io error writing audit entry: {0}")]
     Io(String),
 

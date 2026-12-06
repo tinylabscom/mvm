@@ -82,6 +82,20 @@ fn each_failed_write_counts_toward_the_streak_and_missing_evidence() {
 }
 
 #[test]
+fn unknown_evidence_does_not_advance_or_reset_the_append_streak() {
+    let mut health = AuditHealth::default();
+    health.record_failure();
+    health.record_incomplete();
+    health.record_incomplete();
+    assert_eq!(health.consecutive_write_failures, 1);
+    assert_eq!(health.write_failures, 3);
+    assert!(health.host_record_incomplete());
+    health.record_success();
+    assert_eq!(health.consecutive_write_failures, 0);
+    assert_eq!(health.write_failures, 3);
+}
+
+#[test]
 fn success_resets_the_streak_but_does_not_repair_missing_evidence() {
     let mut health = AuditHealth::default();
     health.record_failure();
