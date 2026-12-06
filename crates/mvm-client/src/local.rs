@@ -1964,20 +1964,36 @@ mod tests {
     fn a_resume_stopped_before_any_load_gives_its_channels_back() {
         let _data = IsolatedDataDir::new();
         for (name, interrupt) in [("vm-held-cut", true), ("vm-held-refused", false)] {
-            let canned = CannedIO::new(b"vmstate".to_vec(), b"mem".to_vec());
+            // A large memory image keeps the verification after the hold busy
+            // long enough for the interrupt to land inside it.
+            let canned = CannedIO::new(b"vmstate".to_vec(), vec![7u8; 48 << 20]);
             let link = sealed_with_egress(name, &canned);
+            let held = PathBuf::from(format!("{}.held", link.display()));
             let _owner = cancel::own();
-            if interrupt {
-                cancel::requester()(libc::SIGINT);
-            } else {
+            let interrupter = interrupt.then(|| {
+                let request = cancel::requester();
+                let held = held.clone();
+                std::thread::spawn(move || {
+                    // As soon as the channels are held, before any load.
+                    while !held.is_symlink() {
+                        std::thread::yield_now();
+                    }
+                    request(libc::SIGINT);
+                })
+            });
+            if !interrupt {
                 // The sealed snapshot is gone: refused before the load.
                 std::fs::remove_dir_all(mvm_runtime::vm::instance_snapshot::snapshot_dir(name))
                     .unwrap();
             }
             resume_sealed(name, &canned, Guest::Reseeded, QUICK, &Default::default())
                 .expect_err(name);
+            if let Some(interrupter) = interrupter {
+                interrupter.join().unwrap();
+            }
             assert!(!canned.calls().contains(&"load_paused"), "{name}");
             assert!(link.is_symlink(), "{name}: the dial link is back");
+            assert!(!held.exists(), "{name}: nothing is left held");
         }
     }
 
