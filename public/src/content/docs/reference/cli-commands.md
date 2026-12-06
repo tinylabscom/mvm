@@ -147,7 +147,7 @@ guest-RPC surface, fleet-shaped workflows).
 | `mvmctl machine run --peer <NAME:PORT=ADDR:PORT>`                                                                       | Bind a peer route this workload may dial (repeatable, e.g. `db.mvm.peer:5432=127.0.0.1:34567`). The dialed name and the peer's admitted ingress address are both carried on the signed network policy. A binding authorizes one `name:port` route, so the same peer on an unnamed port is refused, and a workload with no bindings admits no peer. A malformed route is refused at the CLI. TCP only; not reachable through the credential-substituting HTTP proxy; not persisted by `machine create`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `mvmctl machine session start <template> --agent-verb <verb>`                                                           | Boot a prod session with an explicit ProdSafe agent-verb allow-list instead of the computed baked-entrypoint/non-dev default. Repeatable; refused with `--dev`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `mvmctl machine build --flake <ref> --watch`                                                                            | Watch the flake and rebuild on change                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `mvmctl machine stop [name...]`                                                                                         | Stop one or more VMs by name, or `--all`, which also drains every unclaimed standby and idle Firecracker process. Stopping a machine that is already stopped reports it and exits 0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `mvmctl machine stop [name...]`                                                                                         | Stop one or more VMs by name, or `--all`, which also drains every unclaimed standby and idle Firecracker process. Stopping a machine that is already stopped reports it and exits 0. On HVF the stop first requires the guest to flush and refuses, releasing nothing, when it cannot prove the stop is safe: the cases, the retry and `machine quarantine` are described under [Machine](#machine-beginner-ux)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `mvmctl machine exec <name> -- <cmd>...` | Run a command on a running machine and return its exit code. A nonzero guest exit is recorded as a completed, failed input, so later execs and checkpoints remain available. If the client dies before receiving a result, the original machine remains blocked: do not retry an operation whose effects are unknown. Restore a `vm_full` checkpoint captured before that input into a **fresh** machine with `mvmctl machine restore`; without one, there is no safe continuation of the old machine. |
 | `mvmctl machine quarantine <name> [--reason <text>]` | Contain a suspect workload: record the quarantine first so it cannot launch again, then stop it. Only that workload is affected; the change is committed through the policy coordinator, which is started if needed and must be available; the reason is written to the chain-signed audit log as `workload.quarantined`. If the stop fails the workload stays quarantined and the error says so |
 | `mvmctl machine replace <name>` | Authorize a quarantined workload's replacement under a strictly newer execution epoch. Audit records `workload.replace_authorized` before the change and `workload.replaced` after it commits. Refused while the machine runs or if the workload record changes during replacement; works after `machine stop` or `quarantine`, from the ledger alone. The old epoch stays dead; start the machine again with `machine start` afterwards |
@@ -1439,17 +1439,60 @@ start launches if it is not already running, watches the session and runs
 `machine session reap` once it expires. That sweep stops the machine through the
 same stop path `machine stop` uses, as the current user.
 
-HVF stop uses authenticated instance control and confirms the supervisor's actual
-process exit and successful finalization before cleanup. A missing endpoint, key,
-or lifetime proof is an error, not evidence that the machine stopped, with one
-exception: when the control socket refuses the connection and the supervisor
-process recorded for the machine is no longer alive, `machine stop` reports
-`machine <name> is already stopped` and exits 0, so repeating a stop is safe.
-A socket error with a live or unrecorded supervisor stays an error. Older HVF
-instances without this control protocol require separate operator recovery; there
-is no PID-based stop fallback. Runtime and session evidence is retained on refusal.
-An owned launch can prove its normal exit after its endpoint closes; a later
-detached client cannot reconstruct that proof from a missing PID file.
+HVF stop uses authenticated instance control. Before it terminates the VM,
+`machine stop` asks the guest to flush its filesystems and waits up to 10
+seconds for the guest's authenticated acknowledgement, so what a workload wrote
+is on its volume before the VM goes. It then confirms the supervisor's actual
+process exit and successful finalization before cleanup.
+
+On HVF `machine stop` refuses, exits non-zero and releases nothing when it
+cannot prove the stop is safe. The machine, its helpers, its console, its
+volume leases and its runtime and session evidence all stay as they were. It
+refuses when:
+
+- the guest does not acknowledge the flush in time, or refuses it;
+- the guest is still applying its activation, cannot read its own activation
+  state, or failed its activation, each reported as such;
+- the guest answers the flush with a bare `NotActivated`. A guest runtime from
+  an older `mvmctl` gave that answer both before activation and while it was
+  mounting, so it does not prove nothing is left unflushed. This affects only
+  a machine started by an older build and stopped by a newer one before its
+  environment was activated;
+- the process answering on the machine's agent socket is not the supervisor of
+  this boot;
+- the supervisor of this boot neither answers instance control nor left its
+  signed finalization, for example because it was killed. A missing endpoint or
+  key, a control socket that refuses connections, and a pid file naming a
+  process that is no longer alive are not evidence that this boot stopped;
+- the machine holds a kernel generation and the stop observed no supervisor
+  exit to release it with.
+
+Firecracker asks for the same flush and judges the guest's answer the same
+way, including the bare `NotActivated` case.
+
+A refused stop is safe to repeat: fix what the error names and run
+`machine stop` again. When the guest cannot be made to answer,
+`machine quarantine <name>` is the containment route. It records the
+quarantine first, so the workload cannot launch again, and then stops the
+machine without asking the guest anything; writes the guest had not flushed
+are lost. Quarantine is containment, not a claim that the machine exited: when
+the supervisor itself is gone without finalizing, quarantine's stop is refused
+for the same reason, the workload stays quarantined, and the error says so.
+
+When the supervisor's signed finalization for exactly this boot is on disk, the
+guest has already stopped for good: `machine stop` skips the flush, reports
+`machine <name> is already stopped`, cleans up and exits 0, so repeating a stop
+is safe. Older HVF instances without this control protocol require separate
+operator recovery; there is no PID-based stop fallback. An owned launch can
+prove its normal exit after its endpoint closes; a later detached client
+cannot reconstruct that proof from a PID file.
+
+A paused HVF machine cannot answer a flush. `machine stop` stops it without
+one and logs a warning, so anything the guest had written but not yet flushed
+when it was paused can be lost. To keep those writes, run
+`machine resume <name>` first and then `machine stop <name>`; that stop asks
+for the flush and can refuse as described above, in which case retry it or use
+`machine quarantine <name>`.
 
 HVF wall-clock and session expiry preserve the hard timeout exit code 124, without
 adding a guest-execution grace period. A hard expiry does not claim graceful
