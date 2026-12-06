@@ -134,7 +134,7 @@ impl CheckpointStore {
     /// Atomic and durable: a crash leaves the old record or the new one, never
     /// a torn one — a torn record would make every [`Self::list`] fail.
     pub fn write_meta(&self, meta: &CheckpointMeta) -> Result<()> {
-        staging::ensure_capturable_id(&meta.id)?;
+        CheckpointId::try_from_path_component(meta.id.as_str())?;
         let json = serde_json::to_vec_pretty(meta).context("serializing checkpoint meta")?;
         if !self.root.exists() {
             mvm_core::private_fs::ensure_private_dir(&self.root)

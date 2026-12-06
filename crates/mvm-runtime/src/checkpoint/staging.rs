@@ -372,7 +372,7 @@ impl StagedCapture {
     }
 
     pub(super) fn begin(store: &CheckpointStore, id: &CheckpointId) -> Result<Self> {
-        ensure_capturable_id(id)?;
+        CheckpointId::try_from_path_component(id.as_str())?;
         let staging_root = admit_private_staging(store)?;
         sweep_abandoned(store);
         let prefix = staging_name(std::process::id(), id);
@@ -695,16 +695,6 @@ fn create_private_dir_new(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
-pub(super) fn ensure_capturable_id(id: &CheckpointId) -> Result<()> {
-    let raw = id.as_str();
-    anyhow::ensure!(
-        !raw.is_empty() && !raw.starts_with('.') && !raw.contains('/') && !raw.contains('\\'),
-        "invalid checkpoint id {raw:?}: it must be non-empty, must not start with '.', \
-         and must not contain a path separator"
-    );
-    Ok(())
-}
-
 /// `<pid>-<nanos>-<nonce>-<id>`: the pid first so a sweep can tell whose it
 /// is without parsing the id, which may itself contain `-`.
 fn staging_name(pid: u32, id: &CheckpointId) -> String {
@@ -869,14 +859,32 @@ mod tests {
     }
 
     #[test]
-    fn ids_that_would_escape_or_shadow_the_staging_area_are_refused() {
-        for bad in ["", ".staging", ".hidden", "a/b", "..", "a\\b"] {
+    fn ids_that_cannot_be_listed_are_refused_before_staging_or_publication() {
+        use mvm_core::checkpoint::CheckpointClass;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at(tmp.path());
+        let record = |raw| {
+            CheckpointMeta::builder(CheckpointId::new(raw), CheckpointClass::FsQuick, "vm").build()
+        };
+        let good = record("ckpt-vm-1");
+        store.write_meta(&good).unwrap();
+        for bad in [
+            "", ".staging", ".hidden", "a/b", "..", "a..b", "a\\b", "a\nb",
+        ] {
+            let meta = record(bad);
             assert!(
-                ensure_capturable_id(&CheckpointId::new(bad)).is_err(),
-                "{bad:?} must be refused"
+                StagedCapture::begin(&store, &meta.id).is_err(),
+                "{bad:?} must not begin staging"
             );
+            assert!(store.write_meta(&meta).is_err(), "{bad:?} must not publish");
         }
-        ensure_capturable_id(&CheckpointId::new("ckpt-vm-1")).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(store.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [good.id.as_str()]);
+        assert_eq!(store.list().unwrap(), [good]);
     }
 
     #[test]
