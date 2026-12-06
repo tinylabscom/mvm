@@ -277,6 +277,27 @@ fn consuming_service_materializes_and_publishes_an_authenticated_empty_parent() 
 }
 
 #[test]
+fn a_published_fork_leaves_the_store_ready_for_another_fork() {
+    let fixture = Fixture::new(Vec::new());
+    for name in ["first-child", "second-child"] {
+        let child = fixture
+            .service
+            .prepare_unbooted(ForkRequest {
+                child_name: Some(name.into()),
+                ..fixture.request(&[], false)
+            })
+            .expect("prepare from the same authenticated parent")
+            .materialize_and_publish()
+            .expect("publish the fork");
+        let mode = std::fs::metadata(child.location().checkpoint_directory())
+            .expect("read published checkpoint directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o700, "{name}");
+    }
+}
+
+#[test]
 fn known_parent_secrets_require_explicit_drop_before_copy() {
     let fixture = Fixture::new(vec![binding()]);
     let before = snapshot(fixture.home.path());

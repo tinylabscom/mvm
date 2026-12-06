@@ -695,7 +695,7 @@ fn create_private_dir_new(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", dir.display()))
 }
 
-fn ensure_capturable_id(id: &CheckpointId) -> Result<()> {
+pub(super) fn ensure_capturable_id(id: &CheckpointId) -> Result<()> {
     let raw = id.as_str();
     anyhow::ensure!(
         !raw.is_empty() && !raw.starts_with('.') && !raw.contains('/') && !raw.contains('\\'),

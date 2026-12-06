@@ -169,17 +169,13 @@ mod linux {
     use std::os::fd::AsRawFd;
     use std::path::Path;
 
-    // ioctl(dst, FICLONE, src) — see <linux/fs.h>. Encoded the same way
-    // across architectures: _IOW('f', 9, int).
-    const FICLONE: libc::c_ulong = 0x4020_9409;
-
     pub(super) fn ficlone(src: &Path, dst: &Path) -> io::Result<()> {
         let src_fd = OpenOptions::new().read(true).open(src)?;
         let dst_fd = OpenOptions::new().write(true).create_new(true).open(dst)?;
         // SAFETY: both file descriptors are owned and valid for the
         // duration of the ioctl. FICLONE atomically clones extents from
         // src into dst (which must be empty / freshly created).
-        let rc = unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, src_fd.as_raw_fd()) };
+        let rc = unsafe { libc::ioctl(dst_fd.as_raw_fd(), libc::FICLONE, src_fd.as_raw_fd()) };
         if rc == 0 {
             Ok(())
         } else {
@@ -402,24 +398,28 @@ mod tests {
         );
     }
 
-    /// `reflink_or_copy` falls back to a byte copy when the source path
-    /// can be read but the FS doesn't support reflinks. We can't easily
-    /// force EOPNOTSUPP on macOS APFS (it always works), so this test
-    /// exercises the *Copied* path on Linux ext4 (where `FICLONE`
-    /// returns EOPNOTSUPP) and is skipped elsewhere.
+    /// Run with TMPDIR on reflink-enabled XFS for the fast path and ext4
+    /// for the fallback. Probe independently so a broken request cannot
+    /// make a reflink-capable filesystem look unsupported.
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_falls_back_to_copy_on_ext4() {
+    fn linux_clone_matches_native_reflink_support() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let src_path = dir.path().join("src.bin");
         let dst_path = dir.path().join("dst.bin");
         std::fs::write(&src_path, b"hello").expect("write src");
+        let src = std::fs::File::open(&src_path).expect("open source for platform probe");
+        let probe = tempfile::tempfile_in(dir.path()).expect("create platform probe destination");
+        let expected = match rustix::fs::ioctl_ficlone(&probe, &src) {
+            Ok(()) => CloneStrategy::Reflink,
+            Err(error) if is_unsupported(&error.into()) => CloneStrategy::Copied,
+            Err(error) => panic!("reflink probe failed: {error}"),
+        };
         let strategy = reflink_or_copy(&src_path, &dst_path).expect("clone or copy");
-        assert!(matches!(
-            strategy,
-            CloneStrategy::Reflink | CloneStrategy::Copied
-        ));
-        let read = std::fs::read(&dst_path).expect("read dst");
-        assert_eq!(read, b"hello");
+        eprintln!("Linux clone strategy: {strategy:?}");
+        assert_eq!(strategy, expected);
+        assert_eq!(std::fs::read(&dst_path).expect("read dst"), b"hello");
+        std::fs::write(&dst_path, b"child").expect("write dst");
+        assert_eq!(std::fs::read(&src_path).expect("read src"), b"hello");
     }
 }

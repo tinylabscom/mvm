@@ -134,7 +134,16 @@ impl CheckpointStore {
     /// Atomic and durable: a crash leaves the old record or the new one, never
     /// a torn one — a torn record would make every [`Self::list`] fail.
     pub fn write_meta(&self, meta: &CheckpointMeta) -> Result<()> {
+        staging::ensure_capturable_id(&meta.id)?;
         let json = serde_json::to_vec_pretty(meta).context("serializing checkpoint meta")?;
+        if !self.root.exists() {
+            mvm_core::private_fs::ensure_private_dir(&self.root)
+                .context("creating checkpoint store")?;
+        }
+        // A metadata-only branch does not go through capture staging. Its
+        // directory must meet the same owner-only rule before publication.
+        mvm_core::private_fs::create_owned_private_dir(self.dir_for(&meta.id))
+            .context("preparing private checkpoint record directory")?;
         let path = self.meta_path(&meta.id);
         mvm_core::atomic_io::atomic_write_durable(&path, &json)
             .with_context(|| format!("writing {}", path.display()))?;
@@ -1375,6 +1384,20 @@ mod tests {
         let m = meta("c1", None, None);
         store.write_meta(&m).unwrap();
         assert_eq!(store.read_meta(&CheckpointId::new("c1")).unwrap(), m);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_meta_refuses_a_symlink_record_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at(tmp.path());
+        let checkpoint = meta("a", None, None);
+        std::os::unix::fs::symlink(outside.path(), store.dir_for(&checkpoint.id)).unwrap();
+
+        let error = store.write_meta(&checkpoint).unwrap_err();
+        assert!(format!("{error:#}").contains("is not a plain directory"));
+        assert!(!outside.path().join("meta.json").exists());
     }
 
     #[test]
