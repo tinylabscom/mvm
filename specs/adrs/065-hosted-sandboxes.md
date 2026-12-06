@@ -106,7 +106,10 @@ Interaction is by mailbox messages, the same for local and hosted boxes:
   by a restart is reported unknown and is not rerun.
 - Code returns as a patch the owner reviews and applies.
 - A question is not a permission. Host approvals (`ask`) stay invisible to and
-  unanswerable by the guest. Box-authored text is untrusted and sanitized.
+  unanswerable by the guest: the host composes each approval from the request
+  it holds, sends it to the owner's devices, and enforces the answer. Only the
+  codes in "Approvals" below can be asked; the box cannot add one. Box-authored
+  text is untrusted and sanitized.
 - Agent packs must support tasks, questions, resumption and an owner-set
   request budget. A definition names a pack once and each host selects its
   architecture. A pack descriptor names one architecture today, so publishing
@@ -169,6 +172,9 @@ configuration:
 - S1 to S6 below are accepted as requirements into the V3 design, whose
   critical-pair core comes first and sandbox extensions second, in one
   envelope. ADR-057 owns V3 and the assurance it needs before acceptance.
+- V3 needs two changes for sandbox approvals: an approval the host requests
+  without a call from the box, answered back to the host; and an approve right
+  separate from answer.
 - Under V3, a message whose age cannot be established after a reboot is
   refused. The owner decided on 2026-12-04 that a host may establish age only
   with a clock it can show is trustworthy, subject to V3's own review:
@@ -233,6 +239,55 @@ limiting what the box can do, not from inspecting the text.
 
 With all five, an agent can still send data to any allowed destination.
 
+## Approvals
+
+The owner accepted this design on 2026-12-06. An approval turns one host `ask`
+into one allowed request. It never adds a destination, route, secret binding,
+device or right.
+
+| Code | Name | Authorizes | Target |
+| --- | --- | --- | --- |
+| 1 | `egress` | One held HTTP request an endpoint rule answered `ask` | method, host:port, canonical path without query, route, rule |
+| 2 | `secret_use` | Substituting one `ask` secret into one held request | secret name, host:port |
+
+The host composes the target from what it holds. A target that does not fit its
+grammar or 256 bytes is denied unasked, never truncated. Devices render the
+target from their own template and refuse one that does not parse. Approvals
+are once only; a standing yes is a definition change. Unanswered means denied.
+The approver does not see a request's query string or body.
+
+Never approvable by message: applying a definition or a patch, widening network
+access, releasing or binding a secret, deleting or resetting a volume or the
+box, changing devices, rights or recovery, raising task limits, and running any
+command. Each is an explicit owner act.
+
+The signed plan carries, with no default and refused when missing or above the
+host's maximum: the sandbox supervisor (filled in by the admitting host), the
+approvable codes, the approval rate (1 to 60 a minute) and expiry (30 seconds
+to 15 minutes), and the recovery waiting-period floor (72 hours to 90 days).
+New definitions are scaffolded with both codes, 10 a minute, 5 minutes and 7
+days. A plan with an `ask` it cannot send is refused. A plan declaring `task` is
+refused without a supervisor, without `egress`, or with an allowed destination
+the endpoint cannot hold to method and path; such a destination with no rules
+gets writes that ask.
+
+## Devices and owner recovery
+
+A box has at most 16 devices, each with its own keys and rights: send
+(declared commands, status, logs, diff, cancel), task, answer, approve and
+read. Apply and delete are never device rights. Only the owner's signed roster
+adds or removes a device or changes a right; removing one stops its later
+answers and approvals but cannot retract what was already sent to it.
+
+The roster names a recovery key. Recovery replaces a lost owner key after a
+waiting period no shorter than the plan's floor, announced to the devices and
+cancellable by the current owner key. It does not help against a stolen owner
+key. When both keys are lost, nothing in the box helps; the owner's hosted
+account may re-attach the volumes to a new box with a new owner key, after the
+owner re-authenticates, recorded in the audit and never by message. An attacker
+holding one device can do what its rights allow until it is removed, so approve
+belongs only on devices the owner keeps with them.
+
 ## Claims and limits
 
 No ADR-001 claim changes. Multi-tenant claims belong in `mvmd`'s catalog.
@@ -263,6 +318,8 @@ is added.
   unbounded string to an interpreter.
 - ADR-057's application-access section needs the matching amendment, and
   hosted delivery needs keys for mailbox pairs across hosts.
+- The V3 sandbox contract needs the approval registry above, a host-originated
+  approval and an approve right.
 - tinylabscom/mvmd#260 records boundaries on mailbox use and transport that
   must be reconciled before the relay or `task` is built.
 
@@ -291,4 +348,5 @@ live backend tests.
 Command names; pricing and host provisioning (hosts are set up by hand at
 first); idle sleep; shipping volume contents; mapping of #5056's recovery work
 to these slices; whether an agent session can resume after a restart; locking
-packages across architectures.
+packages across architectures; approvals that outlive a held request; a
+`tool_call` approval enforced inside the guest.
