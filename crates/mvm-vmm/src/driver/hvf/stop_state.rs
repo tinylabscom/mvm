@@ -35,7 +35,7 @@ fn control_socket_is_gone(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
 
     fn vm_with_pid_file(dir: &Path, pid: Option<&str>) -> HvfRunningVm {
@@ -61,7 +61,7 @@ mod tests {
             .context("connect to HVF control socket")
     }
 
-    fn reaped_child_pid() -> String {
+    pub(in crate::driver::hvf) fn reaped_child_pid() -> String {
         // Libtest's help exits without running tests or consulting PATH.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--help")

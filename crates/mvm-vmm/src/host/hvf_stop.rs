@@ -24,6 +24,7 @@ use super::process_exit::{
 /// A fresh challenge has bound this connection to the armed observer.
 pub struct ConnectedInstance {
     stream: UnixStream,
+    peer_pid: libc::pid_t,
     observer: ProcessExitObserver,
     instance: HvfInstance,
     connection_nonce: [u8; 32],
@@ -55,6 +56,10 @@ impl ConfirmedExit {
 impl ConnectedInstance {
     pub fn instance(&self) -> &HvfInstance {
         &self.instance
+    }
+    /// The process that answered this connection's fresh challenge.
+    pub fn peer_pid(&self) -> libc::pid_t {
+        self.peer_pid
     }
     pub fn connect(vm: &str) -> Result<Self> {
         let instance = wire::read_instance(vm)?;
@@ -102,6 +107,7 @@ impl ConnectedInstance {
         let connection_nonce = verify_challenge(&challenge, &root, &instance, &client_nonce)?;
         Ok(Self {
             stream,
+            peer_pid: pid,
             observer,
             instance,
             connection_nonce,
@@ -436,6 +442,16 @@ fn describe_supervisor_progress(dir: &std::path::Path) -> String {
         dir.join(wire::FINALIZED_FILE).exists(),
         super::hvf_supervisor::shutdown_timing_path(dir).exists(),
     )
+}
+
+/// Whether the supervisor of exactly `instance` published its signed
+/// finalization, which it does only once its guest has stopped for good.
+pub fn instance_finalized(instance: &HvfInstance) -> bool {
+    wire::existing_operator()
+        .and_then(|(_, root)| {
+            terminal_proof(instance.clone(), &root, Duration::ZERO, Duration::ZERO)
+        })
+        .is_ok()
 }
 
 fn terminal_proof(
