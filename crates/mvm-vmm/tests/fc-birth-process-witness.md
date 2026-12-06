@@ -1,7 +1,8 @@
-# Opt-in Linux Firecracker process witness
+# Opt-in Linux Firecracker process witnesses
 
-This is **not** a guest/workload boot, persistent owner, owner-death, admission,
-or security-containment proof. It checks only a directly created Firecracker
+The original `firecracker_birth_pidfd_stop_and_reap_process_witness` is **not**
+a guest/workload boot, persistent owner, owner-death, admission, or
+security-containment proof. It checks only a directly created Firecracker
 process at API-socket startup, its birth-time membership in a test-owned cgroup
 leaf, original pidfd signaling, and direct-child reaping. Normal test runs
 execute the negative tests but skip the native witness.
@@ -24,6 +25,14 @@ From the repository root (with both variables already exported):
 cargo test -p mvm-vmm --test fc_birth_process_witness -- --skip firecracker_birth_pidfd_stop_and_reap_process_witness
 cargo test -p mvm-vmm --test fc_birth_process_witness -- --ignored --exact firecracker_birth_pidfd_stop_and_reap_process_witness --nocapture
 ```
+
+Run that **process-only** ignored test only on a disposable host with an
+operator able to rescue its exact leaf. It has no independent watchdog: if
+the test runner is killed after native birth, its pidfd and cgroup-kill
+descriptors close without stopping Firecracker. Returned stop errors attempt
+exact-leaf rescue, but abrupt driver death does not. Do not run a broad
+`--ignored` filter on a shared host; use an explicit owner/watchdog test name
+for the separate native feasibility witness instead.
 
 The no-birth `clone3(NULL, 0)` probe rejects an unavailable syscall; it
 does **not** establish support for the requested flags or delegation. The
@@ -56,3 +65,70 @@ Cargo manifest with the repository's pinned `libc` and `tempfile` versions,
 **not** the project command above. Root's cgroup delegation is not evidence
 that the production invoking user can establish the same boundary; no guest
 boot, watchdog, owner-death or production stop was tested.
+
+## Owner/watchdog native feasibility (2026-12-06)
+
+The separate ignored `native_*` tests in the same Rust test target use a real
+owner subprocess and a separately armed watcher subprocess on Linux. The
+watcher inherits the original owner's pidfd and a pre-opened `cgroup.kill` FD
+for **one** test-owned generation. Its arm acknowledgement precedes direct
+Firecracker birth into that leaf. The test parent observes the live FC API
+peer with a second pidfd; that is not the clone3-created pidfd retained by
+the owner and is never used as signaling authority.
+
+On the supplied `intel` host, the operator temporarily created a unique
+delegated cgroup-v2 parent with `pids` enabled. The recorded launch command
+placed only a dedicated test launcher in its `owner/` child **before** using
+`setpriv` to select `gha-runner` (UID 1001, KVM group); the retained test
+logs do not print the invoking UID independently. This is host test
+provisioning, not a production `systemd-run`, privilege escalation by MVM,
+or post-birth movement of FC. Before provisioning, an unconfigured test
+failed with OS error 13 (`PermissionDenied`); its log does not identify the
+specific denied operation. The operator observed no test generation or
+Firecracker birth for that attempt.
+
+The exact source test file (SHA-256
+`2cfe25e52eb6f2bda9141e4e310276d9b89e95a3d45f5c1cfdedb1897a91c0fb`)
+was copied and cross-built from a disposable, **non-Git minimal Cargo package** with
+`libc 0.2.186`, `socket2 0.6.5` and `tempfile 3.27.0`. Its Linux executable
+(SHA-256 `7bb8ebb164cf41d2d9bd232a7f58cda0aaee7409ef670ff7249792b9cecc4b21`)
+ran these explicit `--ignored --exact` test names with `--test-threads=1`:
+
+- `native_owner_death_kills_only_its_generation`: passed; A's original owner
+  died by SIGKILL, the watcher killed and emptied A's leaf, B's distinct FC
+  answered an HTTP 200 API roundtrip afterward, then B's live owner stopped
+  and reaped it. A's original-child reap remains **unknown**.
+- `native_watchdog_loss_before_birth_refuses`: passed without FC birth.
+- `native_watchdog_loss_after_birth_is_unknown`: passed with bounded
+  original-handle stop/reap attempt; the outcome remains unknown for
+  production audit closure.
+- `native_watcher_failed_kill_is_unknown`: passed; the failed kill was not
+  reported as success, watcher fallback emptied the leaf and the observer
+  saw FC exit.
+- `native_watcher_release_timeout_aborts_leaf`: passed; withheld driver
+  release caused exact-leaf abort rather than a normal completion.
+- `native_owner_control_loss_stops_original_child`: passed for bounded
+  control EOF/invalid-command handling.
+
+Logs and the executable are retained under `/tmp/mvm-6234-native.T5rAj1`
+on `intel`. The test oracles require their generated leaves to be empty
+before cleanup. The operator's run-end checks found no test-generation
+directory, member of the delegated parent or launcher child, or
+Firecracker process, then removed **only** those verified-empty test-owned
+cgroups. The retained logs do not themselves record that final process
+listing or removal. The repository's exact Cargo test
+command was **not** run on that host; the minimal cross-built executable
+is a different check. The source and executable hashes were independently
+recomputed, but no build manifest binds them and the operator-supplied
+Firecracker executable was not digest-pinned at launch. The SSH connection
+used the supplied
+`StrictHostKeyChecking=no` option, so host-key identity was not independently
+authenticated.
+
+This is native process-containment feasibility under a provisioned invoking
+user, **not** a production detached owner. It does not exercise a guest boot,
+key-holder admission, an authenticated third-audit-failure notification,
+effect-holder closure, simultaneous owner/watchdog death, the final
+watcher-check-to-clone interval, or admission-inclusive cold/warm latency.
+#6234 and #5538 remain open pending those separate implementation and
+qualification gates.
