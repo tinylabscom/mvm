@@ -9,9 +9,8 @@ use mvm_agentd::vsock::{
     GuestRequest, GuestResponse, connect_unix_before, run_with_stream_deadline,
 };
 
-use super::HvfRunningVm;
+use super::{HvfRunningVm, stop_state};
 use crate::driver::stop_flush::require_guest_filesystem_flush;
-use crate::host::hvf_stop::{ConnectedInstance, instance_finalized};
 use crate::host::uds_peer::connected_peer_pid;
 
 /// Upper bound on the whole flush exchange, from connect to acknowledgement.
@@ -22,7 +21,7 @@ const GUEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 enum Supervisor {
     /// This process just answered a fresh challenge as the instance.
     Serving(libc::pid_t),
-    /// The instance's guest is provably gone.
+    /// The supervisor signed that this instance's guest stopped for good.
     Gone,
 }
 
@@ -53,24 +52,14 @@ impl HvfRunningVm {
         result
     }
 
-    /// Prove what became of this exact instance's supervisor. It is serving
-    /// only when it answers instance-bound control. It is gone only when it
-    /// signed its finalization, or when its control endpoint refuses
-    /// connections and the process it recorded is dead; a pid file is never
-    /// enough on its own, because it can outlive or misname its process.
-    /// Anything else is unknown and refuses the stop.
+    /// The flush's view of [`Self::supervisor`]: the process to ask, or proof
+    /// that there is no guest left to ask.
     fn supervisor_of_this_instance(&self) -> Result<Supervisor> {
-        if instance_finalized(&self.instance) {
-            return Ok(Supervisor::Gone);
-        }
-        match ConnectedInstance::connect_instance(self.instance.clone()) {
-            Ok(connected) => Ok(Supervisor::Serving(connected.peer_pid())),
-            Err(error) if self.stop_found_nothing_running(&error) => Ok(Supervisor::Gone),
-            Err(error) => Err(error.context(
-                "cannot prove whether this instance's supervisor is still running; \
-                 refusing to stop it and lose writes its guest has not flushed",
-            )),
-        }
+        Ok(match self.supervisor()? {
+            // Dropped here: the control endpoint serves one client at a time.
+            stop_state::Supervisor::Serving(connected) => Supervisor::Serving(connected.peer_pid()),
+            stop_state::Supervisor::Finalized(_) => Supervisor::Gone,
+        })
     }
 }
 
@@ -492,8 +481,18 @@ mod tests {
         }
     }
 
+    /// The pid of a process that has exited and been reaped.
     fn dead_pid() -> String {
-        super::super::stop_state::tests::reaped_child_pid()
+        // Libtest's help exits without running tests or consulting PATH.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        pid.to_string()
     }
 
     /// A pid file can outlive the process it names. While this instance's
@@ -517,24 +516,104 @@ mod tests {
         let home = control_home();
         let vm = attached(&home, "no-evidence", Control::Missing, &dead_pid());
         let error = RunningVm::prepare_stop(&vm).unwrap_err();
-        assert!(format!("{error:#}").contains("cannot prove"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("no proof it stopped"),
+            "{error:#}"
+        );
     }
 
+    fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Every way a detached stop could take `vm` as stopped must refuse, name
+    /// the containment route and leave the state directory as it was.
+    fn assert_stop_refused_and_nothing_touched(vm: &HvfRunningVm) {
+        let before = listing(&vm.state_dir);
+        for refused in [
+            RunningVm::prepare_stop(vm).unwrap_err(),
+            vm.terminate_with_kernel_exit().map(drop).unwrap_err(),
+            RunningVm::kill(vm).unwrap_err(),
+        ] {
+            let refused = format!("{refused:#}");
+            assert!(refused.contains("refusing"), "{refused}");
+            assert!(refused.contains("machine quarantine"), "{refused}");
+        }
+        assert!(RunningVm::status(vm).is_err());
+        assert_eq!(listing(&vm.state_dir), before);
+    }
+
+    /// A pid file is not bound to a boot. A refused control endpoint beside a
+    /// dead recorded pid says a supervisor of this name died once, not that
+    /// this instance's did, so the stop is refused and nothing is released.
     #[test]
-    fn a_refused_control_endpoint_with_a_dead_supervisor_is_stopped_without_a_flush() {
+    fn a_refused_control_endpoint_with_a_dead_recorded_pid_refuses_the_stop() {
         let home = control_home();
         let vm = attached(&home, "crashed", Control::Refusing, &dead_pid());
-        RunningVm::prepare_stop(&vm).unwrap();
+        assert_stop_refused_and_nothing_touched(&vm);
     }
 
     /// The supervisor's signed finalization proves this instance's guest is
-    /// gone, whatever process the pid file now happens to name.
+    /// gone, whatever process the pid file now happens to name: the flush is
+    /// skipped and the termination reports the instance already stopped. No
+    /// exit was observed, so no exit proof is handed out.
     #[test]
-    fn a_finalized_instance_is_stopped_without_a_flush() {
+    fn a_finalized_instance_takes_the_already_stopped_path() {
         let home = control_home();
         let live = std::process::id().to_string();
         let vm = attached(&home, "finalized", Control::Finalized, &live);
         RunningVm::prepare_stop(&vm).unwrap();
+        let stopped = vm.terminate_with_kernel_exit().unwrap();
+        assert!(stopped.hvf_exit.is_none());
+        assert!(stopped.timing.is_none());
+    }
+
+    /// A finalization file is a proof only when the operator key signed it for
+    /// exactly this boot. Anything else is a marker and authorizes nothing.
+    #[test]
+    fn a_finalization_marker_alone_does_not_stop_an_instance() {
+        let home = control_home();
+        let other_boot = HvfInstance {
+            vm_id: "marker".into(),
+            boot_nonce: [5; 32],
+        };
+        let finalized = |instance: HvfInstance, key: &[u8; 32]| {
+            serde_json::to_vec(
+                &broker_control::sign(
+                    ControlRequest::HvfInstanceV1(HvfInstanceControl::Finalized { instance }),
+                    key,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let vm = attached(&home, "marker", Control::Refusing, &dead_pid());
+        for marker in [
+            b"{}".to_vec(),
+            finalized(other_boot, &home.key.to_bytes()),
+            finalized(vm.instance.clone(), &[9; 32]),
+        ] {
+            std::fs::write(vm.state_dir.join(stop_wire::FINALIZED_FILE), marker).unwrap();
+            assert_stop_refused_and_nothing_touched(&vm);
+        }
+
+        // A directory holding nothing but a marker is not an absent instance
+        // either: attaching to it fails rather than reporting it stopped.
+        let bare = stop_wire::state_dir("bare-marker").unwrap();
+        mvm_core::config::create_private_dir(&bare).unwrap();
+        std::fs::write(bare.join(stop_wire::FINALIZED_FILE), b"{}").unwrap();
+        assert!(
+            HvfDriver::new()
+                .attach(&VmId("bare-marker".into()))
+                .is_err()
+        );
     }
 
     /// `prepare_stop` is wired to the flush: with a serving supervisor and an

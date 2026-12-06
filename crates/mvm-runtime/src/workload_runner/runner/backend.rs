@@ -206,20 +206,9 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
         let driver_detail = stopped.timing;
         let driver_kill = kill_started.elapsed();
 
-        // The instance is confirmed stopped; only now release what served it.
-        let endpoint_started = Instant::now();
-        let state_dir = vm_state_dir(&id.0);
-        mvm_vmm::host::vm_helpers::reap_vm_host_helpers(&state_dir, &id.0);
-        let endpoint_reaping = endpoint_started.elapsed();
-
-        let console_started = Instant::now();
-        self.console_streamer.stop(&id.0);
-        let console_cleanup = console_started.elapsed();
-        // The boot this record named has ended; a later boot of the same
-        // machine must not inherit its unit.
-        if let Err(e) = mvm_core::spawn_scope::clear_placement_owner(&state_dir) {
-            tracing::warn!(vm = %id.0, error = %e, "clearing the placement owner after stop");
-        }
+        // A kernel generation is released only on the driver's exit proof. A
+        // stop that cannot supply one is refused here, before anything else
+        // the instance owns is released.
         if crate::kernel_custody::has_retained_kernel(&lifecycle)? {
             #[cfg(unix)]
             {
@@ -233,6 +222,21 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
             }
             #[cfg(not(unix))]
             anyhow::bail!("kernel generation retained: lifetime release unsupported");
+        }
+
+        // The instance is confirmed stopped; only now release what served it.
+        let endpoint_started = Instant::now();
+        let state_dir = vm_state_dir(&id.0);
+        mvm_vmm::host::vm_helpers::reap_vm_host_helpers(&state_dir, &id.0);
+        let endpoint_reaping = endpoint_started.elapsed();
+
+        let console_started = Instant::now();
+        self.console_streamer.stop(&id.0);
+        let console_cleanup = console_started.elapsed();
+        // The boot this record named has ended; a later boot of the same
+        // machine must not inherit its unit.
+        if let Err(e) = mvm_core::spawn_scope::clear_placement_owner(&state_dir) {
+            tracing::warn!(vm = %id.0, error = %e, "clearing the placement owner after stop");
         }
         lifecycle.release_installed_bundle_after_stop(&id.0)?;
 
@@ -326,8 +330,12 @@ fn require_restart_instance(
 ) -> Result<()> {
     #[cfg(unix)]
     {
+        let observed = vm.authenticated_hvf_instance().context(
+            "the instance to stop could not be authenticated, so it was not stopped \
+             and nothing it owns was released",
+        )?;
         anyhow::ensure!(
-            vm.authenticated_hvf_instance()?.as_ref() == Some(expected),
+            observed.as_ref() == Some(expected),
             "health restart cancelled: workload instance changed or cannot be authenticated"
         );
         Ok(())
