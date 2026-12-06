@@ -745,10 +745,13 @@ mod tests {
         .unwrap();
         assert_eq!(diff.stats.changed(), 0, "the same tree as the baseline");
         let free_blocks = |image: &Path| {
-            let bytes = std::fs::read(image).unwrap();
-            u64::from(u32::from_le_bytes(
-                bytes[1024 + 0x0C..1024 + 0x10].try_into().unwrap(),
-            ))
+            use std::io::{Read, Seek, SeekFrom};
+
+            let mut image = std::fs::File::open(image).unwrap();
+            image.seek(SeekFrom::Start(1024 + 0x0C)).unwrap();
+            let mut count = [0; 4];
+            image.read_exact(&mut count).unwrap();
+            u64::from(u32::from_le_bytes(count))
         };
         assert_eq!(
             free_blocks(cached.path()),
