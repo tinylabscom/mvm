@@ -267,17 +267,15 @@ mod tests {
             bounds.unit_timer_armed(),
             "the child's deadline has an owner"
         );
-        // The timer's first pass resolves the mvm home; let it, before the
-        // isolated home is handed back.
-        let passed = mvm_core::config::liveness_dir_at(Path::new(&mvm_core::config::mvm_home()));
-        let started = std::time::Instant::now();
-        while !passed.exists() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "the armed timer never made a pass"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let home = mvm_core::config::mvm_home();
+        let record =
+            mvm_core::config::liveness_dir_at(Path::new(&home)).join(format!("{TENANT}.json"));
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(record).expect("claim arming persists the deadline before returning"),
+        )
+        .unwrap();
+        assert_eq!(stored[CHILD]["epoch"], 1);
+        assert_eq!(stored[CHILD]["awaiting_first_signal"], true);
     }
 
     #[test]

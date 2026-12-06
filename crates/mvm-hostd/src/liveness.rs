@@ -16,16 +16,17 @@
 //! The deadlines live in one file per tenant under `<mvm_home>/liveness`,
 //! as absolute times, so a restarted host process keeps every deadline that
 //! was running rather than starting it again: a host process that keeps
-//! restarting can never postpone an expiry. A deadline is first armed by the
-//! epoch's first accepted signal. The file holds a deadline only for a unit
-//! the tenant's admitted topology declares a period for, at most
-//! [`MAX_LIVENESS_UNITS`] of them.
+//! restarting can never postpone an expiry. The supervisor arms a deadline
+//! before the guest runs, without waiting for a signal. The file holds a
+//! deadline only for a unit the tenant's admitted topology declares a period
+//! for, at most [`MAX_LIVENESS_UNITS`] of them.
 //!
 //! The deadline is compared with the injected wall clock, so it can be kept
 //! across a restart. A forward step or a suspend expires early, which fences
 //! in the safe direction; an owner that saw the host suspended records it in
-//! the expiry entry ([`LivenessDeadlines::expire_unit_noting`]). A clock found behind the last signal counts as
-//! expired, so a backward step delays an expiry by less than one period.
+//! the expiry entry. A clock found behind the last signal or arming time
+//! counts as expired, so a backward step delays an expiry by less than one
+//! period.
 //!
 //! Every signal and every pass holds the tenant's lock from before it asks the
 //! gate until its write is durable, so a signal and an expiry of the same
@@ -137,12 +138,19 @@ enum State {
 #[serde(deny_unknown_fields)]
 struct Deadline {
     epoch: ExecutionEpoch,
+    /// Time of the last signal, or of arming if no signal has arrived.
     last_signal: UtcTimestamp,
     deadline: UtcTimestamp,
     state: State,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_first_signal: bool,
 }
 
 impl Deadline {
+    fn names_epoch(&self, epoch: ExecutionEpoch) -> bool {
+        self.epoch == epoch
+    }
+
     fn has_passed(&self, now: UtcTimestamp) -> bool {
         self.state == State::Fencing || now >= self.deadline || now < self.last_signal
     }
@@ -160,6 +168,75 @@ pub struct LivenessDeadlines<'a> {
 }
 
 impl LivenessDeadlines<'_> {
+    /// Persist a watch before starting guest code. Re-arming an epoch never
+    /// extends its deadline, and a pending expiry report is not overwritten.
+    pub(crate) fn arm(
+        &self,
+        caller: &LivenessCaller<'_>,
+        topology: &Topology,
+        authority: &dyn WorkloadAuthority,
+    ) -> Result<()> {
+        let home = mvm_core::config::mvm_home_strict().context("resolving the mvm home")?;
+        let period = liveness_period(topology, caller.unit)
+            .context("arming a unit with no declared liveness period")?;
+        let path = tenant_path(&home, caller.tenant);
+        let arm_once = || -> Result<Option<Deadline>> {
+            let _lock = lock(&path)?;
+            let admission = CommandGate::load_at(&home)?.admit(&caller.unit.0, caller.epoch);
+            let mut deadlines = load(&path)?;
+            let watched = deadlines.get(&caller.unit.0);
+            // The ledger may already contain the fence. Recover its report
+            // before refusing the original epoch or arming its replacement.
+            if let Some(watched) = watched
+                && watched.state == State::Fencing
+                && (watched.names_epoch(caller.epoch) || admission.is_ok())
+            {
+                return Ok(Some(watched.clone()));
+            }
+            admission?;
+            let now = self.clock.now();
+            if let Some(watched) = watched.filter(|watched| watched.names_epoch(caller.epoch)) {
+                return Ok(watched.has_passed(now).then(|| watched.clone()));
+            }
+            let deadline = now
+                .checked_add(std::time::Duration::from_millis(u64::from(period.get())))
+                .context("the liveness deadline overflows the clock")?;
+            retain_declared(&mut deadlines, topology);
+            deadlines.insert(
+                caller.unit.0.clone(),
+                Deadline {
+                    epoch: caller.epoch,
+                    last_signal: now,
+                    deadline,
+                    state: State::Watching,
+                    awaiting_first_signal: true,
+                },
+            );
+            store(&path, &deadlines)?;
+            Ok(None)
+        };
+        if let Some(pending) = arm_once()? {
+            self.expire_unit_at(
+                &home,
+                &LivenessCaller {
+                    epoch: pending.epoch,
+                    ..*caller
+                },
+                authority,
+                None,
+            )?;
+            anyhow::ensure!(
+                !pending.names_epoch(caller.epoch),
+                "the liveness deadline passed before the unit could start"
+            );
+            anyhow::ensure!(
+                arm_once()?.is_none(),
+                "a pending liveness expiry prevented arming the unit"
+            );
+        }
+        Ok(())
+    }
+
     /// Reset the caller's deadline to one period from now.
     ///
     /// # Errors
@@ -240,7 +317,8 @@ impl LivenessDeadlines<'_> {
         caller: &LivenessCaller<'_>,
         authority: &dyn WorkloadAuthority,
     ) -> Result<UnitPass> {
-        self.expire_unit_noting(caller, authority, None)
+        let home = mvm_core::config::mvm_home_strict().context("resolving the mvm home")?;
+        self.expire_unit_at(&home, caller, authority, None)
     }
 
     /// As [`Self::expire_unit`], for an owner that saw the host suspended for
@@ -252,18 +330,18 @@ impl LivenessDeadlines<'_> {
     /// # Errors
     ///
     /// As [`Self::expire_unit`].
-    pub fn expire_unit_noting(
+    pub(crate) fn expire_unit_at(
         &self,
+        home: &Path,
         caller: &LivenessCaller<'_>,
         authority: &dyn WorkloadAuthority,
         suspended: Option<std::time::Duration>,
     ) -> Result<UnitPass> {
-        let home = mvm_core::config::mvm_home_strict().context("resolving the mvm home")?;
         let mut expired = Vec::new();
         let (topology, deadlines) = self.expire_tenant(
-            &home,
+            home,
             caller.tenant,
-            Some(&caller.unit.0),
+            Some(caller),
             authority,
             &mut expired,
             suspended,
@@ -278,7 +356,7 @@ impl LivenessDeadlines<'_> {
                 next: None,
             });
         };
-        let gate = CommandGate::load_at(&home).context("loading the epoch gate's record")?;
+        let gate = CommandGate::load_at(home).context("loading the epoch gate's record")?;
         // A standby epoch not yet promoted may still become current; any other
         // refusal is final for the caller's epoch.
         let ended = matches!(
@@ -288,7 +366,10 @@ impl LivenessDeadlines<'_> {
         let next = if ended {
             None
         } else {
-            match deadlines.get(&caller.unit.0) {
+            match deadlines
+                .get(&caller.unit.0)
+                .filter(|deadline| deadline.names_epoch(caller.epoch))
+            {
                 Some(d) => Some(d.deadline),
                 None => self
                     .clock
@@ -305,7 +386,7 @@ impl LivenessDeadlines<'_> {
         &self,
         home: &Path,
         tenant: &TenantId,
-        only: Option<&str>,
+        only: Option<&LivenessCaller<'_>>,
         authority: &dyn WorkloadAuthority,
         expired: &mut Vec<Expiry>,
         suspended: Option<std::time::Duration>,
@@ -331,7 +412,10 @@ impl LivenessDeadlines<'_> {
         let gate = CommandGate::new(record.clone());
         let overdue: Vec<String> = deadlines
             .iter()
-            .filter(|(unit, d)| only.is_none_or(|o| o == unit.as_str()) && d.has_passed(now))
+            .filter(|(unit, d)| {
+                only.is_none_or(|caller| *unit == &caller.unit.0 && d.names_epoch(caller.epoch))
+                    && d.has_passed(now)
+            })
             .map(|(unit, _)| unit.clone())
             .collect();
         for unit in overdue {
@@ -389,7 +473,12 @@ impl LivenessDeadlines<'_> {
             ("fenced_epoch".to_string(), expiry.fenced.get().to_string()),
             ("epoch".to_string(), expiry.current.get().to_string()),
             (
-                "last_signal".to_string(),
+                if watched.awaiting_first_signal {
+                    "armed_at"
+                } else {
+                    "last_signal"
+                }
+                .to_string(),
                 watched.last_signal.to_rfc3339_offset(),
             ),
             ("deadline".to_string(), watched.deadline.to_rfc3339_offset()),
@@ -471,9 +560,11 @@ impl LivenessSignals<'_> {
         let mut deadlines = load(&path)?;
         // A deadline the gate still admits watches the caller's own epoch; one
         // it refuses belongs to an epoch already replaced.
-        let passed = deadlines
-            .get(&caller.unit.0)
-            .is_some_and(|d| gate.admit(&caller.unit.0, d.epoch).is_ok() && d.has_passed(now));
+        let passed = deadlines.get(&caller.unit.0).is_some_and(|d| {
+            // The keyless signal path cannot finish a pending audit report.
+            d.state == State::Fencing
+                || (gate.admit(&caller.unit.0, d.epoch).is_ok() && d.has_passed(now))
+        });
         if passed {
             return Err(self.refuse(
                 caller,
@@ -495,6 +586,7 @@ impl LivenessSignals<'_> {
                 last_signal: now,
                 deadline,
                 state: State::Watching,
+                awaiting_first_signal: false,
             },
         );
         store(&path, &deadlines)

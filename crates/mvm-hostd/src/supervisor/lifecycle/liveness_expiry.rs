@@ -103,6 +103,7 @@ impl WorkloadAuthority for CoordinatorOnDemand {
 
 /// One unit's expiry watch.
 pub struct LivenessWatch {
+    pub(crate) home: PathBuf,
     pub tenant: TenantId,
     pub unit: WorkloadId,
     pub epoch: ExecutionEpoch,
@@ -115,6 +116,22 @@ pub struct LivenessWatch {
 }
 
 impl LivenessWatch {
+    fn deadlines(&self) -> LivenessDeadlines<'_> {
+        LivenessDeadlines {
+            host_signer_keys_dir: self.host_signer_keys_dir.as_deref(),
+            emitter: &self.emitter,
+            clock: self.clock.as_ref(),
+        }
+    }
+
+    fn caller(&self) -> LivenessCaller<'_> {
+        LivenessCaller {
+            tenant: &self.tenant,
+            unit: &self.unit,
+            epoch: self.epoch,
+        }
+    }
+
     /// One pass over this unit. Returns when the next is due.
     pub fn pass(&self) -> Result<Option<UtcTimestamp>> {
         self.pass_noting(None)
@@ -122,17 +139,9 @@ impl LivenessWatch {
 
     /// One pass, recording `suspended` in an expiry it commits.
     fn pass_noting(&self, suspended: Option<Duration>) -> Result<Option<UtcTimestamp>> {
-        let deadlines = LivenessDeadlines {
-            host_signer_keys_dir: self.host_signer_keys_dir.as_deref(),
-            emitter: &self.emitter,
-            clock: self.clock.as_ref(),
-        };
-        let pass = deadlines.expire_unit_noting(
-            &LivenessCaller {
-                tenant: &self.tenant,
-                unit: &self.unit,
-                epoch: self.epoch,
-            },
+        let pass = self.deadlines().expire_unit_at(
+            &self.home,
+            &self.caller(),
             self.authority.as_ref(),
             suspended,
         )?;
@@ -295,6 +304,7 @@ pub fn arm_for_supervisor(inputs: &SupervisorTimerInputs<'_>) -> Result<Option<L
     let keys_dir = keys_dir.map(Path::to_path_buf);
     let liveness = match period {
         Some(period) => Some(LivenessWatch {
+            home: home.clone(),
             tenant: plan.tenant.clone(),
             unit: binding.unit.clone(),
             epoch: ExecutionEpoch::new(plan.execution_epoch)
@@ -307,6 +317,12 @@ pub fn arm_for_supervisor(inputs: &SupervisorTimerInputs<'_>) -> Result<Option<L
         }),
         None => None,
     };
+    if let Some(watch) = &liveness {
+        watch
+            .deadlines()
+            .arm(&watch.caller(), &topology, watch.authority.as_ref())
+            .context("arming the unit's initial liveness deadline")?;
+    }
     let digest = writes_cells.then(|| CellDigest {
         tenant: plan.tenant,
         unit: binding.unit,
