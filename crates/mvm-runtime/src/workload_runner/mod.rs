@@ -17,9 +17,10 @@ mod standby_boot;
 
 pub use runner::{
     BrokerGuard, BrokerRegisterRequest, BrokerRegistrar, ClaimContext, ConsoleCapture,
-    ConsoleStreamer, FlowMuxIdentitySource, NetworkEndpointSpawnRequest, NetworkEndpointSpawner,
-    NoopConsoleStreamer, PreloadContext, RealBrokerRegistrar, RealNetworkEndpointSpawner,
-    SpawnContext, SpawnedEndpoint, StopTiming, WorkloadLaunchInputs, WorkloadRunner,
+    ConsoleStreamer, FlowMuxIdentitySource, GuestFlush, NetworkEndpointSpawnRequest,
+    NetworkEndpointSpawner, NoopConsoleStreamer, PreloadContext, RealBrokerRegistrar,
+    RealNetworkEndpointSpawner, SpawnContext, SpawnedEndpoint, StopTiming, WorkloadLaunchInputs,
+    WorkloadRunner,
 };
 pub use standby_boot::{factory_parent_config, factory_parent_spec};
 

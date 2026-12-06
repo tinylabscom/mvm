@@ -791,7 +791,12 @@ impl LocalBackend {
             lifecycle,
             expected.is_none(),
             |backend, vid| match expected {
-                Some(expected) => backend.stop_hvf_instance(expected),
+                // A health restart recovers a guest whose agent stopped
+                // answering; requiring its flush would leave it running.
+                Some(expected) => backend.stop_hvf_instance(
+                    expected,
+                    mvm_runtime::workload_runner::GuestFlush::BestEffort,
+                ),
                 None => backend.stop(vid),
             },
         )

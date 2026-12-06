@@ -143,7 +143,8 @@ impl RuntimeRunCustody {
     ) -> Result<Option<mvm_runtime::workload_runner::StopTiming>> {
         self.require_current(lifecycle)?;
         match &self.hvf {
-            Some(expected) => backend.stop_hvf_instance(expected),
+            Some(expected) => backend
+                .stop_hvf_instance(expected, mvm_runtime::workload_runner::GuestFlush::Required),
             None => backend.stop_transient(&VmId(self.name.clone())),
         }
     }

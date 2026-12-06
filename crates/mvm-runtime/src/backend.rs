@@ -1108,10 +1108,11 @@ impl AnyBackend {
     pub fn stop_hvf_instance(
         &self,
         expected: &mvm_core::protocol::hvf_control::HvfInstance,
+        flush: crate::workload_runner::GuestFlush,
     ) -> Result<Option<StopTiming>> {
         match self {
-            Self::Hvf(runner) => runner.stop_hvf_instance(expected).map(Some),
-            Self::AppleContainer(backend) => backend.stop_hvf_instance(expected).map(Some),
+            Self::Hvf(runner) => runner.stop_hvf_instance(expected, flush).map(Some),
+            Self::AppleContainer(backend) => backend.stop_hvf_instance(expected, flush).map(Some),
             _ => {
                 anyhow::bail!("health restart cancelled: backend has no authenticated HVF instance")
             }

@@ -12,11 +12,15 @@ impl HvfRunningVm {
     /// process is provably not alive. A live process, or no recorded process,
     /// keeps the raw error.
     pub(super) fn stop_found_nothing_running(&self, error: &anyhow::Error) -> bool {
-        control_socket_is_gone(error)
-            && self
-                .host_process_id()
-                .and_then(|pid| libc::pid_t::try_from(pid).ok())
-                .is_some_and(|pid| !pid_is_alive(pid))
+        control_socket_is_gone(error) && self.supervisor_provably_gone()
+    }
+
+    /// The recorded supervisor process is provably not alive. No recorded
+    /// process proves nothing.
+    pub(super) fn supervisor_provably_gone(&self) -> bool {
+        self.host_process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .is_some_and(|pid| !pid_is_alive(pid))
     }
 }
 

@@ -135,27 +135,28 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
 {
     /// Stop a VM and expose timings for each runner-owned teardown phase.
     pub fn stop_with_timing(&self, id: &VmId) -> Result<StopTiming> {
-        self.terminate_with_timing(id, true, None)
+        self.terminate_with_timing(id, GuestFlush::Required, None)
     }
 
-    /// Stop only the authenticated instance named by an automatic recovery request.
+    /// Stop only the authenticated instance `expected` names.
     pub fn stop_hvf_instance(
         &self,
         expected: &mvm_core::protocol::hvf_control::HvfInstance,
+        flush: GuestFlush,
     ) -> Result<StopTiming> {
-        self.terminate_with_timing(&VmId(expected.vm_id.clone()), true, Some(expected))
+        self.terminate_with_timing(&VmId(expected.vm_id.clone()), flush, Some(expected))
     }
 
     /// Abort a launch that never reached readiness, without asking the guest
     /// to flush or otherwise cooperate.
     pub fn abort_start_with_timing(&self, id: &VmId) -> Result<StopTiming> {
-        self.terminate_with_timing(id, false, None)
+        self.terminate_with_timing(id, GuestFlush::Skip, None)
     }
 
     fn terminate_with_timing(
         &self,
         id: &VmId,
-        prepare_guest: bool,
+        flush: GuestFlush,
         expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
     ) -> Result<StopTiming> {
         mvm_core::naming::validate_vm_name(&id.0)?;
@@ -186,12 +187,7 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
         let endpoint_reaping = endpoint_started.elapsed();
 
         let kill_started = Instant::now();
-        let kill_result = (|| {
-            if prepare_guest {
-                vm.prepare_stop()?;
-            }
-            vm.terminate_with_kernel_exit()
-        })();
+        let kill_result = flush_then_terminate(vm.as_ref(), flush);
         let driver_detail = match &kill_result {
             Ok(detail) => detail.timing,
             Err(_) => None,
@@ -270,6 +266,39 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
         );
         Ok(timing)
     }
+}
+
+/// What a stop asks of the guest before the VM is terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestFlush {
+    /// The guest must acknowledge a filesystem flush; a failure refuses the stop.
+    Required,
+    /// Ask for the flush, but terminate with a warning when the guest cannot
+    /// answer. For a recovery restart, which exists because the agent stopped
+    /// answering.
+    BestEffort,
+    /// Do not ask the guest anything.
+    Skip,
+}
+
+fn flush_then_terminate(
+    vm: &dyn RunningVm,
+    flush: GuestFlush,
+) -> Result<mvm_vmm::driver::traits::KernelStopOutcome> {
+    match flush {
+        GuestFlush::Required => vm.prepare_stop()?,
+        GuestFlush::BestEffort => {
+            if let Err(error) = vm.prepare_stop() {
+                tracing::warn!(
+                    vm = %vm.id().0,
+                    error = %format!("{error:#}"),
+                    "the guest did not flush before a recovery stop; terminating it anyway, and writes it had not flushed may be lost"
+                );
+            }
+        }
+        GuestFlush::Skip => {}
+    }
+    vm.terminate_with_kernel_exit()
 }
 
 fn require_restart_instance(
@@ -356,6 +385,74 @@ mod restart_instance_tests {
             instance: Some(expected.clone()),
         };
         require_restart_instance(&vm, &expected).expect("same authenticated instance");
+    }
+    /// A guest whose agent hangs or cannot be reached refuses to flush.
+    struct UnflushableVm {
+        id: VmId,
+        flush_asked: std::cell::Cell<bool>,
+        terminated: std::cell::Cell<bool>,
+    }
+
+    impl RunningVm for UnflushableVm {
+        fn id(&self) -> &VmId {
+            &self.id
+        }
+        fn prepare_stop(&self) -> Result<()> {
+            self.flush_asked.set(true);
+            anyhow::bail!("the guest did not acknowledge the stop-time filesystem flush within 10s")
+        }
+        fn terminate_with_kernel_exit(&self) -> Result<mvm_vmm::driver::traits::KernelStopOutcome> {
+            self.terminated.set(true);
+            Ok(mvm_vmm::driver::traits::KernelStopOutcome {
+                timing: None,
+                hvf_exit: None,
+            })
+        }
+        fn wait(&self) -> Result<VmExitStatus> {
+            panic!("stop must not wait")
+        }
+        fn kill(&self) -> Result<()> {
+            panic!("stop terminates through terminate_with_kernel_exit")
+        }
+        fn pause(&self) -> Result<()> {
+            panic!("stop must not pause")
+        }
+        fn resume(&self) -> Result<()> {
+            panic!("stop must not resume")
+        }
+        fn status(&self) -> Result<VmStatus> {
+            panic!("stop must not probe status")
+        }
+        fn vsock_connect(&self, _: u32) -> Result<Box<dyn mvm_vmm::driver::DuplexStream>> {
+            panic!("the runner does not dial the guest itself")
+        }
+    }
+
+    fn stop_unflushable(flush: GuestFlush) -> (bool, bool, bool) {
+        let vm = UnflushableVm {
+            id: VmId("health-vm".into()),
+            flush_asked: Default::default(),
+            terminated: Default::default(),
+        };
+        let stopped = flush_then_terminate(&vm, flush).is_ok();
+        (stopped, vm.flush_asked.get(), vm.terminated.get())
+    }
+
+    /// The health restart exists for a guest whose agent stopped answering, so
+    /// its stop still terminates the instance when the flush fails.
+    #[test]
+    fn a_recovery_stop_terminates_a_guest_that_cannot_flush() {
+        assert_eq!(stop_unflushable(GuestFlush::BestEffort), (true, true, true));
+    }
+
+    #[test]
+    fn a_plain_stop_refuses_to_kill_a_guest_that_cannot_flush() {
+        assert_eq!(stop_unflushable(GuestFlush::Required), (false, true, false));
+    }
+
+    #[test]
+    fn an_aborted_start_never_asks_the_guest() {
+        assert_eq!(stop_unflushable(GuestFlush::Skip), (true, false, true));
     }
 }
 

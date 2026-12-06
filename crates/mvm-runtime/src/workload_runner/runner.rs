@@ -53,6 +53,7 @@ use mvm_vmm::post_restore::{ChildIdentity, PostRestoreOutcome};
 
 mod admission;
 mod backend;
+pub use backend::GuestFlush;
 mod broker;
 mod claim_lease;
 mod claim_standby;
