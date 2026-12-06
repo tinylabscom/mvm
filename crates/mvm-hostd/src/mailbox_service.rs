@@ -654,21 +654,6 @@ impl MailboxService {
         self.serve_guest_waiting(route, sealer, GUEST_HOLD_TIMEOUT, active)
     }
 
-    /// [`Self::serve_guest`] for the launch path: waits up to
-    /// [`GUEST_HOLD_TIMEOUT`] for a guest that holds its connection open until
-    /// the workload writes, and gives the connection up within a poll of
-    /// `stop` being set.
-    pub fn serve_guest_until(
-        &self,
-        route: &mvm_core::vm_backend::HostDialRoute,
-        sealer: &mut GuestSealer,
-        stop: &AtomicBool,
-    ) -> std::io::Result<()> {
-        self.serve_guest_waiting(route, sealer, GUEST_HOLD_TIMEOUT, || {
-            !stop.load(Ordering::SeqCst)
-        })
-    }
-
     fn serve_guest_waiting(
         &self,
         route: &mvm_core::vm_backend::HostDialRoute,
