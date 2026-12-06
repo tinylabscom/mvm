@@ -126,6 +126,10 @@ principal, or from a fenced or superseded epoch, is refused.
 An authority records every call it sends with the call's destination mailbox; that
 record is how it verifies a forwarded disposition.
 
+A receipt, permit or disposition carries an authority generation that must equal its
+certificate's generation; a directory and a challenge are checked under the
+certificate presented with them.
+
 Certificates travel with the records they certify: the authority presents its
 current working-key certificate with the challenge and with every directory
 response, and a verifier holding a record under another key identifier fetches
@@ -139,7 +143,7 @@ forwarded disposition, is judged at its first-seen time and still verifies. A
 directory is judged at the verifier's current time. A guest or device takes its time
 as its floor plus the monotonic time since the floor was set. A forwarder whose
 signed disposition has aged past its certificate re-signs the same decision under
-its current key, with the same core digest and a new issued time. Routine
+its current key, with every field unchanged except the observed time and the authority generation. Routine
 rotation never sets retires-up-to. Retiring a leaked key is a
 new certificate whose retires-up-to reaches its generation, so records signed
 under it and first seen afterwards are refused. Certificates are kept until the
@@ -259,6 +263,9 @@ attested enrollment is built and witnessed on real hardware.
   part equals the digest of part 0's core.
 - A generation statement's roster version is 0 exactly when its roster digest is
   all zero; either alone is refused.
+- A counter in a receive request or a rotation request is at least 1; the
+  check that it exceeds the last one seen needs the authority's state and is not
+  a decoder's.
 - The first version of a roster, directory or revocation snapshot is 1, and the
   first generation of a working key or generation statement is 1; 0 is refused.
   Each later record advances by exactly one, checked by a caller holding the
@@ -394,7 +401,7 @@ policies and group membership are 8; generations 4; content version 2.
 Values: kind: call 1, cast 2, reply 3. Role: active 1, standby 2, keeper 3,
 investigator 4, device 5. Class: application 1, supervision 2, sandbox command
 3, sandbox task 4, sandbox question 5, result part 6. Priority: ordinary 0,
-critical 1, supervision 2. Receipt outcome: accepted 1, duplicate 2. Tier:
+critical 1, supervision 2. Receipt outcome: accepted 1, duplicate 2 (returned only when the original receipt is no longer retained; a retry otherwise gets the original receipt's bytes). Tier:
 ephemeral 1, local durable 2, witnessed durable 3. Acknowledgement: processed 1,
 retry later 2, refused for good 3, still working 4. Disposition: expired 1,
 unavailable 2, given up 3, permission stopped 4, dead-lettered 5, late 6,
@@ -422,8 +429,8 @@ call's expiry; replay evidence
 and reservations last until that expiry plus the retention window. Messages with
 the same sender and ordering scope get their first permits in sequence order
 (not finishing order). A gap blocks later ones until it is filled or the
-ordering gap wait passes, a host setting with no built-in value; a message that
-arrives after its gap was passed is refused. Replies take no part in ordering.
+ordering gap wait passes, a host setting with no built-in value; passing the gap marks its slots skipped, so
+the expected number advances, and a message that arrives for a skipped slot is refused. Replies take no part in ordering.
 Sequences start at 1 in each boot and a scope is keyed by (sender, boot, scope); the
 next expected is the lowest unfilled; the gap wait starts when the first later message is accepted behind the
 gap; a message finished in any way fills its slot. A scope is live while it has an
@@ -439,7 +446,7 @@ digest it is refused.
 (2), causation ID (optional), trace context (variable, at most 128), value
 length (4), value, zero padding to the padded size. Padded sizes are powers of
 two from 1 KiB to 2 MiB; the value is at most 1 MiB. A fresh 32-byte message key
-encrypts it once with a random 12-byte nonce; associated data is
+encrypts it once (a result's later parts reuse part 0's key) with a random 12-byte nonce; associated data is
 `"mvm.mailbox.v3.body" || 0x00 || sender principal || body ID || record version
 (2) || suite (2)`, so the members of a group share one body. The fingerprint is
 `SHA-256("mvm.mailbox.v3.key" || 0x00 || key)` and every reader checks it before
@@ -484,7 +491,9 @@ plan's key retirement window has passed, after which messages still locked to it
 are re-locked by their sender or finish unavailable, never while a permit for the
 retiring key is live. A sender gone for that purpose means no live enrolled key
 for it in the directory, and the message finishes unavailable at once if no keeper
-was named; otherwise it waits for a lock until its expiry. The guest never holds more than two keys per role. A mailbox names at most 18 (principal, role) pairs, which is what bounds the directory. A new boot ends any lease held by the old boot, so the message is held and the
+was named; otherwise it waits for a lock until its expiry. The guest never holds more than two keys per role. A retiring key may sign
+acknowledgements and locks for messages issued before the rotation, and nothing
+else: not cores, receive requests, enrollments or rotation requests. A mailbox names at most 18 (principal, role) pairs, which is what bounds the directory. A new boot ends any lease held by the old boot, so the message is held and the
 redelivery rules apply, and the new boot's enrollment
 removes any retiring entry of that principal from the old boot, whose keys are
 gone, and the authority removes entries of principals whose enrollment ended.
@@ -503,7 +512,7 @@ observed (8); authority generation (4).
 **Permit:** receive request digest; core digest; receipt digest; receiver
 principal; role (1); boot; epoch (8); reader key identifier; sender enrollment
 digest; directory version (8); capability ID; attempt (1); handover (1); issued
-(8); deadline (8); one reply allowed (1); caller readers (list of principal,
+(8); deadline (8); one reply allowed (1; 1 exactly when the core is a call whose capability may reply); caller readers (list of principal,
 role; empty unless a reply is allowed); authority generation (4). The deadline is
 the earliest of issued plus the handling time, the core's expiry and the
 capability's expiry.
@@ -597,7 +606,10 @@ directory record, and the reply core must list exactly those readers; a permit
 that allows a reply lists at least one. For a reply the permit's recorded reader
 set, plus the caller's investigator list, replaces the derivation check, and a
 lock for a principal that permit named is accepted even when the reply core does
-not list it, so the replier adds locks for any later difference. The permit's caller readers include the caller's investigators and are at most 18 in all, and a plan that could
+not list it, so the replier adds locks for any later difference. The caller's authority accepts a
+reply whose readers are entries of its own current directory, or of the directory
+version in force when the call's permit was issued (it keeps that version while the
+call is outstanding), plus the caller's investigators. The permit's caller readers include the caller's investigators and are at most 18 in all, and a plan that could
 exceed that is refused. A reply
 core names the call's core digest as in-reply-to and the permit's digest as its
 capability ID. The replier submits it to the call's authority, which accepts it
@@ -645,6 +657,34 @@ its part-0 digest matches and reserves when part 0 arrives. Forwarding retries
 until the unit's expiry. If it never completes, the caller sees the call expire
 and a different reply is refused: one answer, possibly undelivered.
 
+### Channel frames
+
+Between a guest or device and its authority, and between authorities, every
+exchange is a frame: kind (1), body length (4, at most 2,300,000), body. A frame
+that is truncated, has an unknown kind or a length mismatch is refused; one
+request gets exactly one frame in answer. The guest holds no journal: it verifies
+a delivery from the bundle alone.
+
+| Kind | Name | Body |
+| --- | --- | --- |
+| 1 | receive request | a receive request record |
+| 2 | delivery bundle | permit (2-byte length, record); envelope (4-byte length); sender's directory record (2-byte length, record); certificates (1-byte count, at most 4, each 2-byte length and record) |
+| 3 | no message | the request's digest (32) |
+| 4 | part fetch | permit digest (32); part number (2) |
+| 5 | part | the part's envelope (4-byte length) |
+| 6 | refusal | the request's digest (32); reason (2) |
+| 7 | certificate request | key identifier (32); generation (4) |
+| 8 | certificate | a working-key certificate record |
+| 9 | session challenge request | mailbox; principal; boot (32 each) |
+| 10 | session challenge | a challenge record |
+
+Refusal reasons: malformed 1, unauthorized 2, stale counter 3, expired 4, over a
+limit 5, unavailable 6, snapshot stale 7, not live 8, wrong epoch 9. A session
+challenge is requested by the guest or device, answered once, sealed to its
+key-agreement key with a secret independent of the enrollment secret, and counts
+as the one outstanding challenge for its slot. A part fetch is refused after the
+permit's deadline, a takeover, a finish or a permission stop.
+
 ### Order of checks on untrusted input
 
 Length and prefix; full decode; sender signature against enrolled keys;
@@ -674,7 +714,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Pending, held | Takeover | Carried if eligible, else finished unavailable; supervision class returns to pending, never delivered, attempts kept |
 | Leased | The guest's boot ends (reboot or restore) | Pending, held if safe to repeat or supervision class and an attempt remains; otherwise finished (given up) |
 | Pending or carried, the new copy holds no lock | Any | Waits for a lock until expiry; finished unavailable at once if the sender is gone and no keeper was named |
-| Any reply core | Accepted after its call finished | Refused; finished (late) |
+| Any reply core | Offered after its call finished | Refused (reason not live), audited as a late reply; no state |
 | Any unfinished | Expiry and permission stopped together | Finished (expired) |
 | Leased | Processed | A cast, a reply, or a call whose permit allows no reply, finishes (processed); a call whose permit allows a reply goes to awaiting reply, which is unfinished and ends by a committed reply or expiry |
 | Leased | Refused for good | Finished (dead-lettered) |
@@ -694,7 +734,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Any unfinished | Permit while the snapshot is stale | None is issued; expiry still applies |
 | Pending, never delivered | Permit while an earlier sequence is open | None is issued until the gap is filled or the ordering gap wait passes |
 | Pending, readers are devices | Permit to a device | Unchanged: at most two per device, no lease; an answer commit finishes it (replied) |
-| Leased, carried | Retry later, refused, deadline or takeover | Finished (given up, or dead-lettered if refused) |
+| Leased, carried | Retry later, refused, deadline, boot end or takeover | Finished (given up, or dead-lettered if refused); a carried message has no attempts remaining, and unavailable applies only to a message never carried |
 | Any unfinished | Expiry | Finished (expired) |
 | Any unfinished | Permission revoked or expired | Finished (permission stopped); no further permit is issued. A permit already issued stays valid to its deadline, which the handling-time ceiling bounds |
 | Finished | Anything | Unchanged. No permit is ever issued again |
@@ -719,7 +759,7 @@ enrollment; two clones never share a boot, a signing key or a permit.
 
 Refusal before acceptance consumes no identity and creates no state. Supervision
 messages are the exception to the carry rules: at takeover they stay pending for
-the new copy, take no handover, and end only by processing, refusal, expiry, or the capability's attempt limit,
+the new copy, take no handover, and end only by processing, refusal, expiry, or the lower of the capability's attempt limit and 3,
 counted cumulatively for the message across permits and takeovers;
 a newly current controller also reconciles from the host's epoch record.
 
@@ -740,8 +780,7 @@ request; so a captured old request cannot start a session or evict one, and cann
 draw a permit after a restart. A guest keeps one request
 outstanding at a time and fetches parts one after another. The counter's
 high-water is carried in the permit's audit entry, so it survives an authority
-restart; a 'no message' answer is not journaled, and a captured request newer
-than the journaled counter can at worst draw one permit. A device has at most 4
+restart; a 'no message' answer is not journaled. A device has at most 4
 live sessions, a new one retiring the oldest. The guest
 counts the permit's duration from its first transmission of the request, accepts one permit
 per request, remembers permit and finished core digests for the boot, and
@@ -767,6 +806,10 @@ both.
 ### Rules
 
 - A permit is bound to one boot, epoch and key. Attempts follow the capability.
+- Promotion: the gate tells the promoted guest its new epoch over the launch-bound
+  channel; the authority then publishes a new directory version in which that entry
+  has role active, the new epoch and the same enrollment digest and keys, and the
+  guest refuses a permit whose epoch it has not been told.
 - Takeover: the old VM is destroyed and confirmed gone, or its isolation proven
   as ADR-064 section 5 allows (across hosts, its lease has lapsed), the gate
   moves the epoch, the old permits die, then the promoted copy may receive
@@ -846,7 +889,7 @@ critical availability depends on the domain authority refreshing it.
 | --- | --- | --- |
 | Accepted | core digest | 1 |
 | Permit issued | permit digest | 10 (at most 8 attempts, one extension, and the single promoted-copy handover permit; the handover record is charged separately below) |
-| Acknowledgement, extension, receiver refusal or lease lapse | permit digest and outcome (a lapse is an authority-recorded outcome with no wire record) | 20 |
+| Acknowledgement, extension, receiver refusal, lease lapse or return to pending | permit digest and outcome (a lapse is an authority-recorded outcome with no wire record) | 20 |
 | Handover recorded | core digest | 1 |
 | Reader lock added | core digest and reader key | 8 |
 | Keeper release or refusal | permit digest | 10 |
