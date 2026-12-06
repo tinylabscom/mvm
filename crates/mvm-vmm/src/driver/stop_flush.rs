@@ -7,8 +7,10 @@ use mvm_agentd::vsock::GuestResponse;
 /// Accept only an answer that proves nothing a workload wrote is left unflushed.
 pub fn require_guest_filesystem_flush(response: GuestResponse) -> Result<()> {
     match response {
-        // An agent still awaiting activation has mounted nothing a workload
-        // could have written to.
+        // The agent says `NotActivated` to a flush only while it still awaits
+        // activation, so it has mounted nothing a workload could have written
+        // to. One that is applying an activation, or cannot read its own
+        // state, refuses the flush instead.
         GuestResponse::SleepPrepAck { success: true, .. } | GuestResponse::NotActivated => Ok(()),
         GuestResponse::SleepPrepAck {
             success: false,
