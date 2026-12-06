@@ -113,7 +113,7 @@ impl AppleContainerBackend {
         expected: &mvm_core::protocol::hvf_control::HvfInstance,
         flush: crate::workload_runner::GuestFlush,
     ) -> Result<StopTiming> {
-        self.runner.stop_hvf_instance(expected, flush)
+        self.runner.stop_hvf_instance_with(expected, flush)
     }
 
     pub(crate) fn abort_start_with_timing(&self, id: &VmId) -> Result<StopTiming> {

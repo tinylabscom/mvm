@@ -138,8 +138,25 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
         self.terminate_with_timing(id, GuestFlush::Required, None)
     }
 
-    /// Stop only the authenticated instance `expected` names.
+    /// Stop only the authenticated instance `expected` names. Pinning the
+    /// instance asks nothing less of its guest: the flush is still required.
     pub fn stop_hvf_instance(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+    ) -> Result<StopTiming> {
+        self.stop_hvf_instance_with(expected, GuestFlush::Required)
+    }
+
+    /// Stop the instance a health probe found unresponsive. Its agent may be
+    /// what stopped answering, so a guest that cannot flush is stopped anyway.
+    pub fn stop_unresponsive_hvf_instance(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+    ) -> Result<StopTiming> {
+        self.stop_hvf_instance_with(expected, GuestFlush::BestEffort)
+    }
+
+    pub(crate) fn stop_hvf_instance_with(
         &self,
         expected: &mvm_core::protocol::hvf_control::HvfInstance,
         flush: GuestFlush,
@@ -268,9 +285,11 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
     }
 }
 
-/// What a stop asks of the guest before the VM is terminated.
+/// What a stop asks of the guest before the VM is terminated. Kept inside
+/// this crate: callers choose a stop by its entry point, never by passing a
+/// mode, so no caller can ask for an unflushed stop by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GuestFlush {
+pub(crate) enum GuestFlush {
     /// The guest must acknowledge a filesystem flush; a failure refuses the stop.
     Required,
     /// Ask for the flush, but terminate with a warning when the guest cannot

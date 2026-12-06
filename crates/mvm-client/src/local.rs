@@ -790,12 +790,7 @@ impl LocalBackend {
         lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
         expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
     ) -> Result<()> {
-        self.stop_instance_in_lifecycle(
-            id,
-            lifecycle,
-            expected,
-            mvm_runtime::workload_runner::GuestFlush::Required,
-        )
+        self.stop_instance_in_lifecycle(id, lifecycle, expected, AnyBackend::stop_hvf_instance)
     }
 
     /// Stop the instance a health probe found unresponsive, so it can be
@@ -811,7 +806,7 @@ impl LocalBackend {
             id,
             lifecycle,
             Some(unresponsive),
-            mvm_runtime::workload_runner::GuestFlush::BestEffort,
+            AnyBackend::stop_unresponsive_hvf_instance,
         )
     }
 
@@ -820,7 +815,11 @@ impl LocalBackend {
         id: &MachineId,
         lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
         expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
-        flush: mvm_runtime::workload_runner::GuestFlush,
+        stop_pinned: fn(
+            &AnyBackend,
+            &mvm_core::protocol::hvf_control::HvfInstance,
+        )
+            -> anyhow::Result<Option<mvm_runtime::workload_runner::StopTiming>>,
     ) -> Result<()> {
         lifecycle.require_name(&id.0).map_err(backend_err)?;
         if let Some(expected) = expected
@@ -835,7 +834,7 @@ impl LocalBackend {
             lifecycle,
             expected.is_none(),
             |backend, vid| match expected {
-                Some(expected) => backend.stop_hvf_instance(expected, flush),
+                Some(expected) => stop_pinned(backend, expected),
                 None => backend.stop(vid),
             },
         )
