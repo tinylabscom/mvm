@@ -50,5 +50,28 @@ release profiles disable them; a custom profile could re-enable them).
 The hook does not substitute a mock audit sink or
 network endpoint. Results are evidence only for a trusted host against a
 compromised guest, not a malicious-host guarantee. Hermetic tests of the
-observer assert rejection behavior but are not native HVF evidence. Neither
-those tests nor this document close the twenty-boot acceptance criterion.
+observer assert rejection behavior but are not native HVF evidence.
+
+## Observed `m1` witness (2026-12-06)
+
+From a disposable Git checkout pinned to `05a45fec17602c08585a6625b860881b367d2b02`,
+the source guest runtime was prewarmed under an isolated `HOME` with
+`MVM_RUNTIME_OVERLAY_ACQUIRE_MODE=build`. The run then used the command above
+with that same `HOME`. Its evidence is retained at
+`/Users/gha-runner/mvm-5538-hvf-git.zfTMWr/evidence-20261206T000049Z`;
+`results.json` has SHA-256
+`b4046a78bc47addda9a9b026c21a80304a2c9bba7a22fa5780c3bebb0cabd435`.
+
+The harness reported **20 independent named HVF boots**. An independent
+post-run read found 20 distinct names and plan IDs, each with a signed
+admission/epoch and matching `policy_denied` entry captured while the endpoint
+held the refusal, then an HVF launch, successful exit, seal and guest denial
+marker. `mvmctl trust audit verify` was rerun for all 20 chains and all 20
+sessions; all returned `VERIFIED`. There was no `QUARANTINED` marker, named
+VM state or remaining MVM process after the run. The earlier failed
+source-archive attempt booted no VM and does not count.
+
+This is evidence for the HVF denial-ordering witness only. It does not
+implement or validate Firecracker's exact-VM stop, the three-failure trigger,
+or resistance to a malicious host. Keep #5538 open pending those separate
+requirements and review of this witness.
