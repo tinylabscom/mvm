@@ -1104,6 +1104,13 @@ needed.
   is not the commit key. Replacing a guest, working or keeper key, at boot, by
   age or count, or at authority rotation, neither starts nor ends a root. Changing
   the commit key needs an authenticated key transition under the same root.
+- The signed plan alone does not prove the commit verifier: the plan is signed
+  before the destination creates its commit key. The audit work proposes a
+  launch-owner certificate issued after admission, once the helper proves it holds
+  the retained commit key over a private challenge, binding plan, tenant, address,
+  destination, epoch and verifier, and checked and pinned by the coordinator. Who
+  issues it, how it is pinned and its crash ordering are open decisions of that
+  work; V3 enrolls a commit key only through that proof and adds no other path.
 - A handover links the old and new epoch roots under the single epoch gate. A
   root does not retire while a handover, a carried message, a given-up record or
   a result's parts are outstanding for it, nor before every audit completion,
