@@ -916,7 +916,7 @@ critical availability depends on the domain authority refreshing it.
 | Device message, per device reader | permit digest | 2 permits and 2 acknowledgement outcomes (4) |
 
 Not per message: working key issued or retired (generation); enrollment (boot
-and key); roster and recovery change (version; each submitted, cancelled, effective or refused recovery, each accepted or refused roster, and each refused approval answer is a chain entry of its own); clock refusal and ordinary
+and key); roster and recovery change (version; each submitted, cancelled or effective recovery and each accepted roster consumes an identity and is a chain entry of its own, with its line and completion reserved in that operation's budget before it is accepted, and its count bounded by the one pending recovery per owner key, the roster version rule and the approval rate; a refused recovery, roster or approval answer consumes no identity and is an ordinary refusal, aggregated); clock refusal and ordinary
 refusals (aggregated).
 
 Every conditional path is either a row above or a refusal aggregate; none is
