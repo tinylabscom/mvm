@@ -176,6 +176,19 @@ impl<K: Eq + std::hash::Hash + Clone> RecordThrottle<K> {
         Some(admitted)
     }
 
+    /// Count a record that could not be written, and what it carried, toward
+    /// the next one, leaving the window claimed. For records a hostile caller
+    /// can repeat freely, where reopening would retry on every call.
+    pub fn missed(&self, admitted: Admitted<K>) {
+        let mut kinds = self
+            .kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(seen) = kinds.get_mut(&admitted.key) {
+            seen.suppressed += admitted.suppressed + 1;
+        }
+    }
+
     /// Reopen the window for a record that could not be written, so the next
     /// one of its kind is tried again and carries the count this one held.
     pub fn failed(&self, admitted: Admitted<K>) {

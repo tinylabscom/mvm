@@ -148,6 +148,9 @@ pub struct HostAgentDaemon {
     max_frame_bytes: usize,
     vms: HashMap<String, VmHandle>,
     registrations: HashMap<String, RegisterVm>,
+    /// Journaled registrations that have not been replayed successfully. They
+    /// stay in the journal so the next restart tries them again.
+    unrestored: HashMap<String, RegisterVm>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +311,7 @@ impl HostAgentDaemon {
             max_frame_bytes,
             vms: HashMap::new(),
             registrations: HashMap::new(),
+            unrestored: HashMap::new(),
         }
     }
 
@@ -346,6 +350,7 @@ impl HostAgentDaemon {
         let dead: Vec<String> = self
             .registrations
             .iter()
+            .chain(&self.unrestored)
             .filter(|(_, registration)| registration_owner_is_dead(registration))
             .map(|(vm_id, _)| vm_id.clone())
             .collect();
@@ -353,6 +358,7 @@ impl HostAgentDaemon {
         for vm_id in &dead {
             self.vms.remove(vm_id);
             self.registrations.remove(vm_id);
+            self.unrestored.remove(vm_id);
             if let Err(e) = self.deregister_helper_vm(vm_id) {
                 warn!(vm_id = %vm_id, error = %e, "dead VM signer-helper deregister failed");
             }
@@ -405,6 +411,7 @@ impl HostAgentDaemon {
                 // Drop = abort + unbind; idempotent on an unknown id.
                 self.vms.remove(&d.vm_id);
                 self.registrations.remove(&d.vm_id);
+                self.unrestored.remove(&d.vm_id);
                 if let Err(e) = self.deregister_helper_vm(&d.vm_id) {
                     warn!(vm_id = %d.vm_id, error = %e, "signer-helper deregister failed");
                 }
@@ -487,7 +494,26 @@ impl HostAgentDaemon {
         })?;
 
         self.register_helper_vm(r)?;
+        let served = self.serve_registered_vm(r, listener, epoch_gate, &proxy_services);
+        if served.is_err() {
+            self.vms.remove(&r.vm_id);
+            self.registrations.remove(&r.vm_id);
+            if let Err(e) = self.deregister_helper_vm(&r.vm_id) {
+                warn!(vm_id = %r.vm_id, error = %e, "failed VM signer-helper deregister failed");
+            }
+        }
+        served
+    }
 
+    /// Build the VM's registry and start serving it. The caller undoes the
+    /// signer-helper registration if any step here fails.
+    fn serve_registered_vm(
+        &mut self,
+        r: &RegisterVm,
+        listener: UnixListener,
+        epoch_gate: Option<BrokerEpochGate>,
+        proxy_services: &HashSet<mvm_core::protocol::broker::ServiceId>,
+    ) -> Result<()> {
         // Per-VM registry. Its capability events and its `host.audit.v1`
         // handler write through the resident helper with this server-derived
         // `vm_id`; legacy per-VM broker mode uses a per-VM audit-signer UDS.
@@ -568,11 +594,12 @@ impl HostAgentDaemon {
         self.vms.insert(
             r.vm_id.clone(),
             VmHandle {
-                listen_socket: broker_listen_socket.to_path_buf(),
+                listen_socket: PathBuf::from(&r.broker_listen_socket),
                 serve_task,
             },
         );
         self.registrations.insert(r.vm_id.clone(), r.clone());
+        self.unrestored.remove(&r.vm_id);
         self.persist_registrations()?;
         Ok(())
     }
@@ -580,24 +607,80 @@ impl HostAgentDaemon {
     /// Replay the persisted live registration set after the daemon itself
     /// restarts. Each replay goes through the normal `register` path, so tenant
     /// checks, vm-id validation, socket bind, and signer-helper rebind all
-    /// remain fail-closed.
+    /// remain fail-closed. A VM that fails to replay is skipped, so it cannot
+    /// keep the others from being served, and its chain is told.
+    ///
+    /// # Errors
+    ///
+    /// The journal could not be read, or no journaled VM could be replayed:
+    /// then nothing is being served, and the caller's restart retries a fault
+    /// that may have passed.
     pub fn restore_journaled_registrations(&mut self) -> Result<usize> {
         let Some(journal) = &self.registration_journal else {
             return Ok(0);
         };
         let registrations = journal.load()?;
+        // Held before the first replay, whose journal write must not drop the
+        // ones still waiting.
+        self.unrestored = registrations
+            .iter()
+            .map(|r| (r.vm_id.clone(), r.clone()))
+            .collect();
         let mut restored = 0usize;
+        let mut failure = None;
         for registration in registrations {
-            self.register(&registration)
-                .with_context(|| format!("restore VM registration {}", registration.vm_id))?;
-            restored += 1;
+            match self.register(&registration) {
+                Ok(()) => restored += 1,
+                Err(e) => {
+                    warn!(vm_id = %registration.vm_id, error = %format!("{e:#}"), "restore VM registration failed");
+                    failure.get_or_insert_with(|| {
+                        e.context(format!("restore VM registration {}", registration.vm_id))
+                    });
+                    self.unrestored
+                        .insert(registration.vm_id.clone(), registration);
+                }
+            }
+        }
+        if restored == 0
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        for registration in self.unrestored.values() {
+            self.record_restore_failure(registration);
         }
         Ok(restored)
     }
 
+    /// The worker's stderr goes nowhere, so a skipped VM's own chain is where
+    /// the skip shows. Best effort: a fault that stops the chain stops this.
+    fn record_restore_failure(&self, r: &RegisterVm) {
+        if r.tenant_id != self.tenant_id || validate_vm_id(&r.vm_id).is_err() {
+            return;
+        }
+        let sink = HealthAuditSink {
+            helper_uds: self.signer_helper_uds_path.clone(),
+            tenant_id: self.tenant_id.clone(),
+            max_frame_bytes: self.max_frame_bytes,
+            workload_ids: HashMap::from([(
+                r.vm_id.clone(),
+                r.workload_id.clone().unwrap_or_else(|| r.vm_id.clone()),
+            )]),
+        };
+        let written = self.register_helper_vm(r).and_then(|()| {
+            sink.append(
+                &r.vm_id,
+                serde_json::json!({ "event": "registration.restore_failed" }),
+            )
+        });
+        if let Err(e) = written.and(self.deregister_helper_vm(&r.vm_id)) {
+            warn!(vm_id = %r.vm_id, error = %e, "restore failure not recorded");
+        }
+    }
+
     fn persist_registrations(&self) -> Result<()> {
         if let Some(journal) = &self.registration_journal {
-            journal.store(self.registrations.values())?;
+            journal.store(self.registrations.values().chain(self.unrestored.values()))?;
         }
         Ok(())
     }
@@ -737,11 +820,17 @@ pub fn bind_host_agent_listener(socket: &Path, mode: u32) -> Result<UnixListener
                 .with_context(|| format!("create socket dir {}", parent.display()))?;
         }
     }
-    let _ = std::fs::remove_file(socket);
+    // Bound under a staging name and renamed over the old socket: a client
+    // takes a missing path to mean no daemon, and does not retry. The staging
+    // name is no longer than `*.sock`, so it fits wherever the socket does.
+    let staged = socket.with_extension("new");
+    let _ = std::fs::remove_file(&staged);
     let listener =
-        UnixListener::bind(socket).with_context(|| format!("bind socket {}", socket.display()))?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod socket {}", socket.display()))?;
+        UnixListener::bind(&staged).with_context(|| format!("bind socket {}", staged.display()))?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod socket {}", staged.display()))?;
+    std::fs::rename(&staged, socket)
+        .with_context(|| format!("publish socket {}", socket.display()))?;
     Ok(listener)
 }
 
@@ -951,6 +1040,31 @@ mod tests {
             std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_listener_never_leaves_its_path_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        drop(bind_host_agent_listener(&socket, 0o700).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let (socket, done) = (socket.clone(), done.clone());
+            move || {
+                let mut absent = 0usize;
+                while !done.load(Ordering::Relaxed) {
+                    absent += usize::from(std::fs::symlink_metadata(&socket).is_err());
+                }
+                absent
+            }
+        });
+        for _ in 0..2000 {
+            drop(bind_host_agent_listener(&socket, 0o700).unwrap());
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(watcher.join().unwrap(), 0, "the path was seen missing");
     }
 
     fn register(dir: &Path, vm: &str, tenant: &str, signer: Option<PathBuf>) -> RegisterVm {
@@ -1758,5 +1872,165 @@ mod tests {
         );
 
         helper_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unbound_call_reaches_the_chain_without_the_guest_chosen_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_sock = dir.path().join("signer-helper.sock");
+        let key_path = dir.path().join("tenant-key.ed25519");
+        std::fs::write(&key_path, [12u8; 32]).unwrap();
+        let helper_task = start_helper(helper_sock.clone(), "local", key_path).await;
+
+        let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        let mut d = HostAgentDaemon::new("local", vk, 64 * 1024).with_signer_helper(&helper_sock);
+        let reg = register(dir.path(), "vm-a", "local", None);
+        let sock = PathBuf::from(&reg.broker_listen_socket);
+        let chain = PathBuf::from(&reg.workload_chain_path);
+        d.apply(&register_control(reg)).unwrap();
+
+        // host.audit.v1 is not bound for this VM.
+        let response = emit_audit(&sock, "a").await;
+        assert!(matches!(
+            response,
+            ServiceResponse::Err {
+                code: mvm_core::protocol::broker::ServiceErrorCode::NotBound,
+                ..
+            }
+        ));
+
+        let entries = chain_entries(&chain);
+        let refused: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["fields"]["event"] == "capability.refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "{entries:?}");
+        assert_eq!(refused[0]["fields"]["code"], "not_registered");
+        assert!(!refused[0].to_string().contains("host.audit.v1"));
+
+        helper_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_that_fails_late_is_removed_from_the_signer_helper() {
+        use mvm_core::protocol::audit_signer::{AppendEntryRequest, AppendEntryResponse};
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper_sock = dir.path().join("signer-helper.sock");
+        let key_path = dir.path().join("tenant-key.ed25519");
+        std::fs::write(&key_path, [12u8; 32]).unwrap();
+        let helper_task = start_helper(helper_sock.clone(), "local", key_path).await;
+
+        let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        let mut d = HostAgentDaemon::new("local", vk, 64 * 1024).with_signer_helper(&helper_sock);
+        let emit = HostAuditV1Handler::capability_descriptors().remove(0);
+        let mut reg = register(dir.path(), "vm-a", "local", None);
+        // A repeated admission fails after the helper has taken the VM.
+        reg.capability_bindings = vec![emit.binding(), emit.binding()];
+        d.apply(&register_control(reg)).unwrap_err();
+        assert!(!d.is_registered("vm-a"));
+
+        let response = AuditClient::new_signer_helper(helper_sock, "vm-a".to_string())
+            .append(&AppendEntryRequest::AppendEntry {
+                request_id: "after-failure".into(),
+                category: HOST_AUDIT_CATEGORY.into(),
+                ts: "2026-06-17T00:00:00Z".into(),
+                workload_id: "wl-vm-a".into(),
+                tenant_id: "local".into(),
+                session_id: "wl-vm-a".into(),
+                correlation_id: "after-failure".into(),
+                fields: serde_json::json!({"event": "probe"}),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, AppendEntryResponse::Err { .. }),
+            "the helper still serves the failed VM: {response:?}"
+        );
+
+        helper_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_skipped_restore_is_recorded_on_that_vms_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_sock = dir.path().join("signer-helper.sock");
+        let key_path = dir.path().join("tenant-key.ed25519");
+        std::fs::write(&key_path, [12u8; 32]).unwrap();
+        let helper_task = start_helper(helper_sock.clone(), "local", key_path).await;
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let mut bad = register(dir.path(), "vm-1", "local", None);
+        bad.broker_listen_socket = blocker.join("b.sock").to_string_lossy().into_owned();
+        let good = register(dir.path(), "vm-2", "local", None);
+        let journal_path = dir.path().join("registrations.json");
+        RegistrationJournal::new(journal_path.clone())
+            .store([&bad, &good].into_iter())
+            .unwrap();
+
+        let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        let mut d = HostAgentDaemon::new("local", vk, 64 * 1024)
+            .with_signer_helper(&helper_sock)
+            .with_registration_journal(&journal_path);
+        assert_eq!(d.restore_journaled_registrations().unwrap(), 1);
+
+        let entries = chain_entries(Path::new(&bad.workload_chain_path));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["category"], HOST_AUDIT_CATEGORY);
+        assert_eq!(entries[0]["fields"]["event"], "registration.restore_failed");
+
+        helper_task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_serves_nothing_fails_and_keeps_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("registrations.json");
+        let journal = RegistrationJournal::new(journal_path.clone());
+        let other_tenant = register(dir.path(), "vm-1", "someone-else", None);
+        journal.store([&other_tenant].into_iter()).unwrap();
+
+        let mut d = daemon("local").with_registration_journal(&journal_path);
+        d.restore_journaled_registrations().unwrap_err();
+        assert_eq!(journal.load().unwrap(), [other_tenant]);
+    }
+
+    #[tokio::test]
+    async fn one_unrestorable_registration_does_not_stop_or_forget_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("registrations.json");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        // Sorted first by vm id, so it is replayed before the good one.
+        let mut bad = register(dir.path(), "vm-1", "local", None);
+        bad.broker_listen_socket = blocker.join("b.sock").to_string_lossy().into_owned();
+        let good = register(dir.path(), "vm-2", "local", None);
+        let journal = RegistrationJournal::new(journal_path.clone());
+        journal.store([&bad, &good].into_iter()).unwrap();
+
+        let mut d = daemon("local").with_registration_journal(&journal_path);
+        assert_eq!(d.restore_journaled_registrations().unwrap(), 1);
+        assert!(d.is_registered("vm-2"));
+        assert!(!d.is_registered("vm-1"));
+
+        // A later write keeps the failed one for the next restart to retry.
+        d.apply(&register_control(register(
+            dir.path(),
+            "vm-3",
+            "local",
+            None,
+        )))
+        .unwrap();
+        let ids = |journal: &RegistrationJournal| {
+            let loaded = journal.load().unwrap();
+            loaded.into_iter().map(|r| r.vm_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&journal), ["vm-1", "vm-2", "vm-3"]);
+
+        d.apply(&ControlRequest::Deregister(DeregisterVm {
+            vm_id: "vm-1".into(),
+        }))
+        .unwrap();
+        assert_eq!(ids(&journal), ["vm-2", "vm-3"]);
     }
 }
