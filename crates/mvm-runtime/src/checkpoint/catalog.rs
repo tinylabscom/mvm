@@ -129,7 +129,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let z = seed(root.path(), "z");
         let a = seed(root.path(), "a");
-        seed(root.path(), ".staging");
+        let staging = root.path().join(".staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("meta.json"), serde_json::to_vec(&a).unwrap()).unwrap();
         std::fs::create_dir(root.path().join("unfinished")).unwrap();
         std::fs::write(root.path().join("unrelated"), b"not a checkpoint").unwrap();
         symlink(root.path().join("a"), root.path().join("alias")).unwrap();
