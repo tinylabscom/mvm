@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::plan::{Nonce, PlanId};
 
 pub mod service_blind;
+pub mod v3;
 
 /// Dedicated mailbox vsock service. Its own port, so mailbox traffic never
 /// shares a queue or credit with machine control (5252), `NetworkFlow` (5253),

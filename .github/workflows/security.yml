@@ -442,6 +442,33 @@ jobs:
         # start disagreeing about what they just exchanged.
         run: cargo fuzz run fuzz_network_flow_decode -- -max_total_time="$DURATION"
 
+      - name: Fuzz V3 mailbox records (fuzz_mailbox_v3_records)
+        working-directory: crates/mvm-contract
+        env:
+          DURATION: ${{ steps.duration.outputs.secs }}
+          RUSTUP_TOOLCHAIN: nightly-2026-06-11
+        # Every V3 record decoder except the envelope reads sender-chosen bytes.
+        # Never panic, and re-encode an accepted record to exactly its input bytes.
+        run: cargo fuzz run fuzz_mailbox_v3_records -- -max_total_time="$DURATION"
+
+      - name: Fuzz V3 mailbox envelope (fuzz_mailbox_v3_envelope)
+        working-directory: crates/mvm-contract
+        env:
+          DURATION: ${{ steps.duration.outputs.secs }}
+          RUSTUP_TOOLCHAIN: nightly-2026-06-11
+        # The envelope nests a core, up to eighteen locks and a ciphertext.
+        # Never panic or over-allocate, and re-encode an accepted envelope exactly.
+        run: cargo fuzz run fuzz_mailbox_v3_envelope -- -max_total_time="$DURATION"
+
+      - name: Fuzz V3 mailbox body (fuzz_mailbox_v3_body)
+        working-directory: crates/mvm-contract
+        env:
+          DURATION: ${{ steps.duration.outputs.secs }}
+          RUSTUP_TOOLCHAIN: nightly-2026-06-11
+        # The opened body plaintext is still chosen by the sender.
+        # Accept only the one padded form and re-encode it exactly.
+        run: cargo fuzz run fuzz_mailbox_v3_body -- -max_total_time="$DURATION"
+
       - name: Fuzz FlowMux session state (fuzz_network_flow_state)
         working-directory: crates/mvm-contract
         env:
