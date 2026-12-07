@@ -55,6 +55,14 @@ witnesses; the lab numbers are not production defaults. Copy cancellation and
 watchdog intake cannot depend on a blocked writer or the frontend’s socket.
 An expired budget cancels publication, not the obligation to recover.
 
+Keep at most one in-flight native mutation. A retained owner that has consumed
+the original pause completion can send resume without relying on delivery of a
+frontend reply. A broken native exchange is different: closing the socket or
+opening a replacement connection does not prove the mutation was cancelled or
+ordered. If the original owner cannot establish ordering on the qualified
+native path before the recovery deadline, use bounded stop rather than
+recognizing an unsequenced observation as recovery.
+
 On controller disconnect the original owner completes the bounded recovery
 attempt; it does not publish a cancelled capture. If the recovery deadline
 expires or the watchdog is lost while the owner lives, the owner must attempt
@@ -77,6 +85,14 @@ are feasibility evidence. They demonstrated disk-only capture, normal parent
 resume, child admission and independent writes on the tested fixture, plus one
 pre-copy refusal. They did not qualify ownership, native ordering under a lost
 reply, hard controller loss, all I/O modes, or production tail latency.
+
+A separate [Firecracker 1.17 ordering trial](https://github.com/tinylabscom/mvm/issues/6280#issuecomment-7468855051)
+held back the last byte of a pause request. A second socket reported Running,
+then delivery of the byte moved the same instance to Paused. The lab owner
+could resume after consuming the native pause completion, including when the
+frontend reply was withheld. This witnesses the distinction between an
+unsequenced observation and a retained native acknowledgement; it does not
+qualify recovery after losing the native acknowledgement itself.
 
 `crates/mvm-client/tests/fc_disk_capture_contract.rs` is a **test-only**
 sequencing model. It witnesses fail-closed state transitions, not real
