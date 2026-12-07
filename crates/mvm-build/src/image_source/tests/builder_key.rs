@@ -33,6 +33,10 @@ clap = "4"
 [profile.release]
 lto = true
 
+[profile.guest_executable]
+inherits = "release"
+opt-level = "z"
+
 [workspace.metadata.mvm.toolchain]
 rust = "nightly-2026-08-25"
 zig = "0.14.1"
@@ -246,7 +250,7 @@ fn an_mvm_edit_outside_what_the_builder_image_reads_leaves_its_key_alone() {
 #[test]
 fn an_edit_to_each_source_the_builder_image_reads_changes_its_key() {
     let _env = TestEnv::new();
-    let edits: [MvmEdit; 9] = [
+    let edits: [MvmEdit; 10] = [
         ("the top-level Nix flake", |mvm| {
             write(&mvm.join("nix/flake.nix"), "{ outputs = _: { x = 1; }; }\n");
         }),
@@ -275,6 +279,12 @@ fn an_edit_to_each_source_the_builder_image_reads_changes_its_key() {
             write(
                 &mvm.join("Cargo.toml"),
                 &MVM_CARGO_TOML.replace("lto = true", "lto = false"),
+            );
+        }),
+        ("the selected setpriv profile", |mvm| {
+            write(
+                &mvm.join("Cargo.toml"),
+                &MVM_CARGO_TOML.replace("opt-level = \"z\"", "opt-level = \"s\""),
             );
         }),
         (
