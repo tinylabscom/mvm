@@ -124,9 +124,26 @@ connection or typed request addressed to the IP address an allowed name was
 resolved to at launch is refused as `pinned_name_required` when that name has
 endpoint rules on the port, a bound secret, or a replacement or redaction
 profile. When several names share the address, one such name is enough: connect
-by name. This covers only the addresses resolved for allow-listed names. An
-unrestricted policy resolves none, so on it a rule written for a name does not
-apply to a connection made to that name's address.
+by name.
+
+An IP address you allow-list yourself is refused the same way when such a name
+resolved to it. A bound secret counts on every port, so the address is refused
+even on a port you meant for something else, and there connecting by name is
+refused too for traffic the host cannot read as HTTP.
+
+The check has three limits:
+
+- **A shared address can carry another name's traffic.** A connection by a name
+  with no rules, to an address it shares with a ruled name, is relayed without
+  being read. The workload can put the ruled name in the TLS SNI or the HTTP
+  `Host` inside it, and that name's method and path rules do not apply. Do not
+  rely on a route to restrict a host that shares addresses with another host you
+  allow.
+- **Addresses resolved after launch are not pinned.** If a ruled name later
+  resolves to a different address and another grant admits that address, a
+  connection to it is not matched to the name.
+- **An unrestricted policy pins nothing.** On it, a rule written for a name does
+  not apply to a connection made to that name's address.
 
 A path the host cannot read unambiguously is refused, not matched: a `.` or
 `..` segment, an empty segment, a backslash, or a percent-encoded `/`, `\` or

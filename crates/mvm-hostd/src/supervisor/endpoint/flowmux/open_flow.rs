@@ -1633,6 +1633,70 @@ mod tests {
         }
     }
 
+    /// Open `ip:443` where `name` is pinned and `profile` has been applied to
+    /// a service that otherwise has no rule for it.
+    fn open_pinned_address_with(
+        name: &str,
+        profile: impl FnOnce(
+            crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+        )
+            -> crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+    ) -> (Opcode, String, String) {
+        let gate = gate_pinning_name(name, UNDIALED_TEST_IP, 443);
+        let (service, _dir) =
+            substitution_binding_over(gate.clone(), "other.test", true, Vec::new());
+        let service = Arc::try_unwrap(service)
+            .ok()
+            .expect("the test holds the only service reference");
+        let target = format!("{UNDIALED_TEST_IP}:443");
+        open_tcp_through(gate, Arc::new(profile(service)), &target)
+    }
+
+    #[test]
+    fn a_pinned_address_of_a_name_with_a_redaction_profile_is_refused() {
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
+        let policy = RedactionPolicy {
+            profiles: vec![RedactionProfile {
+                host: "api.redacted.test".into(),
+                action: RedactionAction::audit_only(),
+            }],
+            ..Default::default()
+        };
+        let (opcode, payload, chain) = open_pinned_address_with("api.redacted.test", |service| {
+            service.with_redaction_policy(policy)
+        });
+        assert_eq!(opcode, Opcode::Refused, "{payload}");
+        assert!(
+            chain.contains("\"reason\":\"pinned_name_required\""),
+            "{chain}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_address_of_a_name_with_a_replacement_profile_is_refused() {
+        use mvm_core::policy::{
+            ReversibleReplacementAction, ReversibleReplacementPolicy, ReversibleReplacementProfile,
+        };
+        let policy = ReversibleReplacementPolicy {
+            profiles: vec![ReversibleReplacementProfile {
+                host: "api.replaced.test".into(),
+                action: ReversibleReplacementAction {
+                    enabled: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let (opcode, payload, chain) = open_pinned_address_with("api.replaced.test", |service| {
+            service.with_reversible_replacement_policy(policy)
+        });
+        assert_eq!(opcode, Opcode::Refused, "{payload}");
+        assert!(
+            chain.contains("\"reason\":\"pinned_name_required\""),
+            "{chain}"
+        );
+    }
+
     /// One address pinned by several names is refused when any of them has
     /// rules, whichever name sorts first.
     #[test]

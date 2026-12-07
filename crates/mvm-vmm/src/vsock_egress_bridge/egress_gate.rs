@@ -951,6 +951,40 @@ mod tests {
         }
     }
 
+    /// An address names every pinned name that resolved to it, in any spelling
+    /// of either side. A name, an unpinned address and an allow-listed literal
+    /// name nothing.
+    #[test]
+    fn names_pinned_to_answers_only_for_an_address() {
+        use mvm_core::policy::dns_pin::DnsPin;
+        let mut pins = DnsPinRegistry::new();
+        for (name, ip) in [
+            ("a.test", "192.0.2.1"),
+            ("b.test", "::ffff:192.0.2.1"),
+            ("six.test", "2001:db8::1"),
+            ("192.0.2.1", "192.0.2.1"),
+        ] {
+            pins.add(DnsPin::at(
+                name,
+                vec![ip.parse().unwrap()],
+                "2026-01-01T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+            ));
+        }
+        let gate = EgressGate {
+            pins,
+            ..EgressGate::default_deny()
+        };
+        let names = |host| gate.names_pinned_to(host).collect::<Vec<_>>();
+        for spelling in ["192.0.2.1", "[::ffff:192.0.2.1]"] {
+            assert_eq!(names(spelling), ["a.test", "b.test"], "{spelling}");
+        }
+        assert_eq!(names("[2001:db8::1]"), ["six.test"]);
+        for other in ["a.test", "192.0.2.2", ""] {
+            assert!(names(other).is_empty(), "{other}");
+        }
+    }
+
     /// Every host plain HTTP is admitted to, as identities: each opted entry's
     /// host and the addresses an opted name pinned to.
     /// An allow-listed host that was not opted in contributes nothing.
