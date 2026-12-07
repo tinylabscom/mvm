@@ -1416,43 +1416,15 @@ fn budgeted_config() -> (tempfile::TempDir, std::path::PathBuf) {
 /// Saving the config replaces the file by rename. A reader that opened the old
 /// one just before holds a file with no link left, which is a replacement to
 /// follow rather than evidence to refuse.
+#[cfg(unix)]
 #[test]
 fn a_config_replaced_while_it_is_read_never_refuses_the_read() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     let (home, config) = budgeted_config();
-    let done = AtomicBool::new(false);
-    let reads = AtomicUsize::new(0);
-    let replaced = AtomicUsize::new(0);
-    let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            // At most one replacement per finished read: it still races the next
-            // one, but cannot outrun the bounded reopen however slow the host is.
-            let mut seen = 0;
-            while !done.load(Ordering::Relaxed) {
-                let now = reads.load(Ordering::Relaxed);
-                if now == seen {
-                    std::thread::yield_now();
-                    continue;
-                }
-                seen = now;
-                atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 512\n")
-                    .unwrap();
-                replaced.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        let outcome = (0..20_000).try_for_each(|_| {
-            reads.fetch_add(1, Ordering::Relaxed);
-            budget_at(home.path()).map(drop)
-        });
-        done.store(true, Ordering::Relaxed);
-        outcome
-    });
-    assert!(
-        replaced.load(Ordering::Relaxed) > 100,
-        "the reads were never raced"
-    );
-    outcome.expect("every read sees one whole config");
+    platform::AFTER_OPEN.set(Some(Box::new(move || {
+        atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 256\n").unwrap();
+    })));
+    let budget = budget_at(home.path()).expect("the read follows the replacement");
+    assert_eq!(budget.max_total_memory_mib, Some(256));
 }
 
 #[test]
