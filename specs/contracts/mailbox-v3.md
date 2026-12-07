@@ -724,7 +724,8 @@ capability, tenant, epoch, time and revocation; quota and evidence reservation;
 ciphertext length equals the padded size plus the tag; a result part carries no lock; every lock's signature
 and core digest, all locks before the next check; every lock names a listed
 principal (else an unlisted reader) in a listed role (else an unlisted role),
-with lock-list order part of the full decode; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
+each lock for both before the next lock, with lock-list order part of the full
+decode; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
 destination derives from the plan, the standby rule and the investigator list;
 body commitment equals the digest of the submitted nonce, ciphertext and key commitment.
 Only an envelope passing all
