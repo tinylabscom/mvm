@@ -170,7 +170,7 @@ pub struct Lanes {
 }
 
 impl Lanes {
-    fn insert(&mut self, evidence: &Evidence) {
+    pub(crate) fn insert(&mut self, evidence: &Evidence) {
         let lane = if evidence.wip {
             &mut self.wip
         } else if evidence.live {
@@ -204,12 +204,12 @@ pub struct Tally {
 }
 
 #[derive(Clone)]
-struct Step {
+pub(crate) struct Step {
     line: usize,
     /// `true` for `When` (or an `And`/`But`/`*` after one), `false` for
     /// `Then`; `None` for `Given`.
-    is_when: Option<bool>,
-    text: String,
+    pub(crate) is_when: Option<bool>,
+    pub(crate) text: String,
 }
 
 struct Scenario {
@@ -239,7 +239,10 @@ fn table_cells(line: &str) -> Vec<String> {
 
 /// Every scenario instance of a feature file — one per example row for an
 /// outline — with the background steps in front of its own.
-fn scenario_instances(file: &str, contents: &str) -> Vec<(String, Vec<String>, Vec<Step>)> {
+pub(crate) fn scenario_instances(
+    file: &str,
+    contents: &str,
+) -> Vec<(String, Vec<String>, Vec<Step>)> {
     let mut feature_tags = Vec::new();
     let mut rule_tags = Vec::new();
     let mut pending = Vec::new();
@@ -383,7 +386,7 @@ fn scenario_instances(file: &str, contents: &str) -> Vec<(String, Vec<String>, V
 }
 
 /// The first double-quoted cucumber `{string}` argument, `\"` unescaped.
-fn first_quoted(text: &str) -> Option<String> {
+pub(crate) fn first_quoted(text: &str) -> Option<String> {
     let (_, rest) = text.split_once('"')?;
     let mut value = String::new();
     let mut chars = rest.chars();

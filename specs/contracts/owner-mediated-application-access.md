@@ -94,6 +94,24 @@ refused at admission. Schema screening cannot prove a handler safe; an
 application that turns a message into a command is its author's defect, and the
 declaration is the audit trail.
 
+**Sandbox exception, accepted by the maintainer on 2026-12-04; not
+implemented.** In a sandbox mode selected by the signed plan, a `task` operation
+may carry free text to the one declared agent, never to a shell or a program the
+message chooses, and only when all of the following hold:
+
+1. Network rules limit method and path, and writes ask the owner by default.
+2. Approvals reach the owner's devices as signed host messages, and no answer
+   means denied.
+3. The host enforces limits on time, requests and model spend for each task,
+   and a stop the agent cannot ignore.
+4. Sending a task is its own right on each device key, separate from answering.
+5. The agent is treated as untrusted, including instructions planted in content
+   or kept on a volume, and volume snapshot and reset are offered.
+
+The text grants no authority beyond the signed plan. Even with all five, an
+agent can send data to any allowed destination. Sealed production keeps the
+rule above and refuses a sandbox package.
+
 ## Lifecycle
 
 - **Open.** First request for an instance opens a session at a new epoch after

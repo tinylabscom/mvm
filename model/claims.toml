@@ -256,7 +256,7 @@ id = "MVM-SEC-12"
 level = "build"
 witness_kinds = ["fn"]
 suite = "host_services"
-statement = "Every host-side service binding is plan-gated and audited"
+statement = "Every host-side service binding is plan-gated; typed capability calls are audited"
 witnesses = [
     "fn:unbound_service_returns_not_bound",
     "fn:a_policy_refusal_is_audited_without_the_argument_value",

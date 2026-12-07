@@ -2,8 +2,36 @@
 
 use anyhow::Result;
 use mvm_core::vm_backend::VmStartConfig;
+use mvm_runtime::vm::instance_snapshot::MachineLifecycleLock;
 
-use super::{CliStartFailure, LaunchSource};
+use super::CliStartFailure;
+
+pub(crate) enum LaunchSource<'a> {
+    OperatorTrial {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    Persistent {
+        lifecycle: &'a MachineLifecycleLock,
+    },
+    FilesystemFork {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    CliCold {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    LocalTransient {
+        lifecycle: &'a MachineLifecycleLock,
+    },
+    Entrypoint {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    PortableEntrypoint {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    SessionResume {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+}
 
 pub(crate) struct PreparedLaunch<A> {
     pub(crate) config: VmStartConfig,
@@ -38,7 +66,8 @@ pub(crate) fn prepare_launch<A>(
         | LaunchSource::FilesystemFork { backend_kind }
         | LaunchSource::CliCold { backend_kind }
         | LaunchSource::Entrypoint { backend_kind }
-        | LaunchSource::PortableEntrypoint { backend_kind } => {
+        | LaunchSource::PortableEntrypoint { backend_kind }
+        | LaunchSource::SessionResume { backend_kind } => {
             tracing::trace!(
                 backend = backend_kind.as_str(),
                 "preparing selected cold source"

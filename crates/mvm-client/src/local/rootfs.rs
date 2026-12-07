@@ -237,8 +237,11 @@ pub(crate) fn unpack_one_layer(
 /// Probe the dm-verity sidecars the pure materializer writes beside the image
 /// (`rootfs.verity` + `rootfs.roothash`) from the host filesystem. Returns
 /// `(verity_path, roothash)` when both are present and the hash is well-formed
-/// (64-hex); `(None, None)` for an unverified image. A `&Path` adapter over
+/// (64-hex); `(None, None)` for an unverified image; an error for a damaged or
+/// partial pair. A `&Path` adapter over
 /// `mvm_runtime::microvm::probe_verity_sidecar`, which does the host-side read.
-pub(crate) fn host_verity_sidecars(rootfs: &Path) -> (Option<String>, Option<String>) {
+pub(crate) fn host_verity_sidecars(
+    rootfs: &Path,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
     mvm_runtime::microvm::probe_verity_sidecar(&rootfs.to_string_lossy())
 }

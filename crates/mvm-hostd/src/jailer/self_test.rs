@@ -340,7 +340,8 @@ fn walk_certificate_dirs(dirs: &[PathBuf]) -> io::Result<()> {
 
 /// The audit recorder's write path, on a scratch file in the audit directory
 /// that is removed again: resolve and prepare its private directory, open for append,
-/// take the exclusive lock, sync, rename as segment rotation does, unlink.
+/// take the exclusive lock, sync the file and directory, rename as segment
+/// rotation does, unlink.
 fn append_sync_and_rotate_in(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -356,6 +357,7 @@ fn append_sync_and_rotate_in(dir: &Path) -> io::Result<()> {
             .open(&scratch)?;
         crate::supervisor::audit::audit_file::flock_exclusive(&file)?;
         file.sync_data()?;
+        std::fs::File::open(dir)?.sync_all()?;
         std::fs::rename(&scratch, &rotated)?;
         std::fs::remove_file(&rotated)
     })();

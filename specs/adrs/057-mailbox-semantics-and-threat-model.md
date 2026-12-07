@@ -790,6 +790,9 @@ D7 blocks nothing; it is settled.
 
 ## Proposed amendment: the V3 envelope (in design)
 
+The buildable design and byte layout are in
+[`mailbox-v3.md`](../contracts/mailbox-v3.md), proposed and awaiting approval.
+
 **Status:** Proposed, opened 2026-12-04. Nothing here is implemented or
 wire-visible. It builds on endpoint-encrypted values with service-visible
 admission metadata (profile A, recorded on #5544) and the suite recorded on
@@ -846,6 +849,14 @@ key to one checked consumer.
 Each reader entry names its own algorithm, because hardware may not support the
 default curve.
 
+Decided in design on 2026-12-04: the narrow interface is a trait, and the
+first V3 release ships only the host-process keeper behind it. No hardware
+keeper ships in that release, so a plan that requires one is refused. The trait,
+the plan's keeper choice and the per-reader algorithm field must let a hardware
+keeper, including an external device, be added later without changing the
+envelope. P-256 is the expected algorithm for such hardware and is not yet
+verified against any part.
+
 ### Message layout
 
 Approved in design on 2026-12-04. The core and the reader locks are signed
@@ -878,16 +889,238 @@ separately.
   and saving may repeat.
 - Lifetime on one host is measured against the host's running clock and epoch
   numbers, not the calendar alone. After a reboot, a message whose age cannot
-  be established is refused.
+  be established is refused. See "Message age after a reboot" below.
 - Priority is a signed class limited by the capability, with reserved queue
   space, so supervision and alarms do not wait behind bulk traffic.
 - Readers per message, header size and body size are bounded.
 - Records and audit entries carry IDs, commitments and outcomes, never values or
   keys. Who sends to whom, when and roughly how much stays visible.
 
-### Replies
+### Message age after a reboot
+
+Decided in design on 2026-12-04. A host may establish a stored message's age
+after a reboot only with a clock it can show is trustworthy.
+
+- The clock is the host's, never the guest's: authenticated time
+  synchronisation, or a battery-backed clock that passes a check. Unknown
+  status refuses, and so does a device with neither.
+- The host durably saves the latest time it has seen and refuses an earlier
+  reading.
+- Doubt near a deadline counts as expired. The original deadline is never
+  extended.
+- Rolling back the host's whole storage can roll back the saved time. A
+  malicious host is outside this protection.
+- A host does not accept signed time from a pair partner. That would be a
+  separate decision.
+
+Open: what counts as authenticated synchronisation or a passing clock check on
+each supported host, and the size of the doubt margin.
+
+### Handing a call to a promoted standby
+
+Decided in design on 2026-12-04. This applies to a call that D4 allows to be
+carried, and for such a call it replaces section 7's attempt limit once a copy
+has failed while holding it.
+
+- The first time a copy fails while holding the call unsettled, the call may be
+  handed once to the promoted standby, for one attempt.
+- The handover is recorded durably before delivery, so a restart cannot grant it
+  again.
+- If that copy also fails while holding the call, the call is closed with a
+  signed record that delivery was given up, and the sender is told. It never
+  reaches a third copy. The record is not evidence that the work did not happen.
+- A message that no failed copy had received does not use this allowance.
+- Proposed with the design: a cast marked safe to repeat follows the same rule.
+- Cost: a good call can be lost to two unrelated failures.
+
+Delivery to a standby stays conditional on tests passing for audited
+publication, retention and epoch-bound recovery (#4622).
+
+### Permission to receive
 
 Decided in design on 2026-12-04.
+
+- The acceptance record is signed once and never changed.
+- Acceptance entitles no VM to receive. Each delivery needs a fresh,
+  short-lived permit from the destination mailbox authority, bound to the
+  message, the receiving VM's current boot and epoch, and its key.
+- Before signing one, the authority checks that the receiver is the current
+  copy, the sender's and receiver's permissions are valid, the message has not
+  expired and any handover allowance is not used up.
+- A takeover ends the old copy's permits, and a late acknowledgement under one
+  is refused.
+- Holding a key that opens a message is never permission to receive it.
+- While the authority is unavailable nothing is delivered, and waiting messages
+  can expire.
+- A permission revoked or expired while a message waits stops its delivery, and
+  the sender is told. Permissions must outlast the messages sent under them.
+
+### Encoding and portability
+
+Decided in design on 2026-12-04.
+
+- V3 records use their own fixed binary layout: a set field order, each
+  variable field prefixed by its length, at most two lists in a record, never
+  nested, and a bound on everything. Each message has exactly one valid byte form,
+  and a decoder accepts nothing else. Signatures are checked over the bytes as
+  received. The layout covers only these records and does not become a general
+  serializer.
+- Version and algorithm identifiers are present from the first version, and an
+  unknown one is refused.
+- A specification that stands on its own gives the byte table, the identifiers,
+  the signing transcripts and the test vectors.
+- The reference format code lives in `mvm_contract::protocol::mailbox`.
+- Sealing and opening code builds without host dependencies, behind a small
+  interface, so that guests, owner devices and possible outside users can use
+  it. This narrows section 1's placement of encryption in `mvm-core` for V3;
+  the crate is not yet chosen. The library review checks that the chosen
+  post-quantum library builds without an operating system and for WebAssembly.
+- Publishing a separate package, bindings for other languages, a stability
+  promise to outside users and third-party extension fields are deferred. None
+  of them requires a change to the bytes.
+
+### Destination authority keys
+
+Decided in design on 2026-12-04.
+
+- Guests pin a long-term authority key at boot. A signer separate from the
+  authority process holds it.
+- It signs replaceable working keys, each with a rising generation number. A
+  guest that has seen a newer generation refuses older ones. Rotating a working
+  key needs no guest reboot.
+- Restarting the authority is measured as part of the recovery bound, and a
+  restart never reissues or forgets a handover.
+- Limit: whoever controls the whole host can reach both keys. This contains a
+  leaked working key or a compromised authority process only.
+
+Open: which signer holds the long-term key, how that key itself is replaced, and
+how working-key lifetime is bounded.
+
+### Replacements, packs and software versions
+
+Decided in design on 2026-12-04.
+
+- A replacement states which message format and algorithms it supports, and is
+  refused if they do not include what the signed plan requires.
+- Only builds that pass the shared test vectors ship, and takeover tests pair an
+  old build with a new one.
+- V3 must work for every kind of pack `mvm-packs` publishes. A workload whose
+  guest software cannot meet its plan's format is refused, never downgraded.
+
+A pack built before V3 is refused when its plan asks for V3, until it is
+rebuilt and republished. Nothing adds mailbox software to a pinned artifact at
+launch. Such packs keep working without V3.
+
+Open: for each launch source (OCI image, template, bundle, registry pack and
+the other pack kinds), where the guest mailbox service comes from.
+
+### Free text in sandbox mode
+
+Accepted by the maintainer on 2026-12-04 for sandbox mode only, under the five
+conditions recorded in the owner-mediated application-access contract. Sealed
+production is unchanged.
+
+### Limits and reserved capacity
+
+Decided in design on 2026-12-04. The host operator sets both the ceiling on a
+grant's three limits (messages per minute, outstanding calls, queue bytes) and
+the journal and audit capacity reserved for supervision and critical messages.
+There is no built-in value for either. With one missing, V3 refuses to start the
+mailbox; a plan asking above the ceiling is refused, not trimmed. Diagnostics
+name the missing setting.
+
+### Audit events
+
+Proposed, to be agreed with the mailbox audit and retention work (#4622). Each
+is a chain-signed entry unless stated.
+
+| Event | Extra fields |
+| --- | --- |
+| Message accepted (call, cast, reply) | Receipt tier, hosts holding it |
+| Delivery permit issued | Receiving boot and epoch, authority key generation |
+| Delivery acknowledged or refused by the receiver | Permit |
+| Handover to a promoted standby recorded | Old and new epoch |
+| Delivery given up | Reason |
+| Delivery stopped by a revoked or expired permission | Capability |
+| Call ended: replied, late, expired, unavailable | The call's message ID |
+| Reader lock added; keeper key released or refused | Reader, lock signer |
+| Authority working key issued or retired | Generation |
+| Message age refused after reboot | Clock reason |
+| Refusal that consumed no identity | Aggregated by sender, reason and period, with a count |
+
+Entries carry message, correlation and operation identifiers, principals, kind,
+priority class, epochs and commitments. They never carry bodies, keys,
+plaintext-derived hashes or payload-derived errors.
+
+The design needs from storage: capacity for a message's worst-case entries
+reserved before acceptance; the handover record and the latest time seen made
+durable before they are relied on; acknowledgements bound to the receiving
+epoch; and replay evidence kept through expiry plus the retention window.
+
+Review by the audit and retention work on 2026-12-04 found the table above not
+yet implementable. Before it is agreed, the design must give each event an
+identity, a deduplication key and a finite maximum count per message; bound
+every field before the journal append; bound aggregated refusals, including
+behaviour when audit is unavailable; separate acceptance, delivery and
+application acknowledgement; and state a minimum journal and audit budget per
+outstanding call, holder and handover, refusing a plan that cannot meet it
+before the mailbox is ready. The existing journal's delivery-attempt reserve is
+not used for the standby handover.
+
+### Sandbox owner and device keys
+
+Decided in design on 2026-12-04, for boxes with no signed topology.
+
+- An owner key signs the list of the box and its devices, with a rising version.
+  The box pins the owner key when it is created. A hosted service only carries
+  the list and cannot add a reader.
+- Each device has its own keys and rights, and is added or removed by signing a
+  new list. Removing a device does not retract what it could already read.
+- An offline recovery key, created at setup, can only replace the owner key.
+  Setup does not finish until the saved recovery key has been shown to work.
+- A recovery takes effect only after a waiting period set when the box is
+  created. The owner's devices are told at once, and the current owner key can
+  cancel it.
+- Limits: losing both keys means setting the box up again; a locked-out owner
+  waits the whole period; a stolen recovery key cannot be cancelled once the
+  owner key is also gone; and the period depends on the host's clock, so it does
+  not hold against whoever controls the host.
+
+### Coordination with outside networking work
+
+Decided on 2026-12-04. V3 design and its local implementation in `mvm` proceed
+while the networking contribution of #5057 is qualified. The contributor is told
+early about service and key changes. The hosted mailbox relay waits until that
+contribution is qualified or the maintainer lifts the hold.
+
+### Large results and one accepted answer
+
+Proposed, for sandboxes.
+
+- A result larger than one body is a signed manifest plus numbered parts. The
+  manifest, readable only by recipients, gives the part count, total size, each
+  part's commitment and the whole result's digest. Accepting the manifest
+  reserves queue and record capacity for the whole result or refuses it.
+  Nothing is visible until every part verifies, and expiry reclaims all parts.
+- A question accepts one answer. The destination authority commits it in one
+  durable compare-and-commit on the question's state, after checking the
+  answering device's current permission and revocation, and signs the outcome
+  before reporting success. A repeat of the same answer gets the same receipt; a
+  different or late answer is refused and reported.
+
+### Questions that wait across restarts
+
+Decided in design on 2026-12-04. A sandbox gets no key keeper unless its plan
+asks for one. After a box restarts, a pending message arrives once its sender is
+online again and adds a lock for the new boot key; another device may answer
+instead. The pending question is box state that survives the restart, and the
+answering permission must outlast the wait.
+
+### Replies
+
+Decided in design on 2026-12-04. Proposed with the written design: the reply's
+readers are derived from the caller the core names rather than listed in it, and
+the permission travels in the delivery permit.
 
 - A call carries a single-use reply permission bound to that call's core, and
   the core names who may read the reply, including the caller's standby. It
@@ -955,12 +1188,66 @@ version, and carries its own locks, sequence and capability; each member has
 its own delivery, acknowledgement and retries. It is one-way: a call goes to one member.
 Group size is bounded by the reader limit.
 
+### Gaps from design review
+
+On 2026-12-04 the maintainer required all of these to be addressed in V3.
+Items marked "decided" are settled in design; the rest are open requirements.
+
+- **Post-quantum (decided).** The first V3 release builds hybrid key
+  establishment, X25519 with ML-KEM-768, as ADR-062 section 7 orders. Message,
+  lock and permit signatures stay classical. Every key and signature names its
+  algorithm, and size limits allow for the hybrid suite of ADR-064 section 12.
+  Proposed: hybrid is the only suite V3 accepts for message keys, and a CNSA
+  2.0 topology is refused until its hybrid signatures exist. Open: the library,
+  and how a hardware keeper that holds only classical keys fits a hybrid suite.
+- **Evidence capacity (decided).** Supervision and critical messages have their
+  own reserved journal and audit capacity, so ordinary traffic cannot exhaust
+  it. Nothing is delivered without its record.
+- **Cost per message (decided).** Signing, permits, receipts, audit entries and
+  disk flushes are measured on Mac and Linux before the byte format is fixed.
+- **Destination authority (decided).** See "Destination authority keys" below.
+- **Upgrades (decided).** A topology uses one message format. It changes by
+  admitting a new topology, never by silent fallback. How a replacement made
+  by a different software version is handled is open.
+- **Investigating a failed message (decided).** Nobody beyond the message's
+  readers can open it unless the signed plan named an investigator key as a
+  reader in advance. Such a key holds a lock on each message it is named for,
+  failed or not.
+- **Compromised standby.** A standby can read everything sent to its pair while
+  it sits idle. The threat model states this as a limit.
+
+### Compromised host and post-quantum requirement
+
+Decided on 2026-12-04: post-quantum protection of message keys is a requirement,
+with no classical-only fallback; V3 does not ship without it. Proposed with the
+written design: a compromised host is limited and exposed by keeping
+application keys off the host, recording and witnessing every enrollment, and
+having guests check their own directory entry. Prevention needs attested
+enrollment, which has a place in the format and is refused until a verifier
+exists.
+
+### Assurance required before acceptance
+
+Confirmed by the maintainer on 2026-12-04. This amendment is not accepted, and
+V3 is not described as working, until each item holds.
+
+1. A written V3 threat model.
+2. An exact byte format, with test vectors that a second, independent
+   implementation reproduces.
+3. A review of the encryption library.
+4. Fuzzing of everything that decodes incoming data.
+5. A checked model of delivery, takeover and reboot: there are never two
+   current copies, and nothing reported unavailable runs later.
+6. Refusal tests for each operation, and live takeover tests on each backend.
+7. Measured cost and recovery time.
+8. An independent adversarial review, with its findings closed.
+9. No ADR-001 claim until its tests pass.
+
 ### Still open
 
-Which hardware is supported first and with which algorithm; the exact encoding
-and signing transcripts of the layout above; a receiver's authority after
-restart or promotion, apart from the immutable acceptance record; test vectors,
-parser fuzzing, independent review and measured cost.
+Which hardware is supported after the first release; the byte table and
+signing transcripts of the layout above; test vectors, parser fuzzing,
+independent review and measured cost.
 
 ## Threat model
 
@@ -987,7 +1274,9 @@ parser fuzzing, independent review and measured cost.
 - a perfect distributed failure detector;
 - general exactly-once handler execution or external effects;
 - global total ordering;
-- traffic-analysis resistance beyond declared padding and metadata bounds.
+- traffic-analysis resistance beyond declared padding and metadata bounds;
+- under the proposed V3 envelope, confidentiality from a compromised standby,
+  which can read everything sent to its pair.
 
 ## Alternatives rejected
 

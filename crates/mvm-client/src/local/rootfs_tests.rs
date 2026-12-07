@@ -162,16 +162,16 @@ fn host_verity_sidecars_reads_well_formed_pair() {
     let rootfs = dir.path().join("rootfs.ext4");
     std::fs::write(&rootfs, b"x").unwrap();
     // No sidecars yet → unverified.
-    assert_eq!(host_verity_sidecars(&rootfs), (None, None));
+    assert_eq!(host_verity_sidecars(&rootfs).unwrap(), (None, None));
 
     std::fs::write(dir.path().join("rootfs.verity"), b"tree").unwrap();
     let hex = "a".repeat(64);
     std::fs::write(dir.path().join("rootfs.roothash"), format!("{hex}\n")).unwrap();
-    let (v, h) = host_verity_sidecars(&rootfs);
+    let (v, h) = host_verity_sidecars(&rootfs).unwrap();
     assert!(v.unwrap().ends_with("rootfs.verity"));
     assert_eq!(h.unwrap(), hex);
 
-    // A malformed (non-hex / wrong-length) roothash is rejected.
+    // A malformed (non-hex / wrong-length) roothash is refused.
     std::fs::write(dir.path().join("rootfs.roothash"), "nothex\n").unwrap();
-    assert_eq!(host_verity_sidecars(&rootfs), (None, None));
+    assert!(host_verity_sidecars(&rootfs).is_err());
 }

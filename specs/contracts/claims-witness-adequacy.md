@@ -309,7 +309,7 @@ reverify runs on build-cache reuse and in `deps inspect`/`audit`, not at launch.
 Adequacy: the "hash-locked and re-verified on cache reuse" half is witnessed; the
 "CVE-scanned when sealed" half is witnessed only in the seal-time test lane.
 
-### Claim 12 — host-side service bindings are plan-gated and audited
+### Claim 12 — host-side service bindings are plan-gated; typed capability calls are audited
 
 Enforcement: `crates/mvm-hostd/src/broker/registry.rs`,
 `crates/mvm-contract/src/protocol/broker.rs`.
