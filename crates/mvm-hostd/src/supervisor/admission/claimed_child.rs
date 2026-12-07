@@ -285,6 +285,17 @@ mod tests {
     }
 
     #[test]
+    fn a_protected_warm_claim_arms_liveness_with_the_original_supervisors_stop_flag() {
+        let source = include_str!("claimed_child.rs")
+            .split_once("#[cfg(test)]")
+            .expect("production and test code are separate")
+            .0;
+        let words: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(words.contains("arm_child_with_policy(accepted,pid_file,Some(stop))"));
+        assert!(words.contains("Some(stop)=>liveness_expiry::arm_for_hvf(&inputs,stop)"));
+    }
+
+    #[test]
     fn a_claimed_child_whose_unit_declares_no_period_starts_no_unit_timer() {
         let _home = isolated_home();
         let pid_file = mvm_core::config::vm_state_dir("standby-parent").join("hvf.pid");

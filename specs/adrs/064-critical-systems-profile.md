@@ -488,14 +488,15 @@ The rules that keep this safe:
 - The deadline is an absolute time on the wall clock, kept on disk, so it
   survives a restart of the process that holds it. A host that can suspend
   does not refuse a liveness period, and a suspend does not extend one: a
-  deadline that passed while the host slept fences as soon as the supervisor
-  runs again, which fails in the safe direction, as an early expiry does. The
+  deadline that passed while the host slept is processed when the supervisor
+  runs again. Expiry fences the old epoch and on HVF requests shutdown after
+  the audit, whether the cause was suspend, host load or a hung guest. The
   supervisor's wait detects the suspend (the wall clock running more than two
   seconds ahead of the monotonic one) and records its length on the expiry
   entry under the `HOST_SUSPENDED_MS_LABEL` label, so an operator can tell a
   unit fenced on wake from one that hung. Every unit with a deadline on a host
-  that slept past it is fenced on wake; a deployment that cannot accept that
-  keeps the host awake.
+  that slept past it is fenced on wake; a deployment that cannot tolerate
+  that loss of execution keeps the host awake.
 - An early expiry on a loaded host fails in the safe direction: the old epoch
   is fenced before the standby is promoted, so there are never two writers.
 - Expiry and promotion are audited. Individual liveness signals are not.
@@ -540,11 +541,13 @@ plan's unit and epoch or is refused:
   handoff, before the claim commits; a timer it cannot start fails the claim.
 - A same-identity restore of a checkpoint: refused, so a checkpoint restore
   never starts a machine without a plan to hold its deadline.
-- A pause on HVF leaves the supervisor running, so a paused unit that misses
-  its deadline is fenced like any other silent unit.
+- A pause on HVF leaves the supervisor and timer running. It does not extend
+  the deadline: a paused unit that expires is fenced and HVF requests shutdown
+  after recording the expiry.
 
 The supervisor persists the first deadline when arming, before guest code
-runs. A workload that sends no signal can therefore expire. Re-arming the
+runs. A workload that sends no signal can therefore expire, including an HVF
+guest that has not finished booting when the deadline passes. Re-arming the
 same epoch preserves its deadline; if it already expired, the supervisor
 handles the expiry and refuses to start that epoch. The expiry record names
 the time of arming instead of a last signal when none arrived.
@@ -557,11 +560,13 @@ In the workload ledger the expired epoch is fenced where the unit holds a
 standby, which makes no other epoch current, and replaced otherwise, or when
 the ledger will not take the fence, which drops the standby. Every gate
 refuses the expired epoch from then on, and a `liveness.epoch_replaced` entry
-is written. After the expiry is audited, the HVF supervisor requests its
-normal teardown via its own run loop; libkrun leaves the fenced guest
-running. If another supervisor finished the report, HVF requires a matching
-signed record in the live audit segment. Missing evidence does not request
-shutdown. A shutdown request does not establish exit of the original process
+is written. After the expiry is audited, the HVF supervisor requests teardown
+via its own run loop. It does not first ask a silent guest to flush its
+filesystems; writes the guest has not flushed may be lost. The libkrun
+supervisor leaves the fenced guest running. If another supervisor finished
+the report, HVF requires a matching signed record in the live audit segment.
+Without that record HVF does not request shutdown. A shutdown request does
+not establish exit of the original process
 or its helpers. No standby is promoted and no successor is started: failover
 does not exist yet.
 

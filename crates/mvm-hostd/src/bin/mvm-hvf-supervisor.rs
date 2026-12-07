@@ -514,6 +514,19 @@ mod tests {
     }
 
     #[test]
+    fn cold_and_fork_boots_arm_liveness_with_the_run_loop_stop_flag() {
+        let (_, run) = include_str!("mvm-hvf-supervisor.rs")
+            .rsplit_once("fn run() -> anyhow::Result<()> {")
+            .expect("native run path");
+        let words: String = run.chars().filter(|c| !c.is_whitespace()).collect();
+        let arm = words
+            .find("liveness_expiry::arm_for_hvf(&timer_inputs,&STOP,)")
+            .expect("the admitted boot must arm the timer with this supervisor's stop flag");
+        let boot = words.find(".stop(&STOP)").expect("native run-loop flag");
+        assert!(arm < boot, "the timer must be armed before guest execution");
+    }
+
+    #[test]
     fn replay_hints_and_partial_checked_configs_fail_closed() {
         use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStringExt;
