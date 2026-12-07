@@ -1,38 +1,58 @@
 # Firecracker persistent lifecycle owner
 
-Status: **Preparatory contract and test model, deferred past the demo by
-maintainer decision on 2026-11-14 and tracked in
-[#5522](https://github.com/tinylabscom/mvm/issues/5522). No process host,
-positive factory, protocol version or native mechanism is enabled.** The process
-model decision (an `ADR-061` §"Decision record 022" amendment or a Firecracker-specific decision, with a
-focused review packet) has not been made. This document and
-`crates/mvm-client/tests/fc_owner_contract.rs` are preserved unchanged for when
-the work resumes.
+Status: **Preparatory contract and test model; no process host, positive
+factory, protocol version or native mechanism is enabled.** The owner chose
+the persistent invoking-user per-VM direction for detached production on
+2026-12-04, then approved a separately monitored per-VM watchdog, a
+separate invoking-user key-holder under the trusted-host threat model, and
+conditional unsupported-host refusal
+([#6234](https://github.com/tinylabscom/mvm/issues/6234)).
+ADR-061 §"Decision record 022" records the process-model amendment; this
+contract's executable test model exists at
+`crates/mvm-client/tests/fc_owner_contract.rs`, but the production owner
+remains unimplemented and the model does not qualify an exact-VM
+audit-failure stop. The earlier deferral and closure of
+[#5522](https://github.com/tinylabscom/mvm/issues/5522) remain historical.
 
 Scope: [PS-06 #3716](https://github.com/tinylabscom/mvm/issues/3716), coordinated
 with [#4414](https://github.com/tinylabscom/mvm/issues/4414) and
 [#4839](https://github.com/tinylabscom/mvm/issues/4839).
 [ADR-061 §"Decision record 022"](../adrs/061-crate-layout-by-where-code-runs.md#3-host-process-model--separate-role-binaries-across-three-tiers)
-still describes direct Firecracker driving without a separate supervisor.
-Changing that accepted process model requires a recorded FC-specific decision.
-HVF owner approval does not supply it.
+describes the current direct-drive path and the selected future owner.
+HVF owner approval does not qualify Firecracker's implementation.
 
 ## Proposed boundary
 
-One invoking-user Linux process would host one typed client lifecycle and create
-the original Firecracker process. CLI and Studio would use the same library
-service, not execute mvmctl or replay CLI arguments. No new crate, privileged
-service, generic backend framework or broker/host-agent role reuse is proposed.
-Executable packaging and identity must be reviewed before launch wiring.
+One invoking-user Linux owner process would host one typed client lifecycle
+and create the original Firecracker process. One separate, invoking-user
+watchdog per VM would confirm its owner-death observer and generation-scoped
+cgroup termination authority **before Firecracker is created**. CLI and Studio
+would use the same library service, not execute mvmctl or replay CLI arguments.
+No new crate, privileged service, generic backend framework or
+broker/host-agent role reuse is proposed. Both role executables' packaging
+and identities must be reviewed before launch wiring.
 
-The live owner must retain admission, final configuration, original frozen boot
-inputs, volume/runtime leases, output and independent errors through uncertainty.
-Neither an owner nor native completion is serialized. PID markers, endpoint
-paths, persisted generations and audit metadata cannot restore original custody.
+An independently authenticated, invoking-user host-tier key-holder retains
+admission and tenant-audit keys across frontend detach; neither owner nor
+watchdog receives a key. It reuses the existing policy and signing authority
+through closed, operation-scoped requests, not a second admission decision
+or unrestricted sign-bytes. Its executable identity, service lifetime and
+one-use handoff must be reviewed alongside the owner and watchdog roles.
+The intended adversary is a compromised workload on a trusted host; this
+model does not claim protection from another malicious same-UID host process.
+
+The holder retains the key-bearing admission context, emitter and one-shot
+dispatch authority. At the existing final host gate it issues a reviewed,
+operation-bound, one-use launch authorization; the keyless owner retains that
+authorization, final configuration, original frozen boot inputs, volume/runtime
+leases, output and independent errors through uncertainty. A serialized plan
+does not create or replenish launch authority. Neither an owner nor native
+completion is serialized. PID markers, endpoint paths, persisted generations
+and audit metadata cannot restore original custody.
 FC terminal Exec, same-session Sync, original-process exit, cleanup and audit
 outcome remain separate requirements for successful execution; HVF `ConfirmedExit`
 is not an FC proof. Safe abort instead requires original child-free preparation
-or confirmed original-process exit, plus cleanup/audit and durable retirement.
+or confirmed original-process exit, plus cleanup and a canonical audit outcome.
 It must not fabricate Exec/Sync success or a successful execution receipt.
 
 ## Operation semantics
@@ -46,23 +66,49 @@ It must not fabricate Exec/Sync success or a successful execution receipt.
 | Disconnect | Before detach commitment, request bounded cancellation. After commitment, disconnect does not implicitly cancel detached execution. |
 | Cancel/stop | Serialize with activation/dispatch and remain serviceable under slow output or guest I/O. Use the original owner; pre-execution or uncertain cleanup uses abort, never successful completion. |
 | Result ACK | Acknowledge delivery of the exact terminal revision only. Early/stale ACK refuses; repeated delivery cannot repeat cleanup or audit sealing. |
-| Owner death | Keep generation-bound quarantine. No original-owner reconstruction, automatic restart, generation replacement or numeric-PID cleanup. |
+| Owner death | The already armed watchdog requests cgroup-wide cessation for only that generation. Keep quarantine until cessation and holder cleanup are independently established. No original-owner reconstruction, automatic restart, generation replacement or numeric-PID cleanup. |
+| Watchdog loss | Before birth, refuse. After birth, the live owner makes a bounded stop attempt through the original handle and closes effect holders; failure to confirm cessation or cleanup remains unknown and quarantined. A lost watchdog cannot be replaced by a persisted PID or silently ignored. |
 
 Record quarantine durably before native effects. All volume reuse, image deletion,
-generation replacement and automatic restart must honor it. Only the original
-live owner may retire the matching quarantine after the applicable successful
-execution or safe-abort proof, cleanup/audit and durable retirement. Failed or
-interrupted retirement refuses reuse. Administrative reconciliation after owner
-loss is outside this API.
+generation replacement and automatic restart must honor it. The holder first
+checks operation-bound native and cleanup evidence, records the canonical
+audit outcome durably and returns its closure result. Only then may the
+original live owner durably retire the matching quarantine. A lost or ambiguous
+closure reply permits a bound query, not another seal or quarantine release.
+Failed or interrupted retirement refuses reuse. Administrative reconciliation
+after owner loss is outside this API.
 
 ## Authentication and key custody prerequisites
 
 Same UID, a private socket and knowledge of the generation are insufficient.
-Enroll the controlling principal under independently authorized policy at start.
+At each operation's Start, bind the existing controlling principal's public key
+under independently authorized policy; Start is not credential installation.
 Later control requires fresh proof by that same principal over the actual
 connection, challenge, tenant, operation/request digest, plan/configuration,
 owner incarnation, native generation, verb and sequence. No delegated recovery,
 socket forwarding or plaintext bearer state is proposed.
+
+For Linux, the approved control-purpose credential is a separate,
+per-installation Ed25519 key explicitly enrolled by the invoking user and
+stored in invoking-user private storage (mode 0600, beneath owner-only
+directories). This is **not** a fallback from the existing macOS
+`caller_identity` implementation, a plan signer, an audit signer or a key
+the owner/watchdog may receive. Explicit first-time installation enrollment
+may create the credential once; a second enrollment with a conflicting key
+refuses rather than replacing it. Each Start and reconnect must use the
+existing credential and must not create, repair, rotate or re-enroll it.
+A missing, unreadable, symlinked or insecurely owned credential at Start
+refuses a new production birth. File and directory
+creation, mode/owner checks, durability, key zeroization and concurrent
+enrollment need a reviewed Linux implementation and tests before use.
+CLI and Studio must prove possession through fresh, purpose-separated signatures
+over the actual connection challenge; the key-holder verifies the enrolled
+public key and phase-appropriate binding, not a bare UID or socket path.
+The credential remains usable across frontend exit and later control, but
+loss or ambiguity refuses later control without changing the operation's
+public-key pin. The trusted host keeps the credential outside workload-visible
+storage and services; owner-only directories and mode 0600 restrict host
+filesystem access, not malicious same-UID processes.
 
 Bindings are phase-appropriate: before admission/birth, Observe and cancellation
 bind the original request and owner incarnation, without inventing an admitted
@@ -75,10 +121,23 @@ operations are required for admission, canonical audit closure and lifecycle
 authentication/control. Existing plan/telemetry or caller-registration signing
 purposes are not implicitly reusable. No raw key, unrestricted sign-bytes oracle
 or local-key fallback is permitted. Missing reviewed services refuse activation.
+The holder retains an operation ID, canonical request digest, enrolled principal,
+admitted plan/configuration/epoch, original owner incarnation and native
+generation as those facts become available. It must preserve the existing
+one-shot admission and final host gates; a serialized plan cannot recreate
+spent launch authority. Its closed requests register/admit, bind the original
+generation once, record legal lifecycle transitions, close success or safe
+abort from independently checked evidence, and query an existing result after
+a lost reply. Duplicate requests are idempotent; conflicting retries refuse.
+The owner has no general signing or policy-authoring verb. Same-UID paths do
+not authenticate later principal control: use fresh connection-bound proof
+by the enrolled principal over phase-appropriate binding, verb and sequence.
+Until these exact operations and role identities are reviewed and witnessed,
+the existing signer-helper protocol is not a qualifying substitute.
 
 ## Native containment prerequisites
 
-Both the host and FC must be bounded from birth under the invoking UID. No
+The owner, watchdog and FC must be bounded from birth under the invoking UID. No
 sudo, shell, setpriv, systemd-run, post-spawn cgroup move or privilege escalation
 qualifies. Missing delegated cgroup/controller/kernel support refuses before birth.
 
@@ -87,11 +146,22 @@ review, not an existing factory. It would retain an original pidfd and reap
 responsibility, not reconstruct a `std::process::Child`. Native boundary safety,
 descriptor lifetime and actual permission/controller support require review.
 
-Parent-death signaling alone is not qualified containment. The creation-to-arming
-race, spawning-thread lifetime, exec transitions, descendants and bounded cessation
-must be closed by the selected mechanism and demonstrated on Linux. Frontend death
-must not kill a deliberately detached host. Quarantine is a refusal record, not
-execution containment or terminal evidence.
+The watchdog must be confirmed armed before Firecracker is created, retain a
+pre-opened generation-bound cgroup kill authority, and monitor the original
+owner's death without a saved-PID lookup. An already-born idle or preloaded
+warm VM cannot gain qualifying custody from a later claim. The owner must
+monitor watchdog death and keep stop intake serviceable under slow guest I/O.
+After native birth, watchdog loss requires a bounded stop attempt through the
+original handle and effect-holder cleanup. Their creation-to-arming and
+simultaneous-death races, descendants, effect holders outside the VM cgroup,
+watchdog authority loss and bounded cessation require a reviewed failure
+policy and Linux witness. Parent-death signaling alone is not qualified
+containment. Frontend death must not kill a deliberately detached owner.
+Quarantine is a refusal record, not execution containment or terminal evidence.
+Once the proposed owner path is implemented, new production launches will
+refuse before birth if these prerequisites cannot be established. Today's
+direct-drive production path remains unchanged and does not establish the
+audit-failure stop; development also remains best-effort.
 
 The following qualification ceilings are proposals, not approved defaults or
 measurements. Signed policy/operator ceilings can only narrow them.
