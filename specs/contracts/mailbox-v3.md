@@ -823,6 +823,11 @@ application's outcome. A reply is a separate message. None implies another.
 
 ### Delivery and commit order
 
+A permit is issued only to the core's recipient principal, in the boot that
+holds its active role at the current epoch, or, for a message to devices, to a
+device the core lists as a reader. A request from anyone else is refused as
+unauthorized and changes no state.
+
 A permit answers one signed receive request and names its digest; the same request
 sent again gets the same permit back. The authority refuses a request whose counter does not exceed the highest it has seen
 for that principal and boot, except an exact repeat of the latest request, which
