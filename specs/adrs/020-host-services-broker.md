@@ -354,12 +354,13 @@ Negative:
   unbound service, an untyped call to a capability-only service, an
   unregistered or malformed capability) is recorded as `capability.refused`
   with the digest of the guest's service and verb, at a bounded rate, not once
-  per call; the refusal stands even if the entry cannot be written. Whether to
-  type those services, audit served untyped calls, or narrow ADR-001 claim 12
-  is an open owner decision (#6068).
+  per call; the refusal stands even if the entry cannot be written. ADR-001
+  claim 12 therefore promises a per-call entry for typed capability calls only:
+  the workload sets the rate of served calls and the chain is never deleted, so
+  these two services are not recorded per call (decided 2026-12-07, #6068).
 - Registration writes its entry synchronously while the daemon holds its
   lock, on the launch path, and a daemon restart writes it again for every
-  restored VM (#6068). A VM that cannot be restored while others can is
+  restored VM (#6111). A VM that cannot be restored while others can is
   skipped, unserved until a later restart retries it from the journal. The
   skip is a `registration.restore_failed` `host` entry on that VM's chain,
   written if the chain can still be written; nothing else reports it, because
