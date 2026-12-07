@@ -1160,5 +1160,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "guest/sealed_machine_tests.rs"]
 mod sealed_machine_tests;
