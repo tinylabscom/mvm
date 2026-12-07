@@ -428,7 +428,7 @@ impl HostBudgetPermit {
     /// the hold is settled instead.
     pub fn record_started_on(&self, vm_name: &str, backend: BackendKind) -> Result<()> {
         if backend == BackendKind::Wasm {
-            return self.settle_failed_launch(vm_name);
+            return self.settle_failed_launch(vm_name).map(drop);
         }
         self.record_started(vm_name)
     }
@@ -491,14 +491,19 @@ impl HostBudgetPermit {
     /// that cannot be running ([`may_be_live`]) is released, and one that may
     /// be keeps its charge, upgraded to `Running` when its process is provably
     /// ours so the usual reconciliation retires it once that process dies.
-    pub fn settle_failed_launch(&self, vm_name: &str) -> Result<()> {
-        if matches!(self.mode, PermitMode::UnboundedOrdinary { .. }) {
-            return Ok(());
-        }
+    ///
+    /// `true` when this launch has no machine that can still be running.
+    pub fn settle_failed_launch(&self, vm_name: &str) -> Result<bool> {
         validate_name(vm_name)?;
         let directory = mvm_core::config::vm_state_dir_at(&self.home, vm_name);
+        // No hold to settle, but the caller still needs the liveness answer.
+        if matches!(self.mode, PermitMode::UnboundedOrdinary { .. }) {
+            return Ok(!may_be_live(&directory, vm_name));
+        }
+        let mut gone = true;
         self.update(|ledger| {
             let Some(record) = ledger.reservations.get_mut(&self.id) else {
+                gone = !may_be_live(&directory, vm_name);
                 return Ok(());
             };
             ensure!(
@@ -518,14 +523,16 @@ impl HostBudgetPermit {
                 record.vm_name == vm_name,
                 "host reservation names another machine"
             );
-            if !may_be_live(&directory, vm_name) {
+            gone = !may_be_live(&directory, vm_name);
+            if gone {
                 remove_legacy_charge(&self.home, record)?;
                 record.phase = Phase::OrdinaryStopped;
             } else if let Ok(Some(process)) = platform::machine_identity(&directory) {
                 record.phase = Phase::Running { process };
             }
             Ok(())
-        })
+        })?;
+        Ok(gone)
     }
 
     /// Record original runtime refusal before any helper/native dispatch.
