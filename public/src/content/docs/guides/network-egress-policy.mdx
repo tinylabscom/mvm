@@ -119,6 +119,15 @@ Its `host.flow.denied` audit entry names the endpoint route and records
 `rule = not_evaluated`, since an opaque flow exposes no method or path from
 which to select a rule.
 
+Routes, secret bindings and transform profiles are written by host name. A
+connection or typed request addressed to the IP address an allowed name was
+resolved to at launch is refused as `pinned_name_required` when that name has
+endpoint rules on the port, a bound secret, or a replacement or redaction
+profile. When several names share the address, one such name is enough: connect
+by name. This covers only the addresses resolved for allow-listed names. An
+unrestricted policy resolves none, so on it a rule written for a name does not
+apply to a connection made to that name's address.
+
 A path the host cannot read unambiguously is refused, not matched: a `.` or
 `..` segment, an empty segment, a backslash, or a percent-encoded `/`, `\` or
 `.`. Encoded letters and digits are decoded first, so `/%61dmin` cannot pass a
@@ -268,6 +277,7 @@ refusals have none, and the notice says so rather than offering a flag:
 | `route_denied` | refused by an endpoint route | change that route's method/path rules |
 | `ambiguous_path` | ambiguous request path | none — send the canonical path |
 | `endpoint_rules_unenforceable` | endpoint rules need interception | set `intercept = true` on the route |
+| `pinned_name_required` | address of a name with its own rules | connect by the host name, not the address |
 | `approval_unavailable` | needs approval, no approver | none yet — an `ask` rule with no approver refuses |
 | `rate_limited`, `resource_exhausted`, `termination_exhausted` | the limit reached | fewer connections at once |
 | `typed_transform_required`, `termination_unavailable`, `placeholder_in_url`, `placeholder_in_body`, `placeholder_dropped` | the secret-substitution rule it broke | see [Secrets and credentials](/guides/secrets-and-credentials/) |

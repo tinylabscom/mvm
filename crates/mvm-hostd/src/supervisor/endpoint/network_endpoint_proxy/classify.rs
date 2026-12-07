@@ -37,6 +37,13 @@ const AUDIT_ONLY_OPAQUE_REFUSAL: &str = "destination is audit-only (--redact HOS
 /// Why an opaque flow to a destination with endpoint rules is refused.
 pub(crate) const REASON_ENDPOINT_RULES_UNENFORCEABLE: &str = "endpoint_rules_unenforceable";
 
+/// Why an address is refused when a name pinned to it has rules of its own.
+pub(crate) const REASON_PINNED_NAME_REQUIRED: &str = "pinned_name_required";
+
+/// What the guest is told for [`REASON_PINNED_NAME_REQUIRED`].
+pub(crate) const PINNED_NAME_REQUIRED_REFUSAL: &str = "address belongs to a name with endpoint \
+     rules, a secret binding or a transform profile; connect by that name";
+
 /// An opaque flow cannot expose the method and path needed to choose a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EndpointRouteRefusal {
@@ -67,6 +74,28 @@ impl SubstitutionService {
                 route_id: route_id.to_string(),
                 reason: REASON_ENDPOINT_RULES_UNENFORCEABLE,
             })
+    }
+
+    /// Whether `host` is an address pinned to a name whose own rules apply on
+    /// `port`: endpoint rules, a bound secret, or a replacement or redaction
+    /// profile. Those are keyed by name and would not be applied to the
+    /// address. Any one such name refuses it: a shared address cannot say
+    /// which name the guest means.
+    pub(crate) fn pinned_name_has_rules(&self, host: &str, port: u16) -> bool {
+        use crate::supervisor::endpoint::reversible_replacement::resolve_replacement;
+        let replacement_policy = &self.reversible_replacement_policy;
+        self.egress_gate.names_pinned_to(host).any(|name| {
+            let replacement = resolve_replacement(replacement_policy, name);
+            self.egress_gate.inspection_route_id(name, port).is_some()
+                || self.registry.host_is_bound(name)
+                || (replacement.enabled
+                    && replacement != resolve_replacement(replacement_policy, host))
+                || crate::supervisor::inspection::redactor::matching_profile(
+                    &self.redaction_policy,
+                    name,
+                )
+                .is_some_and(|profile| redaction_active(&profile.action))
+        })
     }
 
     pub(crate) fn opaque_refusal_reason(&self, destination: &str) -> Option<&'static str> {

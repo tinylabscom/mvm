@@ -500,6 +500,24 @@ impl EgressGate {
         self.routes.grants_interception(host, port)
     }
 
+    /// Every name pinned to `host` when it is an address literal, in any
+    /// spelling; none for a name. Dialling such an address reaches each of
+    /// them, so a caller applying per-name rules must apply theirs too.
+    pub fn names_pinned_to(&self, host: &str) -> impl Iterator<Item = &str> {
+        use mvm_core::policy::network_policy::{canonical_host, unmap_v4_mapped};
+        let ip = canonical_host(host).and_then(|host| host.parse::<IpAddr>().ok());
+        self.pins
+            .iter()
+            .filter(move |(name, pin)| {
+                name.parse::<IpAddr>().is_err()
+                    && pin
+                        .ips
+                        .iter()
+                        .any(|pinned| Some(unmap_v4_mapped(*pinned)) == ip)
+            })
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Decide a guest connect to `host:port`, whichever namespace it is in.
     ///
     /// **This is the one entry point every workload connect goes through.**
