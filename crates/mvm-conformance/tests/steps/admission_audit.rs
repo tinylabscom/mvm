@@ -32,15 +32,17 @@ fn host_signer(world: &CliWorld) -> HostSigner {
 
 #[given("a workload plan was admitted in the audit chain")]
 fn admit_plan_to_audit_chain(world: &mut CliWorld) {
+    admit_named_plan_to_audit_chain(world, "bdd-admitted".to_string());
+}
+
+#[given(expr = "a workload plan {string} was admitted in the audit chain")]
+fn admit_named_plan_to_audit_chain(world: &mut CliWorld, plan_id: String) {
     let home = isolated_home(world).to_path_buf();
     let signer = host_signer(world);
     let audit_dir = home.join("audit");
     let emitter = AuditEmitter::with_dir(signer.signing, &audit_dir)
         .expect("open audit emitter in isolated home");
-    let plan = PlanFixture::new()
-        .tenant("local")
-        .plan_id("bdd-admitted")
-        .build();
+    let plan = PlanFixture::new().tenant("local").plan_id(&plan_id).build();
     emitter
         .emit_admitted(&plan, "host:test")
         .expect("emit plan.admitted entry");
