@@ -500,6 +500,24 @@ impl EgressGate {
         self.routes.grants_interception(host, port)
     }
 
+    /// Every name pinned to `host` when it is an address literal, in any
+    /// spelling; none for a name. Dialling such an address reaches each of
+    /// them, so a caller applying per-name rules must apply theirs too.
+    pub fn names_pinned_to(&self, host: &str) -> impl Iterator<Item = &str> {
+        use mvm_core::policy::network_policy::{canonical_host, unmap_v4_mapped};
+        let ip = canonical_host(host).and_then(|host| host.parse::<IpAddr>().ok());
+        self.pins
+            .iter()
+            .filter(move |(name, pin)| {
+                name.parse::<IpAddr>().is_err()
+                    && pin
+                        .ips
+                        .iter()
+                        .any(|pinned| Some(unmap_v4_mapped(*pinned)) == ip)
+            })
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Decide a guest connect to `host:port`, whichever namespace it is in.
     ///
     /// **This is the one entry point every workload connect goes through.**
@@ -930,6 +948,40 @@ mod tests {
             net: cidr.parse().unwrap(),
             port_lo: port,
             port_hi: port,
+        }
+    }
+
+    /// An address names every pinned name that resolved to it, in any spelling
+    /// of either side. A name, an unpinned address and an allow-listed literal
+    /// name nothing.
+    #[test]
+    fn names_pinned_to_answers_only_for_an_address() {
+        use mvm_core::policy::dns_pin::DnsPin;
+        let mut pins = DnsPinRegistry::new();
+        for (name, ip) in [
+            ("a.test", "192.0.2.1"),
+            ("b.test", "::ffff:192.0.2.1"),
+            ("six.test", "2001:db8::1"),
+            ("192.0.2.1", "192.0.2.1"),
+        ] {
+            pins.add(DnsPin::at(
+                name,
+                vec![ip.parse().unwrap()],
+                "2026-01-01T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+            ));
+        }
+        let gate = EgressGate {
+            pins,
+            ..EgressGate::default_deny()
+        };
+        let names = |host| gate.names_pinned_to(host).collect::<Vec<_>>();
+        for spelling in ["192.0.2.1", "[::ffff:192.0.2.1]"] {
+            assert_eq!(names(spelling), ["a.test", "b.test"], "{spelling}");
+        }
+        assert_eq!(names("[2001:db8::1]"), ["six.test"]);
+        for other in ["a.test", "192.0.2.2", ""] {
+            assert!(names(other).is_empty(), "{other}");
         }
     }
 
