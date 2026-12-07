@@ -791,11 +791,17 @@ pub fn bind_host_agent_listener(socket: &Path, mode: u32) -> Result<UnixListener
                 .with_context(|| format!("create socket dir {}", parent.display()))?;
         }
     }
-    let _ = std::fs::remove_file(socket);
+    // Bound under a staging name and renamed over the old socket: a client
+    // takes a missing path to mean no daemon, and does not retry. The staging
+    // name is no longer than `*.sock`, so it fits wherever the socket does.
+    let staged = socket.with_extension("new");
+    let _ = std::fs::remove_file(&staged);
     let listener =
-        UnixListener::bind(socket).with_context(|| format!("bind socket {}", socket.display()))?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod socket {}", socket.display()))?;
+        UnixListener::bind(&staged).with_context(|| format!("bind socket {}", staged.display()))?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("chmod socket {}", staged.display()))?;
+    std::fs::rename(&staged, socket)
+        .with_context(|| format!("publish socket {}", socket.display()))?;
     Ok(listener)
 }
 
@@ -1005,6 +1011,31 @@ mod tests {
             std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_listener_never_leaves_its_path_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        drop(bind_host_agent_listener(&socket, 0o700).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let (socket, done) = (socket.clone(), done.clone());
+            move || {
+                let mut absent = 0usize;
+                while !done.load(Ordering::Relaxed) {
+                    absent += usize::from(std::fs::symlink_metadata(&socket).is_err());
+                }
+                absent
+            }
+        });
+        for _ in 0..2000 {
+            drop(bind_host_agent_listener(&socket, 0o700).unwrap());
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(watcher.join().unwrap(), 0, "the path was seen missing");
     }
 
     fn register(dir: &Path, vm: &str, tenant: &str, signer: Option<PathBuf>) -> RegisterVm {
