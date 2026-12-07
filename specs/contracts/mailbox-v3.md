@@ -740,7 +740,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased | Takeover | Carried if eligible, else finished unavailable; supervision class returns to pending, never delivered, attempts kept |
 | Leased | Committed reply | Finished (replied) |
 | Pending held, or awaiting reply | Committed reply | Finished (replied) |
-| Awaiting reply | Takeover | Carried if eligible and no handover is used; else finished unavailable if never carried, finished (given up) if already carried |
+| Awaiting reply | Takeover | Carried if eligible and no handover is used; else finished unavailable if never carried, finished (given up) if already carried; a supervision message takes no handover and is handled as for leased |
 | Carried, no permit yet | Committed reply | Refused (not live): the old epoch's permits died at takeover |
 | Leased, a cast or a call whose permit allows no reply | Committed reply | Refused (reply not allowed) |
 | Awaiting reply | The replier's boot ends | Unchanged until a committed reply or expiry |
@@ -758,6 +758,8 @@ or, for a repeatable message, its attempt deadline passes.
 | Supervision class, leased with its attempt cap used | Takeover | Finished (given up): no attempt remains to return it to |
 
 For a supervision message, "pending, held" in the table means pending, never delivered, with the held epoch cleared, as stated below. A permit is refused when the host's time is at or after the core's expiry or when its deadline would pass the expiry. A deadline is not due until the host's time reaches the deadline plus the doubt margin; before that an acknowledgement still wins and a deadline event is refused as not due.
+
+An extension is offered only on the lease whose acknowledgement said still working, and an offer ends with that lease. A committed reply, a device answer and a part carry the host's time and are refused at or after the core's expiry, and an answer needs a device permit that is live (neither past its deadline nor retired). A committed reply names the epoch and boot of the permit it answers and is refused for any other. A duplicate acceptance of a message identifier returns the original receipt when the core is the same and is refused otherwise. A late reply writes one chain entry per reply digest and then aggregates; a late acknowledgement and a repeated lock-missing notice write no chain entry and are counted in a refusal aggregate. The receive session, counter and exact-repeat memory belong to one principal and boot, and a boot end or takeover starts a new scope.
 
 Extension: after a still-working acknowledgement the guest sends a new receive
 request for the same core, and the authority answers with a second permit for
@@ -871,8 +873,7 @@ is an operator setting with no built-in value. Gate: each supported host
 platform needs a witnessed way to read that status; a platform without one
 refuses.
 
-A restarted authority rebuilds pending, leased, carried and finished state from
-the journal before issuing any permit. It never grants a second handover or
+A takeover is one durable epoch record, and each message's transition follows from it: a restarted authority completes any transition the epoch record implies and the journal does not yet show, for every message, before it issues any permit, so a crash between the epoch record and the last message leaves no lease from the old epoch live. A restarted authority rebuilds pending, leased, carried and finished state from the journal before issuing any permit. It never grants a second handover or
 revives a finished message.
 
 ## 6. Records, limits and capacity
