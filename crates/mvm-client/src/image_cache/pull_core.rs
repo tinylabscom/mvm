@@ -1248,12 +1248,13 @@ pub(super) mod tests {
             cache,
             &format!("claims/{hex}.cve.json"),
             serde_json::to_string(&serde_json::json!({
-                "schema": "mvm.base-image-cve/v1",
+                "schema": mvm_build::base_image_scan::CVE_SCHEMA,
                 "image": {"reference": "alpine", "digest": digest},
                 "scanned_at": "2026-09-24T00:00:00Z",
                 "results": findings,
                 "summary": {"components_scanned": 1, "findings": 0},
                 "limitations": [],
+                "unsupported": [],
             }))
             .unwrap()
             .as_bytes(),
@@ -1434,7 +1435,7 @@ certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
             &fixture.cache,
             PINNED_DIGEST,
             serde_json::json!([
-                {"id": "CVE-2026-80521", "package": "linux-kernel", "severity": "critical"}
+                {"id": "CVE-2026-80521", "package": "linux-kernel", "ecosystem": "Linux", "version": "1", "severity": "critical"}
             ]),
         );
         let err = resolve(&fixture, true, fake_runtime_materialize)
@@ -1453,10 +1454,38 @@ certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
             &fixture.cache,
             PINNED_DIGEST,
             serde_json::json!([
-                {"id": "CVE-2026-80521", "package": "linux-kernel", "severity": "critical"}
+                {"id": "CVE-2026-80521", "package": "linux-kernel", "ecosystem": "Linux", "version": "1", "severity": "critical"}
             ]),
         );
         resolve(&fixture, false, fake_runtime_materialize).expect("dev warns and admits");
+    }
+
+    /// Seeded cache fixture: exercise the production resolver (not just the
+    /// sidecar gate) without registry, OSV or a live VM.
+    #[test]
+    fn cached_rpm_and_v1_scans_refuse_prod_while_clean_v2_resolves() {
+        let fixture = prod_fixture();
+        resolve(&fixture, true, fake_runtime_materialize).expect("clean v2 cache resolves");
+        let (_, cve) = super::super::base_image::sidecar_paths(&fixture.cache, PINNED_DIGEST)
+            .expect("sidecars");
+        let clean = fs::read(&cve).expect("clean sidecar");
+        let mut report: serde_json::Value = serde_json::from_slice(&clean).expect("json");
+        report["unsupported"] = serde_json::json!(["rpm_db_binary_format"]);
+        fs::write(&cve, serde_json::to_vec(&report).expect("json")).expect("rpm sidecar");
+        let err =
+            resolve(&fixture, true, fake_runtime_materialize).expect_err("cached rpm refuses prod");
+        assert!(
+            format!("{err:#}").contains("unsupported package inventory"),
+            "{err:#}"
+        );
+        report["unsupported"] = serde_json::json!([]);
+        report["schema"] = serde_json::json!("mvm.base-image-cve/v1");
+        fs::write(&cve, serde_json::to_vec(&report).expect("json")).expect("v1 sidecar");
+        let err =
+            resolve(&fixture, true, fake_runtime_materialize).expect_err("cached v1 refuses prod");
+        assert!(format!("{err:#}").contains("re-pull the image"), "{err:#}");
+        fs::write(&cve, clean).expect("restore clean");
+        resolve(&fixture, true, fake_runtime_materialize).expect("clean control still resolves");
     }
 
     /// The trust check runs before anything is built or signed: an image the

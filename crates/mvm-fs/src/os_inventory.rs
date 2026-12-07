@@ -14,18 +14,19 @@
 //! parsed package database would report a smaller attack surface than the
 //! image actually has.
 //!
-//! What this deliberately does not parse: the rpm database
-//! (`var/lib/rpm`), a binary Berkeley DB whose absence from the inventory
-//! is reported as [`RPM_UNSUPPORTED`] rather than silently producing an
-//! incomplete component list.
+//! RPM databases at `var/lib/rpm` and `usr/lib/sysimage/rpm` are not
+//! parsed. Their presence, including unsafe path indicators, is reported
+//! as [`RPM_UNSUPPORTED`] rather than silently producing an incomplete
+//! component list.
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Coverage marker for the honest rpm gap: `var/lib/rpm` is a binary
-/// Berkeley DB and this module does not parse it.
+/// Coverage marker for the unsupported RPM database formats.
 pub const RPM_UNSUPPORTED: &str = "rpm_db_binary_format";
 
 /// One OS package discovered in a rootfs package database.
@@ -90,7 +91,13 @@ pub fn inventory_rootfs(root: &Path) -> Result<OsInventory, InventoryError> {
 
     inventory.distribution = read_os_release(root, &mut inventory.limitations);
 
-    if let Some(text) = read_db_file(root, "var/lib/dpkg/status", &mut inventory.limitations) {
+    let (dpkg, incomplete) = read_db_file(root, "var/lib/dpkg/status", &mut inventory.limitations);
+    if incomplete {
+        inventory
+            .unsupported
+            .push("incomplete:var/lib/dpkg/status".to_string());
+    }
+    if let Some(text) = dpkg {
         let ecosystem = match inventory.distribution.as_ref() {
             Some(release) => os_ecosystem(&release.id, &mut inventory.limitations),
             None => {
@@ -101,25 +108,39 @@ pub fn inventory_rootfs(root: &Path) -> Result<OsInventory, InventoryError> {
                 "Debian".to_string()
             }
         };
-        parse_dpkg_status(
+        if parse_dpkg_status(
             &text,
             "var/lib/dpkg/status",
             &ecosystem,
             &mut inventory.components,
             &mut inventory.limitations,
-        );
+        ) {
+            inventory
+                .unsupported
+                .push("incomplete:var/lib/dpkg/status".to_string());
+        }
         inventory
             .package_databases
             .push("var/lib/dpkg/status".to_string());
     }
 
-    if let Some(text) = read_db_file(root, "lib/apk/db/installed", &mut inventory.limitations) {
-        parse_apk_installed(
+    let (apk, incomplete) = read_db_file(root, "lib/apk/db/installed", &mut inventory.limitations);
+    if incomplete {
+        inventory
+            .unsupported
+            .push("incomplete:lib/apk/db/installed".to_string());
+    }
+    if let Some(text) = apk {
+        if parse_apk_installed(
             &text,
             "lib/apk/db/installed",
             &mut inventory.components,
             &mut inventory.limitations,
-        );
+        ) {
+            inventory
+                .unsupported
+                .push("incomplete:lib/apk/db/installed".to_string());
+        }
         inventory
             .package_databases
             .push("lib/apk/db/installed".to_string());
@@ -128,13 +149,16 @@ pub fn inventory_rootfs(root: &Path) -> Result<OsInventory, InventoryError> {
     // rpm's database is a binary Berkeley DB (or sqlite, depending on rpm
     // vintage); neither is parsed. Naming the gap beats inventing a parser
     // over a format that was never read.
-    if root.join("var/lib/rpm").is_dir() {
-        inventory.unsupported.push(RPM_UNSUPPORTED.to_string());
-        inventory.limitations.push(
-            "var/lib/rpm exists but the rpm database is a binary format this inventory does not parse; rpm-installed packages are absent from the component list"
-                .to_string(),
-        );
+    for relative in ["var/lib/rpm", "usr/lib/sysimage/rpm"] {
+        if !matches!(in_image_metadata(root, relative, true), Ok(None)) {
+            inventory.unsupported.push(RPM_UNSUPPORTED.to_string());
+            inventory.limitations.push(format!(
+                "{relative} exists or has an unsafe path component; rpm-installed packages are absent from the component list"
+            ));
+        }
     }
+    inventory.unsupported.sort();
+    inventory.unsupported.dedup();
 
     if inventory.package_databases.is_empty() {
         inventory.limitations.push(
@@ -154,46 +178,181 @@ pub fn inventory_rootfs(root: &Path) -> Result<OsInventory, InventoryError> {
 /// Read a rootfs-relative database file. Absent is `None`; present but
 /// unreadable is a limitation, because an unreadable package database is
 /// not the same as no package database.
-fn read_db_file(root: &Path, relative: &str, limitations: &mut Vec<String>) -> Option<String> {
-    let path = root.join(relative);
-    if !path.exists() {
-        return None;
-    }
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) => {
+fn read_db_file(
+    root: &Path,
+    relative: &str,
+    limitations: &mut Vec<String>,
+) -> (Option<String>, bool) {
+    match in_image_metadata(root, relative, false) {
+        Ok(None) => (None, false),
+        Ok(Some((path, metadata))) if metadata.is_file() => match std::fs::read_to_string(path) {
+            Ok(text) => (Some(text), false),
+            Err(error) => {
+                limitations.push(format!(
+                        "{relative} exists but could not be read ({error}); its packages are absent from the component list"
+                    ));
+                (None, true)
+            }
+        },
+        Ok(Some(_)) | Err(_) => {
             limitations.push(format!(
-                "{relative} exists but could not be read ({error}); its packages are absent from the component list"
+                "{relative} has an unsafe symlink or wrong type; its packages are absent from the component list"
             ));
-            None
+            (None, true)
         }
     }
 }
 
-fn read_os_release(root: &Path, limitations: &mut Vec<String>) -> Option<OsRelease> {
-    for relative in ["etc/os-release", "usr/lib/os-release"] {
-        let path = root.join(relative);
-        if !path.is_file() {
-            continue;
-        }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
-                limitations.push(format!(
-                    "{relative} could not be read ({error}); the distribution identity is unknown"
-                ));
+// Resolve symlinks lexically inside the image; never ask the host to resolve
+// an absolute link. Missing database targets remain incomplete, but an
+// absent RPM target is not evidence of an unsupported database.
+struct ImagePathComponent {
+    part: OsString,
+    from_link: bool,
+    /// A missing absolute RPM target is absent; a missing relative target
+    /// is dangling. Keep this with the component across nested links so a
+    /// later link cannot change the origin of a still-pending suffix.
+    missing_ok: bool,
+}
+
+fn in_image_metadata(
+    root: &Path,
+    relative: &str,
+    absent_rpm_target: bool,
+) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {
+    let mut pending: VecDeque<ImagePathComponent> = Path::new(relative)
+        .components()
+        .map(|part| ImagePathComponent {
+            part: part.as_os_str().to_owned(),
+            from_link: false,
+            missing_ok: true,
+        })
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(ImagePathComponent {
+        part,
+        from_link,
+        missing_ok,
+    }) = pending.pop_front()
+    {
+        match Path::new(&part).components().next() {
+            Some(Component::CurDir) => {
+                if from_link && !std::fs::symlink_metadata(root.join(&resolved))?.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "image symlink target requires a directory",
+                    ));
+                }
                 continue;
             }
-        };
-        return match parse_os_release(&text) {
-            Ok(release) => Some(release),
-            Err(reason) => {
-                limitations.push(format!(
-                    "{relative} could not be parsed ({reason}); the distribution identity is unknown"
-                ));
-                None
+            Some(Component::ParentDir) => {
+                if !resolved.pop() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "image path escapes root",
+                    ));
+                }
+                continue;
             }
+            Some(Component::Normal(_)) => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "absolute image path",
+                ));
+            }
+        }
+        let path = root.join(&resolved).join(&part);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && (!from_link || (absent_rpm_target && missing_ok)) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
+        if metadata.file_type().is_symlink() {
+            links += 1;
+            if links > 40 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "image symlink loop",
+                ));
+            }
+            let target = std::fs::read_link(&path)?;
+            if target.is_absolute() {
+                resolved.clear();
+            }
+            let missing_ok = target.is_absolute();
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            pending = target
+                .components()
+                .filter(|part| !matches!(part, Component::RootDir))
+                .map(|part| ImagePathComponent {
+                    part: part.as_os_str().to_owned(),
+                    from_link: true,
+                    missing_ok,
+                })
+                // A trailing slash or "/." requires a directory even when
+                // the link is the last component of the database path.
+                .chain(
+                    (target_bytes.ends_with(b"/") || target_bytes.ends_with(b"/.")).then_some(
+                        ImagePathComponent {
+                            part: OsString::from("."),
+                            from_link: true,
+                            missing_ok,
+                        },
+                    ),
+                )
+                .chain(pending)
+                .collect();
+            continue;
+        }
+        if !pending.is_empty() && !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-directory image path component",
+            ));
+        }
+        resolved.push(part);
+        if pending.is_empty() {
+            return Ok(Some((path, metadata)));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "empty image path",
+    ))
+}
+
+fn read_os_release(root: &Path, limitations: &mut Vec<String>) -> Option<OsRelease> {
+    for relative in ["etc/os-release", "usr/lib/os-release"] {
+        match in_image_metadata(root, relative, false) {
+            Ok(Some((path, metadata))) if metadata.is_file() => {
+                let text = match std::fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        limitations.push(format!("{relative} could not be read ({error}); the distribution identity is unknown"));
+                        continue;
+                    }
+                };
+                return match parse_os_release(&text) {
+                    Ok(release) => Some(release),
+                    Err(reason) => {
+                        limitations.push(format!("{relative} could not be parsed ({reason}); the distribution identity is unknown"));
+                        None
+                    }
+                };
+            }
+            Ok(None) => continue,
+            _ => {
+                limitations.push(format!("{relative} has an unsafe path or cannot be read"));
+                continue;
+            }
+        }
     }
     None
 }
@@ -221,37 +380,79 @@ fn os_ecosystem(id: &str, limitations: &mut Vec<String>) -> String {
 /// dpkg's `var/lib/dpkg/status`: paragraph blocks separated by blank
 /// lines, `Package:`/`Version:` fields per block. Fail-closed: a block
 /// missing either field is skipped and counted in a limitation rather
-/// than guessed at.
+/// than guessed at, unless a valid package is explicitly not installed.
 fn parse_dpkg_status(
     text: &str,
     source: &str,
     ecosystem: &str,
     components: &mut Vec<OsComponent>,
     limitations: &mut Vec<String>,
-) {
+) -> bool {
     let mut malformed = 0usize;
     let mut block_index = 0usize;
-    for block in text.split("\n\n") {
+    // dpkg writes LF, but a transferred status file may use CRLF. Normalize
+    // line endings before finding paragraph boundaries so two valid packages
+    // cannot be mistaken for one block with duplicate fields.
+    let normalized = text.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
         if block.trim().is_empty() {
             continue;
         }
         block_index += 1;
         let mut package = None;
         let mut version = None;
+        let mut status = None;
+        let mut previous_identity_field = false;
+        let mut duplicate = false;
+        let mut invalid_line = false;
         for line in block.lines() {
-            // Continuation lines (leading whitespace) belong to the
-            // previous field and never carry Package:/Version:.
+            // Multiline descriptions are valid, but package identity and
+            // status tokens are single-line fields. Never skip an allegedly
+            // not-installed record after a malformed identity continuation.
             if line.starts_with(' ') || line.starts_with('\t') {
+                invalid_line |= previous_identity_field;
                 continue;
             }
-            if let Some(value) = line.strip_prefix("Package:") {
-                package = Some(value.trim().to_string());
-            } else if let Some(value) = line.strip_prefix("Version:") {
-                version = Some(value.trim().to_string());
+            previous_identity_field = false;
+            if let Some((field, value)) = line.split_once(':') {
+                if field.is_empty()
+                    || !field
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    invalid_line = true;
+                    continue;
+                }
+                if field.eq_ignore_ascii_case("Package") {
+                    duplicate |= package.replace(value.trim().to_string()).is_some();
+                    previous_identity_field = true;
+                } else if field.eq_ignore_ascii_case("Version") {
+                    duplicate |= version.replace(value.trim().to_string()).is_some();
+                    previous_identity_field = true;
+                } else if field.eq_ignore_ascii_case("Status") {
+                    // dpkg field separators are ASCII space/tab; Unicode
+                    // whitespace must not turn a malformed status into an
+                    // accepted not-installed exemption.
+                    duplicate |= status
+                        .replace(value.trim_matches([' ', '\t']).to_string())
+                        .is_some();
+                    previous_identity_field = true;
+                }
+            } else {
+                invalid_line = true;
             }
         }
+        if !duplicate
+            && !invalid_line
+            && package.as_ref().is_some_and(|name| !name.is_empty())
+            && status.as_deref().is_some_and(dpkg_not_installed)
+        {
+            continue;
+        }
         match (package, version) {
-            (Some(name), Some(version)) if !name.is_empty() && !version.is_empty() => {
+            (Some(name), Some(version))
+                if !duplicate && !invalid_line && !name.is_empty() && !version.is_empty() =>
+            {
                 components.push(OsComponent {
                     ecosystem: ecosystem.to_string(),
                     name,
@@ -264,9 +465,26 @@ fn parse_dpkg_status(
     }
     if malformed > 0 {
         limitations.push(format!(
-            "{source}: {malformed} of {block_index} paragraph block(s) lacked a Package: or Version: field and were skipped rather than parsed partially"
+            "{source}: {malformed} of {block_index} paragraph block(s) had missing, empty, duplicate or malformed package fields and were skipped"
         ));
     }
+    malformed > 0
+}
+
+fn dpkg_not_installed(status: &str) -> bool {
+    matches!(
+        status
+            .split([' ', '\t'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["not-installed"]
+            | [
+                "unknown" | "install" | "hold" | "deinstall" | "purge",
+                "ok",
+                "not-installed"
+            ]
+    )
 }
 
 /// apk's `lib/apk/db/installed`: records separated by blank lines, with
@@ -277,7 +495,7 @@ fn parse_apk_installed(
     source: &str,
     components: &mut Vec<OsComponent>,
     limitations: &mut Vec<String>,
-) {
+) -> bool {
     let mut malformed = 0usize;
     let mut record_index = 0usize;
     for record in text.split("\n\n") {
@@ -287,15 +505,18 @@ fn parse_apk_installed(
         record_index += 1;
         let mut package = None;
         let mut version = None;
+        let mut duplicate = false;
         for line in record.lines() {
             if let Some(value) = line.strip_prefix("P:") {
-                package = Some(value.trim().to_string());
+                duplicate |= package.replace(value.trim().to_string()).is_some();
             } else if let Some(value) = line.strip_prefix("V:") {
-                version = Some(value.trim().to_string());
+                duplicate |= version.replace(value.trim().to_string()).is_some();
             }
         }
         match (package, version) {
-            (Some(name), Some(version)) if !name.is_empty() && !version.is_empty() => {
+            (Some(name), Some(version))
+                if !duplicate && !name.is_empty() && !version.is_empty() =>
+            {
                 components.push(OsComponent {
                     ecosystem: "Alpine".to_string(),
                     name,
@@ -308,9 +529,10 @@ fn parse_apk_installed(
     }
     if malformed > 0 {
         limitations.push(format!(
-            "{source}: {malformed} of {record_index} record(s) lacked a P: or V: line and were skipped rather than parsed partially"
+            "{source}: {malformed} of {record_index} record(s) had missing, empty or duplicate P:/V: fields and were skipped"
         ));
     }
+    malformed > 0
 }
 
 /// `KEY=value` lines, optionally double- or single-quoted. `ID` is
@@ -358,20 +580,20 @@ fn parse_os_release(text: &str) -> Result<OsRelease, String> {
 /// wins and the rest are named in a limitation.
 fn discover_kernel_version(root: &Path, limitations: &mut Vec<String>) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
-    let modules = root.join("lib/modules");
-    if modules.is_dir()
+    if let Ok(Some((modules, metadata))) = in_image_metadata(root, "lib/modules", false)
+        && metadata.is_dir()
         && let Ok(entries) = std::fs::read_dir(&modules)
     {
         for entry in entries.flatten() {
-            if entry.path().is_dir()
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
                 && let Some(name) = entry.file_name().to_str()
             {
                 candidates.push(name.to_string());
             }
         }
     }
-    let boot = root.join("boot");
-    if boot.is_dir()
+    if let Ok(Some((boot, metadata))) = in_image_metadata(root, "boot", false)
+        && metadata.is_dir()
         && let Ok(entries) = std::fs::read_dir(&boot)
     {
         for entry in entries.flatten() {
@@ -423,6 +645,14 @@ mod tests {
         assert_eq!(components[0].source, "var/lib/dpkg/status");
         assert_eq!(components[1].name, "openssl");
         assert!(limitations.is_empty(), "clean input: {limitations:?}");
+
+        let crlf = text.replace('\n', "\r\n");
+        let (crlf_components, crlf_limitations) = parse_dpkg(&crlf);
+        assert_eq!(
+            crlf_components, components,
+            "CRLF paragraphs keep both packages"
+        );
+        assert_eq!(crlf_limitations, limitations);
     }
 
     #[test]
@@ -444,6 +674,76 @@ mod tests {
         assert_eq!(components[0].name, "ok");
         assert_eq!(limitations.len(), 1, "{limitations:?}");
         assert!(limitations[0].contains("2 of 3"));
+    }
+
+    #[test]
+    fn dpkg_not_installed_without_version_is_not_an_incomplete_inventory() {
+        let image = tempfile::tempdir().expect("image");
+        let db = image.path().join("var/lib/dpkg/status");
+        fs::create_dir_all(db.parent().expect("parent")).expect("dpkg directory");
+        fs::write(
+            &db,
+            "Package: removed\nStatus: deinstall ok not-installed\n\nPackage: absent\nStatus: not-installed\n\nPackage: present\nStatus: install ok installed\nVersion: 1\n",
+        )
+        .expect("status");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(inventory.unsupported.is_empty(), "{inventory:?}");
+        assert_eq!(inventory.components.len(), 1);
+        assert_eq!(inventory.components[0].name, "present");
+        for malformed in [
+            "Package: present\nStatus: install ok installed\n",
+            "Package: absent\nStatus: not-installed\nStatus: install ok installed\n",
+            "Status: not-installed\n",
+            "Package: contradictory\nStatus: install ok installed not-installed\n",
+            "Package: contradictory\nStatus: deinstall ok not-installed\n installed\n",
+            "Package: hidden\nStatus: deinstall ok\u{00a0}not-installed\n",
+            "Package: hidden\nStatus: deinstall ok not-installed\n\u{00a0}installed\n",
+            "Package: hidden\nStatus: deinstall ok not-installed\n\u{00a0}installed: yes\n",
+            "Package: hidden\n continued\nStatus: deinstall ok not-installed\n",
+        ] {
+            let (components, limitations) = parse_dpkg(malformed);
+            assert!(components.is_empty(), "{malformed}");
+            assert_eq!(limitations.len(), 1, "{malformed}");
+        }
+        fs::write(
+            &db,
+            "Package: hidden\nStatus: deinstall ok not-installed\n\u{00a0}installed\n",
+        )
+        .expect("malformed status");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory
+                .unsupported
+                .contains(&"incomplete:var/lib/dpkg/status".to_string()),
+            "{inventory:?}"
+        );
+        let (components, limitations) = parse_dpkg(
+            "Package: observed\nStatus: deinstall ok\u{00a0}not-installed\nVersion: 1\n",
+        );
+        assert_eq!(
+            components.len(),
+            1,
+            "malformed status never hides a versioned package"
+        );
+        assert!(limitations.is_empty(), "the component is still inventoried");
+        let (components, limitations) = parse_dpkg(
+            "Package: malformed\nStatus: deinstall ok not-installed\n\u{00a0}installed\nVersion: 1\n",
+        );
+        assert!(
+            components.is_empty(),
+            "a malformed paragraph cannot be trusted"
+        );
+        assert_eq!(
+            limitations.len(),
+            1,
+            "malformed status must mark incomplete"
+        );
+        let (components, limitations) = parse_dpkg("Package: hidden\nVersion: 1\n continued\n");
+        assert!(
+            components.is_empty(),
+            "multiline version cannot be inventoried"
+        );
+        assert_eq!(limitations.len(), 1);
     }
 
     #[test]
@@ -664,6 +964,279 @@ mod tests {
         let err = inventory_rootfs(Path::new("/definitely/not/a/rootfs"))
             .expect_err("a missing root must fail");
         assert!(matches!(err, InventoryError::NotADirectory { .. }));
+    }
+
+    #[test]
+    fn rpm_locations_and_wrong_types_are_unsupported() {
+        for relative in ["var/lib/rpm", "usr/lib/sysimage/rpm"] {
+            for directory in [true, false] {
+                let tmp = tempfile::tempdir().expect("tmp");
+                let path = tmp.path().join(relative);
+                fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+                if directory {
+                    fs::create_dir(&path).expect("rpm");
+                } else {
+                    fs::write(&path, b"not a database").expect("wrong type");
+                }
+                let inventory = inventory_rootfs(tmp.path()).expect("inventory");
+                assert_eq!(inventory.unsupported, [RPM_UNSUPPORTED], "{relative}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_symlinks_never_read_host_package_database() {
+        use std::os::unix::fs::symlink;
+        let image = tempfile::tempdir().expect("image");
+        let host = tempfile::tempdir().expect("host");
+        let host_db = host.path().join("status");
+        fs::write(&host_db, "Package: host-secret\nVersion: 1\n").expect("host db");
+        fs::create_dir_all(image.path().join("var/lib/dpkg")).expect("parent");
+        symlink(&host_db, image.path().join("var/lib/dpkg/status")).expect("symlink");
+        symlink(host.path(), image.path().join("usr")).expect("symlink parent");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory.components.is_empty(),
+            "host package leaked into image inventory"
+        );
+        assert!(
+            inventory
+                .unsupported
+                .iter()
+                .any(|item| item.contains("dpkg/status"))
+        );
+        assert!(
+            !inventory.unsupported.contains(&RPM_UNSUPPORTED.to_string()),
+            "an absent in-image RPM target is not an RPM database"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merged_usr_lib_with_no_apk_database_is_absent_not_incomplete() {
+        use std::os::unix::fs::symlink;
+        let image = tempfile::tempdir().expect("image");
+        fs::create_dir_all(image.path().join("usr/lib")).expect("usr lib");
+        fs::create_dir_all(image.path().join("var/lib/dpkg")).expect("dpkg");
+        fs::write(
+            image.path().join("var/lib/dpkg/status"),
+            "Package: safe\nVersion: 1\n",
+        )
+        .expect("status");
+        symlink("usr/lib/", image.path().join("lib")).expect("merged usr");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert_eq!(inventory.components.len(), 1);
+        assert!(inventory.unsupported.is_empty(), "{inventory:?}");
+        assert!(
+            !inventory
+                .package_databases
+                .contains(&"lib/apk/db/installed".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trailing_slash_on_a_database_symlink_requires_a_directory() {
+        use std::os::unix::fs::symlink;
+        for target in ["status.backup/", "status.backup/."] {
+            let image = tempfile::tempdir().expect("image");
+            let dpkg = image.path().join("var/lib/dpkg");
+            fs::create_dir_all(&dpkg).expect("dpkg");
+            fs::write(dpkg.join("status.backup"), "Package: stale\nVersion: 1\n").expect("backup");
+            symlink(target, dpkg.join("status")).expect("directory-required link");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert!(inventory.components.is_empty(), "{target}: {inventory:?}");
+            assert!(
+                inventory
+                    .unsupported
+                    .contains(&"incomplete:var/lib/dpkg/status".to_string()),
+                "{target}: {inventory:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_links_resolve_inside_image_and_loops_refuse() {
+        use std::os::unix::fs::symlink;
+        let image = tempfile::tempdir().expect("image");
+        fs::create_dir_all(image.path().join("usr/lib/apk/db")).expect("apk db");
+        fs::write(
+            image.path().join("usr/lib/apk/db/installed"),
+            "P:inside\nV:1\n",
+        )
+        .expect("installed");
+        symlink("usr/lib", image.path().join("lib")).expect("merged usr");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert_eq!(inventory.components[0].name, "inside");
+        assert!(inventory.unsupported.is_empty(), "{inventory:?}");
+        fs::remove_file(image.path().join("lib")).expect("unlink");
+        symlink("lib", image.path().join("lib")).expect("loop");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory
+                .unsupported
+                .contains(&"incomplete:lib/apk/db/installed".to_string())
+        );
+    }
+
+    #[test]
+    fn duplicate_identities_are_incomplete_not_last_wins() {
+        for text in [
+            "Package: first\nVersion: 1\nPackage: second\nVersion: 2\n",
+            "Package: first\nVersion: 1\nVersion: 2\n",
+            "Package: first\nVersion: 1\npackage: second\nversion: 2\n",
+        ] {
+            let (components, limitations) = parse_dpkg(text);
+            assert!(components.is_empty());
+            assert_eq!(limitations.len(), 1);
+        }
+        for text in ["P:first\nV:1\nP:second\nV:2\n", "P:first\nV:1\nV:2\n"] {
+            let mut components = Vec::new();
+            let mut limitations = Vec::new();
+            assert!(parse_apk_installed(
+                text,
+                "installed",
+                &mut components,
+                &mut limitations
+            ));
+            assert!(components.is_empty());
+        }
+        for (relative, body) in [
+            (
+                "var/lib/dpkg/status",
+                "Package: first\nVersion: 1\nPackage: second\nVersion: 2\n",
+            ),
+            ("lib/apk/db/installed", "P:first\nV:1\nP:second\nV:2\n"),
+        ] {
+            let image = tempfile::tempdir().expect("image");
+            let path = image.path().join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            fs::write(path, body).expect("db");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert!(inventory.components.is_empty());
+            assert!(
+                inventory
+                    .unsupported
+                    .contains(&format!("incomplete:{relative}"))
+            );
+        }
+    }
+
+    #[test]
+    fn dpkg_field_names_are_case_insensitive() {
+        let (components, limitations) = parse_dpkg("pAcKaGe: openssl\nversion: 3.0.11\n");
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].name, "openssl");
+        assert_eq!(components[0].version, "3.0.11");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_rpm_links_to_missing_image_targets_are_absent() {
+        use std::os::unix::fs::symlink;
+        for relative in ["var/lib/rpm", "usr/lib/sysimage/rpm"] {
+            let image = tempfile::tempdir().expect("image");
+            let path = image.path().join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            symlink("/no/such/host/rpm", &path).expect("symlink");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert!(inventory.unsupported.is_empty(), "{inventory:?}");
+            fs::create_dir_all(image.path().join("no/such/host/rpm")).expect("in-image rpm");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert_eq!(inventory.unsupported, [RPM_UNSUPPORTED], "{relative}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_rpm_links_keep_the_missing_targets_origin() {
+        use std::os::unix::fs::symlink;
+        let image = tempfile::tempdir().expect("image");
+        let rpm = image.path().join("var/lib/rpm");
+        fs::create_dir_all(rpm.parent().expect("parent")).expect("rpm parent");
+        fs::create_dir_all(image.path().join("real")).expect("target directory");
+        symlink("real", image.path().join("alias")).expect("relative directory alias");
+        symlink("/alias/rpm", &rpm).expect("absolute rpm link");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory.unsupported.is_empty(),
+            "missing suffix from the outer absolute target is absent: {inventory:?}"
+        );
+
+        fs::remove_file(&rpm).expect("unlink rpm");
+        symlink("/real", rpm.parent().expect("parent").join("alias"))
+            .expect("absolute directory alias");
+        symlink("alias/rpm", &rpm).expect("relative rpm link");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert_eq!(
+            inventory.unsupported,
+            [RPM_UNSUPPORTED],
+            "missing suffix from the outer relative target is dangling"
+        );
+
+        fs::remove_file(&rpm).expect("unlink rpm");
+        fs::remove_file(rpm.parent().expect("parent").join("alias")).expect("unlink alias");
+        symlink("/absent/rpm", rpm.parent().expect("parent").join("alias"))
+            .expect("absolute alias target");
+        symlink("alias", &rpm).expect("relative rpm link");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory.unsupported.is_empty(),
+            "missing component introduced by the inner absolute target is absent: {inventory:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpm_links_that_escape_cycle_or_dangle_relatively_refuse() {
+        use std::os::unix::fs::symlink;
+        for target in ["/../../outside", "/var/lib/rpm", "missing"] {
+            let image = tempfile::tempdir().expect("image");
+            let rpm = image.path().join("var/lib/rpm");
+            fs::create_dir_all(rpm.parent().expect("parent")).expect("rpm parent");
+            symlink(target, &rpm).expect("link");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert_eq!(inventory.unsupported, [RPM_UNSUPPORTED], "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_database_links_resolve_only_within_the_image() {
+        use std::os::unix::fs::symlink;
+        let image = tempfile::tempdir().expect("image");
+        let db = image.path().join("var/lib/dpkg");
+        fs::create_dir_all(&db).expect("dpkg directory");
+        fs::create_dir_all(image.path().join("usr/share")).expect("image target");
+        fs::write(
+            image.path().join("usr/share/status"),
+            "Package: inside\nVersion: 1\n",
+        )
+        .expect("in-image status");
+        symlink("/usr/share/status", db.join("status")).expect("absolute link");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert_eq!(inventory.components[0].name, "inside");
+        assert!(inventory.unsupported.is_empty(), "{inventory:?}");
+        fs::remove_file(db.join("status")).expect("unlink");
+        symlink("/../../outside", db.join("status")).expect("escape link");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(inventory.components.is_empty());
+        assert!(
+            inventory
+                .unsupported
+                .contains(&"incomplete:var/lib/dpkg/status".to_string())
+        );
+        fs::remove_file(db.join("status")).expect("unlink");
+        symlink("/var/lib/dpkg/status", db.join("status")).expect("cycle");
+        let inventory = inventory_rootfs(image.path()).expect("inventory");
+        assert!(
+            inventory
+                .unsupported
+                .contains(&"incomplete:var/lib/dpkg/status".to_string())
+        );
     }
 
     #[test]

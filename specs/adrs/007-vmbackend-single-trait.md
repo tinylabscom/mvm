@@ -297,8 +297,11 @@ production path, and must first carry fuzzing for the guest-supplied
 venus/virgl command stream, a new untrusted-input parser. VFIO compute
 passthrough is reopened only on named customer demand for in-VM compute and a
 workload-bearing VFIO-capable backend in the tree; it also never composes with
-fork, which API remoting does. Beginner-facing docs never present GPU as an
-available default; `xtask check-machine-doc-guards` enforces the wording.
+fork at the API layer, but GPU launches currently boot cold: the standby
+compatibility key does not include the boot-time GPU channel or selected
+device. Neither `--gpu` nor `--gpu-device` may claim or replenish a standby
+until that identity is bound and verified. Beginner-facing docs never present
+GPU as an available default; `xtask check-machine-doc-guards` enforces the wording.
 
 ## Consequences
 

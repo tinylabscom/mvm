@@ -12,6 +12,8 @@ pub(super) struct RefillSource<'a> {
     pub(super) memory_mib: u32,
     /// Whether the run boots the guest's egress client.
     pub(super) egress: bool,
+    pub(super) gpu: bool,
+    pub(super) gpu_device: Option<u32>,
 }
 
 /// The standby a run of this source leaves behind, or `None` when its image is
@@ -24,7 +26,11 @@ pub(super) struct RefillSource<'a> {
 pub(super) fn standby_refill_for(
     source: &RefillSource<'_>,
 ) -> Option<crate::commands::pool::StandbyRefill> {
-    if source.manifest || source.resolved_elsewhere || source.hypervisor.is_some() {
+    if source.manifest
+        || source.resolved_elsewhere
+        || source.hypervisor.is_some()
+        || !crate::commands::pool::gpu_warm_eligible(source.gpu, source.gpu_device)
+    {
         return None;
     }
     Some(crate::commands::pool::StandbyRefill {
@@ -48,6 +54,8 @@ mod tests {
             cpus: 2,
             memory_mib: 512,
             egress: false,
+            gpu: false,
+            gpu_device: None,
         }
     }
 
@@ -93,6 +101,22 @@ mod tests {
         };
         for source in [manifest, pack, hypervisor] {
             assert_eq!(standby_refill_for(&source), None);
+        }
+    }
+
+    #[test]
+    fn gpu_requests_never_schedule_a_gpu_free_refill() {
+        assert!(standby_refill_for(&refill_source(Some("alpine"))).is_some());
+        for (gpu, gpu_device) in [(true, None), (false, Some(0)), (true, Some(2))] {
+            assert_eq!(
+                standby_refill_for(&RefillSource {
+                    gpu,
+                    gpu_device,
+                    ..refill_source(Some("alpine"))
+                }),
+                None,
+                "GPU boot shape ({gpu}, {gpu_device:?}) must not refill"
+            );
         }
     }
 }

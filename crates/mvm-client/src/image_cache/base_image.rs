@@ -178,6 +178,7 @@ fn scan_and_record_base_image_with(
         &cve_rel,
         &serde_json::to_vec_pretty(&cve).context("serialize base-image CVE scan")?,
     )?;
+    apply_prod_base_image_gate(cache_root, resolved_digest, prod)?;
     tracing::info!(
         reference = reference,
         components = report.components_scanned,
@@ -382,5 +383,78 @@ mod tests {
             .expect_err("high finding refuses prod");
         assert!(format!("{err:#}").contains("high"), "{err:#}");
         apply_prod_base_image_gate(&cache, DIGEST, false).expect("dev warns and admits");
+    }
+
+    #[test]
+    fn rpm_inventory_refuses_fresh_prod_pull_and_cached_prod_run() {
+        for relative in ["var/lib/rpm", "usr/lib/sysimage/rpm"] {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let cache = tmp.path().join("cache");
+            let unpacked = tmp.path().join("unpacked");
+            std::fs::create_dir_all(unpacked.join(relative)).expect("rpm directory");
+            let error = scan_and_record_base_image_with(
+                &cache,
+                "img",
+                DIGEST,
+                &unpacked,
+                true,
+                &empty_osv(),
+            )
+            .expect_err("fresh prod pull refuses rpm");
+            assert!(
+                format!("{error:#}").contains("unsupported package inventory"),
+                "{error:#}"
+            );
+            scan_and_record_base_image_with(&cache, "img", DIGEST, &unpacked, false, &empty_osv())
+                .expect("dev pull warns and continues");
+            let error = apply_prod_base_image_gate(&cache, DIGEST, true)
+                .expect_err("cached prod run refuses rpm");
+            assert!(
+                format!("{error:#}").contains("unsupported package inventory"),
+                "{error:#}"
+            );
+            apply_prod_base_image_gate(&cache, DIGEST, false).expect("dev run warns and continues");
+        }
+    }
+
+    #[test]
+    fn cached_v1_sidecar_cannot_admit_prod() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cache = tmp.path().join("cache");
+        let unpacked = tmp.path().join("unpacked");
+        std::fs::create_dir_all(&unpacked).expect("unpacked");
+        scan_and_record_base_image_with(&cache, "img", DIGEST, &unpacked, false, &empty_osv())
+            .expect("scan");
+        let (_, cve) = sidecar_paths(&cache, DIGEST).expect("paths");
+        let mut report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cve).expect("read")).expect("json");
+        report["schema"] = serde_json::json!("mvm.base-image-cve/v1");
+        report
+            .as_object_mut()
+            .expect("object")
+            .remove("unsupported");
+        std::fs::write(&cve, serde_json::to_vec(&report).expect("json")).expect("write");
+        apply_prod_base_image_gate(&cache, DIGEST, true).expect_err("v1 fails closed");
+        apply_prod_base_image_gate(&cache, DIGEST, false).expect("dev warns");
+    }
+
+    #[test]
+    fn partial_supported_database_cannot_admit_prod() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cache = tmp.path().join("cache");
+        let unpacked = tmp.path().join("unpacked");
+        write_unpacked_root(&unpacked);
+        std::fs::write(
+            unpacked.join("var/lib/dpkg/status"),
+            "Package: complete\nVersion: 1\n\nPackage: incomplete\n",
+        )
+        .expect("partial status");
+        let err =
+            scan_and_record_base_image_with(&cache, "img", DIGEST, &unpacked, true, &empty_osv())
+                .expect_err("skipped packages cannot produce clean production inventory");
+        assert!(
+            format!("{err:#}").contains("incomplete:var/lib/dpkg/status"),
+            "{err:#}"
+        );
     }
 }

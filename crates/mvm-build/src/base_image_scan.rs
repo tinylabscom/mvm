@@ -32,7 +32,7 @@ use thiserror::Error;
 /// Schema marker on the `cve.json` sidecar. The admission gate refuses a
 /// scan file that does not carry it, which is what distinguishes a real
 /// base-image scan from the app-deps empty-tool stub shape.
-pub const CVE_SCHEMA: &str = "mvm.base-image-cve/v1";
+pub const CVE_SCHEMA: &str = "mvm.base-image-cve/v2";
 
 /// The default OSV API base. Package metadata and advisory ids are the
 /// only payload — no secrets cross this connection.
@@ -85,6 +85,8 @@ pub struct BaseImageScanReport {
     pub findings: Vec<BaseImageFinding>,
     #[serde(default)]
     pub limitations: Vec<String>,
+    /// Package databases discovered but not completely inventoried.
+    pub unsupported: Vec<String>,
 }
 
 impl BaseImageScanReport {
@@ -376,16 +378,19 @@ fn query_components(inventory: &OsInventory) -> Vec<OsComponent> {
 }
 
 /// The severity token a finding reports: the record's own
-/// `database_specific.severity` when present (normalized, `moderate`
+/// `database_specific.severity` when recognized (normalized, `moderate`
 /// folded to `medium`), else the NVD band of its CVSS v3.x base score,
-/// else `unknown`.
+/// else `unknown`. Unrecognized labels are not valid sidecar severities.
 pub fn classify_severity(vulnerability: &OsvVulnerability) -> String {
     if let Some(severity) = &vulnerability.database_severity {
-        let normalized = severity.to_ascii_lowercase();
-        return match normalized.as_str() {
-            "moderate" => "medium".to_string(),
-            other => other.to_string(),
-        };
+        let normalized = severity.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "moderate" => return "medium".to_string(),
+            "critical" | "high" | "medium" | "low" | "none" | "unknown" => {
+                return normalized;
+            }
+            _ => {}
+        }
     }
     for (kind, vector) in &vulnerability.severity_vectors {
         if kind == "CVSS_V3"
@@ -459,6 +464,7 @@ pub fn scan_inventory(
         components_scanned: components.len(),
         findings,
         limitations: inventory.limitations.clone(),
+        unsupported: inventory.unsupported.clone(),
     })
 }
 
@@ -508,6 +514,7 @@ pub fn render_cve_sidecar(report: &BaseImageScanReport) -> serde_json::Value {
             "unknown_severity": unknown,
         },
         "limitations": report.limitations,
+        "unsupported": report.unsupported,
     })
 }
 
@@ -864,6 +871,32 @@ mod tests {
     }
 
     #[test]
+    fn classified_severities_are_valid_sidecar_values() {
+        for (label, expected) in [
+            ("CRITICAL", "critical"),
+            ("high", "high"),
+            ("Moderate", "medium"),
+            ("medium", "medium"),
+            ("low", "low"),
+            ("none", "none"),
+            ("unknown", "unknown"),
+            ("unsupported-label", "unknown"),
+        ] {
+            assert_eq!(
+                classify_severity(&vuln("X", Some(label))),
+                expected,
+                "{label}"
+            );
+        }
+        let mut with_cvss = vuln("X", Some("unsupported-label"));
+        with_cvss.severity_vectors = vec![(
+            "CVSS_V3".to_string(),
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_string(),
+        )];
+        assert_eq!(classify_severity(&with_cvss), "critical");
+    }
+
+    #[test]
     fn cvss3_base_scores_match_the_first_spec_examples() {
         // Spec examples from the FIRST CVSS v3.1 specification document.
         let cases: &[(&str, f64)] = &[
@@ -900,6 +933,7 @@ mod tests {
             components_scanned: 1,
             findings: Vec::new(),
             limitations: vec!["rpm gap".to_string()],
+            unsupported: vec!["rpm_db_binary_format".to_string()],
         };
         let value = render_cve_sidecar(&report);
         // The app-deps empty stub is exactly {"results":[]} with no
@@ -991,6 +1025,7 @@ mod tests {
                 fixed_version: Some("3.0.12".to_string()),
             }],
             limitations: Vec::new(),
+            unsupported: Vec::new(),
         };
         let json = serde_json::to_string(&report).expect("serialize");
         let back: BaseImageScanReport = serde_json::from_str(&json).expect("deserialize");

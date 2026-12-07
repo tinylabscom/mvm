@@ -10,7 +10,8 @@
 //! - **`GateLevel::Prod`** fails closed on: missing or unreadable
 //!   sidecars (a scan that never ran is indistinguishable from one that
 //!   was deleted), a `cve.json` that is not a real scan (wrong or absent
-//!   schema marker), a sidecar bound to a different image digest (a
+//!   schema marker or required typed coverage/results fields), unsupported inventory,
+//!   a sidecar bound to a different image digest (a
 //!   copied-over file is not a scan of this image), and any finding whose
 //!   `severity` is `high` / `critical`.
 //! - **`GateLevel::Dev`** turns every rejection into a `tracing::warn!`
@@ -31,7 +32,7 @@ use thiserror::Error;
 
 use crate::app_deps::GateLevel;
 use crate::app_deps_gate::first_high_or_critical_finding;
-use crate::base_image_scan::CVE_SCHEMA;
+use crate::base_image_scan::{BaseImageFinding, CVE_SCHEMA};
 
 /// Typed gate failure surfaced under [`GateLevel::Prod`]. Each variant
 /// maps 1:1 to a rejection condition; the caller bubbles these to the
@@ -92,12 +93,10 @@ pub enum BaseImageGateError {
         source: serde_json::Error,
     },
 
-    /// `cve.json` does not carry the base-image scan schema marker, so
-    /// it is not a scan this pipeline produced (an app-deps volume
-    /// sidecar, a hand-written file, or a stub).
+    /// `cve.json` does not carry the current base-image scan schema marker.
     #[error(
-        "base-image CVE scan at {path} does not carry the base-image scan schema marker \
-         (found {found}); it was not produced by the pull-time scan"
+        "base-image CVE scan at {path} does not carry the current base-image scan schema marker \
+         (found {found}); re-pull the image (`mvmctl image pull`) to generate a current scan"
     )]
     ScanSchemaMismatch { path: String, found: String },
 
@@ -113,6 +112,15 @@ pub enum BaseImageGateError {
         expected: String,
         recorded: String,
     },
+
+    #[error("base-image CVE scan at {path} lacks a typed inventory coverage marker")]
+    CoverageMissing { path: String },
+
+    #[error("base-image CVE scan at {path} lacks a valid typed results array")]
+    ResultsMissing { path: String },
+
+    #[error("base-image CVE scan at {path} has unsupported package inventory: {formats:?}")]
+    UnsupportedInventory { path: String, formats: Vec<String> },
 
     /// At least one finding has a `severity` of `high` or `critical`.
     /// The first such finding wins so the operator sees a concrete
@@ -281,6 +289,38 @@ fn inspect_scan(path: &Path, expected_digest: &str) -> Outcome {
             recorded: recorded.to_string(),
         });
     }
+    let Some(unsupported) = parsed
+        .get("unsupported")
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+    else {
+        return Outcome::Fail(BaseImageGateError::CoverageMissing {
+            path: path.display().to_string(),
+        });
+    };
+    if !unsupported.is_empty() {
+        return Outcome::Fail(BaseImageGateError::UnsupportedInventory {
+            path: path.display().to_string(),
+            formats: unsupported,
+        });
+    }
+    let Some(findings) = parsed
+        .get("results")
+        .and_then(|results| serde_json::from_value::<Vec<BaseImageFinding>>(results.clone()).ok())
+    else {
+        return Outcome::Fail(BaseImageGateError::ResultsMissing {
+            path: path.display().to_string(),
+        });
+    };
+    if findings.iter().any(|finding| {
+        !matches!(
+            finding.severity.as_str(),
+            "critical" | "high" | "medium" | "low" | "none" | "unknown"
+        )
+    }) {
+        return Outcome::Fail(BaseImageGateError::ResultsMissing {
+            path: path.display().to_string(),
+        });
+    }
     if let Some((package, severity)) = first_high_or_critical_finding(&parsed) {
         return Outcome::Fail(BaseImageGateError::HighCriticalFinding {
             path: path.display().to_string(),
@@ -329,6 +369,7 @@ mod tests {
             "results": findings,
             "summary": {"components_scanned": 1, "findings": 0},
             "limitations": [],
+            "unsupported": [],
         })
         .to_string()
     }
@@ -376,6 +417,78 @@ mod tests {
     }
 
     #[test]
+    fn coverage_marker_is_mandatory_and_typed() {
+        for marker in [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!("clean")),
+        ] {
+            let mut scan: serde_json::Value =
+                serde_json::from_str(&real_scan(serde_json::json!([]))).expect("scan");
+            match marker {
+                Some(value) => scan["unsupported"] = value,
+                None => {
+                    scan.as_object_mut().expect("object").remove("unsupported");
+                }
+            }
+            let fixture = fixture(Some(&real_sbom()), Some(&scan.to_string()));
+            let err = apply_base_image_gate(&fixture.sbom, &fixture.cve, DIGEST, GateLevel::Prod)
+                .expect_err("missing or malformed coverage must fail");
+            assert!(
+                matches!(err, BaseImageGateError::CoverageMissing { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn results_must_be_a_typed_array_even_with_empty_unsupported() {
+        for results in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!({})),
+            Some(serde_json::json!([{"severity": "low"}])),
+        ] {
+            let mut scan: serde_json::Value =
+                serde_json::from_str(&real_scan(serde_json::json!([]))).expect("scan");
+            if let Some(results) = results {
+                scan["results"] = results;
+            } else {
+                scan.as_object_mut().expect("object").remove("results");
+            }
+            let fixture = fixture(Some(&real_sbom()), Some(&scan.to_string()));
+            assert!(matches!(
+                apply_base_image_gate(&fixture.sbom, &fixture.cve, DIGEST, GateLevel::Prod),
+                Err(BaseImageGateError::ResultsMissing { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_severity_cannot_turn_a_high_finding_into_a_clean_scan() {
+        for severity in ["high ", "HIGH", "unclassified"] {
+            let finding = serde_json::json!({
+                "id": "CVE-1",
+                "package": "openssl",
+                "ecosystem": "Debian",
+                "version": "1",
+                "severity": severity,
+            });
+            let fixture = fixture(
+                Some(&real_sbom()),
+                Some(&real_scan(serde_json::json!([finding]))),
+            );
+            assert!(
+                matches!(
+                    apply_base_image_gate(&fixture.sbom, &fixture.cve, DIGEST, GateLevel::Prod),
+                    Err(BaseImageGateError::ResultsMissing { .. })
+                ),
+                "invalid severity {severity:?} must not be treated as clean"
+            );
+        }
+    }
+
+    #[test]
     fn prod_refuses_a_missing_scan() {
         let fixture = fixture(Some(&real_sbom()), None);
         let err = apply_base_image_gate(&fixture.sbom, &fixture.cve, DIGEST, GateLevel::Prod)
@@ -416,9 +529,9 @@ mod tests {
     #[test]
     fn prod_admits_medium_and_low_findings() {
         let scan = real_scan(serde_json::json!([
-            {"id": "CVE-1", "package": "openssl", "severity": "medium"},
-            {"id": "CVE-2", "package": "zlib", "severity": "low"},
-            {"id": "CVE-3", "package": "musl", "severity": "unknown"},
+            {"id": "CVE-1", "package": "openssl", "ecosystem": "Debian", "version": "1", "severity": "medium"},
+            {"id": "CVE-2", "package": "zlib", "ecosystem": "Debian", "version": "1", "severity": "low"},
+            {"id": "CVE-3", "package": "musl", "ecosystem": "Alpine", "version": "1", "severity": "unknown"},
         ]));
         let fixture = fixture(Some(&real_sbom()), Some(&scan));
         apply_base_image_gate(&fixture.sbom, &fixture.cve, DIGEST, GateLevel::Prod)
