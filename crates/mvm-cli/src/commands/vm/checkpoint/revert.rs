@@ -8,8 +8,7 @@
 //! - **Checkpoint targets** reuse the fork path (`super::fork` with `--boot`):
 //!   fork re-verifies the source against the signed audit chain, CoW-clones it
 //!   into a new identity, and admits a fresh plan through
-//!   `admit_plan_for_boot` before booting. A restore therefore never touches
-//!   `restore_checkpoint` (which bypasses admission).
+//!   `admit_plan_for_boot` before booting.
 //! - **OCI image-node targets** re-run the node's digest-pinned reference
 //!   (`<registry>/<repository>@<resolved_digest>`) through the normal admitted
 //!   `machine run` path, which re-fetches the exact bytes and re-admits
@@ -272,7 +271,7 @@ fn revert_checkpoint(
 
     // Reuse the fork path verbatim: it re-admits through `admit_plan_for_boot`,
     // re-derives the sealed attenuation, and boots. This is the anti-bypass
-    // guarantee — a restore never reaches `restore_checkpoint`.
+    // guarantee — a restore is always an admitted fork.
     super::fork(super::ForkCmdParams {
         id: target.id.as_str(),
         new_id: Some(restored_vm_name.clone()),

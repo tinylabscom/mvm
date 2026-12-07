@@ -66,6 +66,13 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
             report.unadmitted_resume_stopped.join(", "),
         ));
     }
+    if !report.unacknowledged_fork_stopped.is_empty() {
+        ui::info(&format!(
+            "{prefix}stop {} forked child(ren) whose fork never confirmed a reseed: {}",
+            report.unacknowledged_fork_stopped.len(),
+            report.unacknowledged_fork_stopped.join(", "),
+        ));
+    }
     for err in &report.errors {
         ui::warn(&format!("reconcile: {err}"));
     }

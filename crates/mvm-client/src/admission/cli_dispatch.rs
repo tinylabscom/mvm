@@ -92,6 +92,8 @@ impl FsQuickBootAdmission {
         self,
         backend: &mvm_runtime::AnyBackend,
         config: mvm_core::vm_backend::VmStartConfig,
+        still_admitted: impl FnOnce() -> anyhow::Result<()>,
+        abort: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let owner = self.0;
         if let Err(error) = owner.check_legacy_projection(&config) {
@@ -128,7 +130,7 @@ impl FsQuickBootAdmission {
             .map(|_| ())
         };
         match &result {
-            Ok(()) => audit.emit_fork_launched(backend.name()),
+            Ok(()) => {}
             Err(error)
                 if matches!(
                     cli_start_failure_kind(error),
@@ -136,7 +138,13 @@ impl FsQuickBootAdmission {
                 ) => {}
             Err(error) => audit.emit_failed("backend-start", error),
         }
-        result
+        result?;
+        // Read before the launch is recorded, so a refused child never is.
+        if let Err(refusal) = still_admitted() {
+            return Err(audit.refuse_booted_fork(refusal, abort()));
+        }
+        audit.emit_fork_launched(backend.name());
+        Ok(())
     }
 }
 
@@ -465,13 +473,69 @@ mod tests {
         ));
         let backend = mvm_runtime::AnyBackend::from_hypervisor("mock");
         source
-            .start(&backend, config)
+            .start(&backend, config, || Ok(()), || Ok(()))
             .expect("mock fork consumes its admission");
         let chain =
             std::fs::read_to_string(audit.path().join("local.jsonl")).expect("fork audit chain");
         assert_eq!(chain.matches("plan.admitted").count(), 1, "{chain}");
         assert_eq!(chain.matches("plan.launched").count(), 1, "{chain}");
         assert_eq!(chain.matches("plan.failed").count(), 0, "{chain}");
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn a_booted_fork_child_that_is_refused_is_audited_by_whether_it_stopped() {
+        for stop_confirmed in [true, false] {
+            let _home = super::super::admit_plan_tests::isolated_home();
+            let keys = tempfile::tempdir().expect("keys");
+            let audit = tempfile::tempdir().expect("audit");
+            let rootfs_dir = tempfile::tempdir().expect("mock rootfs");
+            let rootfs = rootfs_dir.path().join("rootfs.ext4");
+            std::fs::write(&rootfs, b"mock rootfs").expect("mock rootfs bytes");
+            let context = super::super::admit_plan_tests::admitted_into(
+                keys.path(),
+                audit.path(),
+                "fs-quick-refused-mock",
+            );
+            let config = mvm_core::vm_backend::VmStartConfig {
+                name: "fs-quick-refused-mock".into(),
+                rootfs_path: rootfs.display().to_string(),
+                plan_json: Some(serde_json::to_string(context.admitted.signed()).expect("plan")),
+                cpus: context.admitted.plan().resources.cpus,
+                memory_mib: u32::try_from(context.admitted.plan().resources.mem_mib).unwrap(),
+                ..Default::default()
+            };
+            let source = FsQuickBootAdmission(CliAdmission::new_for_rootfs(context, &rootfs));
+            let error = source
+                .start(
+                    &mvm_runtime::AnyBackend::from_hypervisor("mock"),
+                    config,
+                    || anyhow::bail!("workload parentvm is quarantined"),
+                    || {
+                        anyhow::ensure!(stop_confirmed, "vmm busy");
+                        Ok(())
+                    },
+                )
+                .expect_err("a refused child");
+            assert!(
+                format!("{error:#}").contains("no longer admitted"),
+                "{error:#}"
+            );
+            let chain =
+                std::fs::read_to_string(audit.path().join("local.jsonl")).expect("fork chain");
+            let count = |event: &str| chain.matches(event).count();
+            assert_eq!(count("plan.launched"), 0, "{chain}");
+            assert_eq!(count("plan.failed"), usize::from(stop_confirmed), "{chain}");
+            assert_eq!(
+                count("plan.teardown_failed"),
+                usize::from(!stop_confirmed),
+                "{chain}"
+            );
+            if !stop_confirmed {
+                mvm_hostd::audit::plan_persist::read_plan("fs-quick-refused-mock")
+                    .expect("a child that may still run keeps its plan on record");
+            }
+        }
     }
 
     #[cfg(all(unix, feature = "test-support"))]
@@ -498,7 +562,7 @@ mod tests {
             ..Default::default()
         };
         let error = source
-            .start(&backend, config)
+            .start(&backend, config, || Ok(()), || Ok(()))
             .expect_err("rootfs substitution refuses before backend start");
         assert!(error.to_string().contains("rootfs differs"), "{error:#}");
         let chain =

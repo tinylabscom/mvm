@@ -160,7 +160,7 @@ pub mod checkpoint_audit {
 
     /// Emitted when a VM's state is frozen into a checkpoint.
     pub const CREATED_EVENT: &str = "checkpoint.created";
-    /// Emitted when a VM is resumed from a vm_full checkpoint (same identity).
+    /// Emitted when a time-travel restore verb brings a checkpoint up.
     pub const RESTORED_EVENT: &str = "checkpoint.restored";
     /// Emitted when a new sandbox is branched from a checkpoint.
     pub const FORKED_EVENT: &str = "checkpoint.forked";

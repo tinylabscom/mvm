@@ -177,8 +177,7 @@ paused no-NIC check. The CLI does not assemble or attempt a raw template
 snapshot restore and then fall back; it classifies the accelerator as
 unavailable and selects cold boot directly for that fallback.
 
-This does not change authenticated same-identity checkpoint resume or
-`vm_full` fork/restore. Those operations use their own explicit commands,
+This does not change sealed instance resume or `vm_full` fork/restore. Those operations use their own explicit commands,
 source evidence, and backend capability checks.
 
 ## Resource controls

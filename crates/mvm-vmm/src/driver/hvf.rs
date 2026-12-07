@@ -1209,10 +1209,10 @@ impl VmFullControl for HvfVmFullControl {
             .map(|parent| parent.join("rootfs.verity"))
             .filter(|path| path.exists());
         // The guest reads its per-boot FlowMux signing key off this drive, and
-        // the captured supervisor config lists it as a read-only disk. A
-        // same-identity restore rebuilds the state dir from checkpoint content,
-        // so the drive has to travel with the checkpoint or the restore refuses
-        // a disk that is no longer on disk once the stopped state dir is reaped.
+        // the captured supervisor config lists it as a read-only disk. A fork
+        // builds the child's state dir from checkpoint content, so the drive
+        // has to travel with the checkpoint or the restore refuses a disk that
+        // is not on disk.
         let identity = self
             .state_dir
             .join(crate::host::flowmux_identity::IDENTITY_DRIVE_FILE);

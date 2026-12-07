@@ -273,8 +273,8 @@ impl SupervisorTimerInputs<'_> {
 /// read, that failure took every admitted workload down with it.
 ///
 /// The bare form is still accepted. Not every producer goes through the
-/// admission path — the checkpoint restore path and the attach path build this
-/// value themselves — and a decoder that understands only one shape would just
+/// admission path — the attach path builds this
+/// value itself — and a decoder that understands only one shape would just
 /// move the failure rather than remove it. Anything that is neither still
 /// errors, so an unreadable bound keeps failing closed.
 pub fn decode_admitted_plan(value: &serde_json::Value) -> anyhow::Result<ExecutionPlan> {

@@ -15,10 +15,7 @@ use mvm_client::checkpoint::CheckpointStore;
 use mvm_core::checkpoint::{CheckpointId, VmFullOrigin, vm_full_origin};
 use mvm_core::config::vm_state_dir;
 
-use super::{
-    CheckpointForkJson, ForkIntent, bind_checkpoint_forked, grant_predecessor_from_vm_name,
-    now_unix, read_grant_envelope_for,
-};
+use super::{CheckpointForkJson, ForkIntent, bind_checkpoint_forked, now_unix};
 use crate::ui;
 
 /// Inputs for [`fork_vm_full_arm`]. Grouped to stay under the
@@ -54,6 +51,9 @@ pub(in crate::commands) fn fork_vm_full_arm(
     if cfg!(target_os = "linux") {
         mvm_client::policy_profiles::coordinator::ensure_if_activated()?;
     }
+    // Through the child's launch records an interrupt is only a request, which
+    // the fork observes until its child is confirmed and ignores after.
+    let _owner = mvm_core::util::cancel::own();
     fork_vm_full_arm_inner(p)
 }
 
@@ -201,36 +201,14 @@ pub(in crate::commands) fn fork_vm_full_arm_fc(
         p.declared_secrets,
         &crate::commands::vm::tenant_resolution::resolve_tenant(None),
     ) {
-        let error = stop_fc_child_after_restore_failure(&p.child_vm_name, error);
+        let error = stop_child_after_restore_failure(&p.child_vm_name, "firecracker", error);
         audit_fork_failure(&admission, &p.child_vm_name, "fork-lineage", &error);
         return Err(error);
     }
     crate::commands::vm::up::emit_launched(&admission, "firecracker", true);
 
-    // Deliver the fresh generation token to every restored child. A grant is
-    // optional for dev/test forks, but identity rotation is not: the token is
-    // bound to the child's recorded snapshot identity, not its human-readable
-    // VM name. When a grant exists, re-pin it in the same PostRestore RPC.
-    let mut grant_env = read_grant_envelope_for(&p.child_vm_name);
-    if let Some(grant) = grant_env.as_mut()
-        && let Some(parent_vm_name) = p.store.read_meta(p.checkpoint).ok().map(|m| m.vm_name)
-        && let Some((session_id, plan_nonce)) = grant_predecessor_from_vm_name(&parent_vm_name)
-    {
-        grant.predecessor_session_id = Some(session_id);
-        grant.predecessor_plan_nonce_hex = Some(plan_nonce.as_hex().to_string());
-    }
-    if let Err(error) = deliver_fc_fork_post_restore(
-        &p.child_vm_name,
-        p.parent_meta.meta_digest.as_str(),
-        grant_env,
-    ) {
-        let error = stop_fc_child_after_restore_failure(&p.child_vm_name, error);
-        audit_fork_failure(&admission, &p.child_vm_name, "fork-post-restore", &error);
-        return Err(error);
-    }
-
     if let Err(error) = record_fork_runtime_meta(&p.child_vm_name, &p.parent_meta) {
-        let error = stop_fc_child_after_restore_failure(&p.child_vm_name, error);
+        let error = stop_child_after_restore_failure(&p.child_vm_name, "firecracker", error);
         audit_fork_failure(&admission, &p.child_vm_name, "fork-runtime-meta", &error);
         return Err(error);
     }
@@ -309,8 +287,9 @@ struct ForkVmFullArmHvfParams<'a> {
 }
 
 /// HVF vm_full fork: clone the captured state into a fresh child identity, admit
-/// a claim-8 plan of the child's own, restore the saved machine state into a new
-/// supervisor, and rotate the child's generation identity.
+/// a claim-8 plan of the child's own, and restore the saved machine state into a
+/// new supervisor. The fork returns only once the child has rotated its
+/// generation identity.
 ///
 /// Unlike the Firecracker arm this needs no experimental opt-in. That guard
 /// exists because a restored Firecracker child inherits the parent's guest
@@ -348,24 +327,14 @@ fn fork_vm_full_arm_hvf(
         p.declared_secrets,
         &admission.admitted.plan().tenant.0,
     ) {
-        let error = stop_child_after_restore_failure(&p.child_vm_name, error);
+        let error = stop_child_after_restore_failure(&p.child_vm_name, "hvf", error);
         audit_fork_failure(&admission, &p.child_vm_name, "fork-lineage", &error);
         return Err(error);
     }
     crate::commands::vm::up::emit_launched(&admission, "hvf", true);
 
-    if let Err(error) = deliver_hvf_fork_post_restore(
-        &p.child_vm_name,
-        p.parent_meta.meta_digest.as_str(),
-        read_grant_envelope_for(&p.child_vm_name),
-    ) {
-        let error = stop_child_after_restore_failure(&p.child_vm_name, error);
-        audit_fork_failure(&admission, &p.child_vm_name, "fork-post-restore", &error);
-        return Err(error);
-    }
-
     if let Err(error) = record_fork_runtime_meta(&p.child_vm_name, &p.parent_meta) {
-        let error = stop_child_after_restore_failure(&p.child_vm_name, error);
+        let error = stop_child_after_restore_failure(&p.child_vm_name, "hvf", error);
         audit_fork_failure(&admission, &p.child_vm_name, "fork-runtime-meta", &error);
         return Err(error);
     }
@@ -414,6 +383,12 @@ fn audit_fork_failure(
 /// A host-budget refusal is audited under the launch tail's stage label.
 fn fork_failure_stage<'a>(stage: &'a str, error: &anyhow::Error) -> &'a str {
     if error
+        .downcast_ref::<mvm_client::admission::ForkPostRestoreRefused>()
+        .is_some()
+    {
+        return "fork-post-restore";
+    }
+    if error
         .downcast_ref::<mvm_client::admission::HostBudgetRefused>()
         .is_some()
     {
@@ -423,41 +398,25 @@ fn fork_failure_stage<'a>(stage: &'a str, error: &anyhow::Error) -> &'a str {
     }
 }
 
-fn stop_hvf_fork_child(child_vm_name: &str) -> Result<()> {
-    let backend = mvm_client::AnyBackend::for_started_vm(child_vm_name)
-        .with_context(|| format!("no backend claims restored child '{child_vm_name}'"))?;
-    backend
-        .stop(&mvm_core::vm_backend::VmId(child_vm_name.to_string()))
-        .map(|_| ())
-}
-
-/// Stop a restored child when identity rotation, lineage binding or runtime
-/// metadata fails. An unconfirmed stop stays a typed unsealed outcome.
-fn stop_child_after_restore_failure(child_vm_name: &str, error: anyhow::Error) -> anyhow::Error {
-    match stop_hvf_fork_child(child_vm_name) {
-        Ok(()) => error.context(format!(
-            "stopped forked child '{child_vm_name}' after restore completion failure"
-        )),
-        Err(stop) => mvm_client::checkpoint::ForkStopUncertain {
-            name: child_vm_name.to_string(),
-            primary: error,
-            stop,
+/// Abort a restored child when lineage binding or runtime metadata fails, and
+/// remove its copy of the parent's memory. An unconfirmed stop stays a typed
+/// unsealed outcome.
+fn stop_child_after_restore_failure(
+    child_vm_name: &str,
+    hypervisor: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match mvm_client::checkpoint::abort_fork_child(child_vm_name, hypervisor) {
+        Ok(()) => {
+            mvm_client::checkpoint::remove_saved_machine_state(&vm_state_dir(child_vm_name));
+            error.context(format!(
+                "stopped forked child '{child_vm_name}' after restore completion failure"
+            ))
         }
-        .into(),
-    }
-}
-
-/// Stop a restored Firecracker child when post-restore hygiene or its runtime
-/// metadata fails, and report both the original failure and the stop outcome.
-fn stop_fc_child_after_restore_failure(child_vm_name: &str, error: anyhow::Error) -> anyhow::Error {
-    match mvm_client::checkpoint::stop_vm(child_vm_name) {
-        Ok(()) => error.context(format!(
-            "stopped forked child '{child_vm_name}' after restore completion failure"
-        )),
         Err(stop) => mvm_client::checkpoint::ForkStopUncertain {
             name: child_vm_name.to_string(),
             primary: error,
-            stop,
+            stop: mvm_client::checkpoint::mark_unstopped_fork(&vm_state_dir(child_vm_name), stop),
         }
         .into(),
     }
@@ -502,90 +461,6 @@ fn record_fork_runtime_meta(
     anyhow::ensure!(
         persisted == meta,
         "restored child runtime metadata changed during write"
-    );
-    Ok(())
-}
-
-/// Hand a freshly restored HVF child its fresh generation token (and its grant,
-/// when one was minted) over the backend-agnostic vsock dispatcher, and refuse
-/// anything short of a full acknowledgement.
-fn deliver_hvf_fork_post_restore(
-    child_vm_name: &str,
-    parent_snapshot_digest: &str,
-    grant_envelope: Option<mvm_core::protocol::vm_backend::VerbGrantEnvelope>,
-) -> Result<()> {
-    let token = mvm_core::crypto::vmgenid::fresh_generation_token(parent_snapshot_digest).token;
-    let outcome = mvm_vmm::post_restore::signal_post_restore(
-        child_vm_name,
-        &mvm_vmm::post_restore::VsockPostRestoreSignal::for_resumed_child(token, grant_envelope),
-        mvm_vmm::post_restore::POST_RESTORE_CLAIM_READY_TIMEOUT,
-    )
-    .with_context(|| format!("sending PostRestore to '{child_vm_name}'"))?;
-    anyhow::ensure!(
-        outcome.acknowledged,
-        "guest did not acknowledge PostRestore"
-    );
-    anyhow::ensure!(
-        outcome.reseeded,
-        "refusing the fork: {}",
-        mvm_agentd::vsock::describe_missing_reseed(
-            outcome.reseed_shortfall,
-            outcome.detail.as_deref()
-        )
-    );
-    anyhow::ensure!(
-        outcome.clock_resynced,
-        "guest acknowledged PostRestore without resynchronizing its wall clock"
-    );
-    Ok(())
-}
-
-fn deliver_fc_fork_post_restore(
-    child_vm_name: &str,
-    parent_snapshot_digest: &str,
-    grant_env: Option<mvm_core::protocol::vm_backend::VerbGrantEnvelope>,
-) -> Result<()> {
-    let vm_dir = mvm_client::checkpoint::resolve_running_vm_dir(child_vm_name)
-        .with_context(|| format!("resolving VM dir for '{child_vm_name}'"))?;
-    let vsock_path_str = mvm_client::checkpoint::firecracker_vsock_uds_path(&vm_dir);
-    const POLL_ATTEMPTS: u32 = 40; // 20 seconds max
-    for _ in 0..POLL_ATTEMPTS {
-        if mvm_agentd::vsock::ping_at(&vsock_path_str).unwrap_or(false) {
-            let token =
-                mvm_core::crypto::vmgenid::fresh_generation_token(parent_snapshot_digest).token;
-            let host_epoch_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .context("reading host wall clock for fork PostRestore")?
-                .as_secs();
-            let reply = mvm_agentd::vsock::post_restore_with_grant_and_clock_at(
-                &vsock_path_str,
-                token,
-                grant_env,
-                Some(host_epoch_secs),
-            )
-            .with_context(|| format!("sending PostRestore to '{child_vm_name}'"))?;
-            require_fork_post_restore_success(reply)?;
-            tracing::info!(
-                "FC fork post-restore identity rotation acknowledged for '{}'",
-                child_vm_name
-            );
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    anyhow::bail!("guest agent not reachable for '{child_vm_name}' after fork restore")
-}
-
-fn require_fork_post_restore_success(reply: mvm_agentd::vsock::PostRestoreReply) -> Result<()> {
-    anyhow::ensure!(reply.acknowledged, "guest did not acknowledge PostRestore");
-    anyhow::ensure!(
-        reply.reseeded,
-        "refusing the fork: {}",
-        mvm_agentd::vsock::describe_missing_reseed(reply.reseed_shortfall, reply.detail.as_deref())
-    );
-    anyhow::ensure!(
-        reply.clock_resynced,
-        "guest acknowledged PostRestore without resynchronizing its wall clock"
     );
     Ok(())
 }
@@ -1214,50 +1089,101 @@ mod tests {
         assert_eq!(plan.runtime_profile.0, BackendKind::Hvf.as_str());
     }
 
-    #[test]
-    fn fork_post_restore_requires_acknowledgement_and_reseed() {
-        use mvm_agentd::vsock::{PostRestoreReply, ReseedShortfall};
-        let proven = PostRestoreReply {
-            acknowledged: true,
-            reseeded: true,
-            clock_resynced: true,
-            detail: None,
-            reseed_shortfall: None,
-        };
-        assert!(require_fork_post_restore_success(proven.clone()).is_ok());
-
-        let helper_missing = PostRestoreReply {
-            reseeded: false,
-            detail: Some("restore reseed unavailable: no helper".into()),
-            reseed_shortfall: Some(ReseedShortfall::HelperMissing),
-            ..proven.clone()
-        };
-        let err = require_fork_post_restore_success(helper_missing).unwrap_err();
-        assert!(
-            err.to_string().contains("rebuild the image") && err.to_string().contains("no helper"),
-            "{err}"
-        );
-
-        let not_acknowledged = PostRestoreReply {
-            acknowledged: false,
-            reseeded: false,
-            clock_resynced: false,
-            ..proven.clone()
-        };
-        let err = require_fork_post_restore_success(not_acknowledged).unwrap_err();
-        assert!(err.to_string().contains("did not acknowledge"));
-
-        let not_clock_resynced = PostRestoreReply {
-            clock_resynced: false,
-            ..proven
-        };
-        let err = require_fork_post_restore_success(not_clock_resynced).unwrap_err();
-        assert!(err.to_string().contains("wall clock"));
-    }
-
     /// Passing --cpus to a vm_full fork is refused with a clear error message
     /// that explains the memory-restore constraint and names the fs_quick
     /// alternative.
+    #[test]
+    fn a_fork_failed_after_its_restore_leaves_no_saved_memory() {
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        let child = vm_state_dir("late-failure");
+        std::fs::create_dir_all(&child).unwrap();
+        for hypervisor in ["hvf", "firecracker"] {
+            std::fs::write(child.join("mem.bin"), b"parent memory").unwrap();
+            let _ = stop_child_after_restore_failure(
+                "late-failure",
+                hypervisor,
+                anyhow::anyhow!("lineage"),
+            );
+            assert!(!child.join("mem.bin").exists(), "{hypervisor}");
+        }
+    }
+
+    /// A live process no HVF teardown can confirm as stopped: this one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_that_cannot_be_stopped_after_restore_is_re_marked() {
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        let child = vm_state_dir("unstoppable");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("hvf.pid"), std::process::id().to_string()).unwrap();
+        let error = stop_child_after_restore_failure("unstoppable", "hvf", anyhow::anyhow!("x"));
+        assert!(
+            format!("{error:#}").contains("may still be running"),
+            "{error:#}"
+        );
+        assert!(child.join("fork.unacknowledged").is_file(), "{error:#}");
+    }
+
+    /// Whether this process is the one a test re-ran itself in. A delivered
+    /// signal outlives the test, so the parent only runs and checks the child.
+    fn in_own_process(test: &str) -> bool {
+        const CHILD: &str = "MVM_TEST_OWN_PROCESS";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The production fork arm owns its cancellation: a signal delivered to
+    /// the process stops it before it makes a child.
+    #[test]
+    fn the_fork_arm_observes_a_signal_delivered_to_the_process() {
+        if !in_own_process(
+            "commands::vm::checkpoint::fork_vm_full::tests::\
+             the_fork_arm_observes_a_signal_delivered_to_the_process",
+        ) {
+            return;
+        }
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        parent_with_grants(&store, "ck-cut", None);
+        mvm_core::util::cancel::request(libc::SIGINT);
+        let error = fork_vm_full_arm(ForkVmFullArmParams {
+            store: &store,
+            checkpoint: &CheckpointId::new("ck-cut"),
+            new_id: Some("child-cut".into()),
+            cpus_override: None,
+            memory_override: None,
+            json: false,
+            declared_secrets: &[],
+            allow_secret_drop: false,
+            intent: ForkIntent::Ordinary,
+        })
+        .expect_err("interrupted");
+        assert!(
+            format!("{error:#}").contains("interrupted by signal"),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn a_host_budget_refusal_is_audited_under_the_tail_stage() {
         let refused = anyhow::anyhow!("boot would exceed this host's budget")
@@ -1338,6 +1264,16 @@ mod tests {
         })
     }
 
+    /// Persist `plan` as the one the checkpoint was captured under: on the
+    /// parent's record and on the signed creation entry.
+    fn record_captured_plan(meta: &CheckpointMeta, plan: &mut mvm_core::plan::ExecutionPlan) {
+        plan.plan_id = mvm_core::plan::compute_plan_id(plan);
+        mvm_client::audit::chain::plan_persist::write_plan(&meta.vm_name, plan).unwrap();
+        let signer = mvm_hostd::audit::host_keypair::load_or_init().unwrap();
+        let emitter = mvm_hostd::audit::emitter::AuditEmitter::new(signer.signing).unwrap();
+        mvm_hostd::audit::bind::bind_checkpoint_created(&emitter, plan, meta).unwrap();
+    }
+
     /// A child of a parent that booted a bundle is admitted under that bundle,
     /// so the bundle is re-verified at the child's admission. Here it has been
     /// uninstalled since the parent booted, and the child is refused rather
@@ -1358,8 +1294,7 @@ mod tests {
             .expect("a parent with no plan forks unpinned");
         let mut parent_plan = unpinned.admission.admitted.plan().clone();
         assert!(parent_plan.bundle.is_none());
-        mvm_client::audit::chain::plan_persist::write_plan(&parent_meta.vm_name, &parent_plan)
-            .unwrap();
+        record_captured_plan(&parent_meta, &mut parent_plan);
         fork_child_of(&store, id, &parent_meta, "plain-child-2")
             .expect("a parent whose plan names no bundle forks as before");
 
@@ -1369,8 +1304,7 @@ mod tests {
             &[0; 64],
             mvm_core::plan::bundle::KeyId("publisher".into()),
         ));
-        mvm_client::audit::chain::plan_persist::write_plan(&parent_meta.vm_name, &parent_plan)
-            .unwrap();
+        record_captured_plan(&parent_meta, &mut parent_plan);
 
         let err = match fork_child_of(&store, id, &parent_meta, "bundle-child") {
             Ok(_) => panic!("a child of an uninstalled bundle must not be admitted"),

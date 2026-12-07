@@ -31,7 +31,7 @@ work, but they do not appear in `mvmctl machine --help`.
 | Logs | Target helper | Target helper | `mvmctl machine logs` |
 | Ports | Not claimed | Not claimed | Declare ingress before boot: `mvmctl machine run --port HOST:GUEST` |
 | Pause/resume | Target helper | Target helper | `mvmctl machine pause`, `mvmctl machine resume` |
-| Checkpoint create/restore | Target helper | Target helper | `mvmctl machine checkpoint create --class vm-full`, `mvmctl machine checkpoint restore` |
+| Checkpoint create/restore | Target helper | Target helper | `mvmctl machine checkpoint create --class vm-full`, `mvmctl machine restore` |
 | Stop cleanup | context manager or `kill()` | `using`/`Symbol.dispose` or `kill()` | `mvmctl machine stop` |
 
 ## Current paths
@@ -244,7 +244,7 @@ Until those helpers are shipped, use:
 mvmctl machine pause agent-sandbox
 mvmctl machine resume agent-sandbox
 mvmctl machine checkpoint create agent-sandbox --class vm-full
-mvmctl machine checkpoint restore CHECKPOINT_ID
+mvmctl machine restore CHECKPOINT_ID --as agent-sandbox-restored
 mvmctl machine stop agent-sandbox
 ```
 

@@ -22,6 +22,10 @@
 //! alone cannot say this: a machine that was never paused has no marker either,
 //! and a registry write that failed after an admission would make an admitted
 //! guest look unadmitted. The admission marker is what protects that guest.
+//!
+//! A full-VM fork child has the same problem under a new name, and either
+//! backend: `fork.unacknowledged` is on disk from before its restore until its
+//! guest confirmed, and a launch that reuses the name retires it first.
 
 use std::path::Path;
 
@@ -39,6 +43,139 @@ fn recorded_pid(path: &Path) -> Option<String> {
         .ok()
         .map(|pid| pid.trim().to_string())
         .filter(|pid| !pid.is_empty())
+}
+
+/// Present in a forked child's state dir from before its restore until its
+/// guest confirmed a reseed. What survives the forking process, so reconcile
+/// can stop a child that process left unrenewed.
+pub const UNACKNOWLEDGED_FORK_MARKER: &str = "fork.unacknowledged";
+
+/// Mark the child in `state_dir` as not yet confirmed.
+pub fn record_unacknowledged_fork(state_dir: &Path) -> Result<()> {
+    mvm_core::config::create_private_dir(state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    let path = state_dir.join(UNACKNOWLEDGED_FORK_MARKER);
+    mvm_core::atomic_io::atomic_write(&path, b"")
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// What a mark holds once the restore it covers has returned to the forking
+/// process, which has reaped what it could. An empty mark may still cover a VMM
+/// that is starting and has not published its pid.
+const RESTORE_RETURNED: &[u8] = b"restore-returned\n";
+
+/// How long a forked child with no published pid is kept before its state is
+/// treated as abandoned: the forking process may have died between starting the
+/// VMM and the VMM recording itself.
+pub(crate) const UNPUBLISHED_VMM_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Record on the child's mark that its failed restore returned.
+pub fn record_returned_fork_restore(state_dir: &Path) -> Result<()> {
+    let path = state_dir.join(UNACKNOWLEDGED_FORK_MARKER);
+    mvm_core::atomic_io::atomic_write(&path, RESTORE_RETURNED)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Mark a fork child whose stop could not be confirmed, so reconcile tries
+/// again. Returns the stop failure, saying whether that took.
+pub fn mark_unstopped_fork(state_dir: &Path, stop: anyhow::Error) -> anyhow::Error {
+    match record_unacknowledged_fork(state_dir) {
+        Ok(()) => stop.context("the child is marked unconfirmed for reconcile to stop"),
+        Err(mark) => stop.context(format!(
+            "the child could not be marked for reconcile either ({mark:#})"
+        )),
+    }
+}
+
+/// Whether the mark in `state_dir` may cover a VMM that is still starting.
+fn may_still_be_starting(state_dir: &Path) -> bool {
+    let mark = state_dir.join(UNACKNOWLEDGED_FORK_MARKER);
+    if std::fs::read(&mark).is_ok_and(|held| held == RESTORE_RETURNED) {
+        return false;
+    }
+    std::fs::metadata(&mark)
+        .and_then(|mark| mark.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_none_or(|age| age < UNPUBLISHED_VMM_GRACE)
+}
+
+/// Whether `state_dir` holds a fork mark that may cover a VMM which has not
+/// published a pid yet.
+pub fn unpublished_fork_may_start(state_dir: &Path) -> bool {
+    is_unconfirmed_fork(state_dir) && may_still_be_starting(state_dir)
+}
+
+/// Withdraw the mark once the child confirmed, or is known to be stopped.
+pub fn clear_unacknowledged_fork(state_dir: &Path) -> Result<()> {
+    remove_if_present(&state_dir.join(UNACKNOWLEDGED_FORK_MARKER))
+}
+
+/// Refuse to fork onto the machine in `state_dir` while it runs: the fork would
+/// write its child over it, and stopping a failed fork would stop it.
+pub fn refuse_running_machine(state_dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !mvm_vmm::host::process_liveness::state_dir_has_live_process(state_dir),
+        "a machine is running in {}; the fork child needs a name of its own",
+        state_dir.display()
+    );
+    Ok(())
+}
+
+/// Refuse to prepare a fork onto the machine in `state_dir` while it runs or
+/// a fork's mark there may cover a VMM that is starting. Writes nothing.
+pub fn refuse_taken_name(state_dir: &Path) -> Result<()> {
+    refuse_running_machine(state_dir)?;
+    refuse_live_fork_mark(state_dir)
+}
+
+/// Whether `state_dir` still carries a fork child's unconfirmed mark.
+pub fn is_unconfirmed_fork(state_dir: &Path) -> bool {
+    state_dir.join(UNACKNOWLEDGED_FORK_MARKER).exists()
+}
+
+/// Refuse a name whose fork mark cannot be retired: its child still runs,
+/// since it never confirmed, or may still be starting.
+fn refuse_live_fork_mark(state_dir: &Path) -> Result<()> {
+    if !is_unconfirmed_fork(state_dir) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !mvm_vmm::host::process_liveness::state_dir_has_live_process(state_dir),
+        "{} holds an unconfirmed fork child that is still running; `mvmctl reconcile` stops it",
+        state_dir.display()
+    );
+    anyhow::ensure!(
+        !may_still_be_starting(state_dir),
+        "{} holds an unconfirmed fork child that may still be starting; retry in {} minutes \
+         or use another name",
+        state_dir.display(),
+        UNPUBLISHED_VMM_GRACE.as_secs() / 60
+    );
+    Ok(())
+}
+
+/// Retire the mark a dead fork left in `state_dir`, with the saved memory it
+/// covers, for a caller about to take the directory over or remove it while
+/// holding the machine's lifecycle lock.
+pub fn retire_stale_fork_mark(state_dir: &Path) -> Result<()> {
+    if !is_unconfirmed_fork(state_dir) {
+        return Ok(());
+    }
+    refuse_live_fork_mark(state_dir)?;
+    crate::checkpoint::remove_saved_machine_state(state_dir);
+    clear_unacknowledged_fork(state_dir)
+}
+
+/// Refuse to boot over a mark no launch retired: reconcile would later take the
+/// new machine for the fork child and stop it.
+pub fn refuse_unconfirmed_fork(state_dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !is_unconfirmed_fork(state_dir),
+        "{} still carries an unconfirmed fork's mark; refusing to start a machine over it",
+        state_dir.display()
+    );
+    Ok(())
 }
 
 /// Copy the current `fc.pid` into `marker`. No pid file means no Firecracker
@@ -70,6 +207,11 @@ pub fn record_paused(state_dir: &Path) -> Result<()> {
 /// confirmed its reseed. An error means the admission is not recorded.
 pub fn record_admitted(state_dir: &Path) -> Result<()> {
     stamp(state_dir, ADMITTED_MARKER)
+}
+
+/// Withdraw an admission recorded for a guest that was then refused.
+pub fn withdraw_admission(state_dir: &Path) -> Result<()> {
+    remove_if_present(&state_dir.join(ADMITTED_MARKER))
 }
 
 /// Remove the pause marker once a resume has restored the VM.
@@ -116,6 +258,40 @@ mod tests {
     #[test]
     fn the_stop_path_reads_the_marker_a_pause_writes() {
         assert_eq!(PAUSED_MARKER, mvm_vmm::driver::fc::SEALED_PAUSE_MARKER);
+    }
+
+    fn age_fork_mark(state_dir: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(state_dir.join(UNACKNOWLEDGED_FORK_MARKER))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    /// A fork that died while starting its VMM leaves a young mark and, for a
+    /// moment, no pid.
+    #[test]
+    fn a_young_mark_with_nothing_published_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        record_unacknowledged_fork(dir.path()).unwrap();
+        let error = retire_stale_fork_mark(dir.path()).expect_err("may still be starting");
+        assert!(
+            format!("{error:#}").contains("may still be starting"),
+            "{error:#}"
+        );
+        assert!(is_unconfirmed_fork(dir.path()));
+    }
+
+    #[test]
+    fn retiring_a_stale_mark_removes_the_saved_memory_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        record_unacknowledged_fork(dir.path()).unwrap();
+        std::fs::write(dir.path().join("mem.bin"), b"parent memory").unwrap();
+        age_fork_mark(dir.path());
+        retire_stale_fork_mark(dir.path()).unwrap();
+        assert!(!is_unconfirmed_fork(dir.path()));
+        assert!(!dir.path().join("mem.bin").exists());
     }
 
     #[test]

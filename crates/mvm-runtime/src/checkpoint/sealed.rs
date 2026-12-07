@@ -45,7 +45,7 @@ use super::chunks::{
 /// Suffix of a blob's sealed index file in a checkpoint's content dir.
 pub(super) const SEALED_INDEX_SUFFIX: &str = ".sealed";
 /// Prefix of a plaintext file being opened into a caller's destination.
-const OPENING_PREFIX: &str = ".opening-";
+pub(super) const OPENING_PREFIX: &str = ".opening-";
 /// Chunks opened concurrently before they are written out in order.
 const OPEN_WINDOW: usize = 32;
 

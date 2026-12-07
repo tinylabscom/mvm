@@ -199,6 +199,10 @@ enum ProcessView {
     Hidden,
     /// A process that is not Firecracker.
     NotFirecracker,
+    /// The shell running a VM's launch script, which has not yet exec'd
+    /// Firecracker.
+    #[cfg(any(target_os = "linux", test))]
+    Launcher { args: Vec<String> },
     /// A Firecracker, with its command line (`None` if unreadable) and working
     /// directory (`None` if unreadable), which resolves a relative socket.
     Firecracker {
@@ -222,7 +226,16 @@ fn observe_process(pid: u32) -> Result<ProcessView> {
 #[cfg(any(target_os = "linux", test))]
 fn observe_process_at(proc_dir: PathBuf, is_alive: impl Fn() -> bool) -> Result<ProcessView> {
     match std::fs::read_to_string(proc_dir.join("comm")) {
-        Ok(comm) if comm.trim() != "firecracker" => Ok(ProcessView::NotFirecracker),
+        Ok(comm) if comm.trim() != "firecracker" => {
+            let args = std::fs::read(proc_dir.join("cmdline"))
+                .map(|cmdline| split_cmdline(&cmdline))
+                .unwrap_or_default();
+            if args.iter().any(|arg| arg.ends_with("/launch.sh")) {
+                Ok(ProcessView::Launcher { args })
+            } else {
+                Ok(ProcessView::NotFirecracker)
+            }
+        }
         Ok(_) => Ok(ProcessView::Firecracker {
             args: std::fs::read(proc_dir.join("cmdline"))
                 .ok()
@@ -291,6 +304,16 @@ fn parse_process_listing(listing: &str) -> Result<ProcessView> {
 fn identity_from(view: ProcessView, api_socket: &Path) -> Result<bool> {
     match view {
         ProcessView::Gone | ProcessView::NotFirecracker => Ok(false),
+        #[cfg(any(target_os = "linux", test))]
+        ProcessView::Launcher { args } => {
+            anyhow::ensure!(
+                !args
+                    .iter()
+                    .any(|arg| same_file_path(Path::new(arg), api_socket)),
+                "it is this VM's launcher, which has not exec'd Firecracker yet"
+            );
+            Ok(false)
+        }
         ProcessView::Hidden => {
             anyhow::bail!("the process exists but its /proc entry cannot be read")
         }
@@ -784,16 +807,11 @@ impl FcForkRestorer {
         crate::snapshot::guarded_fork_load_paused(&io, child_dir).with_context(|| {
             format!("FC warm-restore for forked child '{child_vm_name}' failed")
         })?;
-        if let Err(error) = super::runtime_artifacts::verify_restored_layout(&io, expected) {
-            warn_teardown_paused(&io);
-            return Err(error);
+        let checked = super::runtime_artifacts::verify_restored_layout(&io, expected).map(drop);
+        if checked.is_ok() {
+            attach_late_volumes(&io, late_volumes)?;
         }
-        attach_late_volumes(&io, late_volumes)?;
-        if let Err(error) = <super::io::FirecrackerIO as crate::snapshot::SnapshotIO>::resume(&io) {
-            warn_teardown_paused(&io);
-            return Err(error.context("resume after attaching late volumes"));
-        }
-        Ok(())
+        resume_checked_fork(&io, checked)
     }
 
     /// Stage the child's snapshot and resume it. The fork-restore callback
@@ -811,12 +829,22 @@ impl FcForkRestorer {
         crate::snapshot::guarded_fork_load_paused(&io, child_dir).with_context(|| {
             format!("FC warm-restore for forked child '{child_vm_name}' failed")
         })?;
-        let resumed = super::runtime_artifacts::verify_restored_layout(&io, expected)
-            .and_then(|_| crate::snapshot::SnapshotIO::resume(&io));
-        if resumed.is_err() {
-            warn_teardown_paused(&io);
-        }
-        resumed
+        resume_checked_fork(
+            &io,
+            super::runtime_artifacts::verify_restored_layout(&io, expected).map(drop),
+        )
+    }
+}
+
+/// The tail of a fork restore: resume the loaded child only if its layout
+/// checked out, through the one resume that asks about an interrupt.
+fn resume_checked_fork<IO: crate::snapshot::SnapshotIO>(
+    io: &IO,
+    checked: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match checked {
+        Ok(()) => crate::snapshot::resume_verified_or_teardown(io),
+        Err(error) => Err(crate::snapshot::teardown_after(io, error)),
     }
 }
 
@@ -1157,6 +1185,26 @@ mod tests {
         assert!(identity_from_any(own, mine, Some(origin)).unwrap());
     }
 
+    /// A launch shell holds the pid marker until it execs Firecracker. Calling
+    /// it "not ours" would drop the marker of a process that is about to become
+    /// this VM's VMM.
+    #[test]
+    fn this_vms_launcher_that_has_not_execed_is_not_called_gone() {
+        let proc_dir = tempfile::tempdir().unwrap();
+        std::fs::write(proc_dir.path().join("comm"), "sh\n").unwrap();
+        std::fs::write(
+            proc_dir.path().join("cmdline"),
+            "sh\0/state/vms/vm-a/launch.sh\0/state/vms/vm-a/fc.pid\0/state/vms/vm-a/fc.socket\0",
+        )
+        .unwrap();
+        let view = || observe_process_at(proc_dir.path().to_path_buf(), || true).unwrap();
+        let mine = std::path::Path::new("/state/vms/vm-a/fc.socket");
+        let error = identity_from(view(), mine).expect_err("still to become this VM's VMM");
+        assert!(format!("{error:#}").contains("launcher"), "{error:#}");
+        let other = std::path::Path::new("/state/vms/vm-b/fc.socket");
+        assert!(!identity_from(view(), other).unwrap());
+    }
+
     /// Only a positively different answer is "not ours": a process that is
     /// gone, is not Firecracker, or serves another VM's socket.
     #[test]
@@ -1253,6 +1301,17 @@ mod tests {
 
     use super::*;
     use crate::checkpoint::VmFullControl as _;
+
+    /// The vCPUs of an interrupted fork are never resumed.
+    #[test]
+    fn an_interrupted_fork_restore_never_resumes_the_child() {
+        let io = crate::snapshot::CannedIO::new(b"s".to_vec(), b"m".to_vec());
+        let _owner = mvm_core::util::cancel::own();
+        mvm_core::util::cancel::requester()(2);
+        let error = resume_checked_fork(&io, Ok(())).expect_err("interrupted");
+        assert!(format!("{error:#}").contains("interrupted"), "{error:#}");
+        assert_eq!(io.calls(), ["teardown_paused"]);
+    }
     use mvm_core::util::test_env::TestEnv;
 
     #[test]

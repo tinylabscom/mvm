@@ -1,9 +1,10 @@
 //! Enforce the two workload-dispatch authority classes in production source.
 //!
 //! Fresh authority belongs to typed launch owners and named lower
-//! runtime/backend implementations. Same identity has exactly two owners:
-//! authenticated vm_full checkpoint restore and sealed instance resume. A
-//! cold-tier durable-session resume is a fresh boot under a newly admitted plan.
+//! runtime/backend implementations. Sealed instance resume is the one owner
+//! that runs a guest under its own identity; vm_full same-identity restore is
+//! refused by its owner. A cold-tier durable-session resume is a fresh boot
+//! under a newly admitted plan.
 
 use anyhow::{Result, bail};
 use std::collections::HashSet;
@@ -641,14 +642,12 @@ fn require_owner_seams(files: &[(String, String, String)], violations: &mut Vec<
         "restore_same_identity_checkpoint",
         violations,
     );
-    if let Some((_, _, source)) = files.iter().find(|(rel, _, _)| rel == RUNTIME_CHECKPOINT)
-        && (!source.contains("let target_vm = meta.vm_name.clone()")
-            || !source.contains("let restore = vm_full_restorer_for(&meta)"))
-    {
-        violations.push(format!(
-            "{RUNTIME_CHECKPOINT}: same-identity target and restorer must derive from one authenticated metadata value"
-        ));
-    }
+    require_identifier(
+        files,
+        RUNTIME_CHECKPOINT,
+        "restore_same_identity_checkpoint",
+        violations,
+    );
     require_identifier(
         files,
         SEALED_RESUME_OWNER,
@@ -1484,10 +1483,7 @@ mod tests {
         write(
             &tree,
             RUNTIME_CHECKPOINT,
-            "pub fn restore_same_identity_checkpoint() { \
-             let meta = read_meta(); authenticate(&meta); \
-             let restore = vm_full_restorer_for(&meta); \
-             let target_vm = meta.vm_name.clone(); dispatch(target_vm, restore); }\n\
+            "pub fn restore_same_identity_checkpoint() {}\n\
              #[cfg(test)] fn restore_checkpoint() {}\n",
         );
         write(

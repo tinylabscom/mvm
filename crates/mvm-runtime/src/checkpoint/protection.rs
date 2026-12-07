@@ -17,10 +17,7 @@ use mvm_core::checkpoint::{
 };
 use mvm_core::crypto::checkpoint_object::DomainKeys;
 
-use super::{
-    CheckpointStore, SUPERVISOR_CONFIG_FILE_NAME, VmFullRestore, chunks,
-    materialize_checkpoint_manifest, sealed, staging,
-};
+use super::{CheckpointStore, chunks, sealed, staging};
 
 /// The admitted protection for one capture.
 pub(super) enum CaptureProtection {
@@ -152,6 +149,7 @@ pub(super) fn open_all_blobs(
     meta.content
         .iter()
         .map(|blob| {
+            mvm_core::util::cancel::check()?;
             let destination = destination_dir.join(&blob.name);
             remove_source(&destination)?;
             let sha256 = sealed::materialize_blob(keys, &content_dir, blob, &destination)
@@ -184,28 +182,6 @@ pub(super) fn remove_mirrored_sealed_content(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("removing {}", membership.display())),
     }
-}
-
-/// Restore a protected checkpoint from plaintext opened into `scratch`, a
-/// private directory the restore owns and removes when it returns.
-pub(super) fn restore_protected(
-    store: &CheckpointStore,
-    meta: &CheckpointMeta,
-    target_vm: &str,
-    restore: &dyn VmFullRestore,
-    scratch: &Path,
-) -> Result<()> {
-    let content = materialize_checkpoint_manifest(store, meta, scratch)?;
-    let stored_config = scratch.join(SUPERVISOR_CONFIG_FILE_NAME);
-    let config_src = stored_config.is_file().then_some(stored_config.as_path());
-    restore.restore(
-        target_vm,
-        &scratch.join(mvm_core::checkpoint::ROOTFS_BLOB),
-        &scratch.join(mvm_core::checkpoint::MEMORY_BLOB),
-        &scratch.join("machine-id"),
-        config_src,
-        &content,
-    )
 }
 
 /// [`verify_content`](super::verify_content) for a caller that will not read
