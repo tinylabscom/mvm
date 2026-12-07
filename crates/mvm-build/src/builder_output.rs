@@ -271,14 +271,17 @@ fn verity_pair(rootfs: &Path, dir: &Path) -> Result<Option<VerifiedVerity>, Buil
                 output_contract(format!("rootfs path {} is not UTF-8", rootfs.display()))
             })?;
             match mvm_vmm::host::boot_config::probe_verity_sidecar(rootfs) {
-                (Some(hash_tree), Some(roothash)) => Ok(Some(VerifiedVerity {
+                Ok((Some(hash_tree), Some(roothash))) => Ok(Some(VerifiedVerity {
                     hash_tree: PathBuf::from(hash_tree),
                     roothash,
                 })),
-                _ => Err(output_contract(format!(
-                    "{} is not a 64-hex dm-verity root hash",
-                    roothash_file.display()
-                ))),
+                probed => {
+                    let cause = probed.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                    Err(output_contract(format!(
+                        "{} is not a 64-hex dm-verity root hash{cause}",
+                        roothash_file.display()
+                    )))
+                }
             }
         }
         (Some(present), None) | (None, Some(present)) => Err(output_contract(format!(

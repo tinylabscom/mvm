@@ -13,7 +13,7 @@
 //!   bare macOS host skips cleanly. Enforces the "cold-boot < 200ms
 //!   Firecracker / ≤ 1s libkrun" line.
 //! - **`footprint`** — sum the Nix-built rootfs, runtime overlay, initramfs,
-//!   verity sidecars, and optional kernel, assert the supplied guest artifacts
+//!   both verity sidecars, and kernel, assert the complete guest artifacts
 //!   stay below 50 MB, and optionally enforce the rootfs Nix closure inventory
 //!   and kernel built-in-symbol budget.
 //!
@@ -29,9 +29,9 @@
 //! ```text
 //! cargo xtask perf rootfs-size --rootfs ~/.mvm/cache/.../rootfs.ext4
 //! cargo xtask perf boot --runs 30 --rootfs ~/.mvm/cache/.../rootfs.ext4
-//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --overlay overlay/overlay.ext4 --initramfs result/initramfs.cpio.gz --kernel result/vmlinux --kernel-config result/workload.config --closure-paths result/rootfs-closure-paths
-//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --overlay overlay/overlay.ext4 --guest-rss-bytes 4194304
-//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --overlay overlay/overlay.ext4 --sdk-sidecar sidecar/sdk.ext4
+//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --rootfs-verity result/rootfs.verity --overlay overlay/overlay.ext4 --overlay-verity overlay/overlay.verity --initramfs result/initramfs.cpio.gz --kernel result/vmlinux --kernel-config result/workload.config --closure-paths result/rootfs-closure-paths
+//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --rootfs-verity result/rootfs.verity --overlay overlay/overlay.ext4 --overlay-verity overlay/overlay.verity --initramfs result/initramfs.cpio.gz --kernel result/vmlinux --guest-rss-bytes 4194304
+//! cargo xtask perf footprint --rootfs result/rootfs.ext4 --rootfs-verity result/rootfs.verity --overlay overlay/overlay.ext4 --overlay-verity overlay/overlay.verity --initramfs result/initramfs.cpio.gz --kernel result/vmlinux --sdk-sidecar sidecar/sdk.ext4
 //! ```
 //!
 //! ## What this does NOT do (yet)
@@ -113,10 +113,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 "  rootfs-size --rootfs <PATH>    Assert rootfs is ≤ {ROOTFS_MAX_BYTES} bytes"
             );
             eprintln!(
-                "  footprint --rootfs <PATH> --overlay <PATH> [--initramfs <PATH>] [--rootfs-verity <PATH>] [--overlay-verity <PATH>] [--kernel <PATH>] [--kernel-config <PATH>] [--closure-paths <PATH>] [--guest-rss-bytes <N>] [--sdk-sidecar <PATH>]"
+                "  footprint --rootfs <PATH> --overlay <PATH> --initramfs <PATH> --rootfs-verity <PATH> --overlay-verity <PATH> --kernel <PATH> [--kernel-config <PATH>] [--closure-paths <PATH>] [--guest-rss-bytes <N>] [--sdk-sidecar <PATH>]"
             );
             eprintln!(
-                "                                 Assert the supplied guest artifacts total ≤ {GUEST_STORAGE_MAX_BYTES} bytes"
+                "                                 Assert the complete default guest artifacts total ≤ {GUEST_STORAGE_MAX_BYTES} bytes"
             );
             eprintln!(
                 "  filesystem --root <PATH> [--json]  Measure the immutable directory-to-ext4 baseline"
@@ -223,7 +223,7 @@ pub(crate) fn all_budgets() -> Vec<PerfBudget> {
             limit: GUEST_STORAGE_MAX_BYTES,
             unit: "bytes",
             source: "lightweight guest footprint contract",
-            description: "Nix-built rootfs + runtime overlay + verity sidecars + workload kernel",
+            description: "Nix-built rootfs + runtime overlay + initramfs + both verity sidecars + workload kernel",
         },
         PerfBudget {
             name: "guest_agent_rss",
@@ -516,7 +516,11 @@ fn sdk_sidecar_check(path: &Path, max_bytes: u64) -> Result<FootprintEntry> {
 fn parse_footprint_artifacts(args: &[String]) -> Result<Vec<FootprintArtifact>> {
     let rootfs = required_path_arg(args, "--rootfs")?;
     let overlay = required_path_arg(args, "--overlay")?;
-    let mut artifacts = vec![
+    let initramfs = required_path_arg(args, "--initramfs")?;
+    let rootfs_verity = required_path_arg(args, "--rootfs-verity")?;
+    let overlay_verity = required_path_arg(args, "--overlay-verity")?;
+    let kernel = required_path_arg(args, "--kernel")?;
+    Ok(vec![
         FootprintArtifact {
             name: "rootfs",
             path: rootfs,
@@ -525,32 +529,23 @@ fn parse_footprint_artifacts(args: &[String]) -> Result<Vec<FootprintArtifact>> 
             name: "overlay",
             path: overlay,
         },
-    ];
-    if let Some(path) = optional_path_arg(args, "--initramfs")? {
-        artifacts.push(FootprintArtifact {
+        FootprintArtifact {
             name: "initramfs",
-            path,
-        });
-    }
-    if let Some(path) = optional_path_arg(args, "--rootfs-verity")? {
-        artifacts.push(FootprintArtifact {
+            path: initramfs,
+        },
+        FootprintArtifact {
             name: "rootfs-verity",
-            path,
-        });
-    }
-    if let Some(path) = optional_path_arg(args, "--overlay-verity")? {
-        artifacts.push(FootprintArtifact {
+            path: rootfs_verity,
+        },
+        FootprintArtifact {
             name: "overlay-verity",
-            path,
-        });
-    }
-    if let Some(path) = optional_path_arg(args, "--kernel")? {
-        artifacts.push(FootprintArtifact {
+            path: overlay_verity,
+        },
+        FootprintArtifact {
             name: "kernel",
-            path,
-        });
-    }
-    Ok(artifacts)
+            path: kernel,
+        },
+    ])
 }
 
 fn guest_storage_footprint_check(
@@ -566,6 +561,13 @@ fn guest_storage_footprint_check(
             if !metadata.is_file() {
                 bail!(
                     "{} at {} is not a regular file",
+                    artifact.name,
+                    artifact.path.display()
+                );
+            }
+            if metadata.len() == 0 {
+                bail!(
+                    "{} at {} is empty; a complete guest artifact must contain bytes",
                     artifact.name,
                     artifact.path.display()
                 );
@@ -918,10 +920,11 @@ mod tests {
     }
 
     #[test]
-    fn footprint_check_sums_required_and_optional_artifacts() {
+    fn footprint_check_sums_all_guest_artifacts() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = write_sized_file(tmp.path(), "rootfs.ext4", 4);
         let overlay = write_sized_file(tmp.path(), "overlay.ext4", 5);
+        let initramfs = write_sized_file(tmp.path(), "initramfs.cpio.gz", 1);
         let rootfs_verity = write_sized_file(tmp.path(), "rootfs.verity", 2);
         let overlay_verity = write_sized_file(tmp.path(), "overlay.verity", 3);
         let kernel = write_sized_file(tmp.path(), "vmlinux", 6);
@@ -933,6 +936,10 @@ mod tests {
             FootprintArtifact {
                 name: "overlay",
                 path: overlay,
+            },
+            FootprintArtifact {
+                name: "initramfs",
+                path: initramfs,
             },
             FootprintArtifact {
                 name: "rootfs-verity",
@@ -948,9 +955,9 @@ mod tests {
             },
         ];
 
-        let report = guest_storage_footprint_check(&artifacts, 20).unwrap();
-        assert_eq!(report.total_bytes, 20);
-        assert_eq!(report.entries.len(), 5);
+        let report = guest_storage_footprint_check(&artifacts, 21).unwrap();
+        assert_eq!(report.total_bytes, 21);
+        assert_eq!(report.entries.len(), 6);
     }
 
     #[test]
@@ -1121,6 +1128,39 @@ mod tests {
     }
 
     #[test]
+    fn parse_footprint_refuses_partial_guest_ledgers() {
+        let mut args = vec![
+            "--rootfs".to_string(),
+            "/tmp/rootfs.ext4".to_string(),
+            "--overlay".to_string(),
+            "/tmp/overlay.ext4".to_string(),
+            "--initramfs".to_string(),
+            "/tmp/initramfs.cpio.gz".to_string(),
+            "--rootfs-verity".to_string(),
+            "/tmp/rootfs.verity".to_string(),
+            "--overlay-verity".to_string(),
+            "/tmp/overlay.verity".to_string(),
+            "--kernel".to_string(),
+            "/tmp/vmlinux".to_string(),
+        ];
+        for missing in [
+            "--initramfs",
+            "--rootfs-verity",
+            "--overlay-verity",
+            "--kernel",
+        ] {
+            let position = args.iter().position(|arg| arg == missing).unwrap();
+            let removed = args.drain(position..position + 2).collect::<Vec<_>>();
+            let err = parse_footprint_artifacts(&args).unwrap_err();
+            assert!(
+                err.to_string().contains(missing),
+                "missing {missing}: {err:#}"
+            );
+            args.splice(position..position, removed);
+        }
+    }
+
+    #[test]
     fn parse_footprint_accepts_verity_sidecars_and_kernel() {
         let args = vec![
             "--rootfs".to_string(),
@@ -1142,6 +1182,26 @@ mod tests {
         assert_eq!(artifacts[3].name, "rootfs-verity");
         assert_eq!(artifacts[4].name, "overlay-verity");
         assert_eq!(artifacts[5].name, "kernel");
+    }
+
+    #[test]
+    fn footprint_subcommand_refuses_empty_required_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = Vec::new();
+        for (flag, file, size) in [
+            ("--rootfs", "rootfs.ext4", 1),
+            ("--overlay", "overlay.ext4", 1),
+            ("--initramfs", "initramfs.cpio.gz", 1),
+            ("--rootfs-verity", "rootfs.verity", 1),
+            ("--overlay-verity", "overlay.verity", 1),
+            ("--kernel", "vmlinux", 0),
+        ] {
+            let path = write_sized_file(tmp.path(), file, size);
+            args.extend([flag.to_string(), path.display().to_string()]);
+        }
+        let err = footprint_subcommand(&args).unwrap_err();
+        assert!(err.to_string().contains("kernel"), "{err:#}");
+        assert!(err.to_string().contains("empty"), "{err:#}");
     }
 
     #[test]

@@ -16,9 +16,8 @@
 //! and writes no cell, starts nothing: no thread and no file read after this
 //! check.
 //!
-//! The fenced guest is left running. Every gate refuses its epoch from the
-//! fence on, so nothing it sends is accepted, and choosing and starting a
-//! successor is failover's job, not this one's.
+//! HVF requests its own teardown after an audited expiry. This is not proof
+//! of cessation, and the timer cannot choose or start a successor.
 //!
 //! The thread also watches for the host being suspended across a wait: the
 //! wall clock, which the deadline is held on, keeps running while the host
@@ -30,8 +29,10 @@
 //! same; the label says what was measured, not why.
 
 use mvm_contract::timestamp::UtcTimestamp;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -45,7 +46,9 @@ use mvm_core::time::{Clock, SystemClock};
 use super::wall_clock::{SupervisorTimerInputs, decode_admitted_plan, supervisor_emitter};
 use crate::audit::emitter::AuditEmitter;
 use crate::containment::{CoordinatorWorkloads, WorkloadAuthority};
-use crate::liveness::{LivenessCaller, LivenessDeadlines, liveness_period};
+use crate::liveness::{
+    LIVENESS_EPOCH_REPLACED_EVENT, LivenessCaller, LivenessDeadlines, liveness_period,
+};
 use crate::state_cells::digest::{CELL_DIGEST_PERIOD, CellDigest};
 
 /// How far the wall clock may run ahead of the monotonic clock across one wait
@@ -103,6 +106,7 @@ impl WorkloadAuthority for CoordinatorOnDemand {
 
 /// One unit's expiry watch.
 pub struct LivenessWatch {
+    pub(crate) home: PathBuf,
     pub tenant: TenantId,
     pub unit: WorkloadId,
     pub epoch: ExecutionEpoch,
@@ -112,9 +116,26 @@ pub struct LivenessWatch {
     pub emitter: Arc<AuditEmitter>,
     pub clock: Arc<dyn Clock>,
     pub authority: Box<dyn WorkloadAuthority + Send + Sync>,
+    pub(crate) stop_on_retirement: Option<&'static AtomicBool>,
 }
 
 impl LivenessWatch {
+    fn deadlines(&self) -> LivenessDeadlines<'_> {
+        LivenessDeadlines {
+            host_signer_keys_dir: self.host_signer_keys_dir.as_deref(),
+            emitter: &self.emitter,
+            clock: self.clock.as_ref(),
+        }
+    }
+
+    fn caller(&self) -> LivenessCaller<'_> {
+        LivenessCaller {
+            tenant: &self.tenant,
+            unit: &self.unit,
+            epoch: self.epoch,
+        }
+    }
+
     /// One pass over this unit. Returns when the next is due.
     pub fn pass(&self) -> Result<Option<UtcTimestamp>> {
         self.pass_noting(None)
@@ -122,17 +143,9 @@ impl LivenessWatch {
 
     /// One pass, recording `suspended` in an expiry it commits.
     fn pass_noting(&self, suspended: Option<Duration>) -> Result<Option<UtcTimestamp>> {
-        let deadlines = LivenessDeadlines {
-            host_signer_keys_dir: self.host_signer_keys_dir.as_deref(),
-            emitter: &self.emitter,
-            clock: self.clock.as_ref(),
-        };
-        let pass = deadlines.expire_unit_noting(
-            &LivenessCaller {
-                tenant: &self.tenant,
-                unit: &self.unit,
-                epoch: self.epoch,
-            },
+        let pass = self.deadlines().expire_unit_at(
+            &self.home,
+            &self.caller(),
             self.authority.as_ref(),
             suspended,
         )?;
@@ -141,10 +154,68 @@ impl LivenessWatch {
                 unit = %expiry.unit.0,
                 fenced_epoch = expiry.fenced.get(),
                 epoch = expiry.current.get(),
-                "liveness deadline passed; the unit's epoch is fenced and the guest is left running"
+                "liveness deadline passed; the unit's epoch is fenced and the expiry is audited"
             );
         }
+        if pass.retired
+            && let Some(stop) = self.stop_on_retirement
+        {
+            // Another owner can finish the report. Retirement alone does
+            // not say why this epoch ended or authorize expiry teardown.
+            let audited = if pass.expired.is_some() {
+                true
+            } else {
+                match self.recovered_expiry() {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        tracing::debug!(unit = %self.unit.0, "no matching live expiry record; HVF shutdown unrequested");
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(unit = %self.unit.0, %error, "cannot verify retirement's expiry audit; HVF shutdown unrequested");
+                        false
+                    }
+                }
+            };
+            if audited {
+                stop.store(true, Ordering::Release);
+            }
+        }
         Ok(pass.next)
+    }
+
+    fn recovered_expiry(&self) -> Result<bool> {
+        // Only the recent handoff case is handled here. Do not walk the
+        // audit archive on a VMM timer or treat missing evidence as expiry.
+        const LIMIT: u64 = 2 * mvm_core::config::AUDIT_SEGMENT_DEFAULT_BYTES;
+        mvm_core::transcript::check_safe_name(&self.tenant.0)?;
+        let path = self
+            .emitter
+            .audit_dir()
+            .join(format!("{}.jsonl", self.tenant.0));
+        let mut bytes = String::new();
+        std::fs::File::open(path)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut bytes)?;
+        anyhow::ensure!(
+            u64::try_from(bytes.len())? <= LIMIT,
+            "expiry audit segment is too large"
+        );
+        let key = self.emitter.verifying_key();
+        let walk = crate::audit::audit_file::verify_chain_bytes(&bytes, &key)?;
+        Ok(walk.entries.iter().any(|entry| {
+            matches!(entry.event.as_str(), LIVENESS_EPOCH_REPLACED_EVENT)
+                && entry.tenant == self.tenant
+                && entry.labels.get("unit") == Some(&self.unit.0)
+                && entry
+                    .labels
+                    .get("fenced_epoch")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .and_then(|value| ExecutionEpoch::new(value).ok())
+                    .is_some_and(|recorded| {
+                        mvm_core::host_interface::epoch_gate::admit_at(self.epoch, recorded).is_ok()
+                    })
+        }))
     }
 }
 
@@ -269,6 +340,25 @@ pub struct LivenessGuard {
 /// declared deadline nobody watches is refused, as a wall-clock bound that
 /// cannot be audited is.
 pub fn arm_for_supervisor(inputs: &SupervisorTimerInputs<'_>) -> Result<Option<LivenessGuard>> {
+    arm(inputs, None)
+}
+
+/// Arm HVF's unit timer with the same stop flag as its owning VMM run loop.
+///
+/// # Errors
+///
+/// As [`arm_for_supervisor`].
+pub fn arm_for_hvf(
+    inputs: &SupervisorTimerInputs<'_>,
+    stop: &'static AtomicBool,
+) -> Result<Option<LivenessGuard>> {
+    arm(inputs, Some(stop))
+}
+
+fn arm(
+    inputs: &SupervisorTimerInputs<'_>,
+    stop_on_retirement: Option<&'static AtomicBool>,
+) -> Result<Option<LivenessGuard>> {
     let Some(value) = inputs.plan_json else {
         return Ok(None);
     };
@@ -295,6 +385,7 @@ pub fn arm_for_supervisor(inputs: &SupervisorTimerInputs<'_>) -> Result<Option<L
     let keys_dir = keys_dir.map(Path::to_path_buf);
     let liveness = match period {
         Some(period) => Some(LivenessWatch {
+            home: home.clone(),
             tenant: plan.tenant.clone(),
             unit: binding.unit.clone(),
             epoch: ExecutionEpoch::new(plan.execution_epoch)
@@ -304,9 +395,16 @@ pub fn arm_for_supervisor(inputs: &SupervisorTimerInputs<'_>) -> Result<Option<L
             emitter: emitter.clone(),
             clock: Arc::new(SystemClock),
             authority: Box::new(CoordinatorOnDemand { home }),
+            stop_on_retirement,
         }),
         None => None,
     };
+    if let Some(watch) = &liveness {
+        watch
+            .deadlines()
+            .arm(&watch.caller(), &topology, watch.authority.as_ref())
+            .context("arming the unit's initial liveness deadline")?;
+    }
     let digest = writes_cells.then(|| CellDigest {
         tenant: plan.tenant,
         unit: binding.unit,

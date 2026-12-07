@@ -76,6 +76,12 @@ const GATE: &[Entry] = &[
 
 const AGREEMENT: &[Entry] = &[
     (
+        "crates/mvm-hostd/src/liveness.rs",
+        "names_epoch",
+        1,
+        "a stored deadline names the epoch the supervisor watches",
+    ),
+    (
         "crates/mvm-core/src/host_interface/workload.rs",
         "promote",
         1,
@@ -86,6 +92,12 @@ const AGREEMENT: &[Entry] = &[
         "validate_bounds",
         1,
         "a grant's minimum is not above its maximum",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/policy.rs",
+        "check",
+        1,
+        "a capability's minimum epoch is not above its maximum",
     ),
     (
         "crates/mvm-contract/src/protocol/mailbox.rs",

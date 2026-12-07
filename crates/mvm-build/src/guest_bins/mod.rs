@@ -33,7 +33,7 @@
 //! zeroed timestamps and ownership, and the gzip header carries no time or
 //! name. The same inputs always produce the same archive sha256.
 //!
-//! Every compiled member comes from a host-side `cargo zigbuild` through
+//! Every compiled member comes from a host-side pinned Cargo build through
 //! [`crate::guest_agent_build`]'s toolchain, target dir and locks: the
 //! runtime-overlay and OCI runtime sets it already builds, plus the
 //! [`extras`] it builds for this artifact.

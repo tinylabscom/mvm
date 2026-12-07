@@ -195,6 +195,43 @@ mod tests {
         }
     }
 
+    /// A typed request addressed to a routed name's pinned address is refused
+    /// before the forward leg: no route is keyed by the address.
+    #[tokio::test]
+    async fn a_typed_request_to_a_routed_names_pinned_address_is_refused() {
+        use mvm_core::substitution_wire::{WireRequest, WireResponse};
+        let gate = gate_admitting(&[("api.example.com", 443)]);
+        let pinned = gate.decide_request("api.example.com:443");
+        let mvm_runtime::vmm::egress_gate::EgressVerdict::Allow { ips, .. } = pinned else {
+            panic!("the fixture admits the name: {pinned:?}");
+        };
+        let routes = RouteSet::new(vec![EgressRoute {
+            id: "api".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            rules: Vec::new(),
+            otherwise: RouteOutcome::Deny,
+            intercept: true,
+        }])
+        .expect("valid route");
+        let gate = Arc::new((*gate).clone().with_routes(routes));
+        let (service, _ph, forwarder, _dir) = service_with_gate("secret", &["other.test"], gate);
+
+        let response = service
+            .process(WireRequest {
+                method: "GET".into(),
+                url: format!("https://{}/admin", ips[0]),
+                headers: Vec::new(),
+                body_b64: String::new(),
+            })
+            .await;
+        assert!(
+            matches!(&response, WireResponse::Refused { message } if message.contains("connect by that name")),
+            "{response:?}"
+        );
+        assert!(forwarder.seen.lock().unwrap().is_none());
+    }
+
     /// A typed request whose host names no destination (two trailing dots)
     /// is refused before any route, binding or forward leg sees it.
     #[tokio::test]

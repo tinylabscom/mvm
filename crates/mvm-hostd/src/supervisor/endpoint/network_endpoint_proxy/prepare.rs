@@ -477,6 +477,16 @@ impl SubstitutionService {
                             .await;
                         return Err(cleartext_refusal(&host, port));
                     }
+                    if self.pinned_name_has_rules(&host, port) {
+                        self.audit_flow_refused(
+                            &format!("{host}:{port}"),
+                            super::classify::REASON_PINNED_NAME_REQUIRED,
+                        )
+                        .await;
+                        return Err(WireResponse::Refused {
+                            message: super::classify::PINNED_NAME_REQUIRED_REFUSAL.into(),
+                        });
+                    }
                     self.admitted.record(&host, port, ips);
                     // Then what the request may do there. The path is the
                     // URL's own, the one the forward leg will send.

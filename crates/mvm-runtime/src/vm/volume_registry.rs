@@ -15,6 +15,11 @@ use mvm_core::domain::volume::{GuestPath, VolumeName, WrappedKey};
 use mvm_core::vm_backend::{VmVolume, VmVolumeKind};
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+mod unlock_stage;
+#[cfg(unix)]
+pub use unlock_stage::{VolumeUnlockStage, unlock_staging_path};
+
 /// Maximum number of volume mounts per VM. Defends against `mvmctl volume
 /// mount` being looped without bound and caps the per-VM block-device surface
 /// before a backend-specific device limit is reached.
@@ -68,8 +73,27 @@ pub enum LocalVolumeEncryption {
 #[serde(deny_unknown_fields)]
 pub struct MvmManagedVolumeEncryption {
     pub state: LocalVolumeState,
+    /// Present only for an in-flight unlock created with recorded custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_stage: Option<UnlockStageIdentity>,
     pub ciphertext_path: String,
     pub wrapped_key: WrappedKey,
+}
+
+/// Filesystem identity of the stage and its parent, recorded while both are open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockStageIdentity {
+    parent: UnlockFileIdentity,
+    file: UnlockFileIdentity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct UnlockFileIdentity {
+    device: u64,
+    inode: u64,
+    created: std::time::SystemTime,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -606,6 +630,7 @@ mod tests {
             kind: LocalVolumeKind::BlockImage { size_mib: 16 },
             encryption: LocalVolumeEncryption::MvmManaged(MvmManagedVolumeEncryption {
                 state,
+                unlock_stage: None,
                 ciphertext_path: format!("/cipher/{name}.mvve"),
                 wrapped_key: WrappedKey {
                     master_key_version: 1,

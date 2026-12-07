@@ -4,15 +4,15 @@
 //! An mkGuest rootfs gets the agent from a nix build inside the builder
 //! VM. An arbitrary OCI image has no nix build of its own, so for the
 //! `run --image` path the host produces the binaries directly and bakes
-//! them in. This module builds the guest artifact with `cargo-zigbuild` to a
-//! static musl target and caches the result under
+//! them in. This module builds static musl executables with pinned Cargo and
+//! rust-lld and caches the result under
 //! `~/.mvm/cache/guest-agent/<version>/<arch>/`.
+//! Guest shared objects continue to use cargo-zigbuild.
 //!
-//! `cargo-zigbuild` is the single portable cross path: the agent pulls
-//! `ring` (C), so a static musl build needs a musl C cross-compiler, and
-//! zig supplies it without a system `<arch>-linux-musl-gcc`. The
+//! The static guest executable dependency graph currently has no C compiler
+//! dependency; the pinned Rust toolchain provides the musl std and rust-lld. The
 //! source-checkout build ([`resolve_or_build_guest_binaries`]) is only
-//! reachable with the workspace + zig. Installed binaries use the universal
+//! reachable with the workspace and pinned toolchain. Installed binaries use the universal
 //! initramfs and runtime overlay; the host CLI never embeds these workload
 //! bytes.
 
@@ -38,10 +38,10 @@ use crate::process_memo::ProcessMemo;
 
 #[derive(Debug, Error)]
 pub enum GuestAgentBuildError {
-    #[error("cargo-zigbuild failed: {reason}")]
+    #[error("guest cargo build failed: {reason}")]
     BuildFailed { reason: String },
 
-    #[error("built guest binary missing after zigbuild: {0}")]
+    #[error("built guest binary missing after cargo build: {0}")]
     OutputMissing(PathBuf),
 
     #[error("io error: {0}")]
@@ -73,7 +73,7 @@ pub struct GuestRuntimeBinaryPaths<'a> {
 
 /// Bump when a previously populated source-keyed guest cache may contain
 /// outputs produced through an incompatible build-cache contract.
-const GUEST_SOURCE_CACHE_EPOCH: u32 = 3;
+const GUEST_SOURCE_CACHE_EPOCH: u32 = 4;
 
 impl GuestAgentLayout {
     /// `cache_key` names the cache generation: an mvmctl `version` for a
@@ -214,7 +214,7 @@ impl RuntimeOverlayGuestLayout {
     }
 }
 
-/// The musl target triple cargo-zigbuild cross-compiles to for `arch`.
+/// The musl target triple the guest executable builds target for `arch`.
 /// Static musl so the binary runs in any guest userspace (no loader).
 pub fn musl_target_triple(arch: GuestArch) -> &'static str {
     match arch {
@@ -244,7 +244,7 @@ pub fn guest_rust_targets() -> [&'static str; 4] {
     ]
 }
 
-/// Spec for the `cargo zigbuild` invocation that produces the guest
+/// Spec for the `cargo build` invocation that produces the guest
 /// binaries. Pure data; [`build_guest_binaries`] runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestAgentBuildSpec {
@@ -254,7 +254,7 @@ pub struct GuestAgentBuildSpec {
     /// Cargo target dir for the cross-compile. Cache-scoped, deliberately NOT
     /// `<workspace_root>/target`: a source-checkout guest build must never write
     /// into the invoking source tree (mirrors `mvm-cli/build.rs`'s OUT_DIR
-    /// target). Set as `CARGO_TARGET_DIR` for the `cargo zigbuild` process.
+    /// target). Set as `CARGO_TARGET_DIR` for the guest Cargo process.
     pub target_dir: PathBuf,
     /// Override the cargo binary (tests). `None` ⇒ `cargo` on `$PATH`.
     pub cargo: Option<PathBuf>,
@@ -274,10 +274,7 @@ impl GuestAgentBuildSpec {
         musl_target_triple(self.arch)
     }
 
-    /// `cargo zigbuild` argv. Builds the universal guest runtime bins with
-    /// `addons` (the async loopback helper bins — `mvm-egress-client` here —
-    /// require it).
-    pub fn argv(&self) -> Vec<String> {
+    fn argv_base(&self) -> Vec<String> {
         let cargo = self
             .cargo
             .as_deref()
@@ -285,23 +282,38 @@ impl GuestAgentBuildSpec {
             .unwrap_or_else(|| "cargo".to_string());
         vec![
             cargo,
-            "zigbuild".to_string(),
+            "build".to_string(),
             "--release".to_string(),
             "--target".to_string(),
             self.target_triple().to_string(),
             "-p".to_string(),
             "mvm-agentd".to_string(),
+        ]
+    }
+
+    /// The OCI sealed bins; the egress helper needs a separate addons build.
+    pub fn argv(&self) -> Vec<String> {
+        let mut argv = self.argv_base();
+        argv.extend([
             "--bin".to_string(),
             "mvm-guest-agent".to_string(),
             "--bin".to_string(),
             "mvm-guest-netinit".to_string(),
             "--bin".to_string(),
             "mvm-oci-entrypoint".to_string(),
+        ]);
+        argv
+    }
+
+    fn addons_argv(&self) -> Vec<String> {
+        let mut argv = self.argv_base();
+        argv.extend([
             "--bin".to_string(),
             "mvm-egress-client".to_string(),
             "--features".to_string(),
-            "mvm-agentd/addons".to_string(),
-        ]
+            MVM_AGENTD_ADDONS_FEATURE.to_string(),
+        ]);
+        argv
     }
 
     /// Paths the build drops the binaries at, under the cache-scoped
@@ -706,7 +718,7 @@ pub fn resolve_or_build_guest_binaries(
 
 /// Copy already-built guest binaries into the cache and return the
 /// cached paths. Lets a caller that already has the binaries (e.g. a
-/// prior `cargo zigbuild`) pre-warm the cache without rebuilding.
+/// prior guest Cargo build) pre-warm the cache without rebuilding.
 pub fn install_into_cache(
     src: GuestRuntimeBinaryPaths<'_>,
     cache_root: &Path,
@@ -824,16 +836,16 @@ pub(crate) fn package_bin_args(package: &str, bins: &[&str]) -> Vec<String> {
     args
 }
 
-/// The overlay's two `cargo zigbuild` argument lists, sealed bins first.
+/// The overlay's two `cargo build` argument lists, sealed bins first.
 ///
 /// Two invocations rather than one because cargo unifies features across
 /// everything a single invocation builds: naming an addon bin beside the agent
 /// would compile the agent with `addons` too, pulling tokio into the sealed
 /// agent's closure. The image recipes build the same way.
-fn runtime_overlay_zigbuild_args(triple: &str) -> [Vec<String>; 2] {
+fn runtime_overlay_build_args(triple: &str) -> [Vec<String>; 2] {
     let release = |selection: Vec<String>| {
         let mut args = vec![
-            "zigbuild".to_string(),
+            "build".to_string(),
             "--release".to_string(),
             "--target".to_string(),
             triple.to_string(),
@@ -864,9 +876,9 @@ fn build_runtime_overlay_guest_binaries_into_cache(
     );
     // Held across both builds and the copies out of the shared output
     // directory, so another guest build cannot replace a binary in between.
-    let zigbuild_lock = acquire_guest_zigbuild_lock(&spec.target_dir)?;
-    for args in runtime_overlay_zigbuild_args(spec.target_triple()) {
-        run_zigbuild(&zigbuild_lock, &spec, &args, &[])?;
+    let build_lock = acquire_guest_zigbuild_lock(&spec.target_dir)?;
+    for args in runtime_overlay_build_args(spec.target_triple()) {
+        run_guest_cargo(&build_lock, &spec, &args, &[])?;
     }
     let output_dir = spec.output_dir();
     install_one(&output_dir.join("mvm-guest-agent"), &layout.agent)?;
@@ -889,10 +901,10 @@ fn build_runtime_overlay_guest_binaries_into_cache(
     Ok(layout.binaries())
 }
 
-/// Run one `cargo zigbuild` with `args`, adding `env` on top of the pinned
-/// guest-build environment. The caller holds the zigbuild lock — the borrow
+/// Run one guest Cargo build with `args`, adding `env` on top of the pinned
+/// guest-build environment. The caller holds the shared target-directory lock — the borrow
 /// is the proof — for as long as it needs the outputs to stay put.
-pub(crate) fn run_zigbuild(
+pub(crate) fn run_guest_cargo(
     _held: &mvm_core::util::atomic_io::FileLock,
     spec: &GuestAgentBuildSpec,
     args: &[String],
@@ -903,13 +915,17 @@ pub(crate) fn run_zigbuild(
     tracing::info!(
         ?args,
         workspace = %spec.workspace_root.display(),
-        "cross-compiling guest runtime via cargo zigbuild (first build for this source checkout)"
+        "cross-compiling guest runtime (first build for this source checkout)"
     );
     let mut cmd = mvm_core::env_hygiene::helper_command(&cargo);
     cmd.args(zigbuild_args_for_output(args))
         .current_dir(&spec.workspace_root);
     apply_zigbuild_env(&mut cmd, spec, rustc.as_deref(), env)?;
-    apply_pinned_zig(&mut cmd, spec)?;
+    if args.first().is_some_and(|arg| arg == "build") {
+        apply_static_musl_linker(&mut cmd, rustc.as_deref(), spec.target_triple())?;
+    } else {
+        apply_pinned_zig(&mut cmd, spec)?;
+    }
     // Cargo inherits stdio. Quiet mode suppresses routine progress while still
     // surfacing compiler errors; the CLI's verbose mode preserves raw output.
     let status = cmd
@@ -926,7 +942,7 @@ pub(crate) fn run_zigbuild(
     }
     Err(GuestAgentBuildError::BuildFailed {
         reason: format!(
-            "`cargo zigbuild` args {args:?} exited {:?} (see the streamed build output above)",
+            "`cargo` args {args:?} exited {:?} (see the streamed build output above)",
             status.code()
         ),
     })
@@ -953,7 +969,7 @@ pub(crate) fn install_one(src: &Path, dst: &Path) -> Result<(), GuestAgentBuildE
 /// egress_client, entrypoint_runner`.
 type BuiltGuestBinaries = (PathBuf, PathBuf, PathBuf, PathBuf);
 
-/// Run `cargo zigbuild` for the spec, returning the built binary paths.
+/// Run `cargo build` for the spec, returning the built binary paths.
 pub fn build_guest_binaries(
     spec: &GuestAgentBuildSpec,
 ) -> Result<BuiltGuestBinaries, GuestAgentBuildError> {
@@ -963,33 +979,9 @@ pub fn build_guest_binaries(
     refuse_toolchain_spawn()?;
     mvm_core::launch_trace::record_image_build();
     let started = std::time::Instant::now();
-    let _zigbuild_lock = acquire_guest_zigbuild_lock(&spec.target_dir)?;
-    let argv = spec.argv();
-    let (cargo, rustc) = zigbuild_tools(spec)?;
-    tracing::info!(
-        bins = ?&argv[1..],
-        workspace = %spec.workspace_root.display(),
-        "cross-compiling guest runtime via cargo zigbuild (first build for this source checkout)"
-    );
-    let mut cmd = mvm_core::env_hygiene::helper_command(&cargo);
-    cmd.args(zigbuild_args_for_output(&argv[1..]))
-        .current_dir(&spec.workspace_root);
-    apply_zigbuild_env(&mut cmd, spec, rustc.as_deref(), &[])?;
-    apply_pinned_zig(&mut cmd, spec)?;
-    // Cargo inherits stdio. Quiet mode suppresses routine progress while still
-    // surfacing compiler errors; the CLI's verbose mode preserves raw output.
-    let status = cmd
-        .status()
-        .map_err(|e| GuestAgentBuildError::BuildFailed {
-            reason: format!("spawn `{}`: {e}", cargo.display()),
-        })?;
-    if !status.success() {
-        return Err(GuestAgentBuildError::BuildFailed {
-            reason: format!(
-                "`cargo zigbuild` exited {:?} (see the streamed build output above)",
-                status.code()
-            ),
-        });
+    let build_lock = acquire_guest_zigbuild_lock(&spec.target_dir)?;
+    for argv in [spec.argv(), spec.addons_argv()] {
+        run_guest_cargo(&build_lock, spec, &argv[1..], &[])?;
     }
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
@@ -1058,28 +1050,78 @@ fn apply_zigbuild_env(
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
 
     cmd.envs(env.iter().map(|(key, value)| (key, value)));
-    let mut rustflags = ZIGBUILD_RUSTFLAGS.to_string();
+    let mut rustflags = if cmd.get_args().next().is_some_and(|arg| arg == "build") {
+        String::new()
+    } else {
+        ZIGBUILD_RUSTFLAGS.to_string()
+    };
     for (key, value) in env {
         if key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS") {
             for flag in value.split_whitespace() {
-                rustflags.push('\x1f');
+                if !rustflags.is_empty() {
+                    rustflags.push('\x1f');
+                }
                 rustflags.push_str(flag);
             }
         }
     }
+    // An explicit empty value still overrides target rustflags in user Cargo
+    // configuration. Leaving this unset would let an unkeyed target-cpu or
+    // linker flag change guest bytes while the source cache key stays fixed.
     cmd.env("CARGO_ENCODED_RUSTFLAGS", rustflags);
 
-    // Keep cargo-zigbuild's own cache under the mvm cache root instead of
-    // whatever platform-global default the host picks (for example
-    // `~/Library/Caches/cargo-zigbuild` on macOS). This keeps the direct guest
-    // binary path aligned with `MVM_HOME` / `~/.mvm/cache` and avoids
-    // depending on unrelated host cache permissions.
+    // Keep cargo-zigbuild's caches under the guest build root, not a
+    // platform-global directory. Plain Cargo ignores these variables.
     let zigbuild_cache_dir = zigbuild_cache_dir(&spec.target_dir);
     let zig_global_cache_dir = zig_global_cache_dir(&spec.target_dir);
     std::fs::create_dir_all(&zigbuild_cache_dir)?;
     std::fs::create_dir_all(&zig_global_cache_dir)?;
     cmd.env("CARGO_ZIGBUILD_CACHE_DIR", zigbuild_cache_dir);
     cmd.env("ZIG_GLOBAL_CACHE_DIR", zig_global_cache_dir);
+    Ok(())
+}
+
+/// Resolve lld from the same pinned rustc as the guest std, not from PATH.
+/// A Cargo target-specific linker does not affect host build scripts or proc macros.
+fn apply_static_musl_linker(
+    cmd: &mut std::process::Command,
+    rustc: Option<&Path>,
+    triple: &str,
+) -> Result<(), GuestAgentBuildError> {
+    let Some(rustc) = rustc else {
+        // Explicit cargo is used by command-capture tests.
+        return Ok(());
+    };
+    let output = mvm_core::env_hygiene::helper_command(rustc)
+        .args(["--print", "target-libdir"])
+        .output()?;
+    if !output.status.success() {
+        return Err(GuestAgentBuildError::BuildFailed {
+            reason: format!("query pinned rustc target-libdir: {:?}", output.status),
+        });
+    }
+    let libdir =
+        String::from_utf8(output.stdout).map_err(|e| GuestAgentBuildError::BuildFailed {
+            reason: format!("pinned rustc target-libdir is not UTF-8: {e}"),
+        })?;
+    let linker = Path::new(libdir.trim())
+        .parent()
+        .ok_or_else(|| GuestAgentBuildError::BuildFailed {
+            reason: format!("invalid pinned rustc target-libdir: {libdir:?}"),
+        })?
+        .join("bin/rust-lld");
+    if !linker.is_file() {
+        return Err(GuestAgentBuildError::BuildFailed {
+            reason: format!("pinned rust-lld missing at {}", linker.display()),
+        });
+    }
+    cmd.env(
+        format!(
+            "CARGO_TARGET_{}_LINKER",
+            triple.to_ascii_uppercase().replace('-', "_")
+        ),
+        linker,
+    );
     Ok(())
 }
 
@@ -1515,7 +1557,7 @@ mod tests {
         );
         let argv = spec.argv();
         assert_eq!(argv[0], "cargo");
-        assert_eq!(argv[1], "zigbuild");
+        assert_eq!(argv[1], "build");
         assert!(argv.contains(&"aarch64-unknown-linux-musl".to_string()));
         let binaries: Vec<&str> = argv
             .windows(2)
@@ -1523,14 +1565,48 @@ mod tests {
             .collect();
         assert_eq!(
             binaries,
-            vec![
-                "mvm-guest-agent",
-                "mvm-guest-netinit",
-                "mvm-oci-entrypoint",
-                "mvm-egress-client",
-            ]
+            vec!["mvm-guest-agent", "mvm-guest-netinit", "mvm-oci-entrypoint",]
         );
         assert!(argv.contains(&"mvm-agentd".to_string()));
+        assert!(!argv.contains(&MVM_AGENTD_ADDONS_FEATURE.to_string()));
+        let addons = spec.addons_argv();
+        assert_eq!(bins_of(&addons), ["mvm-egress-client"]);
+        assert_eq!(features_of(&addons), [MVM_AGENTD_ADDONS_FEATURE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_linker_comes_from_pinned_rustc_and_only_sets_the_guest_target() {
+        let root = tempfile::tempdir().unwrap();
+        let libdir = root.path().join("lib/rustlib/test-host/lib");
+        let linker = root.path().join("lib/rustlib/test-host/bin/rust-lld");
+        std::fs::create_dir_all(&libdir).unwrap();
+        std::fs::create_dir_all(linker.parent().unwrap()).unwrap();
+        std::fs::write(&linker, "").unwrap();
+        let rustc = root.path().join("rustc");
+        write_exec(
+            &rustc,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", libdir.display()).as_bytes(),
+        )
+        .unwrap();
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build");
+        apply_static_musl_linker(&mut cmd, Some(&rustc), "aarch64-unknown-linux-musl").unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"
+            )),
+            Some(&Some(linker.as_os_str()))
+        );
+        assert_eq!(envs.len(), 1, "host and other targets must be untouched");
+        std::fs::remove_file(&linker).unwrap();
+        let error = apply_static_musl_linker(&mut cmd, Some(&rustc), "aarch64-unknown-linux-musl")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("pinned rust-lld missing"),
+            "{error}"
+        );
     }
 
     fn bins_of(args: &[String]) -> Vec<&str> {
@@ -1550,7 +1626,7 @@ mod tests {
     /// enables `addons`. Only the two loopback helpers may get the feature.
     #[test]
     fn only_the_addon_helpers_are_built_with_addons() {
-        let [sealed, addons] = runtime_overlay_zigbuild_args("x86_64-unknown-linux-musl");
+        let [sealed, addons] = runtime_overlay_build_args("x86_64-unknown-linux-musl");
         assert_eq!(
             bins_of(&sealed),
             [
@@ -1571,7 +1647,7 @@ mod tests {
             assert_eq!(
                 &args[..4],
                 [
-                    "zigbuild",
+                    "build",
                     "--release",
                     "--target",
                     "x86_64-unknown-linux-musl"
@@ -1741,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn zigbuild_command_combines_extra_target_flags_with_linker_suppression() {
+    fn guest_build_command_keeps_recipe_flags_and_uses_zig_allowance_only_for_zig() {
         use std::ffi::OsStr;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1761,7 +1837,11 @@ mod tests {
                 )
                 .unwrap();
                 let path = build.member.path();
-                let mut expected = vec!["-Alinker-messages".to_string()];
+                let mut expected = if cmd.get_args().next() == Some(OsStr::new("zigbuild")) {
+                    vec![ZIGBUILD_RUSTFLAGS.to_string()]
+                } else {
+                    Vec::new()
+                };
                 if path.contains("/lib/musl/") {
                     expected.extend(["-C".to_string(), "target-feature=-crt-static".to_string()]);
                 } else if path.contains("/initramfs/") {
@@ -1772,10 +1852,11 @@ mod tests {
                     expected.extend(["-C".to_string(), format!("link-arg=-Wl,-soname,{soname}")]);
                 }
                 let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+                let encoded = expected.join("\x1f");
                 assert_eq!(
                     envs.get(OsStr::new("CARGO_ENCODED_RUSTFLAGS")),
-                    Some(&Some(OsStr::new(&expected.join("\x1f")))),
-                    "{path}: the single encoded source must combine the allowance with the recipe flags"
+                    Some(&Some(OsStr::new(&encoded))),
+                    "{path}: even empty encoded flags must override unkeyed Cargo configuration"
                 );
                 assert_eq!(
                     envs.get(OsStr::new("CARGO_BUILD_RUSTFLAGS")),
@@ -1908,6 +1989,30 @@ mod tests {
                 "{removed} must not leak into the pinned guest build"
             );
         }
+    }
+
+    #[test]
+    fn plain_cargo_preserves_static_recipe_flags_without_zig_linker_allowance() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = GuestAgentBuildSpec::new(
+            PathBuf::from("/ws"),
+            GuestArch::Aarch64,
+            root.path().join("target"),
+        );
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.arg("build");
+        let flags = [(
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS".to_string(),
+            "-C target-feature=+crt-static".to_string(),
+        )];
+        apply_zigbuild_env(&mut cmd, &spec, None, &flags).unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("CARGO_ENCODED_RUSTFLAGS")),
+            Some(&Some(std::ffi::OsStr::new(
+                "-C\x1ftarget-feature=+crt-static"
+            )))
+        );
     }
 
     #[test]

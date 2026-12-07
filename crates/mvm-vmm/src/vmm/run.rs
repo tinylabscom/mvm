@@ -868,6 +868,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_ends_the_run_while_the_vcpu_is_still_paused() {
+        let vcpu = ScriptVcpu::new(vec![VcpuExit::Canceled, VcpuExit::Halt]);
+        let stop = std::cell::Cell::new(false);
+        let out = run(
+            &vcpu,
+            |_, _| Ok(()),
+            &mut [],
+            RunHooks::new(no_exceptions, || stop.get(), || true).on_pause(|_, _| {
+                assert!(!stop.replace(true), "stop must leave the pause hold");
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+        assert!(stop.get(), "the vCPU entered the pause hold");
+        assert_eq!(out, RunOutcome::Canceled, "the guest must not resume");
+    }
+
+    #[test]
     fn read_is_completed_with_the_device_value() {
         let vcpu = ScriptVcpu::new(vec![
             VcpuExit::Mmio {

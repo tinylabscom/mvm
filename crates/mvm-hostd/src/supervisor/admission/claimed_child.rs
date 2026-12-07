@@ -18,6 +18,7 @@
 //! the claim instead of half-admitting it.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
 use mvm_vmm::hvf_handoff::AcceptedHandoff;
@@ -62,20 +63,21 @@ pub fn arm_for_claimed_child(
     accepted: &AcceptedHandoff,
     pid_file: &Path,
 ) -> Result<ClaimedChildBounds> {
-    arm_child_with_policy(accepted, pid_file, false)
+    arm_child_with_policy(accepted, pid_file, None)
 }
 
 pub fn arm_for_claimed_child_preserving_evidence(
     accepted: &AcceptedHandoff,
     pid_file: &Path,
+    stop: &'static AtomicBool,
 ) -> Result<ClaimedChildBounds> {
-    arm_child_with_policy(accepted, pid_file, true)
+    arm_child_with_policy(accepted, pid_file, Some(stop))
 }
 
 fn arm_child_with_policy(
     accepted: &AcceptedHandoff,
     pid_file: &Path,
-    retain_evidence: bool,
+    owned_stop: Option<&'static AtomicBool>,
 ) -> Result<ClaimedChildBounds> {
     let Some(plan_json) = accepted.admitted_plan.as_deref() else {
         return Ok(ClaimedChildBounds::default());
@@ -91,7 +93,7 @@ fn arm_child_with_policy(
         pid_file,
     };
     let killer = || -> Box<dyn crate::supervisor::lifecycle::wall_clock::WorkloadKiller> {
-        if retain_evidence {
+        if owned_stop.is_some() {
             Box::new(inputs.preserving_exit_killer())
         } else {
             Box::new(inputs.exit_killer())
@@ -100,8 +102,12 @@ fn arm_child_with_policy(
     let wall_clock = crate::supervisor::lifecycle::wall_clock::arm_for_supervisor(inputs, killer())
         .context("arming the claimed child's wall-clock bound")?;
     crate::supervisor::lifecycle::session_expiry::arm_for_supervisor(&inputs, killer());
-    let unit_timer = crate::supervisor::lifecycle::liveness_expiry::arm_for_supervisor(&inputs)
-        .context("arming the claimed child's unit timer")?;
+    use crate::supervisor::lifecycle::liveness_expiry;
+    let unit_timer = match owned_stop {
+        Some(stop) => liveness_expiry::arm_for_hvf(&inputs, stop),
+        None => liveness_expiry::arm_for_supervisor(&inputs),
+    }
+    .context("arming the claimed child's unit timer")?;
     Ok(ClaimedChildBounds {
         wall_clock,
         unit_timer,
@@ -267,17 +273,26 @@ mod tests {
             bounds.unit_timer_armed(),
             "the child's deadline has an owner"
         );
-        // The timer's first pass resolves the mvm home; let it, before the
-        // isolated home is handed back.
-        let passed = mvm_core::config::liveness_dir_at(Path::new(&mvm_core::config::mvm_home()));
-        let started = std::time::Instant::now();
-        while !passed.exists() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(30),
-                "the armed timer never made a pass"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let home = mvm_core::config::mvm_home();
+        let record =
+            mvm_core::config::liveness_dir_at(Path::new(&home)).join(format!("{TENANT}.json"));
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(record).expect("claim arming persists the deadline before returning"),
+        )
+        .unwrap();
+        assert_eq!(stored[CHILD]["epoch"], 1);
+        assert_eq!(stored[CHILD]["awaiting_first_signal"], true);
+    }
+
+    #[test]
+    fn a_protected_warm_claim_arms_liveness_with_the_original_supervisors_stop_flag() {
+        let source = include_str!("claimed_child.rs")
+            .split_once("#[cfg(test)]")
+            .expect("production and test code are separate")
+            .0;
+        let words: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(words.contains("arm_child_with_policy(accepted,pid_file,Some(stop))"));
+        assert!(words.contains("Some(stop)=>liveness_expiry::arm_for_hvf(&inputs,stop)"));
     }
 
     #[test]

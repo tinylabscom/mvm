@@ -1418,21 +1418,40 @@ fn budgeted_config() -> (tempfile::TempDir, std::path::PathBuf) {
 /// follow rather than evidence to refuse.
 #[test]
 fn a_config_replaced_while_it_is_read_never_refuses_the_read() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let (home, config) = budgeted_config();
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let replaced = AtomicUsize::new(0);
     let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            // At most one replacement per finished read: it still races the next
+            // one, but cannot outrun the bounded reopen however slow the host is.
+            let mut seen = 0;
+            while !done.load(Ordering::Relaxed) {
+                let now = reads.load(Ordering::Relaxed);
+                if now == seen {
+                    std::thread::yield_now();
+                    continue;
+                }
+                seen = now;
                 atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 512\n")
                     .unwrap();
-                // Back-to-back replacements can outrun every bounded reopen.
-                std::thread::sleep(std::time::Duration::from_micros(200));
+                replaced.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let outcome = (0..20_000).try_for_each(|_| budget_at(home.path()).map(drop));
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let outcome = (0..20_000).try_for_each(|_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            budget_at(home.path()).map(drop)
+        });
+        done.store(true, Ordering::Relaxed);
         outcome
     });
+    assert!(
+        replaced.load(Ordering::Relaxed) > 100,
+        "the reads were never raced"
+    );
     outcome.expect("every read sees one whole config");
 }
 

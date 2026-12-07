@@ -193,12 +193,15 @@ check WHAT="" TARGET="":
 #       flagged), whether a scenario asserts it succeeds and whether one
 #       asserts it fails, split standard/@live/@wip, plus every step the
 #       report could not tie to a verb. Gates nothing.
+#   bdd-ops          report only: the same question for guest-agent requests,
+#       host services, host-library methods, MvmClient calls and C ABI
+#       symbols, from scenarios and Rust tests. Gates nothing.
 #   sdk [python|typescript|kotlin]  the language SDKs' own unit suites, which
 #       are not cargo targets and so are not covered by anything above.
 #   fuzz TARGET [SECONDS]  a cargo-fuzz target of mvm-agentd
 #       (fuzz_guest_request, fuzz_authenticated_frame); 300 s by default.
 
-# Run all tests with nextest [FILTER], or: scoped, doc, ci, bdd, bdd-verbs, sdk, fuzz
+# Run all tests with nextest [FILTER], or: scoped, doc, ci, bdd, bdd-verbs, bdd-ops, sdk, fuzz
 test *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -242,6 +245,7 @@ test *ARGS:
         ./scripts/cargo.sh build -p mvm-sdk --features schema --bin emit_workload_schema --bin emit_runtime_schema
         ./scripts/cargo.sh build -p mvm-agentd --features schema --bin emit_protocol_schema
         ./scripts/cargo.sh build -p mvm-core --features schema --bin emit_broker_schema
+        ./scripts/cargo.sh build -p mvm-hostlib --features schema --bin emit_host_abi_schema
         ./scripts/cargo.sh build -p mvm-sdk --bin emit_sdk_env --bin emit_sdk_errors --bin emit_sdk_ctors
         e2e_phase typescript-preparation
         just setup typescript
@@ -251,6 +255,7 @@ test *ARGS:
         CARGO_BIN_EXE_mvmctl="${CARGO_TARGET_DIR:-target}/debug/mvmctl" ./scripts/cargo.sh test -p mvm-conformance --test conformance --features bdd
         ;;
       bdd-verbs) ./scripts/cargo.sh run -q -p mvm-conformance --example verb_scenarios ;;
+      bdd-ops) ./scripts/cargo.sh run -q -p mvm-conformance --example operation_coverage ;;
       sdk)
         lang="${2:-all}"
         case "$lang" in

@@ -318,7 +318,7 @@ fn prepare_persistent_boot<'a>(
     let volumes = &prepared_volumes.volumes;
     register_vm_name(name, "default");
     let (verity_path, roothash) =
-        mvm_runtime::microvm::probe_verity_sidecar(&rootfs_path.to_string_lossy());
+        mvm_runtime::microvm::probe_verity_sidecar(&rootfs_path.to_string_lossy())?;
     let initrd_path = persistent_oci_effective_initrd(rootfs_path)?;
     let bundle_archive = super::bundle_runtime::installed_archive_for_rootfs(rootfs_path)?;
 

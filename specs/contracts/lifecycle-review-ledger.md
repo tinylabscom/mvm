@@ -707,6 +707,27 @@ extra-owner rejection rule. This does not identify the cause of a particular
 live EOF, nor prove guest application readiness. No guest execution or broad
 supervisor/lifecycle review is implied by this focused change.
 
+## HVF shutdown after an audited topology deadline
+
+The per-VM timer requests shutdown only after its own epoch's expiry pass
+returns a committed fence and signed audit entry. Cold and fork boots use the
+same run-loop flag as the stop control; a warm claim supplies the flag of the
+original supervisor during the existing ownership transfer. If a replacement
+already finished the report, the original owner requires a matching signed
+record in the bounded live audit segment. An external replacement without a
+matching record, or unavailable evidence (including a rotated record), does not
+request shutdown. The timer never signals a PID,
+publishes finalization, or decides a replacement. The existing native exit,
+finalization and effect-holder cleanup checks still own their results; a
+request without that evidence remains unconfirmed.
+
+The liveness regression loses the coordinator's fence reply, blocks the audit
+append, then restores it and retries. Shutdown is requested only after the
+retry; the fenced epoch and its standby slot do not change. A separate
+regression distinguishes a recovered predecessor expiry from an external
+replacement without an expiry. These use ledger fixtures, not a running
+standby, and do not prove resident-pair teardown, promotion or recovery.
+
 ## Superseded: manager-owned policy coordinator identification
 
 This records the former implementation, not the current command contract.
