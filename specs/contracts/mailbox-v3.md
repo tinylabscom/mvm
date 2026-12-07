@@ -477,7 +477,7 @@ reader refuses a content type that does not fit the core's class.
 **Reader lock**: core digest; reader principal; role (1); reader boot
 (optional; absent for keeper and investigator); reader key identifier;
 encapsulation algorithm (2); encapsulated key (variable); sealed message key
-(48); lock signer (1: sender 1, keeper 2). Sealing uses the context `"mvm.mailbox.v3.hpke.lock" || 0x00 || core digest || reader principal || role || reader key identifier` and the core digest as associated data. A reader refuses a lock whose boot is not its own, or whose key identifier is neither its current nor its retiring key. A lock signed by a keeper is accepted only for a principal and key that the directory lists, and a lock for a principal the core does not list is refused. A hardware keeper adds an algorithm value;
+(48); lock signer (1: sender 1, keeper 2). Sealing uses the context `"mvm.mailbox.v3.hpke.lock" || 0x00 || core digest || reader principal || role || reader key identifier` and the core digest as associated data. A reader refuses a lock whose boot is not its own (keeper and investigator locks have none), or whose key identifier is neither its current nor its retiring key; a lock that fails both is refused for the boot. A hardware keeper adds an algorithm value;
 the record does not change.
 
 A signed record from an authority is accepted only under a certificate that names
@@ -494,8 +494,10 @@ A lock is accepted only for a principal the core lists (for a reply, or one the
 call's permit named), under a role the core
 lists for it (or the standby role of a listed active principal when none was
 enrolled at acceptance), from the core's sender or the plan's keeper, for a current
-key in the directory (or the plan's keeper or investigator key), on an
-unfinished message. Locks are identified by
+key in the directory (or, for a keeper or investigator reader, the plan's key
+for it), on an
+unfinished message. This holds whoever signed the lock: a retiring key gets no
+new lock. Principal and role must both match, for a permit's caller readers too. Locks are identified by
 (principal, reader key identifier): a lock is never replaced while its key is in
 the directory, so a promoted standby keeps the lock it was given even though its
 directory role is now active and a new standby is added. Only locks for retired
@@ -522,7 +524,7 @@ Directory entries and permits state the current role.
 
 **Envelope**: the common prefix; core (2-byte length and record); lock list
 (each 2-byte length and record; at most 18); nonce (12); ciphertext with tag
-(4-byte length).
+(4-byte length); key commitment (32).
 
 **Receipt:** core digest; outcome (1); tier (1); hosts holding (1); required
 readers present (3-byte bit set in core list order); standby absent (1);
@@ -719,14 +721,16 @@ permit's deadline, a takeover, a finish or a permission stop.
 
 Length and prefix; full decode; sender signature against enrolled keys;
 capability, tenant, epoch, time and revocation; quota and evidence reservation;
-body commitment equals the digest of the submitted nonce, ciphertext and key commitment;
 ciphertext length equals the padded size plus the tag; every lock's signature
 and core digest; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
-destination derives from the plan, the standby rule and the investigator list.
+destination derives from the plan, the standby rule and the investigator list;
+body commitment equals the digest of the submitted nonce, ciphertext and key commitment.
 Only an envelope passing all
 of these consumes a message identity, so a copy damaged on the way cannot block
 the sender's retry. Only then is any key-encapsulation or decryption performed. Expensive operations are never
-reachable by an unauthenticated sender.
+reachable by an unauthenticated sender. A sender submits an envelope in a record
+submission frame (kind 11). The wire carries only the numeric refusal reason;
+the finer reason names in test vectors are labels, not wire values.
 
 ## 5. Delivery, takeover and restart
 
