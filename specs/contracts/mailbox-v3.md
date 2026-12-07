@@ -493,7 +493,7 @@ refused. Acknowledgements are signed by the receiving guest, not an authority.
 A lock is accepted only for a principal the core lists (for a reply, or one the
 call's permit named), under a role the core
 lists for it (or the standby role of a listed active principal when none was
-enrolled at acceptance), from the core's sender or the plan's keeper, for a current
+enrolled at acceptance; "listed" here means listed by the core), from the core's sender or the plan's keeper, for a current
 key in the directory (or, for a keeper or investigator reader, the plan's key
 for it), on an
 unfinished message. This holds whoever signed the lock: a retiring key gets no
@@ -722,7 +722,8 @@ permit's deadline, a takeover, a finish or a permission stop.
 Length and prefix; full decode; sender signature against enrolled keys;
 capability, tenant, epoch, time and revocation; quota and evidence reservation;
 ciphertext length equals the padded size plus the tag; every lock's signature
-and core digest; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
+and core digest, and that it names a listed principal and role (lock-list order
+is part of the full decode); every required reader has a lock (a part has none to check), and the core's required readers equal the set the
 destination derives from the plan, the standby rule and the investigator list;
 body commitment equals the digest of the submitted nonce, ciphertext and key commitment.
 Only an envelope passing all
@@ -791,7 +792,9 @@ because it may have been signed before the boot ended. Once the epoch has moved,
 every record under an older permit (acknowledgement, fetch, extension request or
 reply) is refused, whether or not each message's takeover transition has been
 applied yet. A reply to a finished call is refused and audited as a late reply
-whatever epoch it names; a retry of the committed reply is not a late reply.
+whatever epoch it names; a retry of the committed reply is not a late reply. A recorded boot end
+likewise refuses that boot's acknowledgements, fetches and extension requests at
+once, though a reply it signed is still accepted as above.
 
 Extension: after a still-working acknowledgement the guest sends a new receive
 request for the same core, and the authority answers with a second permit for
