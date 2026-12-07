@@ -98,9 +98,14 @@ may create the credential once; a second enrollment with a conflicting key
 refuses rather than replacing it. Each Start and reconnect must use the
 existing credential and must not create, repair, rotate or re-enroll it.
 A missing, unreadable, symlinked or insecurely owned credential at Start
-refuses a new production birth. File and directory
-creation, mode/owner checks, durability, key zeroization and concurrent
-enrollment need a reviewed Linux implementation and tests before use.
+refuses a new production birth. The Linux storage component
+`mvm_hostd::fc_control_credential` puts one dedicated credential in an existing
+owner-only MVM installation directory. It validates trusted ancestry and
+publishes without replacement before returning a public key. Loading is
+read-only and requires an independently pinned public key. A failed or
+ambiguous publication is not an enrollment acknowledgement; never recover by
+overwriting the record. This component exposes no proof, CLI enrollment, or
+launch authority and does not update any existing operation pin.
 CLI and Studio must prove possession through fresh, purpose-separated signatures
 over the actual connection challenge; the key-holder verifies the enrolled
 public key and phase-appropriate binding, not a bare UID or socket path.

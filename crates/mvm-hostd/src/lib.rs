@@ -60,6 +60,8 @@ pub mod drive;
 pub mod egress_broker;
 pub mod extension_admission;
 pub mod extension_controller;
+#[cfg(target_os = "linux")]
+pub mod fc_control_credential;
 /// How a thread following a file blocks until it may have changed.
 pub mod file_wait;
 /// Shared length-prefixed framing for same-UID host control channels.
