@@ -265,16 +265,14 @@ fn in_image_metadata(
                     "absolute image symlink",
                 ));
             }
+            let target_bytes = target.as_os_str().as_encoded_bytes();
             pending = target
                 .components()
                 .map(|part| (part.as_os_str().to_owned(), true))
-                // A trailing slash requires a directory even when the link
-                // is the last component of the database path.
+                // A trailing slash or "/." requires a directory even when
+                // the link is the last component of the database path.
                 .chain(
-                    target
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .ends_with(b"/")
+                    (target_bytes.ends_with(b"/") || target_bytes.ends_with(b"/."))
                         .then_some((std::ffi::OsString::from("."), true)),
                 )
                 .chain(pending)
@@ -374,10 +372,12 @@ fn parse_dpkg_status(
             if line.starts_with(' ') || line.starts_with('\t') {
                 continue;
             }
-            if let Some(value) = line.strip_prefix("Package:") {
-                duplicate |= package.replace(value.trim().to_string()).is_some();
-            } else if let Some(value) = line.strip_prefix("Version:") {
-                duplicate |= version.replace(value.trim().to_string()).is_some();
+            if let Some((field, value)) = line.split_once(':') {
+                if field.eq_ignore_ascii_case("Package") {
+                    duplicate |= package.replace(value.trim().to_string()).is_some();
+                } else if field.eq_ignore_ascii_case("Version") {
+                    duplicate |= version.replace(value.trim().to_string()).is_some();
+                }
             }
         }
         match (package, version) {
@@ -873,19 +873,21 @@ mod tests {
     #[test]
     fn a_trailing_slash_on_a_database_symlink_requires_a_directory() {
         use std::os::unix::fs::symlink;
-        let image = tempfile::tempdir().expect("image");
-        let dpkg = image.path().join("var/lib/dpkg");
-        fs::create_dir_all(&dpkg).expect("dpkg");
-        fs::write(dpkg.join("status.backup"), "Package: stale\nVersion: 1\n").expect("backup");
-        symlink("status.backup/", dpkg.join("status")).expect("trailing slash");
-        let inventory = inventory_rootfs(image.path()).expect("inventory");
-        assert!(inventory.components.is_empty(), "{inventory:?}");
-        assert!(
-            inventory
-                .unsupported
-                .contains(&"incomplete:var/lib/dpkg/status".to_string()),
-            "{inventory:?}"
-        );
+        for target in ["status.backup/", "status.backup/."] {
+            let image = tempfile::tempdir().expect("image");
+            let dpkg = image.path().join("var/lib/dpkg");
+            fs::create_dir_all(&dpkg).expect("dpkg");
+            fs::write(dpkg.join("status.backup"), "Package: stale\nVersion: 1\n").expect("backup");
+            symlink(target, dpkg.join("status")).expect("directory-required link");
+            let inventory = inventory_rootfs(image.path()).expect("inventory");
+            assert!(inventory.components.is_empty(), "{target}: {inventory:?}");
+            assert!(
+                inventory
+                    .unsupported
+                    .contains(&"incomplete:var/lib/dpkg/status".to_string()),
+                "{target}: {inventory:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -918,6 +920,7 @@ mod tests {
         for text in [
             "Package: first\nVersion: 1\nPackage: second\nVersion: 2\n",
             "Package: first\nVersion: 1\nVersion: 2\n",
+            "Package: first\nVersion: 1\npackage: second\nversion: 2\n",
         ] {
             let (components, limitations) = parse_dpkg(text);
             assert!(components.is_empty());
@@ -953,6 +956,15 @@ mod tests {
                     .contains(&format!("incomplete:{relative}"))
             );
         }
+    }
+
+    #[test]
+    fn dpkg_field_names_are_case_insensitive() {
+        let (components, limitations) = parse_dpkg("pAcKaGe: openssl\nversion: 3.0.11\n");
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].name, "openssl");
+        assert_eq!(components[0].version, "3.0.11");
     }
 
     #[cfg(unix)]
