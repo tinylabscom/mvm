@@ -902,6 +902,20 @@ fn owner_role() -> io::Result<()> {
         io::stdout().flush()?;
         return Err(io::Error::other("watcher died before birth"));
     }
+    let inject_birth_gap = std::env::var_os("MVM_TEST_WATCHER_LOSS_IN_BIRTH_GAP").is_some();
+    if inject_birth_gap {
+        // Test-only scheduling point after the last observation and before
+        // clone3. Neither an earlier arm ACK nor the poll can cover this gap.
+        signal_pidfd(&watcher_pidfd, libc::SIGKILL)?;
+        let status = wait_original_child(&mut watcher, &watcher_pidfd)?;
+        if status.signal() != Some(libc::SIGKILL) {
+            return Err(io::Error::other("watcher exit in birth gap unconfirmed"));
+        }
+        atomic_report(
+            &report.with_extension("watcher-sigkill"),
+            "original watcher SIGKILL confirmed before clone\n",
+        )?;
+    }
     drop(kill);
     let cgroup = OpenOptions::new().read(true).open(&leaf)?;
     atomic_report(&report.with_extension("birth-attempt"), "birth attempted\n")?;
@@ -928,6 +942,14 @@ fn owner_role() -> io::Result<()> {
         Ok(())
     })();
     if let Err(error) = observation {
+        if inject_birth_gap {
+            return match fc.stop_and_reap() {
+                Ok(_) => Err(error),
+                Err(stop_error) => Err(io::Error::other(format!(
+                    "FC observation failed ({error}); original stop/reap unknown ({stop_error}); driver rescue required"
+                ))),
+            };
+        }
         if let Err(stop_error) = fc.stop_and_reap() {
             // The owner must not disarm its only independent containment
             // authority when its original-child stop/reap is uncertain.
@@ -939,6 +961,32 @@ fn owner_role() -> io::Result<()> {
         signal_pidfd(&watcher_pidfd, libc::SIGKILL)?;
         wait_original_child(&mut watcher, &watcher_pidfd)?;
         return Err(error);
+    }
+    if inject_birth_gap {
+        // Let the test driver observe a real FC peer before this owner reacts
+        // to the injected fault. If the driver stalls or exits, still stop
+        // through the original handle. Do not emit the normal ready result.
+        let hold = (|| -> io::Result<()> {
+            println!("\ngap-child-live");
+            io::stdout().flush()?;
+            if poll_fd(libc::STDIN_FILENO, Duration::from_secs(5))? {
+                read_command()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = hold {
+            eprintln!("birth-gap observation closed: {error}");
+        }
+        if let Err(error) = atomic_report(
+            &report.with_extension("gap-recovery"),
+            "owner left the fault hold\n",
+        ) {
+            let stop = fc.stop_and_reap();
+            return Err(io::Error::other(format!(
+                "birth-gap recovery could not be recorded ({error}); stop/reap: {stop:?}"
+            )));
+        }
+        return unknown_stop(&fc, &report, "watcher-lost-in-birth-gap");
     }
     println!("\nready");
     io::stdout().flush()?;
@@ -1030,6 +1078,7 @@ struct NativeOwnerRun {
 enum WatchdogFault {
     None,
     BeforeBirth,
+    BirthGap,
     AfterBirth,
     KillWrite,
     ReleaseTimeout,
@@ -1057,6 +1106,7 @@ impl NativeOwnerRun {
             .env("MVM_TEST_REPORT", &report)
             .env("MVM_FIRECRACKER_BIN", binary)
             .env_remove("MVM_TEST_WATCHER_LOSS_BEFORE_BIRTH")
+            .env_remove("MVM_TEST_WATCHER_LOSS_IN_BIRTH_GAP")
             .env_remove("MVM_TEST_WATCHER_LOSS_AFTER_BIRTH")
             .env_remove("MVM_TEST_FAIL_KILL")
             .env_remove("MVM_TEST_RELEASE_TIMEOUT")
@@ -1067,6 +1117,11 @@ impl NativeOwnerRun {
             WatchdogFault::None => {}
             WatchdogFault::BeforeBirth => {
                 command.env("MVM_TEST_WATCHER_LOSS_BEFORE_BIRTH", "1");
+            }
+            WatchdogFault::BirthGap => {
+                command
+                    .env("MVM_TEST_WATCHER_LOSS_IN_BIRTH_GAP", "1")
+                    .stderr(Stdio::inherit());
             }
             WatchdogFault::AfterBirth => {
                 command.env("MVM_TEST_WATCHER_LOSS_AFTER_BIRTH", "1");
@@ -1688,6 +1743,115 @@ fn native_watchdog_loss_after_birth_is_unknown() -> Result<(), Box<dyn std::erro
     // Quarantine remains unknown without production audit/retirement, but
     // the original owner proved reap and the test-owned leaf is empty.
     generations.cleanup()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in Linux/KVM counterexample; requires an operator able to rescue its exact leaf"]
+fn native_watchdog_birth_gap_and_dual_loss_counterexample() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (parent, binary) = native_prerequisites()?;
+    let generations = NativeGenerations::create(&parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix("mvm-owner-gap-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    // Hold rescue authority outside the two roles before the fault. The
+    // driver never signals a discovered FC PID or kills the common parent.
+    let rescue = OpenOptions::new()
+        .write(true)
+        .open(generations.leaves[0].join("cgroup.kill"))?;
+    let birth_target = File::open(&generations.leaves[0])?;
+    eprintln!(
+        "counterexample rescue leaf: {}",
+        generations.leaves[0].display()
+    );
+    let mut sibling = NativeOwnerRun::start(
+        generations.leaves[1].clone(),
+        temp.path().join("b.sock"),
+        temp.path().join("b.report"),
+        &binary,
+        WatchdogFault::None,
+    )?;
+    sibling.line("ready")?;
+    let (sibling_fd, sibling_pid) = sibling.live_fc_pidfd()?;
+    let mut owner = NativeOwnerRun::start(
+        generations.leaves[0].clone(),
+        temp.path().join("a.sock"),
+        temp.path().join("a.report"),
+        &binary,
+        WatchdogFault::BirthGap,
+    )?;
+    let counterexample = (|| -> io::Result<OwnedFd> {
+        owner.line("gap-child-live")?;
+        await_report(
+            &owner.report.with_extension("watcher-sigkill"),
+            "original watcher SIGKILL confirmed before clone\n",
+        )?;
+        let (fc_fd, fc_pid) = owner.live_fc_pidfd()?;
+        owner.force_death()?;
+        if owner.report.with_extension("gap-recovery").try_exists()? {
+            return Err(io::Error::other(
+                "owner began recovery before injected death",
+            ));
+        }
+        if !populated(&owner.leaf)? || poll_fd(fc_fd.as_raw_fd(), Duration::ZERO)? {
+            return Err(io::Error::other("FC did not outlive both original roles"));
+        }
+        owner.api_roundtrip(fc_pid)?;
+        Ok(fc_fd)
+    })();
+    // Rescue even when the probe above fails, but only after confirming that
+    // the original owner can no longer create a process in the leaf.
+    let cleanup = (|| -> io::Result<()> {
+        if owner.process.try_wait()?.is_none()
+            && let Err(error) = owner.force_death()
+            && owner.process.try_wait()?.is_none()
+        {
+            return Err(error);
+        }
+        kill_exact_leaf(rescue.as_raw_fd(), &owner.leaf)
+    })();
+    let fc_fd = match (counterexample, cleanup) {
+        (Ok(fd), Ok(())) => fd,
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
+        (Err(error), Err(cleanup)) => {
+            return Err(io::Error::other(format!(
+                "birth-gap probe failed ({error}); exact-leaf rescue uncertain ({cleanup})"
+            ))
+            .into());
+        }
+    };
+    if !poll_fd(fc_fd.as_raw_fd(), Duration::from_secs(5))? {
+        return Err(io::Error::other("FC exit unknown after exact-leaf rescue").into());
+    }
+    if poll_fd(sibling_fd.as_raw_fd(), Duration::ZERO)? || !populated(&sibling.leaf)? {
+        return Err(io::Error::other("exact-leaf rescue affected the sibling").into());
+    }
+    sibling.api_roundtrip(sibling_pid)?;
+    sibling.stop()?;
+    generations.cleanup()?;
+    // Deletion is a candidate fence: even a previously opened FD must refuse
+    // once this exact leaf has been removed.
+    match birth(&birth_target, &binary, &temp.path().join("retired.sock")) {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {
+            println!("retired cgroup FD refused clone3: {error}");
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "unexpected retired-cgroup birth refusal: {error}"
+            ))
+            .into());
+        }
+        Ok((unexpected, _)) => {
+            unexpected.stop_and_reap()?;
+            return Err(io::Error::other("retired leaf unexpectedly accepted birth").into());
+        }
+    }
+    println!(
+        "counterexample: FC born after watchdog death, answered after owner death; \
+         independent exact-leaf rescue stopped FC, original reap unknown, sibling unaffected"
+    );
     Ok(())
 }
 
