@@ -543,7 +543,8 @@ plan's unit and epoch or is refused:
   never starts a machine without a plan to hold its deadline.
 - A pause on HVF leaves the supervisor and timer running. It does not extend
   the deadline: a paused unit that expires is fenced and HVF requests shutdown
-  after recording the expiry.
+  after recording the expiry. Shutdown powers off the paused guest without
+  resuming it; its in-memory state is lost.
 
 The supervisor persists the first deadline when arming, before guest code
 runs. A workload that sends no signal can therefore expire, including an HVF
@@ -565,10 +566,9 @@ via its own run loop. It does not first ask a silent guest to flush its
 filesystems; writes the guest has not flushed may be lost. The libkrun
 supervisor leaves the fenced guest running. If another supervisor finished
 the report, HVF requires a matching signed record in the live audit segment.
-Without that record HVF does not request shutdown. A shutdown request does
-not establish exit of the original process
-or its helpers. No standby is promoted and no successor is started: failover
-does not exist yet.
+Without that record HVF does not request shutdown. A shutdown request does not
+establish exit of the original process or its helpers. No standby is promoted
+and no successor is started: failover does not exist yet.
 
 An older binary cannot read a ledger that records a standby or a fenced unit:
 it refuses every unit, not only that one, until the entry is removed. A host
