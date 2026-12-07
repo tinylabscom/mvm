@@ -11,6 +11,9 @@ pub mod claims;
 pub mod containment;
 pub mod doc_examples;
 pub mod journey;
+/// Which guest requests, host services and library calls are proven to succeed
+/// and to refuse.
+pub mod operation_coverage;
 /// Same-page-merge confinement policy used by the warm-restore scenarios.
 pub mod page_merge;
 pub mod prepared_once;
