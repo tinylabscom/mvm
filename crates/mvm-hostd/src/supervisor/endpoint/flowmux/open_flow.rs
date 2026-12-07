@@ -1730,6 +1730,170 @@ mod tests {
         assert!(chain.contains("host.flow.allowed"), "{payload}: {chain}");
     }
 
+    fn unrestricted_gate() -> EgressGate {
+        EgressGate::from_network_policy(
+            &mvm_contract::policy::network_policy::NetworkPolicy::unrestricted(),
+            &Default::default(),
+            &mvm_core::util::time::utc_now(),
+        )
+    }
+
+    /// Every `.test` name answers with the undialled address; `gone.` names
+    /// do not resolve.
+    fn resolve_test_names(name: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        if name.ends_with(".test") && !name.starts_with("gone.") {
+            Ok(vec![UNDIALED_TEST_IP])
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    /// Open `target` through an unrestricted gate whose service carries
+    /// `routes`, a secret bound to `bound`, and whatever `profile` adds.
+    fn open_unrestricted(
+        bound: &str,
+        routes: Vec<mvm_contract::policy::routes::EgressRoute>,
+        resolve: crate::supervisor::endpoint::network_endpoint_proxy::NameResolver,
+        profile: impl FnOnce(
+            crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+        )
+            -> crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+        target: &str,
+    ) -> (Opcode, String, String) {
+        let gate = unrestricted_gate();
+        let (service, _dir) = substitution_binding_over(gate.clone(), bound, true, routes);
+        let service = Arc::try_unwrap(service)
+            .ok()
+            .expect("the test holds the only service reference");
+        let service = profile(service.with_rule_name_resolver(resolve));
+        open_tcp_through(gate, Arc::new(service), target)
+    }
+
+    /// An unrestricted policy pins nothing of its own, but the exact names its
+    /// rules are written for are resolved, so their addresses shed no rule.
+    #[test]
+    fn unrestricted_egress_refuses_the_address_of_an_exactly_ruled_name() {
+        use mvm_core::policy::{
+            RedactionAction, RedactionPolicy, RedactionProfile, ReversibleReplacementAction,
+            ReversibleReplacementPolicy, ReversibleReplacementProfile,
+        };
+        let target = format!("{UNDIALED_TEST_IP}:443");
+        let redaction = RedactionPolicy {
+            profiles: vec![RedactionProfile {
+                host: "api.redacted.test".into(),
+                action: RedactionAction::audit_only(),
+            }],
+            ..Default::default()
+        };
+        let replacement = ReversibleReplacementPolicy {
+            profiles: vec![ReversibleReplacementProfile {
+                host: "api.replaced.test".into(),
+                action: ReversibleReplacementAction {
+                    enabled: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        for (label, (opcode, payload, chain)) in [
+            (
+                "route",
+                open_unrestricted(
+                    "other.example",
+                    vec![ungranted_route("api.routed.test")],
+                    resolve_test_names,
+                    |service| service,
+                    &target,
+                ),
+            ),
+            (
+                "binding",
+                open_unrestricted(
+                    "api.bound.test",
+                    Vec::new(),
+                    resolve_test_names,
+                    |service| service,
+                    &target,
+                ),
+            ),
+            (
+                "redaction",
+                open_unrestricted(
+                    "other.example",
+                    Vec::new(),
+                    resolve_test_names,
+                    |service| service.with_redaction_policy(redaction),
+                    &target,
+                ),
+            ),
+            (
+                "replacement",
+                open_unrestricted(
+                    "other.example",
+                    Vec::new(),
+                    resolve_test_names,
+                    |service| service.with_reversible_replacement_policy(replacement),
+                    &target,
+                ),
+            ),
+        ] {
+            assert_eq!(opcode, Opcode::Refused, "{label}: {payload}");
+            assert!(
+                chain.contains("\"reason\":\"pinned_name_required\""),
+                "{label}: {chain}"
+            );
+            assert!(!chain.contains("host.flow.allowed"), "{label}: {chain}");
+        }
+    }
+
+    /// Wildcards cannot be pre-resolved, an unresolvable name pins nothing,
+    /// and an address no ruled name answers to is dialled as before.
+    #[test]
+    fn unrestricted_egress_still_dials_addresses_no_exact_name_answers_to() {
+        for (routed, target) in [
+            ("*.routed.test", format!("{UNDIALED_TEST_IP}:443")),
+            ("gone.routed.test", format!("{UNDIALED_TEST_IP}:443")),
+            ("api.routed.test", "192.0.2.2:443".to_string()),
+        ] {
+            let (_opcode, payload, chain) = open_unrestricted(
+                "other.example",
+                vec![ungranted_route(routed)],
+                resolve_test_names,
+                |service| service,
+                &target,
+            );
+            assert!(
+                chain.contains("host.flow.allowed"),
+                "{routed} {target}: {payload}: {chain}"
+            );
+        }
+    }
+
+    /// Nothing is looked up when no exact name is ruled, or for a dial by name.
+    #[test]
+    fn unrestricted_egress_resolves_nothing_it_does_not_need() {
+        fn never(name: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+            panic!("resolved {name}");
+        }
+        let (_opcode, payload, chain) = open_unrestricted(
+            "*.bound.test",
+            vec![ungranted_route("*.routed.test")],
+            never,
+            |service| service,
+            &format!("{UNDIALED_TEST_IP}:443"),
+        );
+        assert!(chain.contains("host.flow.allowed"), "{payload}: {chain}");
+        let (opcode, payload, chain) = open_unrestricted(
+            "other.example",
+            vec![ungranted_route("localhost")],
+            never,
+            |service| service,
+            "localhost:443",
+        );
+        assert_eq!(opcode, Opcode::Refused, "{payload}");
+        assert!(!chain.contains("pinned_name_required"), "{chain}");
+    }
+
     /// A gate admitting each of `names` on 443, all pinned to one address.
     fn gate_pinning_names(names: &[&str]) -> EgressGate {
         use mvm_contract::policy::dns_pin::{DnsPin, DnsPinRegistry};

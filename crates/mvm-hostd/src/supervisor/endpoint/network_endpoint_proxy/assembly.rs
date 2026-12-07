@@ -129,6 +129,7 @@ impl SubstitutionService {
             reversible_replacement_policy: mvm_core::policy::ReversibleReplacementPolicy::default(),
             replacement_engine: ReplacementEngine::new(),
             egress_gate,
+            rule_name_resolver: super::classify::resolve_rule_name,
             ai_policy: None,
             ai_tracker: None,
             instance_id: None,
@@ -174,6 +175,15 @@ impl SubstitutionService {
         admitted: Arc<super::pinned_dns::AdmittedAddresses>,
     ) -> Self {
         self.admitted = admitted;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rule_name_resolver(
+        mut self,
+        resolver: super::classify::NameResolver,
+    ) -> Self {
+        self.rule_name_resolver = resolver;
         self
     }
 

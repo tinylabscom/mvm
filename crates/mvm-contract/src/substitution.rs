@@ -371,6 +371,13 @@ impl PlaceholderMap {
             .any(|r| host_is_bound(&r.allowed_hosts, host))
     }
 
+    /// Every host and wildcard some recorded secret may be sent to.
+    pub fn allowed_hosts(&self) -> impl Iterator<Item = &str> {
+        self.map
+            .values()
+            .flat_map(|secret| secret.allowed_hosts.iter().map(String::as_str))
+    }
+
     /// The name of a recorded secret that may be sent to some destination
     /// `pattern` covers, checked over every recorded ref rather than the first
     /// one under a name. Hosts are compared as canonical identities; an

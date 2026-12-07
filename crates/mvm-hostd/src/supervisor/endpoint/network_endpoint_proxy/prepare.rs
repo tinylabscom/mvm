@@ -477,6 +477,13 @@ impl SubstitutionService {
                             .await;
                         return Err(cleartext_refusal(&host, port));
                     }
+                    // Keep the blocking lookups off the async worker. A
+                    // failed worker leaves them for the check below.
+                    if let Some(pin) = self.pending_rule_pins(&host)
+                        && let Err(error) = tokio::task::spawn_blocking(pin).await
+                    {
+                        tracing::warn!(%error, "ruled-name lookup worker failed");
+                    }
                     if self.pinned_name_has_rules(&host, port) {
                         self.audit_flow_refused(
                             &format!("{host}:{port}"),

@@ -17,9 +17,12 @@ use mvm_contract::peer::{PeerBinding, PeerName};
 use mvm_contract::policy::restricted_address::{RestrictedClass, classify, grant_readmits};
 use mvm_contract::policy::routes::{RouteDecision, RouteSet};
 use mvm_core::policy::dns_guard::dns_answer_forbidden;
-use mvm_core::policy::dns_pin::DnsPinRegistry;
+use mvm_core::policy::dns_pin::{DnsPinRegistry, new_pin};
 use mvm_core::policy::projection::{CanonicalEgress, Proto};
 use mvm_core::protocol::dns::DnsRecordType;
+
+/// The validity recorded on a rule-name pin, as on an admission pin.
+const RULE_PIN_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// The plain-HTTP port a production workload is refused without an opt-in.
 const HTTP_PORT: u16 = 80;
@@ -317,6 +320,10 @@ pub struct EgressGate {
     /// trusted host resolves it here (against the same pins `canonicalize` used) and
     /// policy-checks the pinned IP before connecting. The guest never resolves.
     pins: DnsPinRegistry,
+    /// Addresses of the names an unrestricted gate's rules are written for.
+    /// Apart from `pins` because no allow, deny or DNS answer may read them:
+    /// they only let [`Self::names_pinned_to`] recognise such an address.
+    rule_pins: std::sync::Arc<std::sync::OnceLock<DnsPinRegistry>>,
     /// Peer routes this workload may dial, admitted in its signed plan. Empty is
     /// the default and admits nothing, so east-west inherits claim-10's posture
     /// rather than needing its own.
@@ -346,6 +353,7 @@ impl EgressGate {
         Self {
             egress,
             pins: DnsPinRegistry::new(),
+            rule_pins: std::sync::Arc::default(),
             peers: Vec::new(),
             routes: RouteSet::default(),
             admission: None,
@@ -500,6 +508,45 @@ impl EgressGate {
         self.routes.grants_interception(host, port)
     }
 
+    /// Whether [`Self::pin_rule_names`] still has something to do. Only an
+    /// unrestricted gate does: an allow-list pins what it admits.
+    #[must_use]
+    pub fn wants_rule_pins(&self) -> bool {
+        matches!(self.egress, CanonicalEgress::Unrestricted) && self.rule_pins.get().is_none()
+    }
+
+    /// Resolve and pin `names`, once, on an unrestricted gate. Concurrent
+    /// callers wait for the first. A name that does not resolve pins nothing.
+    /// This blocks on DNS.
+    pub fn pin_rule_names<F>(&self, names: &[String], resolve: F)
+    where
+        F: Fn(&str) -> std::io::Result<Vec<IpAddr>>,
+    {
+        if !matches!(self.egress, CanonicalEgress::Unrestricted) {
+            return;
+        }
+        self.rule_pins.get_or_init(|| {
+            let mut pins = DnsPinRegistry::new();
+            for name in names {
+                match resolve(name) {
+                    Ok(ips) => pins.add(new_pin(name.as_str(), ips, RULE_PIN_TTL)),
+                    Err(error) => tracing::warn!(
+                        host = %name,
+                        %error,
+                        "a host with rules did not resolve, so its rules do not cover \
+                         connections made to its addresses"
+                    ),
+                }
+            }
+            pins
+        });
+    }
+
+    /// The hosts and wildcards the endpoint routes are written for.
+    pub fn route_hosts(&self) -> impl Iterator<Item = &str> {
+        self.routes.routes().iter().map(|route| route.host.as_str())
+    }
+
     /// Every name pinned to `host` when it is an address literal, in any
     /// spelling; none for a name. Dialling such an address reaches each of
     /// them, so a caller applying per-name rules must apply theirs too.
@@ -508,6 +555,12 @@ impl EgressGate {
         let ip = canonical_host(host).and_then(|host| host.parse::<IpAddr>().ok());
         self.pins
             .iter()
+            .chain(
+                self.rule_pins
+                    .get()
+                    .into_iter()
+                    .flat_map(|pins| pins.iter()),
+            )
             .filter(move |(name, pin)| {
                 name.parse::<IpAddr>().is_err()
                     && pin
@@ -949,6 +1002,45 @@ mod tests {
             port_lo: port,
             port_hi: port,
         }
+    }
+
+    /// Rule-name pins identify an address and change no verdict.
+    #[test]
+    fn rule_name_pins_are_never_a_grant() {
+        let gate = EgressGate::new(CanonicalEgress::Unrestricted);
+        let private: IpAddr = "10.0.0.7".parse().unwrap();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let live = |_: &str| Ok(vec![public]);
+        gate.pin_rule_names(&["api.ruled.test".to_string()], |_| Ok(vec![private]));
+
+        assert!(!gate.wants_rule_pins());
+        assert_eq!(
+            gate.names_pinned_to("10.0.0.7").collect::<Vec<_>>(),
+            ["api.ruled.test"]
+        );
+        assert!(gate.decide_request("10.0.0.7:443").is_deny());
+        assert!(gate.decide_icmp_request("api.ruled.test").is_deny());
+        assert_eq!(
+            gate.dns_verdict("api.ruled.test", DnsRecordType::A, live),
+            DnsVerdict::Resolved(vec![public])
+        );
+        assert_eq!(
+            gate.decide_request_with("api.ruled.test:443", live),
+            EgressVerdict::Allow {
+                ips: vec![public],
+                port: 443
+            }
+        );
+    }
+
+    #[test]
+    fn an_allow_list_gate_takes_no_rule_pins() {
+        let gate = EgressGate::default_deny();
+        assert!(!gate.wants_rule_pins());
+        gate.pin_rule_names(&["api.ruled.test".to_string()], |name| {
+            panic!("resolved {name}")
+        });
+        assert_eq!(gate.names_pinned_to("192.0.2.1").count(), 0);
     }
 
     /// An address names every pinned name that resolved to it, in any spelling

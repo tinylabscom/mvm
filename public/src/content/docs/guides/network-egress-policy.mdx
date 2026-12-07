@@ -126,12 +126,18 @@ endpoint rules on the port, a bound secret, or a replacement or redaction
 profile. When several names share the address, one such name is enough: connect
 by name.
 
+An unrestricted policy admits any destination and pins none, but the same
+refusal applies to the exact hosts named in its routes, secret bindings and
+replacement or redaction profiles. The host resolves those names the first time
+the workload addresses an IP, not at launch, and keeps the answers for the life
+of the endpoint. Nothing else about unrestricted egress changes.
+
 An IP address you allow-list yourself is refused the same way when such a name
 resolved to it. A bound secret counts on every port, so the address is refused
 even on a port you meant for something else, and there connecting by name is
 refused too for traffic the host cannot read as HTTP.
 
-The check has three limits:
+The check has these limits:
 
 - **A shared address can carry another name's traffic.** A connection by a name
   with no rules, to an address it shares with a ruled name, is relayed without
@@ -139,11 +145,20 @@ The check has three limits:
   `Host` inside it, and that name's method and path rules do not apply. Do not
   rely on a route to restrict a host that shares addresses with another host you
   allow.
-- **Addresses resolved after launch are not pinned.** If a ruled name later
-  resolves to a different address and another grant admits that address, a
-  connection to it is not matched to the name.
-- **An unrestricted policy pins nothing.** On it, a rule written for a name does
-  not apply to a connection made to that name's address.
+- **Later answers are not pinned.** A name is resolved once. If it answers with
+  a different address afterwards, or answers differently to different lookups,
+  and the policy admits that address, a connection to it is not matched to the
+  name.
+- **On an unrestricted policy, wildcards are not covered.** `*.example.com`
+  names nothing the host can resolve, so a connection made to the address of a
+  host it matches is not matched to it.
+- **On an unrestricted policy, a name that does not resolve is not covered.**
+  The run starts, the host logs a warning in the endpoint log, and that name's
+  addresses are treated as any other. (On an allow-list, one unresolvable name
+  turns the whole list into deny-all.)
+- **On an unrestricted policy, UDP is not covered.** The workload addresses a
+  datagram by IP, and one sent to a ruled name's address, HTTP/3 included, is
+  forwarded without that name's rules.
 
 A path the host cannot read unambiguously is refused, not matched: a `.` or
 `..` segment, an empty segment, a backslash, or a percent-encoded `/`, `\` or

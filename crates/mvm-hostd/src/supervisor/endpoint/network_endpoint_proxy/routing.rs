@@ -232,6 +232,50 @@ mod tests {
         assert!(forwarder.seen.lock().unwrap().is_none());
     }
 
+    /// The typed path applies the same refusal under an unrestricted policy.
+    #[tokio::test]
+    async fn a_typed_request_to_a_routed_names_address_is_refused_when_unrestricted() {
+        use mvm_core::substitution_wire::{WireRequest, WireResponse};
+        fn resolve(_: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+            Ok(vec![std::net::Ipv4Addr::new(192, 0, 2, 1).into()])
+        }
+        let routes = RouteSet::new(vec![EgressRoute {
+            id: "api".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            rules: Vec::new(),
+            otherwise: RouteOutcome::Deny,
+            intercept: true,
+        }])
+        .expect("valid route");
+        let gate = mvm_runtime::vmm::egress_gate::EgressGate::from_network_policy(
+            &mvm_contract::policy::network_policy::NetworkPolicy::unrestricted(),
+            &Default::default(),
+            &mvm_core::util::time::utc_now(),
+        )
+        .with_routes(routes);
+        let (service, _ph, forwarder, _dir) =
+            service_with_gate("secret", &["other.test"], Arc::new(gate));
+        let service = Arc::try_unwrap(service)
+            .ok()
+            .expect("the test holds the only service reference")
+            .with_rule_name_resolver(resolve);
+
+        let response = Arc::new(service)
+            .process(WireRequest {
+                method: "GET".into(),
+                url: "https://192.0.2.1/admin".into(),
+                headers: Vec::new(),
+                body_b64: String::new(),
+            })
+            .await;
+        assert!(
+            matches!(&response, WireResponse::Refused { message } if message.contains("connect by that name")),
+            "{response:?}"
+        );
+        assert!(forwarder.seen.lock().unwrap().is_none());
+    }
+
     /// A typed request whose host names no destination (two trailing dots)
     /// is refused before any route, binding or forward leg sees it.
     #[tokio::test]

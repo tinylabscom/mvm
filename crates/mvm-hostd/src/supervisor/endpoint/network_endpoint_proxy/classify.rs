@@ -2,7 +2,10 @@
 //! refused, or can be terminated and substituted, given the admitted secret
 //! bindings and transform policies.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+use mvm_core::policy::network_policy::canonical_host;
 
 use super::SubstitutionService;
 use super::redaction::redaction_active;
@@ -14,6 +17,17 @@ use super::redaction::redaction_active;
 /// an admitted requirement and therefore make opaque relay dishonest.
 fn explicit_default_redaction(action: &mvm_core::policy::RedactionAction) -> bool {
     action.pii.mode.is_some() || !matches!(action.secrets, mvm_core::policy::SecretAction::Block)
+}
+
+/// One upstream lookup of a ruled name.
+pub(crate) type NameResolver = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
+
+/// The endpoint's confined resolver, the one a live unrestricted decision uses.
+pub(crate) fn resolve_rule_name(name: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+    crate::supervisor::datapath::dns_resolver::resolve_hostname_ips(
+        name,
+        std::time::Duration::from_secs(3),
+    )
 }
 
 /// How an opaque TCP flow could be terminated and re-forwarded rather than
@@ -76,6 +90,49 @@ impl SubstitutionService {
             })
     }
 
+    /// The lookups still owed before the address `host` can be matched to a
+    /// ruled name: `None` for a name, an allow-list (pinned at start), a
+    /// policy ruling no exact host, or once they have run. The job blocks.
+    pub(crate) fn pending_rule_pins(&self, host: &str) -> Option<impl FnOnce() + Send + 'static> {
+        let address = canonical_host(host)?.parse::<std::net::IpAddr>().is_ok();
+        if !address || !self.egress_gate.wants_rule_pins() {
+            return None;
+        }
+        let names = self.exact_ruled_names();
+        if names.is_empty() {
+            return None;
+        }
+        let gate = Arc::clone(&self.egress_gate);
+        let resolve = self.rule_name_resolver;
+        Some(move || gate.pin_rule_names(&names, resolve))
+    }
+
+    /// Every exact host name a route, secret binding or transform profile is
+    /// written for. A wildcard names nothing that can be resolved.
+    fn exact_ruled_names(&self) -> Vec<String> {
+        let names: BTreeSet<String> = self
+            .egress_gate
+            .route_hosts()
+            .chain(self.registry.as_map().allowed_hosts())
+            .chain(
+                self.redaction_policy
+                    .profiles
+                    .iter()
+                    .map(|p| p.host.as_str()),
+            )
+            .chain(
+                self.reversible_replacement_policy
+                    .profiles
+                    .iter()
+                    .map(|p| p.host.as_str()),
+            )
+            .filter(|host| !host.contains('*'))
+            .filter_map(canonical_host)
+            .filter(|host| host.parse::<std::net::IpAddr>().is_err())
+            .collect();
+        names.into_iter().collect()
+    }
+
     /// Whether `host` is an address pinned to a name whose own rules apply on
     /// `port`: endpoint rules, a bound secret, or a replacement or redaction
     /// profile. Those are keyed by name and would not be applied to the
@@ -83,6 +140,9 @@ impl SubstitutionService {
     /// which name the guest means.
     pub(crate) fn pinned_name_has_rules(&self, host: &str, port: u16) -> bool {
         use crate::supervisor::endpoint::reversible_replacement::resolve_replacement;
+        if let Some(pin) = self.pending_rule_pins(host) {
+            pin();
+        }
         let replacement_policy = &self.reversible_replacement_policy;
         self.egress_gate.names_pinned_to(host).any(|name| {
             let replacement = resolve_replacement(replacement_policy, name);

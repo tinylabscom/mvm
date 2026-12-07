@@ -48,6 +48,8 @@ mod sign;
 pub mod vsock;
 
 pub use assembly::{FromPlanError, FromPlanInputs};
+#[cfg(test)]
+pub(crate) use classify::NameResolver;
 pub(crate) use classify::{
     PINNED_NAME_REQUIRED_REFUSAL, REASON_PINNED_NAME_REQUIRED, TerminationMode,
 };
@@ -97,6 +99,9 @@ pub struct SubstitutionService {
     /// `host:port` is refused here. Not optional: a VM with no admitted policy
     /// carries a default-deny gate, so no service forwards undecided.
     egress_gate: Arc<mvm_runtime::vmm::egress_gate::EgressGate>,
+    /// Resolves the ruled names an unrestricted gate pins before an address
+    /// dial. A field so tests answer without a network.
+    rule_name_resolver: classify::NameResolver,
     /// Per-VM AI egress metering/budget policy. `None` means AI egress is not
     /// metered and no budget is enforced.
     ai_policy: Option<mvm_contract::policy::network_policy::AiPolicy>,
