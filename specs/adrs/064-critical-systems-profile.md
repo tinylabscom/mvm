@@ -553,13 +553,17 @@ an attempt does not erase an epoch's deadline. Older supervisors cannot read
 a tenant deadline file containing an initial, unsignaled deadline, so mixing
 supervisor versions or downgrading with one present is unsupported.
 
-Expiry fences and reports, and that is all it does. In the workload ledger the
-expired epoch is fenced where the unit holds a standby, which makes no other
-epoch current, and replaced otherwise, or when the ledger will not take the
-fence, which drops the standby. Every gate refuses it from then on, and one
-`liveness.epoch_replaced` entry is written. The fenced guest is left running
-with nothing it sends accepted. No standby is promoted and no successor is
-started: failover does not exist yet.
+In the workload ledger the expired epoch is fenced where the unit holds a
+standby, which makes no other epoch current, and replaced otherwise, or when
+the ledger will not take the fence, which drops the standby. Every gate
+refuses the expired epoch from then on, and a `liveness.epoch_replaced` entry
+is written. After the expiry is audited, the HVF supervisor requests its
+normal teardown via its own run loop; libkrun leaves the fenced guest
+running. If another supervisor finished the report, HVF requires a matching
+signed record in the live audit segment. Missing evidence does not request
+shutdown. A shutdown request is not proof that the original process or its
+helpers exited. No standby is promoted and no successor is started: failover
+does not exist yet.
 
 An older binary cannot read a ledger that records a standby or a fenced unit:
 it refuses every unit, not only that one, until the entry is removed. A host

@@ -41,7 +41,7 @@ impl CaptureRoute {
                             } else {
                                 claimed = true;
                                 stop_authority.transfer(&request.child.child_vm_name, || {
-                                    transfer(&mut owner, &request, &pid_file)
+                                    transfer(&mut owner, &request, &pid_file, stop)
                                 })
                             };
                             match result {
@@ -102,6 +102,7 @@ fn transfer(
     owner: &mut Option<CaptureOwner>,
     request: &CapturePreparation,
     pid_file: &std::path::Path,
+    stop: &'static AtomicBool,
 ) -> Result<super::claimed_child::ClaimedChildBounds> {
     let started = std::time::Instant::now();
     let mark = |phase| {
@@ -138,8 +139,11 @@ fn transfer(
         anyhow::bail!("parent capture finalization incomplete");
     }
     mark("parent_finished");
-    let bounds =
-        super::claimed_child::arm_for_claimed_child_preserving_evidence(&request.child, pid_file)?;
+    let bounds = super::claimed_child::arm_for_claimed_child_preserving_evidence(
+        &request.child,
+        pid_file,
+        stop,
+    )?;
     mark("child_armed");
     Ok(bounds)
 }

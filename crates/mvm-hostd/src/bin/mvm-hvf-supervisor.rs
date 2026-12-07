@@ -1013,8 +1013,9 @@ fn run() -> anyhow::Result<()> {
                 Box::new(timer_inputs.preserving_exit_killer()),
             );
             // The unit's liveness deadline and cell digest, if its topology has them.
-            match mvm_hostd::supervisor::lifecycle::liveness_expiry::arm_for_supervisor(
+            match mvm_hostd::supervisor::lifecycle::liveness_expiry::arm_for_hvf(
                 &timer_inputs,
+                &STOP,
             ) {
                 Ok(liveness) => (guard, liveness),
                 Err(e) => {
