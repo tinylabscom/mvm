@@ -2492,8 +2492,8 @@ mod tests {
         assert!(crate::vm::admission::is_unconfirmed_fork(&dir));
     }
 
-    /// The production teardown stops the Firecracker serving the child's own
-    /// socket. The stand-in is a shell under that name.
+    /// The production teardown stops the Firecracker named by the child's
+    /// socket argument. The stand-in blocks on stdin without spawning children.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_production_stop_ends_an_unconfirmed_firecracker_child() {
@@ -2505,13 +2505,9 @@ mod tests {
         let stand_in = home.path().join("firecracker");
         std::fs::copy("/bin/sh", &stand_in).unwrap();
         let mut child = std::process::Command::new(&stand_in)
-            .args([
-                "-c",
-                "while :; do sleep 1; done",
-                "firecracker",
-                "--api-sock",
-            ])
+            .args(["-c", "read -r line", "firecracker", "--api-sock"])
             .arg(mvm_vmm::fc::fc_api_socket_path(&dir.to_string_lossy()))
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         std::fs::write(
@@ -2519,17 +2515,25 @@ mod tests {
             child.id().to_string(),
         )
         .unwrap();
-        // Reaped as it dies, so its pid stops answering.
-        let waiter = std::thread::spawn(move || child.wait());
-
         let report = production_sweep();
 
+        // The Linux stop path may collect this test-owned child itself.
+        // Observe only after the stop returns; don't race it for the wait.
+        match child.try_wait() {
+            Ok(Some(status)) => assert!(!status.success(), "unexpected child exit: {status}"),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+            Err(error) => panic!("checking fixture exit: {error}"),
+            Ok(None) => {
+                child.kill().expect("stop the still-running fixture");
+                child.wait().expect("reap the still-running fixture");
+                panic!("production sweep left the child running: {report:?}");
+            }
+        }
         assert_eq!(
             report.unacknowledged_fork_stopped,
             ["unrenewed"],
             "{report:?}"
         );
-        waiter.join().unwrap().unwrap();
         assert!(!crate::vm::admission::is_unconfirmed_fork(&dir));
     }
 }
