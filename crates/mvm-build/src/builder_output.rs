@@ -275,10 +275,13 @@ fn verity_pair(rootfs: &Path, dir: &Path) -> Result<Option<VerifiedVerity>, Buil
                     hash_tree: PathBuf::from(hash_tree),
                     roothash,
                 })),
-                _ => Err(output_contract(format!(
-                    "{} is not a 64-hex dm-verity root hash",
-                    roothash_file.display()
-                ))),
+                probed => {
+                    let cause = probed.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+                    Err(output_contract(format!(
+                        "{} is not a 64-hex dm-verity root hash{cause}",
+                        roothash_file.display()
+                    )))
+                }
             }
         }
         (Some(present), None) | (None, Some(present)) => Err(output_contract(format!(
