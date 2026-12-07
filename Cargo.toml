@@ -622,6 +622,10 @@ panic = "abort"
 lto = true
 codegen-units = 1
 
+# Size-only optimization slowed bulk snapshot crypto.
+[profile.release-min.package.mvm-crypto]
+opt-level = 3
+
 # Speed up `cargo test --workspace` by dropping debug info to line tables only.
 # Test binaries don't need full DWARF; we just need clean panic
 # backtraces, which `line-tables-only` preserves.
