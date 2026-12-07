@@ -1483,7 +1483,7 @@ certificate_oidc_issuer = "https://token.actions.githubusercontent.com"
         fs::write(&cve, serde_json::to_vec(&report).expect("json")).expect("v1 sidecar");
         let err =
             resolve(&fixture, true, fake_runtime_materialize).expect_err("cached v1 refuses prod");
-        assert!(format!("{err:#}").contains("schema marker"), "{err:#}");
+        assert!(format!("{err:#}").contains("re-pull the image"), "{err:#}");
         fs::write(&cve, clean).expect("restore clean");
         resolve(&fixture, true, fake_runtime_materialize).expect("clean control still resolves");
     }

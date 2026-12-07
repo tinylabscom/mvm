@@ -378,16 +378,19 @@ fn query_components(inventory: &OsInventory) -> Vec<OsComponent> {
 }
 
 /// The severity token a finding reports: the record's own
-/// `database_specific.severity` when present (normalized, `moderate`
+/// `database_specific.severity` when recognized (normalized, `moderate`
 /// folded to `medium`), else the NVD band of its CVSS v3.x base score,
-/// else `unknown`.
+/// else `unknown`. Unrecognized labels are not valid sidecar severities.
 pub fn classify_severity(vulnerability: &OsvVulnerability) -> String {
     if let Some(severity) = &vulnerability.database_severity {
-        let normalized = severity.to_ascii_lowercase();
-        return match normalized.as_str() {
-            "moderate" => "medium".to_string(),
-            other => other.to_string(),
-        };
+        let normalized = severity.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "moderate" => return "medium".to_string(),
+            "critical" | "high" | "medium" | "low" | "none" | "unknown" => {
+                return normalized;
+            }
+            _ => {}
+        }
     }
     for (kind, vector) in &vulnerability.severity_vectors {
         if kind == "CVSS_V3"
@@ -865,6 +868,32 @@ mod tests {
         };
         assert_eq!(classify_severity(&cvss), "critical");
         assert_eq!(classify_severity(&vuln("X", None)), "unknown");
+    }
+
+    #[test]
+    fn classified_severities_are_valid_sidecar_values() {
+        for (label, expected) in [
+            ("CRITICAL", "critical"),
+            ("high", "high"),
+            ("Moderate", "medium"),
+            ("medium", "medium"),
+            ("low", "low"),
+            ("none", "none"),
+            ("unknown", "unknown"),
+            ("unsupported-label", "unknown"),
+        ] {
+            assert_eq!(
+                classify_severity(&vuln("X", Some(label))),
+                expected,
+                "{label}"
+            );
+        }
+        let mut with_cvss = vuln("X", Some("unsupported-label"));
+        with_cvss.severity_vectors = vec![(
+            "CVSS_V3".to_string(),
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".to_string(),
+        )];
+        assert_eq!(classify_severity(&with_cvss), "critical");
     }
 
     #[test]

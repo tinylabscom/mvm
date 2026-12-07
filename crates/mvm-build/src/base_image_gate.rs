@@ -93,12 +93,10 @@ pub enum BaseImageGateError {
         source: serde_json::Error,
     },
 
-    /// `cve.json` does not carry the base-image scan schema marker, so
-    /// it is not a scan this pipeline produced (an app-deps volume
-    /// sidecar, a hand-written file, or a stub).
+    /// `cve.json` does not carry the current base-image scan schema marker.
     #[error(
-        "base-image CVE scan at {path} does not carry the base-image scan schema marker \
-         (found {found}); it was not produced by the pull-time scan"
+        "base-image CVE scan at {path} does not carry the current base-image scan schema marker \
+         (found {found}); re-pull the image (`mvmctl image pull`) to generate a current scan"
     )]
     ScanSchemaMismatch { path: String, found: String },
 
