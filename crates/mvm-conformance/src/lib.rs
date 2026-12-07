@@ -19,6 +19,8 @@ pub mod sharding;
 pub mod source_commands;
 /// Tells a run's registered standby apart from leaked VM state.
 pub mod standby_audit;
+/// Which CLI verbs the feature files prove to succeed and to fail.
+pub mod verb_coverage;
 /// Stops host processes a scenario left running against a home it owned.
 pub mod vmm_reaper;
 
