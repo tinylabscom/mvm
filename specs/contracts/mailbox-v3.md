@@ -308,8 +308,7 @@ A signed record ends with: signature algorithm (2, value 1), signer key
 identifier (32, the SHA-256 of the public key), signature (64). The signature
 covers `"mvm.mailbox.v3." || record name || 0x00 || the record's bytes from the
 magic through the signer key identifier`. Record names are the lower-case names in the table below,
-with spaces replaced by `-`. Verification uses the bytes as received and the
-strict Ed25519 rules: canonical encodings only, no small-order keys.
+with spaces replaced by `-`. Verification uses the bytes as received and the strict Ed25519 rules: canonical encodings only, no small-order keys. A signature that breaks several rules is refused for the first of these, in order: the signer key identifier is not the SHA-256 of the key, the key is not on the curve, the key encoding is not canonical, the key is of small order, the same three for the signature's R, S is not below the group order, and last the equation does not hold.
 
 A record's **digest** is the SHA-256 of its bytes before the signature
 algorithm field, so no change to a signature changes a record's identity.
