@@ -215,6 +215,9 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"
 ctor = "0.2"
 
 [features]
+# Explicit, debug-only host/guest barrier for the native denied-egress witness.
+# Release builds with this feature are rejected at compile time.
+hvf-denial-witness = []
 # Host admission independently reauthenticates signed application descriptors.
 default = ["manifest-verify"]
 # macOS-only protected caller opt-in; other platforms return Unsupported.

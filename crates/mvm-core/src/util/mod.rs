@@ -1,6 +1,7 @@
 //! Shared utility helpers, including explicit filesystem resource ownership.
 
 pub mod atomic_io;
+pub mod cancel;
 pub mod curl;
 pub mod glob;
 pub mod idle_metrics;

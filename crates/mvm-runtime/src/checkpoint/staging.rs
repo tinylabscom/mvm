@@ -744,11 +744,12 @@ fn sweep_abandoned(store: &CheckpointStore) -> usize {
     reclaim_abandoned(store, false).removed
 }
 
-/// Prefix of the private directory under the store root a `vm_full` restore
-/// opens its blobs into. It lives only as long as the restore call.
+/// Prefix of the private directory under the store root a sealed `vm_full`
+/// checkpoint is opened into while its runtime evidence is verified. It lives
+/// only as long as that call.
 pub(super) const RESTORE_MATERIALIZATION_PREFIX: &str = ".restore-";
 
-/// Remove restore materializations under `store_root` whose owning process
+/// Remove such materializations under `store_root` whose owning process
 /// died before removing them. Returns how many it removed.
 pub(super) fn reclaim_abandoned_restores(store_root: &Path) -> usize {
     crate::private_staging::reclaim_abandoned(store_root, RESTORE_MATERIALIZATION_PREFIX).len()

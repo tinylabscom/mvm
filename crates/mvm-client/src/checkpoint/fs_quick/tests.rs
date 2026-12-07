@@ -188,6 +188,48 @@ fn boot_facade_preserves_materialized_rootfs_and_parent_resource_overrides() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn a_child_booted_after_its_parent_was_quarantined_is_stopped() {
+    let fixture = Fixture::new(Vec::new());
+    let artifact = fixture.materialized_boot().expect("materialized child");
+    let kernel = fixture.home.path().join("kernel");
+    write_private(&kernel, b"mock kernel");
+    mvm_hostd::policy_generation::workload_store::OwnedWorkloadStore::open(fixture.home.path())
+        .unwrap()
+        .commit(
+            &mvm_core::host_interface::workload::WorkloadChange::Quarantine {
+                workload: "parentvm".into(),
+            },
+        )
+        .unwrap();
+
+    let error = match artifact.boot(
+        FsQuickBootSettings {
+            hypervisor: "mock".into(),
+            kernel_path: kernel,
+            cpus: 2,
+            memory_mib: 512,
+        },
+        None,
+    ) {
+        Ok(_) => panic!("the child of a quarantined parent was left running"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("parent is no longer admitted"),
+        "{error}"
+    );
+    assert!(
+        !mvm_runtime::MockBackend::vm_dir("childvm").exists(),
+        "the booted child was stopped"
+    );
+    let chain = std::fs::read_to_string(fixture.home.path().join("audit/local.jsonl")).unwrap();
+    assert_eq!(chain.matches("plan.launched").count(), 0, "{chain}");
+    assert_eq!(chain.matches("plan.failed").count(), 1, "{chain}");
+    assert!(chain.contains("workload-contained"), "{chain}");
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn boot_facade_failure_retains_both_materialized_locations() {
     let fixture = Fixture::new(Vec::new());
     let artifact = fixture.materialized_boot().expect("materialized child");
@@ -1603,5 +1645,30 @@ mod boot_preflight {
         assert!(fixture.service.classify(&fixture.parent.id).is_err());
         assert_eq!(before, snapshot(fixture.home.path()));
         no_child(&fixture);
+    }
+}
+
+#[test]
+fn a_contained_parent_is_not_forked() {
+    use mvm_core::host_interface::workload::WorkloadChange;
+    for change in [
+        WorkloadChange::Quarantine {
+            workload: "parentvm".into(),
+        },
+        WorkloadChange::Replace {
+            workload: "parentvm".into(),
+            from_epoch: mvm_contract::protocol::mailbox::ExecutionEpoch::FIRST,
+        },
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        mvm_hostd::policy_generation::workload_store::OwnedWorkloadStore::open(fixture.home.path())
+            .unwrap()
+            .commit(&change)
+            .unwrap();
+        let expected = match change {
+            WorkloadChange::Quarantine { .. } => "quarantined",
+            _ => "epoch",
+        };
+        fixture.assert_request_refused_unchanged(false, expected);
     }
 }

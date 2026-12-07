@@ -25,8 +25,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
+
 use serde::Serialize;
 
+use crate::vm::admission::UNPUBLISHED_VMM_GRACE;
 use crate::vm::name_registry::{VmNameRegistry, VmRegistration};
 
 /// Options controlling a convergence pass.
@@ -59,6 +62,9 @@ pub enum Drift {
     /// The guest is running on random state it has already used. Stop it and
     /// keep the record paused; its sealed snapshot is untouched.
     UnadmittedResume { name: String },
+    /// A forked child still marked unconfirmed: its fork is running, or
+    /// ended before the child's guest confirmed a reseed.
+    UnacknowledgedFork { name: String },
 }
 
 /// Cheap, side-effect-free observations convergence makes. The real impl
@@ -76,6 +82,11 @@ pub trait RuntimeView {
     /// records. Backends other than Firecracker never have it.
     fn unadmitted_resume(&self, _name: &str) -> bool {
         false
+    }
+    /// Names of the forked children still marked unconfirmed. None of them
+    /// is reported as an orphan.
+    fn unacknowledged_forks(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Basenames of runtime state dirs on disk that have no record in
     /// `known` **and** no live owning process — i.e. true orphans, safe to
@@ -98,6 +109,9 @@ pub trait ReconcileActions {
     /// progress in another process, which owns the outcome, or the state has
     /// changed since it was classified.
     fn stop_unadmitted(&self, name: &str) -> Result<bool, String>;
+    /// Stop the unconfirmed fork child `name` unless a fork still holds it.
+    /// `Ok(true)` only when this stopped a running child.
+    fn stop_unacknowledged_fork(&self, name: &str) -> Result<bool, String>;
 }
 
 /// What a convergence pass observed and did. Serializable for
@@ -114,6 +128,9 @@ pub struct ConvergeReport {
     pub orphan_state_reaped: Vec<String>,
     /// Paused records whose never-admitted resumed guest was stopped.
     pub unadmitted_resume_stopped: Vec<String>,
+    /// Forked children stopped because their fork ended before their guest
+    /// confirmed a reseed.
+    pub unacknowledged_fork_stopped: Vec<String>,
     /// Non-fatal errors. Fail-open: recorded here, never returned, so a
     /// bookkeeping hiccup can't block the command that triggered the sweep.
     pub errors: Vec<String>,
@@ -126,6 +143,7 @@ impl ConvergeReport {
             + self.stale_record_dropped.len()
             + self.orphan_state_reaped.len()
             + self.unadmitted_resume_stopped.len()
+            + self.unacknowledged_fork_stopped.len()
     }
 
     /// No drift healed and no errors — reality already matched the registry.
@@ -139,11 +157,16 @@ impl ConvergeReport {
 /// the injected [`RuntimeView`]. Deterministic order (records sorted by name,
 /// then orphan dirs sorted).
 pub fn classify(registry: &VmNameRegistry, view: &dyn RuntimeView) -> Vec<Drift> {
-    let mut drifts = Vec::new();
+    let mut forks = view.unacknowledged_forks();
+    forks.sort();
+    let mut drifts: Vec<Drift> = forks
+        .iter()
+        .map(|name| Drift::UnacknowledgedFork { name: name.clone() })
+        .collect();
 
     let mut names: Vec<&String> = registry.vms.keys().collect();
     names.sort();
-    for name in names {
+    for name in names.into_iter().filter(|name| !forks.contains(name)) {
         let reg = &registry.vms[name];
         // An intentionally-paused record (sealed snapshot awaiting
         // `mvmctl resume`) has a dead process by design — never reap it.
@@ -230,6 +253,19 @@ pub fn sweep(
                     Err(e) => report
                         .errors
                         .push(format!("stop unadmitted resume {name}: {e}")),
+                }
+            }
+            Drift::UnacknowledgedFork { name } => {
+                if opts.dry_run {
+                    report.unacknowledged_fork_stopped.push(name);
+                    continue;
+                }
+                match actions.stop_unacknowledged_fork(&name) {
+                    Ok(true) => report.unacknowledged_fork_stopped.push(name),
+                    Ok(false) => {}
+                    Err(e) => report
+                        .errors
+                        .push(format!("stop unconfirmed fork {name}: {e}")),
                 }
             }
             Drift::OrphanStateNoRecord { dir } => {
@@ -338,6 +374,10 @@ pub(crate) fn reap_unowned_state_dir_locked(state_dir: &Path) -> Result<bool, St
     if state_dir_has_live_process(state_dir) {
         return Ok(false);
     }
+    // A fork's mark may cover a VMM that has not published its pid, and
+    // removing the dir would lose the only record of it. Retiring it refuses
+    // that.
+    crate::vm::admission::retire_stale_fork_mark(state_dir).map_err(|e| format!("{e:#}"))?;
     remove_runtime_dirs(state_dir).map(|()| true)
 }
 
@@ -515,6 +555,16 @@ impl RuntimeView for FsRuntimeView {
     fn process_alive(&self, reg: &VmRegistration) -> bool {
         state_dir_has_live_process(Path::new(&reg.vm_dir))
     }
+    fn unacknowledged_forks(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.vms_root) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| crate::vm::admission::is_unconfirmed_fork(&entry.path()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    }
     fn unadmitted_resume(&self, name: &str) -> bool {
         // The markers live in the machine's state directory, derived from its
         // name. The record's `vm_dir` is not used: some registrations leave it
@@ -545,6 +595,7 @@ impl RuntimeView for FsRuntimeView {
             // good and holds a decrypted memory image.
             if known.contains(name)
                 || standbys.contains(name)
+                || crate::vm::admission::is_unconfirmed_fork(&path)
                 || (state_dir_has_live_process(&path) && preloaded_child_owner(&path).is_none())
             {
                 continue;
@@ -553,6 +604,32 @@ impl RuntimeView for FsRuntimeView {
         }
         out
     }
+}
+
+/// Stop the fork child `name` on the backend `hypervisor` without asking its
+/// guest anything. A child with no live process is already stopped.
+pub fn abort_fork_child(name: &str, hypervisor: &str) -> anyhow::Result<()> {
+    let id = mvm_core::vm_backend::VmId(name.to_string());
+    match crate::AnyBackend::from_hypervisor(hypervisor).abort_start(&id) {
+        Err(error) if state_dir_has_live_process(&mvm_core::config::vm_state_dir(name)) => {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The production teardown of an unconfirmed fork child in `state_dir`.
+fn stop_fork_child_in(state_dir: &Path) -> anyhow::Result<()> {
+    let name = state_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("{} names no machine", state_dir.display()))?;
+    let hypervisor = if state_dir.join(crate::vm::admission::PID_FILE).exists() {
+        "firecracker"
+    } else {
+        "hvf"
+    };
+    abort_fork_child(name, hypervisor)
 }
 
 /// Stops a machine's Firecracker given its state directory.
@@ -575,6 +652,7 @@ pub struct FsReconcileActions {
     /// machine's resume lock. `None` skips that re-read.
     registry_path: Option<PathBuf>,
     stop_vmm: StopVmm,
+    stop_fork: StopVmm,
     /// The standby pool a preloaded child's marker is checked against. `None`
     /// keeps every live preloaded child.
     standby_pool: Option<PathBuf>,
@@ -592,6 +670,7 @@ impl FsReconcileActions {
             instances_root,
             registry_path: None,
             stop_vmm: stop_firecracker_in,
+            stop_fork: stop_fork_child_in,
             standby_pool: None,
         }
     }
@@ -612,6 +691,13 @@ impl FsReconcileActions {
     /// Stop Firecracker with `stop_vmm` instead of the real teardown.
     pub fn with_stop_vmm(mut self, stop_vmm: StopVmm) -> Self {
         self.stop_vmm = stop_vmm;
+        self
+    }
+
+    /// Stop an unconfirmed fork child with `stop_fork` instead of the real
+    /// teardown.
+    pub fn with_stop_fork(mut self, stop_fork: StopVmm) -> Self {
+        self.stop_fork = stop_fork;
         self
     }
 
@@ -659,6 +745,40 @@ impl ReconcileActions for FsReconcileActions {
         }
         (self.stop_vmm)(&state_dir).map_err(|e| format!("{e:#}"))?;
         Ok(true)
+    }
+    fn stop_unacknowledged_fork(&self, name: &str) -> Result<bool, String> {
+        use crate::vm::admission::{UNACKNOWLEDGED_FORK_MARKER, clear_unacknowledged_fork};
+        // A running fork holds this lock until its child is confirmed or
+        // stopped.
+        let instance_dir = self.instances_root.join(name);
+        let Some(_fork) = crate::vm::instance_snapshot::try_lock_resume_in(&instance_dir)
+            .map_err(|e| format!("{e:#}"))?
+        else {
+            return Ok(false);
+        };
+        let state_dir = self.vms_root.join(name);
+        // Liveness first: a launch retires the mark before it starts a VMM, so
+        // a mark still there afterwards belongs to whatever was seen running.
+        let running = state_dir_has_live_process(&state_dir);
+        let Ok(marked) = std::fs::metadata(state_dir.join(UNACKNOWLEDGED_FORK_MARKER)) else {
+            return Ok(false);
+        };
+        if running {
+            (self.stop_fork)(&state_dir).map_err(|e| format!("{e:#}"))?;
+            if state_dir_has_live_process(&state_dir) {
+                return Err("the child is still running after its stop".to_string());
+            }
+        } else if marked
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_none_or(|age| age < UNPUBLISHED_VMM_GRACE)
+        {
+            return Ok(false);
+        }
+        crate::checkpoint::remove_saved_machine_state(&state_dir);
+        clear_unacknowledged_fork(&state_dir).map_err(|e| format!("{e:#}"))?;
+        Ok(running)
     }
 }
 
@@ -856,6 +976,13 @@ fn emit_audit(report: &ConvergeReport) {
     }
     for dir in &report.orphan_state_reaped {
         mvm_core::audit_emit!(RegistryReconcile, vm: dir.as_str(), "action=orphan_state_no_record");
+    }
+    for name in &report.unacknowledged_fork_stopped {
+        mvm_core::audit_emit!(
+            ResumeRefused,
+            vm: name.as_str(),
+            "stopped a forked child whose fork ended before its guest confirmed a reseed"
+        );
     }
     for name in &report.unadmitted_resume_stopped {
         mvm_core::audit_emit!(
@@ -1070,6 +1197,9 @@ mod tests {
             self.on_disk.borrow_mut().remove(dir);
             self.reaped.borrow_mut().push(dir.to_string());
             Ok(true)
+        }
+        fn stop_unacknowledged_fork(&self, _name: &str) -> Result<bool, String> {
+            Ok(false)
         }
         fn stop_unadmitted(&self, name: &str) -> Result<bool, String> {
             if self.resuming.contains(name) {
@@ -1572,6 +1702,23 @@ mod tests {
 
         assert!(!actions.reap_orphan("restoring").unwrap());
         assert!(root.join("restoring").exists(), "the restore keeps its dir");
+    }
+
+    /// Every launch reaps a name before it asks whether the name is free, so
+    /// the reap itself has to leave a fork child that may still be starting.
+    #[test]
+    fn reap_keeps_a_dir_whose_young_fork_mark_may_cover_a_starting_vmm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vms").join("young");
+        crate::vm::admission::record_unacknowledged_fork(&dir).unwrap();
+        std::fs::write(dir.join("mem.bin"), b"parent memory").unwrap();
+        let error = reap_unowned_state_dir_locked(&dir).expect_err("may still be starting");
+        assert!(error.contains("may still be starting"), "{error}");
+        assert!(crate::vm::admission::is_unconfirmed_fork(&dir));
+        assert!(dir.join("mem.bin").exists());
+        crate::vm::admission::record_returned_fork_restore(&dir).unwrap();
+        assert_eq!(reap_unowned_state_dir_locked(&dir), Ok(true));
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -2213,5 +2360,180 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A forked child's state dir, marked unconfirmed, with a live process
+    /// when `live`.
+    fn unconfirmed_fork(vms_root: &Path, name: &str, live: bool) -> PathBuf {
+        make_state_dir(vms_root, name, live.then(|| std::process::id() as i32));
+        let dir = vms_root.join(name);
+        crate::vm::admission::record_unacknowledged_fork(&dir).unwrap();
+        dir
+    }
+
+    fn fake_stop_fork(state_dir: &Path) -> anyhow::Result<()> {
+        std::fs::remove_file(state_dir.join("libkrun.pid"))?;
+        std::fs::write(state_dir.join("stopped"), b"")?;
+        Ok(())
+    }
+
+    fn sweep_forks(home: &Path) -> ConvergeReport {
+        let vms_root = home.join("vms");
+        sweep(
+            &mut VmNameRegistry::default(),
+            &FsRuntimeView::new(&vms_root),
+            &FsReconcileActions::new(&vms_root).with_stop_fork(fake_stop_fork),
+            &ConvergeOpts::default(),
+        )
+    }
+
+    #[test]
+    fn a_fork_child_left_unconfirmed_is_stopped_once_no_fork_holds_it() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = crate::vm::admission::UNACKNOWLEDGED_FORK_MARKER;
+        let dir = unconfirmed_fork(&home.path().join("vms"), "child", true);
+        let instance = mvm_core::config::instances_root_at(home.path()).join("child");
+
+        let forking = crate::vm::instance_snapshot::try_lock_resume_in(&instance)
+            .unwrap()
+            .expect("the fork holds its child");
+        let report = sweep_forks(home.path());
+        assert!(report.unacknowledged_fork_stopped.is_empty(), "{report:?}");
+        assert!(!dir.join("stopped").exists() && dir.join(marker).exists());
+
+        std::fs::write(dir.join("mem.bin"), b"parent memory").unwrap();
+        drop(forking);
+        let report = sweep_forks(home.path());
+        assert_eq!(report.unacknowledged_fork_stopped, ["child"], "{report:?}");
+        assert!(dir.join("stopped").exists() && !dir.join(marker).exists());
+        assert!(
+            !dir.join("mem.bin").exists(),
+            "its saved memory goes with it"
+        );
+    }
+
+    /// A forking process can die before the VMM it started publishes a pid.
+    #[test]
+    fn an_unconfirmed_fork_with_no_pid_yet_is_kept_until_the_grace_passes() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = crate::vm::admission::UNACKNOWLEDGED_FORK_MARKER;
+        let dir = unconfirmed_fork(&home.path().join("vms"), "early", false);
+
+        let report = sweep_forks(home.path());
+        assert!(report.orphan_state_reaped.is_empty(), "{report:?}");
+        assert!(dir.join(marker).exists(), "a late pid is still caught");
+
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(marker))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * UNPUBLISHED_VMM_GRACE)
+            .unwrap();
+        sweep_forks(home.path());
+        let report = sweep_forks(home.path());
+        assert!(
+            !dir.exists(),
+            "then the dir is an ordinary orphan: {report:?}"
+        );
+    }
+
+    /// A sweep that stops unconfirmed forks with the production teardown, in
+    /// this process's own mvm home.
+    fn production_sweep() -> ConvergeReport {
+        let vms_root = mvm_core::config::vms_dir();
+        sweep(
+            &mut VmNameRegistry::default(),
+            &FsRuntimeView::new(&vms_root),
+            &FsReconcileActions::new(&vms_root),
+            &ConvergeOpts::default(),
+        )
+    }
+
+    #[test]
+    fn the_production_abort_of_a_child_that_is_not_there_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        for hypervisor in ["hvf", "firecracker"] {
+            abort_fork_child("never-started", hypervisor).expect(hypervisor);
+        }
+    }
+
+    /// A pid file naming some other live process is not evidence of a stop:
+    /// the production teardown reports it, keeps the mark and signals nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_production_stop_reports_a_child_it_cannot_confirm_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let dir = mvm_core::config::vm_state_dir("unreachable");
+        crate::vm::admission::record_unacknowledged_fork(&dir).unwrap();
+        let mut bystander = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.join("hvf.pid"), bystander.id().to_string()).unwrap();
+
+        let report = production_sweep();
+
+        let still_running = bystander.try_wait().unwrap().is_none();
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+        assert!(report.unacknowledged_fork_stopped.is_empty(), "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("unreachable")),
+            "{report:?}"
+        );
+        assert!(still_running, "nothing was signalled");
+        assert!(crate::vm::admission::is_unconfirmed_fork(&dir));
+    }
+
+    /// The production teardown stops the Firecracker named by the child's
+    /// socket argument. The stand-in blocks on stdin without spawning children.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_production_stop_ends_an_unconfirmed_firecracker_child() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let dir = mvm_core::config::vm_state_dir("unrenewed");
+        crate::vm::admission::record_unacknowledged_fork(&dir).unwrap();
+        let stand_in = home.path().join("firecracker");
+        std::fs::copy("/bin/sh", &stand_in).unwrap();
+        let mut child = std::process::Command::new(&stand_in)
+            .args(["-c", "read -r line", "firecracker", "--api-sock"])
+            .arg(mvm_vmm::fc::fc_api_socket_path(&dir.to_string_lossy()))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            dir.join(crate::vm::admission::PID_FILE),
+            child.id().to_string(),
+        )
+        .unwrap();
+        let report = production_sweep();
+
+        // The Linux stop path may collect this test-owned child itself.
+        // Observe only after the stop returns; don't race it for the wait.
+        match child.try_wait() {
+            Ok(Some(status)) => assert!(!status.success(), "unexpected child exit: {status}"),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+            Err(error) => panic!("checking fixture exit: {error}"),
+            Ok(None) => {
+                child.kill().expect("stop the still-running fixture");
+                child.wait().expect("reap the still-running fixture");
+                panic!("production sweep left the child running: {report:?}");
+            }
+        }
+        assert_eq!(
+            report.unacknowledged_fork_stopped,
+            ["unrenewed"],
+            "{report:?}"
+        );
+        assert!(!crate::vm::admission::is_unconfirmed_fork(&dir));
     }
 }

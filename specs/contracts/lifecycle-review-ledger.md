@@ -518,12 +518,12 @@ runtime/backend implementations. A cold-tier durable-session resume stages a
 retained filesystem into a fresh boot under a newly signed plan; it is not a
 same-identity restore exception.
 
-Same identity has exactly two owners. `mvmctl vm checkpoint restore` enters the
-client facade and then one runtime vm_full transaction. One authenticated
-metadata value selects the target identity, backend restorer, content, tenant
-and retained-runtime checks, so a catalog replacement cannot mix generations.
-Sealed instance resume enters `verify_and_resume*` and its guarded no-NIC
-load/resume implementation. Neither path is forced through fresh admission.
+Same identity has one owner that runs a guest. Sealed instance resume enters
+`verify_and_resume*` and its guarded no-NIC load/resume implementation, and is
+not forced through fresh admission. `mvmctl vm checkpoint restore` still enters
+the client facade and the runtime's restore owner, which refuses every caller:
+the vm_full same-identity transaction behind it was removed, and restore will
+return as a boot origin of the admitted launch path.
 
 The generic public client prepared-start functions and raw checkpoint restore
 reexports are removed. Full-VM fresh-child dispatch accepts only the concrete

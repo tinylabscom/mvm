@@ -51,6 +51,15 @@ use mvm_agentd::vsock::{
     GuestRequest, GuestResponse, ProcResult, ProcWaitEvent, protocol_hello_response,
 };
 
+/// How a restored mock guest is dialled, and what it says about its reseed.
+#[derive(Debug, Clone, Copy)]
+pub enum MockRenewal {
+    /// Behind a vsock multiplexer: each connection names its port first.
+    MultiplexedSocket { reseeds: bool },
+    /// On a socket of its own per port.
+    PortSocket { reseeds: bool },
+}
+
 /// How long the accept loop waits between shutdown-flag checks.
 /// Short enough that `MockGuestAgent::stop()` returns promptly,
 /// long enough to keep idle CPU near zero.
@@ -101,10 +110,20 @@ impl MockGuestAgent {
     }
 
     fn start_with_host_key(vm_dir: &Path, host_key: VerifyingKey) -> Result<Self> {
-        let runtime_dir = vm_dir.join("runtime");
-        std::fs::create_dir_all(&runtime_dir)
-            .with_context(|| format!("creating runtime dir at {}", runtime_dir.display()))?;
-        let socket_path = runtime_dir.join("v.sock");
+        Self::listen(&vm_dir.join("runtime/v.sock"), host_key, None)
+    }
+
+    fn listen(
+        socket_path: &Path,
+        host_key: VerifyingKey,
+        renewal: Option<MockRenewal>,
+    ) -> Result<Self> {
+        let socket_dir = socket_path
+            .parent()
+            .context("mock agent socket has no directory")?;
+        std::fs::create_dir_all(socket_dir)
+            .with_context(|| format!("creating {}", socket_dir.display()))?;
+        let socket_path = socket_path.to_path_buf();
         // Stale socket from a previous run would make `bind` fail
         // with EADDRINUSE. Best-effort removal.
         let _ = std::fs::remove_file(&socket_path);
@@ -120,11 +139,16 @@ impl MockGuestAgent {
         let next_token_clone = Arc::clone(&next_token);
 
         let thread = std::thread::Builder::new()
-            .name(format!(
-                "mock-guest-agent-{}",
-                vm_dir.file_name().and_then(|s| s.to_str()).unwrap_or("vm")
-            ))
-            .spawn(move || run_accept_loop(listener, shutdown_clone, next_token_clone, host_key))
+            .name("mock-guest-agent".to_string())
+            .spawn(move || {
+                run_accept_loop(
+                    listener,
+                    shutdown_clone,
+                    next_token_clone,
+                    host_key,
+                    renewal,
+                )
+            })
             .with_context(|| "spawning mock guest-agent thread")?;
 
         Ok(Self {
@@ -132,6 +156,14 @@ impl MockGuestAgent {
             shutdown,
             thread: Some(thread),
         })
+    }
+
+    /// Start an agent on `socket_path` that also answers `PostRestore`, as a
+    /// restored guest does, trusting this process's host signer.
+    pub fn start_restored(socket_path: &Path, renewal: MockRenewal) -> Result<Self> {
+        let signer = mvm_core::config::mvm_keys_dir().join("host-signer.ed25519");
+        let host_key = SigningKey::from_bytes(&load_host_signer(&signer)?).verifying_key();
+        Self::listen(socket_path, host_key, Some(renewal))
     }
 
     /// Path of the Unix socket the agent is listening on.
@@ -207,6 +239,7 @@ fn run_accept_loop(
     shutdown: Arc<AtomicBool>,
     next_token: Arc<AtomicU64>,
     host_key: VerifyingKey,
+    renewal: Option<MockRenewal>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -229,7 +262,7 @@ fn run_accept_loop(
                 // unbounded spawn is fine at this scale.
                 let _ = std::thread::Builder::new()
                     .name("mock-guest-agent-worker".to_string())
-                    .spawn(move || handle_connection(stream, token_counter, host_key));
+                    .spawn(move || handle_connection(stream, token_counter, host_key, renewal));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(POLL_INTERVAL);
@@ -246,24 +279,31 @@ fn run_accept_loop(
 /// Handle one client connection: CONNECT handshake, then one
 /// request/response cycle, then close. Matches the host-side
 /// `connect_to_port` + `send_request` shape.
-fn handle_connection(mut stream: UnixStream, next_token: Arc<AtomicU64>, host_key: VerifyingKey) {
-    // Read the CONNECT line one byte at a time. A `BufReader` would
-    // be more idiomatic but it pre-buffers from the underlying
-    // stream, which means it can swallow the length-prefix bytes
-    // the client immediately writes after `CONNECT <port>\n`. The
-    // byte-by-byte loop guarantees the next read on `stream`
-    // starts exactly at the length-prefix.
-    let connect_line = match read_line_byte_by_byte(&mut stream) {
-        Some(line) => line,
-        None => return,
-    };
-    let port = parse_connect_line(&connect_line).unwrap_or(0);
+fn handle_connection(
+    mut stream: UnixStream,
+    next_token: Arc<AtomicU64>,
+    host_key: VerifyingKey,
+    renewal: Option<MockRenewal>,
+) {
+    if !matches!(renewal, Some(MockRenewal::PortSocket { .. })) {
+        // Read the CONNECT line one byte at a time. A `BufReader` would
+        // be more idiomatic but it pre-buffers from the underlying
+        // stream, which means it can swallow the length-prefix bytes
+        // the client immediately writes after `CONNECT <port>\n`. The
+        // byte-by-byte loop guarantees the next read on `stream`
+        // starts exactly at the length-prefix.
+        let connect_line = match read_line_byte_by_byte(&mut stream) {
+            Some(line) => line,
+            None => return,
+        };
+        let port = parse_connect_line(&connect_line).unwrap_or(0);
 
-    if writeln!(stream, "OK {}", port).is_err() {
-        return;
-    }
-    if stream.flush().is_err() {
-        return;
+        if writeln!(stream, "OK {}", port).is_err() {
+            return;
+        }
+        if stream.flush().is_err() {
+            return;
+        }
     }
 
     let guest_key = SigningKey::from_bytes(&[9u8; 32]);
@@ -283,7 +323,25 @@ fn handle_connection(mut stream: UnixStream, next_token: Arc<AtomicU64>, host_ke
             Err(_) => return,
         };
 
-        let resp = dispatch(req, &next_token);
+        let resp = match (req, renewal) {
+            (
+                GuestRequest::PostRestore { .. },
+                Some(
+                    MockRenewal::MultiplexedSocket { reseeds }
+                    | MockRenewal::PortSocket { reseeds },
+                ),
+            ) => GuestResponse::PostRestoreAck {
+                success: true,
+                detail: None,
+                reseeded: reseeds,
+                clock_resynced: true,
+                reseed_shortfall: None,
+                seccomp_tier: None,
+                volumes_mounted: None,
+            },
+            (GuestRequest::Ping, Some(_)) => GuestResponse::Pong,
+            (req, _) => dispatch(req, &next_token),
+        };
         if session.write(&mut stream, &resp).is_err() {
             return;
         }

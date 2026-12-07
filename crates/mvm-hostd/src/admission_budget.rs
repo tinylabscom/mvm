@@ -83,8 +83,7 @@ pub fn record_charge(vm_name: &str, charge: MachineCharge) -> Result<()> {
 /// The bytes are synced before the rename, so a write error still fails the
 /// start and a crash never leaves a torn record. The directory is not synced:
 /// a host crash that loses the new name also ends the machine it describes,
-/// and every launch writes a fresh record. A same-identity checkpoint restore
-/// writes none, so it relies on what its earlier run left.
+/// and every launch writes a fresh record.
 ///
 /// # Errors
 ///

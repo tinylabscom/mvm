@@ -1087,6 +1087,7 @@ fn derived_keys_serve_the_guest_port_and_queue_what_the_guest_sent() {
     use mvm_hostd::mailbox_launch::{
         LAUNCH_LIMITS, ServePaths, authority_key_for, derive_launch_keys, serve_derived,
     };
+    use mvm_hostd::mailbox_service::UnitGate;
     use std::os::unix::net::UnixListener;
 
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -1116,7 +1117,7 @@ fn derived_keys_serve_the_guest_port_and_queue_what_the_guest_sent() {
             route: mvm_core::vm_backend::HostDialRoute::PortSocket(dir.path().join("port.sock")),
         },
         LAUNCH_LIMITS,
-        grant.epoch,
+        UnitGate::bind(dir.path(), "guest").unwrap(),
     );
     assert_eq!(guest.join().unwrap(), Ok(()));
     let received = (0..100).find_map(|_| {
@@ -1133,6 +1134,7 @@ fn a_running_guest_submits_again_after_its_first_message_was_consumed() {
     use mvm_hostd::mailbox_launch::{
         LAUNCH_LIMITS, ServePaths, authority_key_for, derive_launch_keys, serve_derived,
     };
+    use mvm_hostd::mailbox_service::UnitGate;
     use std::os::unix::net::UnixListener;
 
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -1169,7 +1171,7 @@ fn a_running_guest_submits_again_after_its_first_message_was_consumed() {
             route: mvm_core::vm_backend::HostDialRoute::PortSocket(dir.path().join("port.sock")),
         },
         LAUNCH_LIMITS,
-        grant.epoch,
+        UnitGate::bind(dir.path(), "guest").unwrap(),
     );
     let receive = || {
         (0..100)

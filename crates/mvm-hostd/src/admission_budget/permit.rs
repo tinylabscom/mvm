@@ -841,7 +841,9 @@ fn may_be_live(directory: &Path, name: &str) -> bool {
         .filter_map(|path| path.symlink_metadata().ok().map(|meta| (path, meta)))
         .collect();
     if markers.is_empty() {
-        return false;
+        // A fork whose launcher could not be confirmed gone keeps its mark
+        // young, and its charge with it.
+        return mvm_runtime::vm::admission::unpublished_fork_may_start(directory);
     }
     let unreadable = |error: &dyn std::fmt::Display| {
         super::warn_once(

@@ -1,7 +1,8 @@
 Feature: HVF save/restore for checkpoint and fork
 
   The in-house HVF VMM can freeze a running machine into a checkpoint and bring
-  one back — as a same-identity restore or as a fresh forked child. A checkpoint
+  one back as a fresh forked child; restore into the original machine is refused
+  for now. A checkpoint
   is a lineage record that later admissions trust, so the properties that matter
   are not "does it boot" but "what does it refuse, and what does the restored
   machine come up holding".
@@ -20,19 +21,23 @@ Feature: HVF save/restore for checkpoint and fork
     Then every per-VM path in the restored config points at the child's own state directory
     And the restored config reads its rootfs from the child's own clone
 
-  Scenario: an HVF checkpoint edited after it was audited cannot be restored
+  Scenario: an HVF checkpoint edited after it was audited cannot be loaded
     Given an audited HVF vm_full checkpoint
     When the sealed record is edited after it was audited
-    Then restoring the checkpoint is refused before the VMM is started
+    Then loading the checkpoint is refused before the VMM is started
 
-  Scenario: an HVF checkpoint that was never audited cannot be restored
+  Scenario: an HVF checkpoint that was never audited cannot be loaded
     Given an HVF vm_full checkpoint that no signed audit entry covers
-    Then restoring the checkpoint is refused before the VMM is started
+    Then loading the checkpoint is refused before the VMM is started
 
   Scenario: a checkpoint from a removed backend is refused rather than guessed
     Given a vm_full checkpoint carrying a launch config but no machine-state blob
     Then its origin is reported as a removed backend
-    And restoring the checkpoint is refused before the VMM is started
+    And loading the checkpoint is refused before the VMM is started
+
+  Scenario: an audited HVF checkpoint is not restored into its original machine
+    Given an audited HVF vm_full checkpoint
+    Then restoring it into its original machine is refused in favour of a fork
 
   Scenario: an HVF checkpoint is classified by the machine state it carries
     Given an audited HVF vm_full checkpoint

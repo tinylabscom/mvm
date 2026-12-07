@@ -202,6 +202,7 @@ jobs:
             -p mvm-runtime -p mvm-client -p mvm-cli -p mvm-vmm \
             -p mvm-fs -p mvm-build
           cargo nextest run -p mvmctl --features test-support --test audit_emissions_live
+          cargo nextest run -p mvm-hostd --features test-support --test mission_demo
 
       # These independent feature suites used to extend the main feature lane
       # by about seven minutes. This runner already has the stable toolchain,

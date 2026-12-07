@@ -171,9 +171,8 @@ pub(in crate::commands) struct ForkBatchJson<'a> {
 /// User-facing `machine restore`: branch an existing vm_full checkpoint into a
 /// fresh child VM with a new identity.
 ///
-/// Unlike `vm checkpoint restore`, this does not resume the same identity; it
-/// treats the checkpoint as an immutable parent and admits a new claim-8 plan
-/// for the child.
+/// The checkpoint is an immutable parent: the child is a new identity with a
+/// new claim-8 plan of its own.
 pub(in crate::commands) fn restore_machine(input: RestoreMachineInput) -> Result<()> {
     let checkpoint = crate::commands::vm::checkpoint::validated_checkpoint_id(&input.checkpoint_id)
         .with_context(|| format!("invalid checkpoint id {:?}", input.checkpoint_id))?;

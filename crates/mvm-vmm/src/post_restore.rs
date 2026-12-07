@@ -243,9 +243,12 @@ pub fn signal_post_restore<S: PostRestoreSignal + ?Sized>(
     signal: &S,
     ready_timeout: Duration,
 ) -> Result<PostRestoreOutcome> {
-    match wait_for_primed_polling(ready_timeout, POST_RESTORE_PROBE_INTERVAL, || {
-        signal.probe_ready(vm_name)
-    }) {
+    let ready = wait_for_primed_polling(ready_timeout, POST_RESTORE_PROBE_INTERVAL, || {
+        mvm_core::util::cancel::requested().is_some() || signal.probe_ready(vm_name)
+    });
+    // A caller that was interrupted sends nothing more to the guest.
+    mvm_core::util::cancel::check()?;
+    match ready {
         PrimedOutcome::TimedOut => {
             bail!(
                 "VM {vm_name} guest agent did not become reachable within {ready_timeout:?} \
@@ -565,6 +568,21 @@ mod tests {
     #[test]
     fn an_off_contract_answer_is_not_an_outcome() {
         assert!(outcome_from_response(mvm_agentd::vsock::GuestResponse::Pong).is_err());
+    }
+
+    #[test]
+    fn signal_post_restore_sends_nothing_once_interrupted() {
+        let signal = MockSignalCount {
+            calls: std::cell::RefCell::new(0),
+            ready_after: 0,
+            outcome: Err(anyhow::anyhow!("sent")),
+            probe_delay: Duration::ZERO,
+        };
+        let _owner = mvm_core::util::cancel::own();
+        mvm_core::util::cancel::requester()(2);
+        let error = signal_post_restore("vm-1", &signal, Duration::from_secs(5)).unwrap_err();
+        assert!(error.is::<mvm_core::util::cancel::Cancelled>(), "{error:#}");
+        assert_eq!(*signal.calls.borrow(), 0, "nothing reached the guest");
     }
 
     #[test]

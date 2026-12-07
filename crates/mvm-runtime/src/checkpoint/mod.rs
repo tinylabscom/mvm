@@ -145,6 +145,12 @@ impl CheckpointStore {
         mvm_core::private_fs::create_owned_private_dir(self.dir_for(&meta.id))
             .context("preparing private checkpoint record directory")?;
         let path = self.meta_path(&meta.id);
+        // The record may be what creates its checkpoint's directory, which the
+        // fork preflight requires to be private.
+        if let Some(directory) = path.parent() {
+            mvm_core::config::create_private_dir(directory)
+                .with_context(|| format!("creating {}", directory.display()))?;
+        }
         mvm_core::atomic_io::atomic_write_durable(&path, &json)
             .with_context(|| format!("writing {}", path.display()))?;
         // The record may have created its checkpoint's directory; make that
@@ -389,6 +395,69 @@ pub struct ForkStopUncertain {
 
 type ForkStopCallback<'a> = dyn Fn(&str) -> Result<()> + 'a;
 
+/// The files a full-VM restore puts in a child's state dir that hold the
+/// parent's memory and device state, under either backend's names.
+const SAVED_MACHINE_FILES: [&str; 4] = [
+    mvm_core::checkpoint::MEMORY_BLOB,
+    mvm_core::checkpoint::HVF_FRAME_BLOB,
+    mvm_core::crypto::snapshot_hmac::MEM_FILENAME,
+    mvm_core::crypto::snapshot_hmac::VMSTATE_FILENAME,
+];
+
+/// Remove the parent's saved memory and device state from the state dir of a
+/// fork child that failed. Logs, records and disks stay as evidence.
+pub fn remove_saved_machine_state(child_dir: &Path) {
+    // A blob still being opened when the forking process died is partial
+    // plaintext of the same state, and no destructor removed it.
+    let opening = std::fs::read_dir(child_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(sealed::OPENING_PREFIX)
+        })
+        .map(|entry| entry.path());
+    remove_files(opening);
+    remove_files(SAVED_MACHINE_FILES.iter().map(|name| child_dir.join(name)));
+}
+
+fn remove_files(paths: impl IntoIterator<Item = PathBuf>) {
+    for path in paths {
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error,
+                "could not remove saved machine state a failed fork left");
+        }
+    }
+}
+
+/// Removes, unless disarmed, the saved state in a fork child's state dir. A file
+/// already there under one of those names is rewritten with the parent's state,
+/// so it goes too.
+struct SavedStateOfFailedFork(Option<PathBuf>);
+
+impl SavedStateOfFailedFork {
+    fn in_dir(child_dir: &Path) -> Self {
+        Self(Some(child_dir.to_path_buf()))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SavedStateOfFailedFork {
+    fn drop(&mut self) {
+        if let Some(child_dir) = self.0.take() {
+            remove_saved_machine_state(&child_dir);
+        }
+    }
+}
+
 /// Fork after pre-admission verification of the authenticated parent, binding
 /// the child's admitted image to the same checked checkpoint and stopping it
 /// if metadata commit fails after the VMM has already started.
@@ -489,6 +558,7 @@ fn fork_vm_full_with_verified_runtime(
 
     // Clone the captured triple into the child's state dir, then boot the child
     // from its OWN copies — never the parent's live blobs.
+    let saved_state = SavedStateOfFailedFork::in_dir(&params.dest_dir);
     let materialized = materialize_checkpoint_manifest(store, &parent, &params.dest_dir)?;
 
     // A fork branches a new VM identity, so it must never boot on the parent's
@@ -563,6 +633,7 @@ fn fork_vm_full_with_verified_runtime(
         }
         return Err(error);
     }
+    saved_state.keep();
     Ok(child)
 }
 
@@ -1045,193 +1116,21 @@ fn validate_step_lineage(
     Ok(())
 }
 
-/// Restores a vm_full checkpoint's saved state into a target VM, abstracted so
-/// the orchestration is testable without a live hypervisor.
-pub trait VmFullRestore {
-    /// Materialize `rootfs_src` onto the target VM's rootfs, then restore the
-    /// machine `memory` + `machine_id`, and resume. The target must already be
-    /// stopped — callers must ensure no live supervisor is racing the rootfs.
-    ///
-    /// `config_src`, when present, is the launch config persisted in the
-    /// checkpoint; the backend rebuilds the target state dir from it (every stop
-    /// reaps the live one). `None` for legacy checkpoints — fall through to the
-    /// existing live-state-dir behavior.
-    ///
-    /// `content` is the checkpoint's manifest, already verified against the
-    /// signed chain.
-    fn restore(
-        &self,
-        target_vm: &str,
-        rootfs_src: &Path,
-        memory: &Path,
-        machine_id: &Path,
-        config_src: Option<&Path>,
-        content: &[ContentBlob],
-    ) -> Result<()>;
-
-    /// Blobs this restorer verifies against `content` on the exact bytes it
-    /// loads, so [`restore_checkpoint`] need not hash them first.
-    fn verifies_on_load(&self) -> &'static [&'static str] {
-        &[]
-    }
-}
-
-/// The same-identity restore mechanism for the VMM that produced `meta`.
+/// Restore a vm_full checkpoint into the machine it was captured from.
 ///
-/// Dispatch is on the machine-state blob the content manifest names, never on a
-/// stored backend label: the bytes a restore would load are what decides which
-/// VMM can load them, and a label can drift from them.
-pub fn vm_full_restorer_for(meta: &CheckpointMeta) -> Result<Box<dyn VmFullRestore>> {
-    match mvm_core::checkpoint::vm_full_origin(meta) {
-        Some(mvm_core::checkpoint::VmFullOrigin::Hvf) => {
-            Ok(Box::new(crate::hvf_restore::HvfVmFullRestore))
-        }
-        Some(mvm_core::checkpoint::VmFullOrigin::Firecracker) => anyhow::bail!(
-            "checkpoint '{}' was captured on Firecracker, which loads a saved machine state \
-             only into a fresh child identity; use `mvmctl machine warm-restore {}`",
-            meta.id,
-            meta.id
-        ),
-        Some(mvm_core::checkpoint::VmFullOrigin::Retired) => anyhow::bail!(
-            "checkpoint '{}' was captured under a backend that has been removed; nothing on \
-             this host can load its saved machine state",
-            meta.id
-        ),
-        None => anyhow::bail!(
-            "checkpoint '{}' names no saved machine state; there is nothing to restore",
-            meta.id
-        ),
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct RestoreParams {
-    pub checkpoint: CheckpointId,
-    /// Name of the VM to restore into (must match the supervisor-config shape).
-    pub target_vm: String,
-    /// The tenant restoring it, which must be the tenant that created it.
-    /// Supplied by the caller and not authenticated; see `ensure_same_tenant`.
-    pub tenant: String,
-}
-
-/// Resume a VM under the identity and backend authenticated by its checkpoint.
+/// Refused for every caller before anything is read or written: it would run
+/// saved memory under the captured authority, with no new admission and no
+/// reseed. A fork is the way to run a checkpoint.
 ///
-/// One owned metadata value supplies the target identity, backend restorer,
-/// content manifest, runtime binding, and chain check. Replacing the catalog
-/// entry during the transaction cannot mix those fields across generations.
-/// `expected_vm_name` only proves the caller locked that authenticated identity;
-/// the checkpoint metadata remains the source of the actual restore target.
-pub fn restore_same_identity_checkpoint(
-    store: &CheckpointStore,
-    checkpoint: CheckpointId,
-    expected_vm_name: &str,
-    tenant: String,
-    anchor: &dyn CheckpointChainAnchor,
-) -> Result<()> {
-    let _activation_barrier =
-        mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()?;
-    let meta = store.read_meta(&checkpoint)?;
-    require_vm_full_restore(&meta)?;
-    verify_checkpoint_against_chain(anchor, &meta)?;
-    anyhow::ensure!(
-        meta.vm_name == expected_vm_name,
-        "same-identity restore target '{}' differs from authenticated checkpoint identity '{}'",
-        expected_vm_name,
-        meta.vm_name
-    );
-    let restore = vm_full_restorer_for(&meta)?;
-    verify_restore_source(store, &meta, &tenant, restore.as_ref(), anchor)?;
-    let target_vm = meta.vm_name.clone();
-    restore_authenticated_checkpoint(store, &meta, &target_vm, restore.as_ref())
-}
-
-/// Test seam for the authenticated transaction with an injected restorer.
-#[cfg(test)]
-pub(crate) fn restore_checkpoint(
-    store: &CheckpointStore,
-    params: RestoreParams,
-    restore: &dyn VmFullRestore,
-    anchor: &dyn CheckpointChainAnchor,
-) -> Result<()> {
-    let _activation_barrier =
-        mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()?;
-    let meta = store.read_meta(&params.checkpoint)?;
-    require_vm_full_restore(&meta)?;
-    verify_checkpoint_against_chain(anchor, &meta)?;
-    anyhow::ensure!(
-        params.target_vm == meta.vm_name,
-        "same-identity restore target '{}' differs from authenticated checkpoint identity '{}'",
-        params.target_vm,
-        meta.vm_name
-    );
-    verify_restore_source(store, &meta, &params.tenant, restore, anchor)?;
-    restore_authenticated_checkpoint(store, &meta, &params.target_vm, restore)
-}
-
-fn require_vm_full_restore(meta: &CheckpointMeta) -> Result<()> {
-    if meta.class != CheckpointClass::VmFull {
-        anyhow::bail!(
-            "checkpoint '{}' is class fs_quick; restore applies to vm_full checkpoints \
-             (fork an fs_quick checkpoint instead)",
-            meta.id
-        );
-    }
-    Ok(())
-}
-
-fn verify_restore_source(
-    store: &CheckpointStore,
-    meta: &CheckpointMeta,
-    tenant: &str,
-    restore: &dyn VmFullRestore,
-    anchor: &dyn CheckpointChainAnchor,
-) -> Result<()> {
-    verify_content_except(store, meta, restore.verifies_on_load())?;
-    verify_checkpoint_runtime(store, meta)?;
-    ensure_same_tenant(anchor, meta, tenant)?;
-    Ok(())
-}
-
-fn restore_authenticated_checkpoint(
-    store: &CheckpointStore,
-    meta: &CheckpointMeta,
-    target_vm: &str,
-    restore: &dyn VmFullRestore,
-) -> Result<()> {
-    // A restore killed before it returned left its plaintext behind.
-    staging::reclaim_abandoned_restores(store.root());
-    let materialized =
-        crate::private_staging::create(store.root(), staging::RESTORE_MATERIALIZATION_PREFIX)
-            .context("creating checkpoint restore materialization")?;
-    // An interrupt exits without running destructors; remove it from there too.
-    let _remove_on_interrupt = {
-        let path = materialized.path().to_path_buf();
-        crate::interrupt_cleanup::on_interrupt("checkpoint restore staging", move || {
-            let _ = std::fs::remove_dir_all(&path);
-        })
-    };
-    if meta.protection.is_sealed() {
-        return protection::restore_protected(store, meta, target_vm, restore, materialized.path());
-    }
-    let rootfs = materialized_source(store, meta, "rootfs.ext4", materialized.path())?;
-    let memory = materialized_source(store, meta, "memory.bin", materialized.path())?;
-    let dir = store.content_dir(&meta.id);
-
-    // The checkpoint carries the launch config (for checkpoints captured after
-    // this landed). Hand it to the restore seam so the backend can rebuild the
-    // target state dir the stop reaped. Older checkpoints lack it → `None`, and
-    // the backend falls through to its legacy live-state-dir behavior.
-    let stored_config = dir.join(SUPERVISOR_CONFIG_FILE_NAME);
-    let config_src = stored_config.is_file().then_some(stored_config.as_path());
-
-    let content = content_with_load_memory_digest(&meta.content, &memory)?;
-    restore.restore(
-        target_vm,
-        &rootfs,
-        &memory,
-        &dir.join("machine-id"),
-        config_src,
-        &content,
+/// # Errors
+///
+/// Always.
+pub fn restore_same_identity_checkpoint(checkpoint: &CheckpointId) -> Result<()> {
+    anyhow::bail!(
+        "restoring checkpoint '{checkpoint}' into its original machine is not available: it \
+         would run saved memory without a new admission or a reseed. Fork it into a new \
+         machine instead: `mvmctl machine checkpoint fork {checkpoint}`. The checkpoint and \
+         the machine's state are unchanged."
     )
 }
 
@@ -2382,32 +2281,59 @@ mod tests {
         );
     }
 
-    struct MockRestore {
-        seen: RefCell<Option<(String, PathBuf, PathBuf, PathBuf)>>,
-        payloads_seen: RefCell<Option<(Vec<u8>, Vec<u8>)>>,
-        config_seen: RefCell<Option<PathBuf>>,
+    #[test]
+    fn same_identity_restore_is_refused_before_anything_is_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "refused");
+
+        let error = restore_same_identity_checkpoint(&ckpt.id)
+            .expect_err("same-identity restore is refused");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("mvmctl machine checkpoint fork refused"),
+            "{message}"
+        );
+        assert!(!mvm_core::config::vm_state_dir(&ckpt.vm_name).exists());
+        assert_eq!(store.read_meta(&ckpt.id).unwrap(), ckpt);
     }
-    impl VmFullRestore for MockRestore {
-        fn restore(
-            &self,
-            target_vm: &str,
-            rootfs_src: &Path,
-            memory: &Path,
-            machine_id: &Path,
-            config_src: Option<&Path>,
-            _content: &[ContentBlob],
-        ) -> Result<()> {
-            *self.seen.borrow_mut() = Some((
-                target_vm.to_string(),
-                rootfs_src.to_path_buf(),
-                memory.to_path_buf(),
-                machine_id.to_path_buf(),
-            ));
-            *self.config_seen.borrow_mut() = config_src.map(Path::to_path_buf);
-            *self.payloads_seen.borrow_mut() =
-                Some((std::fs::read(rootfs_src)?, std::fs::read(memory)?));
-            Ok(())
-        }
+
+    #[test]
+    fn fork_vm_full_refuses_tampered_content_before_the_restorer() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Forks take the activation barrier under MVM_HOME.
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-tampered");
+        tamper_first_stored_chunk(&store, &parent, "memory.bin");
+        let (child_plan_json, child_tenant_id) = admitted_child_plan();
+        let restorer = RecordedRestore::default();
+        let dest = tmp.path().join("tampered-child");
+        let error = fork_vm_full(
+            &store,
+            ForkParams {
+                checkpoint: parent.id.clone(),
+                child_id: CheckpointId::new("fcf-tampered"),
+                child_vm_name: "fc-childvm-tampered".into(),
+                dest_dir: dest,
+                created_unix: 2,
+                parent_liveness: ForkParentLiveness::MustBeStopped,
+                child_plan_json: Some(child_plan_json),
+                child_tenant_id: Some(child_tenant_id),
+            },
+            &restorer.restore(),
+            &AgreeingAnchor,
+        )
+        .expect_err("tampered memory must not be loaded");
+        assert!(
+            format!("{error:#}").contains("integrity") || format!("{error:#}").contains("sha256"),
+            "{error:#}"
+        );
+        assert!(restorer.seen.borrow().is_none());
     }
 
     fn seed_vm_full_checkpoint(store: &CheckpointStore, tmp: &Path, id: &str) -> CheckpointMeta {
@@ -2441,272 +2367,6 @@ mod tests {
             &ctl,
         )
         .unwrap()
-    }
-
-    #[test]
-    fn restore_checkpoint_verifies_then_hands_blobs_to_restore_seam() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v1");
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-        restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: ckpt.id.clone(),
-                target_vm: "origin".into(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &AgreeingAnchor,
-        )
-        .unwrap();
-        let (vm, r, m, mid) = restore.seen.borrow().clone().unwrap();
-        let cdir = store.content_dir(&ckpt.id);
-        assert_eq!(vm, "origin");
-        assert_eq!(r.file_name().unwrap(), "rootfs.ext4");
-        assert_eq!(m.file_name().unwrap(), "memory.bin");
-        assert_ne!(r, cdir.join("rootfs.ext4"));
-        assert_ne!(m, cdir.join("memory.bin"));
-        assert_eq!(restore.payloads_seen.borrow().as_ref().unwrap().0, b"disk");
-        assert_eq!(restore.payloads_seen.borrow().as_ref().unwrap().1, b"mem");
-        assert!(!r.exists(), "temporary materialization must be removed");
-        assert!(!m.exists(), "temporary materialization must be removed");
-        assert_eq!(mid, cdir.join("machine-id"));
-        // The stored launch config is handed to the seam so the backend can
-        // rebuild the reaped state dir.
-        assert_eq!(
-            restore.config_seen.borrow().clone(),
-            Some(cdir.join("supervisor-config.json"))
-        );
-    }
-
-    #[test]
-    fn restore_checkpoint_refuses_a_target_other_than_authenticated_identity_before_effects() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "target-binding");
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-        let error = restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: ckpt.id,
-                target_vm: "other-vm".into(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &AgreeingAnchor,
-        )
-        .expect_err("caller-selected target must refuse");
-        assert!(
-            error
-                .to_string()
-                .contains("authenticated checkpoint identity"),
-            "{error:#}"
-        );
-        assert!(restore.seen.borrow().is_none());
-    }
-
-    #[test]
-    fn same_identity_transaction_refuses_a_different_locked_target_before_effects() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "locked-target-binding");
-
-        let error = restore_same_identity_checkpoint(
-            &store,
-            ckpt.id,
-            "other-vm",
-            "local".into(),
-            &AgreeingAnchor,
-        )
-        .expect_err("the authenticated target must match the caller's lifecycle lock");
-        assert!(
-            error
-                .to_string()
-                .contains("authenticated checkpoint identity"),
-            "{error:#}"
-        );
-        assert_eq!(
-            staging::abandoned_restores(store.root()),
-            0,
-            "target mismatch must refuse before creating restore staging"
-        );
-    }
-
-    struct SwappingAnchor<'a> {
-        store: &'a CheckpointStore,
-        replacement: RefCell<Option<CheckpointMeta>>,
-    }
-
-    impl CheckpointChainAnchor for SwappingAnchor<'_> {
-        fn recorded_creation_digest(
-            &self,
-            meta: &CheckpointMeta,
-        ) -> Result<Option<CheckpointDigest>> {
-            if let Some(replacement) = self.replacement.borrow_mut().take() {
-                self.store.write_meta(&replacement)?;
-            }
-            Ok(Some(meta.meta_digest.clone()))
-        }
-
-        fn recorded_creation_tenant(&self, _meta: &CheckpointMeta) -> Result<Option<String>> {
-            Ok(Some("local".into()))
-        }
-    }
-
-    #[test]
-    fn restore_transaction_keeps_target_bound_when_catalog_metadata_is_swapped() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "metadata-swap");
-        let mut replacement = ckpt.clone();
-        replacement.vm_name = "swapped-target".into();
-        replacement.meta_digest = replacement.compute_meta_digest();
-        let anchor = SwappingAnchor {
-            store: &store,
-            replacement: RefCell::new(Some(replacement)),
-        };
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-
-        restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: ckpt.id.clone(),
-                target_vm: ckpt.vm_name.clone(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &anchor,
-        )
-        .expect("owned authenticated metadata remains the transaction source");
-
-        assert_eq!(
-            restore.seen.borrow().as_ref().expect("restore invoked").0,
-            "origin"
-        );
-        assert_eq!(store.read_meta(&ckpt.id).unwrap().vm_name, "swapped-target");
-    }
-
-    #[test]
-    fn restore_checkpoint_refuses_a_tenant_that_did_not_create_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v-tenant");
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-        let error = restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: ckpt.id,
-                target_vm: "origin".into(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &TenantAnchor(Some("acme")),
-        )
-        .expect_err("another tenant's saved memory must not be restored");
-        assert!(
-            error.to_string().contains("belongs to tenant 'acme'"),
-            "{error}"
-        );
-        assert!(
-            restore.seen.borrow().is_none(),
-            "the restore seam never ran"
-        );
-    }
-
-    #[test]
-    fn restore_checkpoint_refuses_fs_quick() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let fsq = seed_fs_quick_checkpoint(&store, tmp.path(), "p1");
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-        let err = restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: fsq.id,
-                target_vm: "origin".into(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &AgreeingAnchor,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("vm_full") || err.to_string().contains("fs_quick"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn restore_checkpoint_refuses_tampered_content() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forks and restores take the activation barrier under MVM_HOME.
-        let mut env = mvm_core::util::test_env::TestEnv::new();
-        env.isolate_mvm_home(tmp.path().join("home"));
-        let store = CheckpointStore::at(tmp.path().join("store"));
-        let ckpt = seed_vm_full_checkpoint(&store, tmp.path(), "v2");
-        // Tamper a blob after capture.
-        tamper_first_stored_chunk(&store, &ckpt, "memory.bin");
-        let restore = MockRestore {
-            seen: RefCell::new(None),
-            payloads_seen: RefCell::new(None),
-            config_seen: RefCell::new(None),
-        };
-        let err = restore_checkpoint(
-            &store,
-            RestoreParams {
-                checkpoint: ckpt.id,
-                target_vm: "origin".into(),
-                tenant: "local".into(),
-            },
-            &restore,
-            &AgreeingAnchor,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("integrity") || err.to_string().contains("sha256"),
-            "unexpected error: {err}"
-        );
-        // Restore seam must NOT have been called on a tampered checkpoint.
-        assert!(restore.seen.borrow().is_none());
     }
 
     #[test]
@@ -3553,9 +3213,8 @@ mod tests {
     /// A chunked memory blob records its chunk-index content-address in the
     /// manifest, not the digest of the reassembled bytes. A backend verifies
     /// the saved RAM on load by hashing the materialized file, so the restore
-    /// must hand it the whole-file digest of the verified material. Before this
-    /// fix a same-identity HVF restore compared the loaded bytes against the
-    /// index address and failed every time it reached memory verification.
+    /// must hand it the whole-file digest of the verified material, not the
+    /// index address.
     #[test]
     fn restore_content_carries_the_memory_whole_file_digest_not_the_index_address() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4059,6 +3718,128 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(restorer.seen.borrow().is_none(), "no VMM may have started");
+    }
+
+    /// A process killed mid-materialization leaves the blob it was opening.
+    #[test]
+    fn saved_state_removal_takes_partial_and_placed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let opening = dir.path().join(".opening-Ab12Cd");
+        let placed = dir.path().join(mvm_core::checkpoint::MEMORY_BLOB);
+        let kept = dir.path().join("console.log");
+        for path in [&opening, &placed, &kept] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        remove_saved_machine_state(dir.path());
+        assert!(!opening.exists() && !placed.exists());
+        assert!(kept.exists());
+    }
+
+    /// A failed fork must not leave the parent's memory in the child's dir.
+    #[test]
+    fn a_failed_vm_full_fork_leaves_no_saved_memory_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-leak");
+        let (child_plan_json, child_tenant_id) = admitted_child_plan();
+        let dest = tmp.path().join("failed-child");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("console.log"), b"kept").unwrap();
+        let restorer = |child: &RestoredChild<'_>| -> Result<()> {
+            // As the Firecracker restore does before it loads.
+            std::fs::rename(
+                child.state_dir.join("memory.bin"),
+                child.state_dir.join("mem.bin"),
+            )?;
+            std::fs::write(child.state_dir.join("memory.bin"), b"again")?;
+            anyhow::bail!("load refused")
+        };
+        fork_vm_full(
+            &store,
+            ForkParams {
+                checkpoint: parent.id.clone(),
+                child_id: CheckpointId::new("fcf-leak"),
+                child_vm_name: "fc-childvm-leak".into(),
+                dest_dir: dest.clone(),
+                created_unix: 2,
+                parent_liveness: ForkParentLiveness::MustBeStopped,
+                child_plan_json: Some(child_plan_json),
+                child_tenant_id: Some(child_tenant_id),
+            },
+            &restorer,
+            &AgreeingAnchor,
+        )
+        .expect_err("the restore fails");
+        for saved in ["memory.bin", "mem.bin", "vmstate.bin"] {
+            assert!(!dest.join(saved).exists(), "{saved} was left behind");
+        }
+        assert!(dest.join("console.log").is_file(), "evidence is kept");
+    }
+
+    /// A saved-state file already in the child's dir is rewritten with the
+    /// parent's state by the restore, so a failed fork removes it too.
+    #[test]
+    fn a_failed_vm_full_fork_removes_saved_state_that_was_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
+        let store = CheckpointStore::at(tmp.path().join("store"));
+        let parent = seed_fc_vm_full_checkpoint(&store, tmp.path(), "fcv-stale");
+        let (child_plan_json, child_tenant_id) = admitted_child_plan();
+        let dest = tmp.path().join("reused-child");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("mem.bin"), b"earlier").unwrap();
+        std::fs::write(dest.join("vmstate.bin"), b"earlier").unwrap();
+        let restorer = |child: &RestoredChild<'_>| -> Result<()> {
+            std::fs::write(child.state_dir.join("mem.bin"), b"parent memory")?;
+            anyhow::bail!("load refused")
+        };
+        fork_vm_full(
+            &store,
+            ForkParams {
+                checkpoint: parent.id.clone(),
+                child_id: CheckpointId::new("fcf-stale"),
+                child_vm_name: "fc-childvm-stale".into(),
+                dest_dir: dest.clone(),
+                created_unix: 2,
+                parent_liveness: ForkParentLiveness::MustBeStopped,
+                child_plan_json: Some(child_plan_json),
+                child_tenant_id: Some(child_tenant_id),
+            },
+            &restorer,
+            &AgreeingAnchor,
+        )
+        .expect_err("the restore fails");
+        for saved in ["mem.bin", "vmstate.bin"] {
+            assert!(!dest.join(saved).exists(), "{saved} was left behind");
+        }
+    }
+
+    /// The fs_quick fork preflight refuses a store holding any record directory
+    /// others can read.
+    #[test]
+    fn a_new_record_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.isolate_mvm_home(tmp.path().join("home"));
+        let store = CheckpointStore::open();
+        let record = CheckpointMeta::builder(
+            CheckpointId::new("fork-child"),
+            CheckpointClass::VmFull,
+            "child",
+        )
+        .created_unix(1)
+        .build();
+        store.write_meta(&record).unwrap();
+        let directory = store.meta_path(&record.id);
+        let mode = std::fs::metadata(directory.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
     }
 
     #[test]

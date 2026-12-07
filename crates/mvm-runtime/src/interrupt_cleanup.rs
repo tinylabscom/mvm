@@ -1,19 +1,17 @@
 //! Cleanups that must run if `mvmctl` is interrupted or asked to terminate.
 //!
-//! Work that leaves something behind which must not outlive the process — a
-//! resumed guest that has not yet confirmed its reseed, decrypted snapshot
-//! copies on disk — registers a cleanup with [`on_interrupt`] for as long as it
-//! is in flight. The CLI's SIGINT/SIGTERM/SIGHUP handler calls [`run_all`]
-//! before it exits, because that exit runs no destructors. Dropping the
-//! returned [`InterruptCleanup`] withdraws the cleanup, so one runs only for
-//! work the signal actually cut short.
+//! Work that leaves something behind which must not outlive the process —
+//! decrypted snapshot copies on disk, a transient VM — registers a cleanup with
+//! [`on_interrupt`] for as long as it is in flight. The CLI's
+//! SIGINT/SIGTERM/SIGHUP handler calls [`run_all`] before it exits, because that
+//! exit runs no destructors. Dropping the returned [`InterruptCleanup`] withdraws
+//! the cleanup, so one runs only for work the signal actually cut short. A
+//! cleanup registered while `run_all` is draining stays registered but does not
+//! run — the process exits right after the drain.
 //!
-//! This replaces an earlier per-process registry of attached runtime handles
-//! that nothing populated: its sweep had no live caller, so an interrupt ran
-//! no cleanup at all. The resume admission and the restore staging directory
-//! are the users of this module; the signal handler is its only caller of
-//! [`run_all`]. A cleanup registered while `run_all` is draining stays
-//! registered but does not run — the process exits right after the drain.
+//! A cleanup here runs beside the thread doing the work. Work that has to undo
+//! itself in order (a resume, a full-VM fork) owns its cancellation through
+//! `mvm_core::util::cancel` instead, and the handler waits for it first.
 //!
 //! Not a process supervisor: an uncatchable kill (SIGKILL, an out-of-memory
 //! kill) or an abort runs nothing here. What those leave behind is found later

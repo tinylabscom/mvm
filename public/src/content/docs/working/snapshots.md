@@ -127,12 +127,18 @@ guest whose image has no reseed helper needs its image rebuilt, and a guest whos
 helper failed can retry the resume. Only one resume of a machine runs at a time;
 a second waits for the first to finish.
 
-The same holds when the resume itself is cut short. If `mvmctl` receives Ctrl-C
-(SIGINT), SIGTERM, or SIGHUP (its terminal closed) while it waits for the guest,
-it stops the restored VMM and records the refusal before it exits. An admitted
-guest is recorded as admitted next to its VMM's pid before the machine is
-marked resumed. A SIGKILL or an out-of-memory kill cannot be caught: the guest
-then keeps running until the next state-touching `mvmctl` command, whose
+The same holds when a sealed `resume` (Firecracker) is itself cut short. On
+Ctrl-C (SIGINT), SIGTERM, or SIGHUP (its terminal closed) it notices between its stages
+and while it waits for the guest, starts nothing more, stops what it started,
+and records the refusal before `mvmctl` exits. Interrupted before the snapshot
+is loaded, it leaves the paused VMM as it was. It says the VMM was stopped only
+once that is confirmed. An admitted guest is recorded as admitted next to its
+VMM's pid before the machine is marked resumed, and an interrupt after that
+record lets the resume finish. A resume on another backend, and `resume
+--warm`, refuse an interrupt that arrives before they start and otherwise
+finish. A second signal, or sixty seconds without the
+resume finishing, ends `mvmctl` at once and records nothing more. That, a
+SIGKILL or an out-of-memory kill can leave the guest running until the next state-touching `mvmctl` command, whose
 reconcile pass on entry finds a paused machine whose Firecracker is running with
 neither a pause nor an admission record, stops it, and records the refusal. That
 pass re-checks under the machine's resume lock, so it never stops a resume that
@@ -146,9 +152,15 @@ What a refusal does and does not undo:
   passes (five seconds for its agent to come up, ten for the exchange), and then
   for as long as stopping its VMM takes. Each retry of a refused resume runs the
   same state for that window again.
-- **Its egress path is up during that window.** The per-VM network endpoint
-  stays running, so traffic the network policy admits can leave the VM before a
-  refusal, carrying values derived from the reused random state.
+- **It cannot reach the host over a channel it dials during that window.** The
+  routes to the per-VM network endpoint, the broker and any other service the
+  host bridges for the guest are moved aside before the restore and put back
+  only once the guest's admission is recorded; a resume refused after its
+  snapshot was loaded leaves them aside, and one refused before any load puts
+  them back. This covers the bridged services of a sealed `resume`, not
+  `resume --warm`, and not the workload-exit capture listener. The
+  channels the host dials into the guest, the reseed exchange among them, stay
+  open.
 - **An admitted guest also runs briefly on the old state**, between its vCPUs
   resuming and the reseed taking effect.
 - **The reseed covers the kernel's generator only.** User-space generators that
@@ -168,8 +180,8 @@ When the snapshot is encrypted, a resume decrypts it into a
 private directory beside the sealed snapshot (mode 0700, files 0600) and loads
 from there. The sealed files are never modified, so a refused resume can be
 retried. The decrypted copies are removed when the load returns, whether it
-succeeded or failed, and by the interrupt handling above. If `mvmctl` is killed
-outright or aborts mid-load, they stay on disk until the next resume of that
+succeeded, failed or was interrupted. If `mvmctl` is killed outright, is
+interrupted twice or aborts mid-load, they stay on disk until the next resume of that
 machine or the next state-touching command's reconcile pass removes them.
 
 This affects images built before the reseed helper existed: they cannot be
@@ -187,10 +199,10 @@ Full-VM memory checkpoints capture full guest state. They require a backend whos
 
 ```sh
 mvmctl machine checkpoint create agent-sandbox --class vm-full
-mvmctl machine checkpoint restore <checkpoint-id>
+mvmctl machine restore <checkpoint-id> --as agent-sandbox-restored
 ```
 
-`checkpoint create` pauses the VM, saves machine state and memory to the checkpoint directory, and records the content hash in the audit chain. `checkpoint restore` re-hashes the checkpoint content and checks the record against the signed audit chain before restoring.
+`checkpoint create` pauses the VM, saves machine state and memory to the checkpoint directory, and records the content hash in the audit chain. `machine restore` forks the checkpoint into a new machine after re-hashing its content and checking the record against the signed audit chain. Restoring into the original machine (`machine checkpoint restore`) is refused for now, because it would run saved memory without a new admission or a reseed; the checkpoint and the machine's state are left as they are.
 
 ### Checkpoints are encrypted at rest
 
@@ -244,14 +256,12 @@ foreign object without decrypting any of them, so a claim produces no
 plaintext and costs a hash of the parent's sealed bytes rather than a
 decryption.
 
-Restore and fork verify the record against the signed chain, then open each
+A fork verifies the record against the signed chain, then opens each
 blob into a private file beside its destination, renamed into place only once
 every chunk has authenticated; on any failure — wrong key, another domain's
 key, a tampered, missing, replayed or swapped object or index — nothing is
 released and the partial file is removed. The opened files live where the VM
-that uses them lives: a fork's in the child's state directory, a restore's in
-a private directory under the checkpoint store that is removed when the
-restore returns. Protected content never enters the shared restore cache.
+that uses them lives, in the child's state directory. Protected content never enters the shared restore cache.
 
 Checkpoints captured before encryption carry no protection marker and are read
 as the unencrypted checkpoints they are, through the older verified path; a
@@ -268,7 +278,7 @@ chunk in the private result before handing it to the backend. The shared cache
 is never the file a VM loads, so changing a cache entry after restore cannot
 change a running guest's private image.
 
-Restore fails closed. A checkpoint whose content has drifted, whose record disagrees with the signed chain, or that carries no signed creation entry is refused rather than restored. `checkpoint restore` and a `vm_full` fork also refuse a checkpoint for any tenant other than the one whose signed chain recorded its creation, because its saved memory is that tenant's data. The recorded tenant comes from the signed entry. The tenant it is compared with is the one the caller runs as (`MVM_TENANT` or the configured tenant), which the caller chooses. So this check stops a checkpoint from being restored into another tenant by mistake; it is not an authenticated boundary. Warm-pool claims are exempt: a pool parent is a boot that never ran a workload and carries no plan, tenant, secrets or volumes, so its memory holds no tenant's data.
+Restore fails closed. A checkpoint whose content has drifted, whose record disagrees with the signed chain, or that carries no signed creation entry is refused rather than restored. A `vm_full` fork also refuses a checkpoint for any tenant other than the one whose signed chain recorded its creation, because its saved memory is that tenant's data. The recorded tenant comes from the signed entry. The tenant it is compared with is the one the caller runs as (`MVM_TENANT` or the configured tenant), which the caller chooses. So this check stops a checkpoint from being restored into another tenant by mistake; it is not an authenticated boundary. Warm-pool claims are exempt: a pool parent is a boot that never ran a workload and carries no plan, tenant, secrets or volumes, so its memory holds no tenant's data.
 
 On `hvf`, guest memory is not copied back into the restored VM. The RAM image is cloned into a private file in the VM's state directory, which must be on a local filesystem. The clone is opened read-only and its name removed, then it is hashed against the recorded digest, and the supervisor maps that same descriptor copy-on-write. The image is read once, to hash it. A page enters the restored VM's memory only when the guest touches it, and a page becomes private to that VM only when the guest writes it. Editing or replacing the checkpoint after verification does not reach the restored guest, because the guest maps the clone, not the checkpoint. Other users cannot write the clone either. This does not protect against a process running as your own user: in the moment between creating the clone and removing its name, such a process can open it for writing. That is outside the current threat model, because the VM supervisor already runs as your user, unsandboxed, and can read the host signing key. Each restore gets its own clone, so restored VMs share no memory pages with each other, even within one tenant. One limit: memory a restored VM frees is not handed back to the host while it runs. Free page reporting returns freed memory only for anonymous RAM, and a restored VM's RAM is a mapping of its clone, so pages it wrote stay charged to it until it stops. The restorer only ever maps plaintext: an encrypted checkpoint is opened into private staging first, as described above, and a RAM image still in ciphertext is refused, because mapping it would boot noise. On a filesystem that cannot clone files, the image is copied byte for byte on every restore, which costs a full write of the guest's memory. Checkpoints taken before this layout (with guest RAM inside the frame file) are refused with a message asking you to capture them again.
 
@@ -337,9 +347,11 @@ owns it:
 | `checkpoints/.restore-<pid>-*`            | A `vm_full` restore's opened blobs       | Removed when the restore returns                                                    |
 | A fork's or restored VM's state directory | The blobs that VM runs from              | Removed with the VM                                                                 |
 
-Every one is also removed on Ctrl-C, SIGTERM or SIGHUP. A process that is
-killed outright or aborts cannot remove its own, so the next operation reclaims
-it:
+A pause's and a resume's staging under `instances/` is also removed on Ctrl-C,
+SIGTERM or SIGHUP: a pause removes it as `mvmctl` exits, a resume once it
+notices the interrupt between artifacts. A process that is killed outright, is
+interrupted twice or aborts may not remove its own, so the next operation
+reclaims it:
 
 - The next pause or resume of that machine, and the reconcile pass every
   state-touching command runs on entry, remove `.capture-*` and `.restore-*`
