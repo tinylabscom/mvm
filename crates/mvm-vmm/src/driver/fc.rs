@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(test)]
-use mvm_agentd::vsock::GuestResponse;
 use mvm_agentd::vsock::{
     CONSOLE_PORT_BASE, GUEST_AGENT_PORT, GUEST_CID, WORKLOAD_EXIT_PORT, connect_to_port,
     connect_to_port_once,
@@ -61,7 +59,7 @@ use stop::{
     prepare_guest_filesystems_for_stop,
 };
 #[cfg(test)]
-use stop::{require_guest_filesystem_flush, stop_after_guest_flush, stop_firecracker_guest};
+use stop::{stop_after_guest_flush, stop_firecracker_guest};
 
 /// Host→guest dial timeout (seconds) for `vsock_connect`. The underlying
 /// `connect_to_port` retries the CONNECT handshake internally within this bound.
@@ -1772,30 +1770,6 @@ mod tests {
     }
 
     #[test]
-    fn guest_filesystem_flush_requires_a_positive_sleep_prep_ack() {
-        assert!(
-            require_guest_filesystem_flush(GuestResponse::SleepPrepAck {
-                success: true,
-                detail: Some("synced".into()),
-            })
-            .is_ok()
-        );
-
-        let refused = require_guest_filesystem_flush(GuestResponse::SleepPrepAck {
-            success: false,
-            detail: Some("sync failed".into()),
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(refused.contains("sync failed"), "got: {refused}");
-
-        let unexpected = require_guest_filesystem_flush(GuestResponse::Pong)
-            .unwrap_err()
-            .to_string();
-        assert!(unexpected.contains("unexpected"), "got: {unexpected}");
-    }
-
-    #[test]
     fn firecracker_stop_is_ordered_after_a_successful_guest_flush() {
         use std::cell::RefCell;
 
@@ -2870,12 +2844,9 @@ mod tests {
     /// Firecracker that took over a dead child's pid would be.
     #[cfg(all(test, target_os = "linux"))]
     fn another_vms_firecracker(dir: &Path) -> std::process::Child {
-        // Its own `sleep` outlives a kill of the shell; with no inherited
-        // output it holds nothing of the test runner's open.
         let socket = dir.join("other").join("fc.socket");
         let child = crate::fc::stand_in::spawn(
             dir,
-            "sleep 60; :",
             &[
                 "firecracker".as_ref(),
                 "--api-sock".as_ref(),

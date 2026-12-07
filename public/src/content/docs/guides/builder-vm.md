@@ -246,10 +246,10 @@ The first build is allowed to be slower because it may bootstrap the builder ima
 
 The builder image is built in [mvm-images](https://github.com/tinylabscom/mvm-images).
 When `mvmctl` is running from this source checkout with an mvm-images checkout
-selected (`MVM_IMAGES_DIR`, or a sibling `../mvm-images`), it builds the builder
-image from that checkout against this one; otherwise — an installed binary, or a
-checkout with no mvm-images beside it — it fetches the builder image from the
-signed image set `images.lock` pins and verifies it against that set's root. A
+selected (`MVM_IMAGES_DIR`) and `MVM_ALLOW_LOCAL_BUILDER_BUILD=1` set, it builds
+the builder image from that checkout against this one; otherwise it fetches the
+builder image from the signed image set `images.lock` pins and verifies it
+against that set's root. A
 populated `~/.mvm/cache/builder-vm/<arch>/` cache is reused only when its
 recorded fingerprint matches the selected source, its recorded artifact digests
 still match the cached `vmlinux`, `rootfs.ext4`, and optional `cmdline.txt`,

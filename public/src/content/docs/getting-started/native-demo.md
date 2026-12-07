@@ -49,12 +49,11 @@ demonstration, not a sealed production workload or a replacement for the
 production OCI trust policy. Verification and normal launch admission remain
 enabled.
 
-## Prewarm or pin the image (optional)
+## Pin the image (optional)
 
-To move acquisition ahead of the run and save a digest-pinned image reference:
+To pull the image ahead of time and save a digest-pinned reference:
 
 ```bash
-mvmctl bootstrap
 mvmctl image pull alpine
 MVM_DEMO_IMAGE="$(mvmctl image inspect alpine --digest-ref)"
 printf '%s\n' "$MVM_DEMO_IMAGE"

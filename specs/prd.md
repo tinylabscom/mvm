@@ -305,11 +305,10 @@ use a `/data/cache` convention rather than a new allowed root.
   never runs as root and there is no usable root account, is ADR-054's
   rootless-runtime section, still `Proposed`. It is a requirement here, not a claim; do not promote it until
   its build-time no-setuid check and runtime euid witness exist.
-- **On the host.** The requirement is that `mvmctl` never needs `sudo`. Today
-  that is **not true on Linux/Firecracker**: the driver starts Firecracker
-  under `sudo` as root, stops it with `sudo kill`, and reaches its API socket
-  with `sudo curl` (`mvm-backends` `fc.rs`, `fc/host.rs`, `fc/control.rs`).
-  `install.sh` also falls back to `sudo`. macOS HVF and libkrun do not need it.
+- **On the host.** The requirement is that `mvmctl` never needs `sudo`.
+  Firecracker launches as the current user, and `mvmctl env update`,
+  `mvmctl backend add` and `install.sh` refuse a directory the user cannot
+  write instead of elevating.
 - **The approved direction** is ADR-001 PS-21 (issue #4414, option A): direct
   current-user launches with operator-provisioned access (for example `kvm`
   group membership) and predelegated resources. Missing rights refuse before

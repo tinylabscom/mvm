@@ -16,8 +16,7 @@
 //!
 //! ## Why files instead of OS keychain
 //!
-//! `keyring` integration (cross-platform secret storage) is a separate
-//! workstream. For now, the host signer is local-only and
+//! The host signer is local-only and
 //! "the host trusts itself" is the established model (CLAUDE.md
 //! security model §non-goals — "Defending against a malicious *host*.
 //! mvmctl trusts the host with the hypervisor, GC roots, and private

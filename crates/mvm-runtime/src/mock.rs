@@ -73,6 +73,9 @@ pub struct MockBackend {
     supports_standby: bool,
     /// Test knob: make `stop` fail, to exercise error-surfacing paths.
     fail_stop: bool,
+    /// Test knob: the guest cannot acknowledge a stop-time flush, so a stop
+    /// that requires one is refused.
+    unflushable_guest: bool,
     /// Test knob: make `spawn_standby` fail even when `supports_standby` is
     /// set, so a warm-pool caller's failure-counting path is exercisable
     /// against the same hermetic double the success path uses.
@@ -86,6 +89,8 @@ pub struct MockBackend {
     /// Test knob: make `apply_grants` fail, the way a backend does when the
     /// control it reads back cannot be resolved for a VM it just started.
     fail_apply_grants: bool,
+    /// Test knob: fail `start` with native custody of a child that may still run.
+    uncertain_native_start: bool,
     /// Test knob: refuse start unless the original signed bridge plan is on disk.
     require_bridge_plan: bool,
     /// Test knob: preload a paused child at refill, with this live process
@@ -237,6 +242,28 @@ impl MockBackend {
         self
     }
 
+    /// Test builder: a guest whose agent cannot answer the stop-time flush.
+    pub fn with_unflushable_guest(mut self) -> Self {
+        self.unflushable_guest = true;
+        self
+    }
+
+    /// Stop the instance `expected` names the way a runner does: a guest that
+    /// cannot flush refuses a stop that requires its acknowledgement.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn stop_instance(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+        flush: crate::workload_runner::GuestFlush,
+    ) -> Result<()> {
+        let id = VmId(expected.vm_id.clone());
+        match flush {
+            crate::workload_runner::GuestFlush::Required => VmBackend::stop(self, &id),
+            crate::workload_runner::GuestFlush::BestEffort
+            | crate::workload_runner::GuestFlush::Skip => self.stop_recorded(&id, None),
+        }
+    }
+
     /// Test builder: make every `spawn_standby` return a `SpawnFailed` error
     /// (requires [`with_standby`](Self::with_standby) — otherwise
     /// `spawn_standby` already fails closed with `Unsupported`).
@@ -275,6 +302,15 @@ impl MockBackend {
     /// to bound the VM and could not say whether it did.
     pub fn with_failing_apply_grants(mut self) -> Self {
         self.fail_apply_grants = true;
+        self
+    }
+
+    /// Test builder: fail `start` while the failure keeps a child that may
+    /// still run. The caller reaps it with
+    /// [`crate::backend::reap_uncertain_native_start_failure_for_test`].
+    #[cfg(unix)]
+    pub fn with_uncertain_native_start(mut self) -> Self {
+        self.uncertain_native_start = true;
         self
     }
 
@@ -366,6 +402,10 @@ impl VmBackend for MockBackend {
     }
 
     fn start_in_mode(&self, config: &VmStartConfig, _mode: StartMode) -> Result<VmId> {
+        #[cfg(unix)]
+        if self.uncertain_native_start {
+            return Err(crate::backend::uncertain_native_start_failure_for_test());
+        }
         if self.require_bridge_plan {
             let persisted = std::fs::read_to_string(
                 mvm_core::config::vm_state_dir(&config.name).join("plan.json"),
@@ -532,6 +572,13 @@ impl VmBackend for MockBackend {
     }
 
     fn stop(&self, id: &VmId) -> Result<()> {
+        if self.unflushable_guest {
+            bail!("mock guest did not acknowledge the stop-time filesystem flush");
+        }
+        self.stop_recorded(id, None)
+    }
+
+    fn abort_start(&self, id: &VmId) -> Result<()> {
         self.stop_recorded(id, None)
     }
 

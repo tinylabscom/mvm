@@ -1,0 +1,10 @@
+# Changed production code that `xtask check-diff-coverage` may leave unexecuted.
+# Each entry names a workspace-relative file, the enclosing item as the gate
+# prints it (an outer item such as an impl type covers its members), and why
+# no test can run it. An entry a change adds must excuse a finding of that
+# change, or the gate fails.
+#
+# [[excuse]]
+# file = "crates/example/src/lib.rs"
+# item = "Device::open"
+# reason = "opens /dev/kvm; runs only in the KVM lane"

@@ -589,6 +589,14 @@ fn move_files(
         origin_dir.join(API_SOCKET).to_string_lossy().as_bytes(),
     )
     .context("recording the claimed process's original socket")?;
+    // Linked, not moved: a hand-over that fails below still stops the process
+    // through the entry's record.
+    let identity = state_dir.join(FC_IDENTITY_FILE);
+    remove_if_present(&identity)?;
+    if claimed.join(FC_IDENTITY_FILE).exists() {
+        std::fs::hard_link(claimed.join(FC_IDENTITY_FILE), &identity)
+            .context("recording the claimed process's identity")?;
+    }
     std::fs::rename(claimed.join(PID_FILE), state_dir.join(PID_FILE))
         .context("moving the pid marker")?;
     Ok(())
@@ -1330,9 +1338,16 @@ mod tests {
         // probe, so the hand-over is driven past it directly.
         std::fs::write(claimed.join(PID_FILE), "1").unwrap();
         std::fs::write(state.path().join(SPAWN_SCOPE_FILE), "stale.scope").unwrap();
+        // A failed launch signals only a pid its state dir's record confirms.
+        std::fs::write(claimed.join(FC_IDENTITY_FILE), "1 7\n").unwrap();
+        std::fs::write(state.path().join(FC_IDENTITY_FILE), "9 9\n").unwrap();
         let api = state.path().join(API_SOCKET);
 
         move_files(&claimed, &origin, state.path(), &api).expect("moved");
+        assert_eq!(
+            std::fs::read_to_string(state.path().join(FC_IDENTITY_FILE)).unwrap(),
+            "1 7\n"
+        );
 
         assert!(
             std::os::unix::net::UnixStream::connect(&api).is_ok(),
@@ -1394,15 +1409,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    /// A child standing in for a pool process: `sh -c 'sleep 30'` in its own
-    /// session, its argv naming `entry` the way a reaper's does.
+    /// A stand-in reaper whose argv names `entry`, in its own session.
+    /// The shell blocks on its stdin without spawning a grandchild.
     fn session_child(entry: &Path) -> std::process::Child {
         // Another test may have emptied the process-wide PATH; taking the env lock keeps
         // this spawn out of that window.
         let _env = mvm_core::util::test_env::TestEnv::new();
         let child = std::process::Command::new("setsid")
-            .args(["sh", "-c", "sleep 30", "mvm-fc-idle-reaper"])
+            .args(["sh", "-c", "read -r idle", "mvm-fc-idle-reaper"])
             .arg(entry)
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn a stand-in process");
         wait_until_exec(&child, entry);
@@ -1945,12 +1961,12 @@ mod tests {
         )
     }
 
-    /// A looping stand-in Firecracker with `args`, then `socket`, after `-c`.
+    /// A blocking stand-in Firecracker with `args`, then `socket`, after `-c`.
     #[cfg(target_os = "linux")]
     fn named_firecracker(bin_dir: &Path, args: &[&str], socket: &Path) -> std::process::Child {
         let mut argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
         argv.push(socket.as_os_str());
-        let child = super::super::stand_in::spawn(bin_dir, "while :; do sleep 1; done", &argv);
+        let child = super::super::stand_in::spawn(bin_dir, &argv);
         wait_until_exec(&child, socket);
         child
     }

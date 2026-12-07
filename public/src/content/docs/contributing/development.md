@@ -452,7 +452,8 @@ The builder-VM and workload microVM kernels are slim custom Linux
 builds: one shared config plus a per-variant delta (the workload kernel
 adds dm-verity; the builder kernel adds the nix-build sandbox and
 egress-lockdown bits). The kernel flake lives in `mvm-images`, not in this
-repository, so a compile needs a selected or sibling `mvm-images` checkout.
+repository, so a compile needs an `mvm-images` checkout selected with
+`MVM_IMAGES_DIR`.
 Because the config is
 custom, `cache.nixos.org` has no substitute, so the first build on a
 fresh machine compiles the kernel from source. It can take several minutes
@@ -963,6 +964,7 @@ out of `check-all` without a recorded reason.
 | Supply chain | `security.yml` `cargo-deny`, `cargo-audit` (nightly, tags; `cargo-audit` also runs `check-vendored-advisories`) | `just lint supply-chain` |
 | Release build | `release.yml` `build` | `just build release` |
 | Linux-gated and feature-gated type checks | `ci.yml` `test-workspace-build` | `just check gated` |
+| Changed-line coverage: production lines changed since `origin/main` ran under the tests, or are excused in `xtask/data/diff-coverage-excuses.toml` | `coverage.yml` on pull requests, report only (Linux) | `just check diff-coverage`; to merge several platforms' lcov files, `cargo run -p xtask -- check-diff-coverage --base origin/main --lcov <file> [--lcov <file> ...] [--report]` |
 
 The pre-commit hook runs fmt and scoped clippy only; everything above is a
 manual or CI step.

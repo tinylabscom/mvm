@@ -105,7 +105,7 @@ platforms and feature-disabled builds refuse this opt-in before admission or
 VM-state effects; they do not fall back to an unregistered launch. This bounded
 prerequisite does not implement cross-platform native custody. Admission loads
 only that exact native-custody pin; it does not enroll, rotate, or select a
-plaintext, mock, or generic keyring fallback during launch.
+plaintext or mock fallback during launch.
 
 The trusted launcher derives a fresh concrete instance, run, producer, session,
 and canonical registration challenge from the actual admitted plan. The cold

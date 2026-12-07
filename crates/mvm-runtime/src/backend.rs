@@ -42,6 +42,14 @@ pub fn release_confirmed_start_failure(
     }
 }
 
+/// Whether a failed start's own custody still holds a VMM child that may be
+/// running. Every other failure leaves that question to the machine's markers.
+pub fn start_failure_may_hold_vmm(error: &mut anyhow::Error) -> bool {
+    error
+        .downcast_mut::<mvm_vmm::driver::hvf::ColdHvfBootFailure>()
+        .is_some_and(|failure| !failure.vmm_exited())
+}
+
 /// Synthetic unconfirmed native start custody for cross-crate lifecycle tests.
 #[cfg(all(feature = "test-support", unix))]
 #[doc(hidden)]
@@ -1096,14 +1104,44 @@ impl AnyBackend {
         }
     }
 
-    /// Automatic recovery never falls back from an instance-bound stop to a name.
+    /// Stop only the authenticated instance `expected` names, never whatever
+    /// now holds its name. The guest must acknowledge its flush, as for any
+    /// ordinary stop.
+    ///
+    /// How much a stop asks of the guest is chosen by entry point. There is
+    /// no public way to pass a mode, and so none to skip the flush:
+    ///
+    /// ```compile_fail
+    /// use mvm_runtime::workload_runner::GuestFlush;
+    /// ```
     pub fn stop_hvf_instance(
         &self,
         expected: &mvm_core::protocol::hvf_control::HvfInstance,
     ) -> Result<Option<StopTiming>> {
+        self.stop_hvf_instance_with(expected, crate::workload_runner::GuestFlush::Required)
+    }
+
+    /// Stop the instance a health probe found unresponsive, so it can be
+    /// restarted. The flush is asked for, but a guest that cannot acknowledge
+    /// it is stopped anyway.
+    pub fn stop_unresponsive_hvf_instance(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+    ) -> Result<Option<StopTiming>> {
+        self.stop_hvf_instance_with(expected, crate::workload_runner::GuestFlush::BestEffort)
+    }
+
+    /// Automatic recovery never falls back from an instance-bound stop to a name.
+    fn stop_hvf_instance_with(
+        &self,
+        expected: &mvm_core::protocol::hvf_control::HvfInstance,
+        flush: crate::workload_runner::GuestFlush,
+    ) -> Result<Option<StopTiming>> {
         match self {
-            Self::Hvf(runner) => runner.stop_hvf_instance(expected).map(Some),
-            Self::AppleContainer(backend) => backend.stop_hvf_instance(expected).map(Some),
+            Self::Hvf(runner) => runner.stop_hvf_instance_with(expected, flush).map(Some),
+            Self::AppleContainer(backend) => backend.stop_hvf_instance(expected, flush).map(Some),
+            #[cfg(feature = "test-support")]
+            Self::Mock(backend) => backend.stop_instance(expected, flush).map(|()| None),
             _ => {
                 anyhow::bail!("health restart cancelled: backend has no authenticated HVF instance")
             }

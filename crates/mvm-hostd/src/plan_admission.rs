@@ -192,6 +192,14 @@ impl AdmittedPlan {
         Ok(())
     }
 
+    /// Settle the hold of a launch that is over. A machine that may still run
+    /// stays counted, and so does a hold the ledger cannot settle.
+    fn settle_ended_launch(&self, vm_name: &str) {
+        if let Err(error) = self.settle_failed_host_budget_launch(vm_name) {
+            tracing::warn!(vm = %vm_name, %error, "ended launch's host hold not settled; it stays counted");
+        }
+    }
+
     /// Settle the host hold after this admission's launch of `vm_name` failed.
     pub fn settle_failed_host_budget_launch(&self, vm_name: &str) -> Result<()> {
         self.host_budget.settle_failed_launch(vm_name)
@@ -304,15 +312,12 @@ impl AdmittedPlan {
         signer_id: String,
         signed: SignedExecutionPlan,
     ) -> Self {
-        let host_budget = crate::admission_budget::HostBudgetPermit::reserve_ordinary(
-            &plan.workload.0,
+        let host_budget = crate::admission_budget::HostBudgetPermit::unbounded_for_test(
             crate::admission_budget::charge_for(
                 plan.resources.mem_mib,
                 plan.grants.as_ref().unwrap_or(&Default::default()),
             ),
-        )
-        .expect("test host capacity");
-        host_budget.bind_plan(&plan).expect("test plan binding");
+        );
         Self {
             host_budget: std::sync::Arc::new(host_budget),
             plan_id: plan.plan_id.clone(),
@@ -505,6 +510,8 @@ mod admit_tests;
 #[cfg(test)]
 mod admitted_plan_tests;
 #[cfg(test)]
+mod budget_settlement_tests;
+#[cfg(test)]
 mod bundle_admission_tests;
 #[cfg(test)]
 mod containment_recheck_tests;
@@ -523,6 +530,6 @@ mod signed_plan_admission_tests;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod topology_binding_tests;

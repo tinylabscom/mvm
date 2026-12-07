@@ -320,29 +320,66 @@ fn a_cell_the_topology_does_not_declare_is_refused() {
 }
 
 #[test]
-fn a_standby_epoch_is_refused_until_promoted() {
+fn a_standby_reads_and_never_writes_until_promoted() {
     let host = Host::admitted();
-    let (t, controller, reader) = (tenant(), id("controller"), id("reader"));
-    let err = host
-        .cells()
-        .write(&as_unit(&t, &controller, 2), 1, b"x")
-        .unwrap_err();
-    assert!(matches!(
-        refusal(&err),
-        CellRefusal::Epoch {
-            denial: Denial::EpochNotPromoted { got: 2, current: 1 },
-            ..
-        }
-    ));
-    let err = host.cells().read(&as_unit(&t, &reader, 2)).unwrap_err();
-    assert!(matches!(
-        refusal(&err),
-        CellRefusal::Epoch {
-            denial: Denial::EpochNotPromoted { .. },
-            ..
-        }
-    ));
-    assert_eq!(host.refused_events().len(), 2);
+    let (t, controller) = (tenant(), id("controller"));
+    let (active, standby) = (as_unit(&t, &controller, 1), as_unit(&t, &controller, 2));
+    host.cells().write(&active, 1, b"open").unwrap();
+    let denial = |err: anyhow::Error| match refusal(&err) {
+        CellRefusal::Epoch { denial, .. } => denial.clone(),
+        other => panic!("expected an epoch refusal, got {other}"),
+    };
+    let not_promoted = Denial::EpochNotPromoted { got: 2, current: 1 };
+
+    assert_eq!(
+        denial(host.cells().read(&standby).unwrap_err()),
+        not_promoted
+    );
+    host.commit(WorkloadChange::AdmitStandby {
+        workload: "controller".to_string(),
+        from_epoch: epoch(1),
+        self_promotes: false,
+    });
+    assert_eq!(host.cells().read(&standby).unwrap(), value(1, b"open"));
+    let err = host.cells().write(&standby, 2, b"x").unwrap_err();
+    assert_eq!(denial(err), not_promoted);
+
+    host.commit(WorkloadChange::Fence {
+        workload: "controller".to_string(),
+        from_epoch: epoch(1),
+    });
+    let fenced = Denial::EpochFenced(1);
+    assert_eq!(denial(host.cells().read(&active).unwrap_err()), fenced);
+    let err = host.cells().write(&active, 2, b"late").unwrap_err();
+    assert_eq!(denial(err), fenced);
+    assert_eq!(host.cells().read(&standby).unwrap(), value(1, b"open"));
+    let err = host.cells().write(&standby, 2, b"x").unwrap_err();
+    assert_eq!(denial(err), not_promoted);
+
+    host.commit(WorkloadChange::Promote {
+        workload: "controller".to_string(),
+        fenced_epoch: epoch(1),
+        standby_epoch: epoch(2),
+    });
+    host.cells().write(&standby, 2, b"taken").unwrap();
+    assert_eq!(host.cells().read(&standby).unwrap(), value(2, b"taken"));
+
+    let events = host.refused_events();
+    let refused: Vec<_> = events
+        .iter()
+        .map(|e| (&e["labels"]["operation"], &e["labels"]["epoch"]))
+        .map(|(op, at)| (op.as_str().unwrap(), at.as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ("read", "2"),
+            ("write", "2"),
+            ("read", "1"),
+            ("write", "1"),
+            ("write", "2")
+        ]
+    );
 }
 
 #[test]

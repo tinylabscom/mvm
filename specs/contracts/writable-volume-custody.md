@@ -18,7 +18,7 @@ both into its supervisor. The supervisor adopts them through the same complete
 startup-descriptor preflight as the verified kernel, consumes the backing as the
 virtio disk, and retains the sidecar until after the disk's final flush and
 destruction. Firecracker inherits compact duplicates of the original backing
-and sidecar through its bounded sudo launch while its drive recipe and snapshots
+and sidecar through its bounded launch while its drive recipe and snapshots
 keep the original paths. After drive configuration, launch refuses unless the
 live `/vm/config` matches that recipe and the actual writer's `/proc/<pid>/fd`
 objects include every original locked backing and sidecar. Restore reads drive

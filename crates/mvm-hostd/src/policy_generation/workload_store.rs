@@ -22,6 +22,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use mvm_core::host_interface::destination::{is_hex64, parse_key};
 use mvm_core::host_interface::epoch_gate::admit_at;
+use mvm_core::host_interface::error::Denial;
 use mvm_core::host_interface::workload::{
     CanonicalLedger, DestinationCommit, DestinationEnrollment, DestinationEntry, MAX_DESTINATIONS,
     MAX_LEDGER_BYTES, PENDING_FILE, SignedPreparedHead, WorkloadChange, WorkloadCommit,
@@ -128,6 +129,11 @@ fn refuse_unless(condition: bool, message: &str) -> Result<()> {
     } else {
         Err(anyhow::Error::new(DestinationRefusal::new(message)))
     }
+}
+
+/// A destination request the epoch gate refused.
+fn permit(decision: Result<(), Denial>) -> Result<()> {
+    decision.map_err(|denial| anyhow::Error::new(DestinationRefusal::new(&denial.to_string())))
 }
 
 #[derive(Debug)]
@@ -316,49 +322,98 @@ impl WorkloadStore {
     pub(crate) fn commit(&self, change: &WorkloadChange) -> Result<WorkloadCommit> {
         let _lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let mut canonical = self.load_canonical()?;
-        let workload = match change {
-            WorkloadChange::Quarantine { workload } | WorkloadChange::Replace { workload, .. } => {
-                validate_name(workload)?;
-                workload.as_str()
+        let (workload, from_epoch) = match change {
+            WorkloadChange::Quarantine { workload }
+            | WorkloadChange::ReplaceObserved { workload, .. }
+            | WorkloadChange::Promote { workload, .. } => (workload, None),
+            WorkloadChange::Replace {
+                workload,
+                from_epoch,
             }
+            | WorkloadChange::AdmitStandby {
+                workload,
+                from_epoch,
+                ..
+            }
+            | WorkloadChange::Fence {
+                workload,
+                from_epoch,
+            } => (workload, Some(*from_epoch)),
         };
+        validate_name(workload)?;
+        let entry = canonical.workloads.entry(workload);
+        if let WorkloadChange::ReplaceObserved { expected, .. } = change {
+            ensure!(
+                entry == *expected,
+                "workload {workload} changed after replacement was prepared"
+            );
+        }
+        if let Some(from_epoch) = from_epoch {
+            ensure!(
+                entry.epoch == from_epoch,
+                "workload epoch changed: expected {}, current {}",
+                from_epoch.get(),
+                entry.epoch.get()
+            );
+        }
+        let unchanged = match change {
+            WorkloadChange::Quarantine { .. } => entry.quarantined,
+            WorkloadChange::Fence { .. } => entry.fenced,
+            _ => false,
+        };
+        if unchanged {
+            return Ok(WorkloadCommit {
+                sequence: canonical.sequence,
+                entry,
+            });
+        }
         let known = canonical.workloads.knows(workload);
+        let contains = matches!(change, WorkloadChange::Quarantine { .. });
+        let (capacity, full) = if contains {
+            (MAX_WORKLOADS, "workload ledger is full")
+        } else {
+            (
+                MAX_WORKLOADS - QUARANTINE_RESERVE,
+                "workload ledger has no room for another workload",
+            )
+        };
+        ensure!(known || canonical.workloads.len() < capacity, full);
         match change {
-            WorkloadChange::Quarantine { .. } => {
-                let entry = canonical.workloads.entry(workload);
-                if entry.quarantined {
-                    return Ok(WorkloadCommit {
-                        sequence: canonical.sequence,
-                        entry,
-                    });
-                }
-                ensure!(
-                    known || canonical.workloads.len() < MAX_WORKLOADS,
-                    "workload ledger is full"
-                );
-                canonical.workloads.quarantine(workload);
-            }
-            WorkloadChange::Replace { from_epoch, .. } => {
-                let current = canonical.workloads.entry(workload).epoch;
-                ensure!(
-                    current == *from_epoch,
-                    "workload epoch changed: expected {}, current {}",
-                    from_epoch.get(),
-                    current.get()
-                );
-                ensure!(
-                    known || canonical.workloads.len() < MAX_WORKLOADS - QUARANTINE_RESERVE,
-                    "workload ledger has no room for another replacement"
-                );
+            WorkloadChange::Quarantine { .. } => canonical.workloads.quarantine(workload),
+            WorkloadChange::Replace { .. } | WorkloadChange::ReplaceObserved { .. } => {
                 canonical.workloads.replace(workload)?;
+            }
+            WorkloadChange::AdmitStandby { self_promotes, .. } => {
+                canonical
+                    .workloads
+                    .admit_standby(workload, *self_promotes)?;
+            }
+            WorkloadChange::Fence { from_epoch, .. } => {
+                canonical.workloads.fence(workload, *from_epoch)?;
+            }
+            WorkloadChange::Promote {
+                fenced_epoch,
+                standby_epoch,
+                ..
+            } => {
+                canonical
+                    .workloads
+                    .promote(workload, *fenced_epoch, *standby_epoch)?;
             }
         }
         bump_sequence(&mut canonical)?;
-        let creates_by_replace = !known && matches!(change, WorkloadChange::Replace { .. });
-        let limit = if creates_by_replace {
-            MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES
-        } else {
+        // A standby or a fence grows even a known entry, so neither may use the reserve.
+        let may_use_reserve = match change {
+            WorkloadChange::Quarantine { .. } => true,
+            WorkloadChange::Replace { .. }
+            | WorkloadChange::ReplaceObserved { .. }
+            | WorkloadChange::Promote { .. } => known,
+            WorkloadChange::AdmitStandby { .. } | WorkloadChange::Fence { .. } => false,
+        };
+        let limit = if may_use_reserve {
             MAX_LEDGER_BYTES
+        } else {
+            MAX_LEDGER_BYTES - QUARANTINE_RESERVE_BYTES
         };
         self.persist(&canonical, limit)?;
         Ok(WorkloadCommit {
@@ -399,15 +454,10 @@ impl WorkloadStore {
                 tip: existing.tip.clone(),
             });
         }
-        let workload = canonical.workloads.entry(&enrollment.workload);
-        refuse_unless(!workload.quarantined, "workload is quarantined")?;
-        refuse_unless(
-            admit_at(workload.epoch, enrollment.epoch).is_ok(),
-            &format!(
-                "workload epoch changed: expected {}, current {}",
-                enrollment.epoch.get(),
-                workload.epoch.get()
-            ),
+        permit(
+            canonical
+                .workloads
+                .authorize(&enrollment.workload, enrollment.epoch),
         )?;
         bump_sequence(&mut canonical)?;
         canonical.destinations.insert(
@@ -460,20 +510,14 @@ impl WorkloadStore {
                 && head.expected.cursor.checked_add(1) == Some(head.next.cursor),
             "prepared head diverges from the destination's committed tip",
         )?;
-        let workload = canonical.workloads.entry(&entry.workload);
         // A retention head is the one commit a quarantined destination still makes.
-        refuse_unless(
-            !workload.quarantined || head.retention,
-            "workload is quarantined",
-        )?;
-        refuse_unless(
-            admit_at(workload.epoch, entry.epoch).is_ok(),
-            &format!(
-                "workload epoch changed: expected {}, current {}",
-                entry.epoch.get(),
-                workload.epoch.get()
-            ),
-        )?;
+        permit(if head.retention {
+            canonical
+                .workloads
+                .authorize_retention(&entry.workload, entry.epoch)
+        } else {
+            canonical.workloads.authorize(&entry.workload, entry.epoch)
+        })?;
         bump_sequence(&mut canonical)?;
         let sequence = canonical.sequence;
         let destination = canonical

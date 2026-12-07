@@ -44,6 +44,7 @@ use mvm_core::checkpoint::{DeviceAnchors, HVF_FRAME_BLOB};
 
 mod cold_channel;
 mod failure_diagnostics;
+mod guest_flush;
 mod handoff_client;
 mod launch_policy;
 mod standby;
@@ -1366,6 +1367,10 @@ impl RunningVm for HvfRunningVm {
             .validate_agent_bridge(stream)
     }
 
+    fn prepare_stop(&self) -> Result<()> {
+        self.flush_guest_for_stop()
+    }
+
     fn kill(&self) -> Result<()> {
         self.terminate_with_timing().map(|_| ())
     }
@@ -1377,16 +1382,21 @@ impl RunningVm for HvfRunningVm {
     fn terminate_with_kernel_exit(&self) -> Result<crate::driver::traits::KernelStopOutcome> {
         let proof = match &self.owned {
             Some(owned) => owned.stop()?,
-            None => match ConnectedInstance::connect_instance(self.instance.clone()) {
-                Ok(connected) => connected.stop()?,
-                Err(error) if self.stop_found_nothing_running(&error) => {
-                    crate::host::ui::info(&format!("machine {} is already stopped", self.id.0));
+            None => match self.supervisor()? {
+                stop_state::Supervisor::Serving(connected) => connected.stop()?,
+                // The guest ended, but this handle observed no exit: report
+                // the stop without an exit proof, so nothing that needs one
+                // is released on a finalization alone.
+                stop_state::Supervisor::Finalized(finalized) => {
+                    crate::host::ui::info(&format!(
+                        "machine {} is already stopped",
+                        finalized.instance().vm_id
+                    ));
                     return Ok(crate::driver::traits::KernelStopOutcome {
                         timing: None,
                         hvf_exit: None,
                     });
                 }
-                Err(error) => return Err(error),
             },
         };
         proof.verify_current()?;

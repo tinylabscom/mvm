@@ -1379,6 +1379,69 @@ async fn launch_with_managed_volume_takes_and_releases_the_lease() {
     assert_eq!(record.attached_to, None, "lease released on stop");
 }
 
+/// A stop the guest refuses to flush for is not a stop: the machine keeps
+/// running, registered, with its state dir and its volume lease, whether or
+/// not the caller pinned the instance. Only a stop that does not need the
+/// flush goes through, and the lease is released then.
+#[tokio::test]
+async fn a_refused_flush_keeps_the_machine_its_state_and_its_volume_lease() {
+    use crate::volume::{CreateBlockVolumeRequest, VolumeService as _};
+
+    let home = Isolated::new();
+    let client = LocalBackend::with_mock(mvm_runtime::MockBackend::new().with_unflushable_guest());
+    let rootfs = home.rootfs();
+    let volumes = crate::volume::test_support::service();
+    volumes
+        .create_block_volume(
+            &CreateBlockVolumeRequest::builder("work")
+                .unwrap()
+                .capacity_mib(crate::volume::test_support::TEST_VOLUME_MIB)
+                .build()
+                .unwrap(),
+        )
+        .expect("create volume");
+    volumes.unlock_volume("work").expect("unlock");
+    let request = persistent_request(&rootfs, "p-unflushed")
+        .volume(LaunchVolumeSpec {
+            volume: "work".into(),
+            guest_path: "/data/work".into(),
+            access: AccessMode::ReadOnly,
+        })
+        .build()
+        .unwrap();
+    let id = client.launch(request).await.expect("launch").machine.id;
+    let instance = mvm_core::protocol::hvf_control::HvfInstance {
+        vm_id: id.0.clone(),
+        boot_nonce: [7; 32],
+    };
+    let intact = || {
+        assert!(client.machine_running(&id.0));
+        assert!(mvm_core::config::vm_state_dir(&id.0).is_dir());
+        let record = volumes.describe_volume("work").expect("describe");
+        assert_eq!(record.attached_to.as_deref(), Some("p-unflushed"));
+    };
+
+    let refused = client.stop_machine(&id).await.unwrap_err();
+    assert!(refused.to_string().contains("flush"), "{refused}");
+    intact();
+    {
+        let lifecycle =
+            mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire(&id.0).unwrap();
+        let refused = client
+            .stop_machine_in_lifecycle(&id, &lifecycle, Some(&instance))
+            .unwrap_err();
+        assert!(refused.to_string().contains("flush"), "{refused}");
+        intact();
+
+        client
+            .stop_unresponsive_machine_in_lifecycle(&id, &lifecycle, &instance)
+            .expect("a recovery stop does not need the flush");
+    }
+    assert!(!client.machine_running(&id.0));
+    let record = volumes.describe_volume("work").expect("describe");
+    assert_eq!(record.attached_to, None, "lease released by the stop");
+}
+
 #[tokio::test]
 async fn removal_cannot_erase_a_successor_during_a_locked_restart_gap() {
     let home = Isolated::new();

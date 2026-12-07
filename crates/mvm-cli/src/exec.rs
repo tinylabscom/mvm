@@ -479,7 +479,7 @@ fn run_inner(
         &mut sub_marks,
     )?;
     if let Some(permit) = &host_budget
-        && let Err(error) = permit.record_started(&booted.name)
+        && let Err(error) = permit.record_started_on(&booted.name, backend.kind())
     {
         return match backend.stop(&mvm_core::vm_backend::VmId(booted.name.clone())) {
             Ok(_) => Err(error.context("recording transient host charge")),
@@ -1452,10 +1452,24 @@ mod tests {
             hypervisor: Some("mock".into()),
             ..baked_entrypoint_request()
         };
+        // The mock serves no guest agent here, so the run ends at the readiness
+        // wait, which is past both the dispatch mark and the recorded charge.
+        let error = run_admitted(req).expect_err("no guest agent answers");
+        assert!(
+            format!("{error:#}").contains("guest agent did not become reachable"),
+            "{error:#}"
+        );
+    }
+
+    /// A whole foreground run under a real signed admission for `req`'s
+    /// hypervisor.
+    #[cfg(feature = "test-support")]
+    fn run_admitted(req: ExecRequest) -> Result<i32> {
+        let backend = req.hypervisor.clone().context("a named hypervisor")?;
         let sink = std::rc::Rc::new(std::cell::RefCell::new(None));
         let admit = |inputs: AdmitInputs<'_>| {
             let rootfs = inputs.rootfs.to_path_buf();
-            let admitted = mvm_client::entrypoint::EntrypointAdmission::builder("mock")
+            let admitted = mvm_client::entrypoint::EntrypointAdmission::builder(backend.clone())
                 .build()?
                 .admit(inputs)?;
             *sink.borrow_mut() = Some(mvm_client::admission::CliAdmission::new_for_rootfs(
@@ -1468,14 +1482,42 @@ mod tests {
             })
         };
         let owner = std::cell::RefCell::new(None);
-        // The mock serves no guest agent here, so the run ends at the readiness
-        // wait, which is past both the dispatch mark and the recorded charge.
-        let error = run_captured_started(req, &admit, &owner, None, std::time::Instant::now())
-            .expect_err("no guest agent answers");
-        assert!(
-            format!("{error:#}").contains("guest agent did not become reachable"),
-            "{error:#}"
-        );
+        run_started(req, &admit, &owner, None, std::time::Instant::now())
+    }
+
+    /// A wasm run leaves nothing running, so a budget it fills is free for the
+    /// next one.
+    #[cfg(all(feature = "test-support", feature = "wasm-backend"))]
+    #[test]
+    fn a_wasm_run_under_a_host_budget_can_run_again() {
+        let mut env = TestEnv::new();
+        let home = tempfile::tempdir().unwrap();
+        env.isolate_mvm_home(home.path());
+        env.remove("MVM_RESIDENCY");
+        let mut cfg = mvm_core::user_config::load(None);
+        cfg.host_budget_memory_mib = Some(256);
+        mvm_core::user_config::save(&cfg, None).unwrap();
+        let module = home.path().join("run.wat");
+        std::fs::write(
+            &module,
+            "(module (memory (export \"memory\") 1) (func (export \"_start\")))",
+        )
+        .unwrap();
+        for name in ["wasm-first", "wasm-second"] {
+            let req = ExecRequest {
+                name: Some(name.into()),
+                image: ImageSource::WasmModule {
+                    module_path: module.display().to_string(),
+                    label: "budget".into(),
+                },
+                hypervisor: Some("wasm".into()),
+                ..baked_entrypoint_request()
+            };
+            assert_eq!(
+                run_admitted(req).unwrap_or_else(|error| panic!("{name}: {error:#}")),
+                0
+            );
+        }
     }
 
     #[test]
@@ -1573,9 +1615,8 @@ mod tests {
         // The launch resolver validates $MVM_IMAGES_DIR even for a wasm module
         // (which uses none of its contents), and a concurrent doctor test
         // points it at a "missing" path to exercise the refusal. Hold the env
-        // guard and unset it: resolution then selects a sibling checkout or the
-        // released set, neither of which a wasm module reads — and is immune
-        // to an ambient MVM_IMAGES_DIR in the developer's shell.
+        // guard and unset it: resolution then selects the released set, and the
+        // test is immune to an ambient MVM_IMAGES_DIR in the developer's shell.
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.remove(mvm_build::image_source::MVM_IMAGES_DIR_ENV);
         let module_path = "/tmp/dummy.wasm";

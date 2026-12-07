@@ -290,17 +290,17 @@ fn ensure_prepared_with(
 
 /// Fetch and verify the guest runtime the release `tag` ships, for
 /// `mvmctl env update` to call before it replaces the binary. A failure here
-/// leaves the installed CLI as it was. With `MVM_SKIP_COSIGN_VERIFY` set the
-/// download is not verified and nothing fails here: the update goes ahead,
-/// the new binary's bootstrap then refuses to install that runtime, and the
-/// update ends with a warning to run `mvmctl bootstrap` again.
+/// leaves the installed CLI as it was. First-use preparation still checks
+/// the archive before adopting it; staging does not authorize a launch.
 pub(crate) fn stage_for_update(tag: &str) -> Result<ReleaseGuestRuntime> {
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    let runtime = acquire(version, &cache_root(), &[]).with_context(|| {
-        format!("refusing to update: the {tag} guest runtime is not verified; nothing was replaced")
-    })?;
-    report(&runtime);
-    Ok(runtime)
+    acquire(version, &cache_root(), &[])
+        .and_then(admit_for_install)
+        .with_context(|| {
+            format!(
+                "refusing to update: the {tag} guest runtime is not verified; nothing was replaced"
+            )
+        })
 }
 
 /// A release guest runtime acquired the way a hatched bootstrap acquires one,

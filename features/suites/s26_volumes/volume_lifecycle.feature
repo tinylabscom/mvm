@@ -125,6 +125,37 @@ Feature: Encrypted block volume lifecycle and attachment
     When I run mvmctl in the isolated mvm home with "machine volume lock work"
     Then the command exits with code 0
 
+  # No backend tag: it runs on the host's default backend, so HVF on macOS.
+  # The write is not flushed in the guest; the stop must flush it.
+  @live @workload_kernel
+  Scenario: a writable block volume keeps unflushed guest bytes across restart on the default backend
+    Given an isolated mvm home on encrypted backing storage
+    And a cached live workload kernel
+    And the image "nginx" is prepared in the live home
+    When I run mvmctl in the isolated mvm home with "machine create bdd-unflushed-volume --image nginx --cpus 1"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine volume create work --size 16M"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine volume unlock work"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine volume mount bdd-unflushed-volume --volume work --guest /data --rw"
+    Then the command exits with code 0
+    When I run mvmctl in an isolated live home with "machine start bdd-unflushed-volume"
+    Then the command exits with code 0
+    When I execute shell command "printf volume-unflushed > /data/marker" in machine "bdd-unflushed-volume"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine stop bdd-unflushed-volume --yes"
+    Then the command exits with code 0
+    When I run mvmctl in an isolated live home with "machine start bdd-unflushed-volume"
+    Then the command exits with code 0
+    When I execute shell command "cat /data/marker" in machine "bdd-unflushed-volume"
+    Then the command exits with code 0
+    And the output contains "volume-unflushed"
+    When I run mvmctl in the isolated mvm home with "machine stop bdd-unflushed-volume --yes"
+    Then the command exits with code 0
+    When I run mvmctl in the isolated mvm home with "machine volume lock work"
+    Then the command exits with code 0
+
   @live @firecracker @workload_kernel
   Scenario: a read-only block attachment refuses a guest write
     Given an isolated mvm home on encrypted backing storage

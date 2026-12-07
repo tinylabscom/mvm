@@ -12,15 +12,13 @@
 //!    selection, for development, CI, and recovery: it is the only source
 //!    consulted, so a malformed value is refused rather than skipped in
 //!    favour of another key.
-//! 2. The OS keystore entry `mvm`/`local`, when a keystore backend is
-//!    reachable.
-//! 3. `/var/lib/mvm/keys/local.key`, when that directory exists.
-//! 4. `local.key` under the mvm key directory (`~/.mvm/keys/` unless
+//! 2. `/var/lib/mvm/keys/local.key`, when that directory exists.
+//! 3. `local.key` under the mvm key directory (`~/.mvm/keys/` unless
 //!    `MVM_HOME` moves it), the key mvm provisions for itself. Only the host
 //!    snapshot key is looked up there; a tenant's own key never is.
 //!
 //! A host with none of these has no key, and a pause refuses. `mvmctl
-//! bootstrap` and `mvmctl pool warm` provision the fourth source when every
+//! bootstrap` and `mvmctl pool warm` provision the third source when every
 //! source is empty ([`ensure_host_snapshot_key`]): 32 random bytes, mode 0600,
 //! written only where no file exists, so an existing key is never replaced.
 //!
@@ -53,8 +51,6 @@ pub const SNAPSHOT_TENANT_KEY_ENV: &str = "MVM_TENANT_KEY_LOCAL";
 pub enum SnapshotKeySource {
     /// [`SNAPSHOT_TENANT_KEY_ENV`].
     Explicit,
-    /// The OS keystore entry `mvm`/[`SNAPSHOT_TENANT_ID`].
-    Keystore,
     /// `<DEFAULT_KEYS_DIR>/<SNAPSHOT_TENANT_ID>.key`.
     KeyFile,
     /// `<mvm_keys_dir>/<SNAPSHOT_TENANT_ID>.key`, the key mvm provisions.
@@ -65,7 +61,6 @@ impl fmt::Display for SnapshotKeySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Explicit => write!(f, "{SNAPSHOT_TENANT_KEY_ENV}"),
-            Self::Keystore => write!(f, "the OS keystore entry mvm/{SNAPSHOT_TENANT_ID}"),
             Self::KeyFile => write!(f, "{DEFAULT_KEYS_DIR}/{SNAPSHOT_TENANT_ID}.key"),
             Self::HomeKeyFile => write!(
                 f,
@@ -91,15 +86,14 @@ pub enum SnapshotKeyError {
     Missing,
     /// A source exists but could not be read.
     #[error(
-        "the snapshot key in {origin} could not be read (the keystore is locked or failing, \
-         or the key file cannot be opened); refusing to continue without it. Make the source \
-         readable by this user and retry"
+        "the snapshot key in {origin} could not be read (the key file cannot be opened); \
+         refusing to continue without it. Make the source readable by this user and retry"
     )]
     Unavailable { origin: SnapshotKeySource },
     /// A source holds something that is not a usable key.
     #[error(
         "the snapshot key in {origin} is not a usable key: it must be exactly 32 bytes, as 64 \
-         hex characters in {SNAPSHOT_TENANT_KEY_ENV} or the keystore, or as raw bytes in a key \
+         hex characters in {SNAPSHOT_TENANT_KEY_ENV}, or as raw bytes in a key \
          file of mode 0600 or 0400. {SETUP}"
     )]
     Invalid { origin: SnapshotKeySource },
@@ -154,8 +148,7 @@ impl SnapshotKeyResolver {
     }
 
     /// The sources this host offers for `tenant_id`'s key, in the same order:
-    /// its explicit variable alone when that is set, else the keystore and
-    /// the key directory.
+    /// its explicit variable alone when that is set, else the key directories.
     pub fn host_for(tenant_id: &str) -> Self {
         if explicit_key_selected(tenant_id) {
             return Self::explicit();
@@ -183,15 +176,11 @@ impl SnapshotKeyResolver {
         )
     }
 
-    /// The keystore and key-file sources. Unit tests never consult the
-    /// developer's real keystore or key directory.
+    /// The system key-file source. Unit tests never consult the developer's
+    /// real key directory.
     #[cfg(not(test))]
     fn host_stores() -> Self {
-        use mvm_core::crypto::keystore::{FileKeyProvider, KeyringProvider};
         let mut resolver = Self::empty();
-        if KeyringProvider::backend_reachable() {
-            resolver = resolver.source(SnapshotKeySource::Keystore, Box::new(KeyringProvider));
-        }
         if FileKeyProvider::keys_dir_present(std::path::Path::new(DEFAULT_KEYS_DIR)) {
             resolver = resolver.source(
                 SnapshotKeySource::KeyFile,
@@ -398,8 +387,11 @@ mod tests {
 
     fn resolver(first: fn() -> anyhow::Result<SecretBox<Vec<u8>>>) -> SnapshotKeyResolver {
         SnapshotKeyResolver::empty()
-            .source(SnapshotKeySource::Keystore, Box::new(Fixed(first)))
-            .source(SnapshotKeySource::KeyFile, Box::new(Fixed(|| key_of(9))))
+            .source(SnapshotKeySource::KeyFile, Box::new(Fixed(first)))
+            .source(
+                SnapshotKeySource::HomeKeyFile,
+                Box::new(Fixed(|| key_of(9))),
+            )
     }
 
     #[test]
@@ -417,7 +409,7 @@ mod tests {
     #[test]
     fn no_configured_source_is_missing() {
         let none = SnapshotKeyResolver::empty()
-            .source(SnapshotKeySource::Keystore, Box::new(Fixed(absent)))
+            .source(SnapshotKeySource::KeyFile, Box::new(Fixed(absent)))
             .admit()
             .unwrap_err();
         assert_eq!(none, SnapshotKeyError::Missing);
@@ -437,7 +429,7 @@ mod tests {
         assert_eq!(
             err,
             SnapshotKeyError::Unavailable {
-                origin: SnapshotKeySource::Keystore
+                origin: SnapshotKeySource::KeyFile
             }
         );
         assert!(!format!("{err} {err:?}").contains("s3cr3t"), "{err}");
@@ -450,7 +442,7 @@ mod tests {
             assert_eq!(
                 err,
                 SnapshotKeyError::Invalid {
-                    origin: SnapshotKeySource::Keystore
+                    origin: SnapshotKeySource::KeyFile
                 }
             );
             assert!(!format!("{err} {err:?}").contains("s3cr3t"), "{err}");
@@ -656,10 +648,10 @@ mod tests {
     fn a_key_in_another_source_is_used_without_provisioning() {
         let dir = tempfile::tempdir().unwrap();
         let stores = SnapshotKeyResolver::empty()
-            .source(SnapshotKeySource::Keystore, Box::new(Fixed(|| key_of(7))));
+            .source(SnapshotKeySource::KeyFile, Box::new(Fixed(|| key_of(7))));
         assert_eq!(
             ensure_with(stores, dir.path()).unwrap(),
-            HostSnapshotKey::Existing(SnapshotKeySource::Keystore)
+            HostSnapshotKey::Existing(SnapshotKeySource::KeyFile)
         );
         assert!(!home_key_path(dir.path()).exists());
     }

@@ -15,6 +15,7 @@ pub use console_stream::{
 mod child_grant;
 mod standby_boot;
 
+pub(crate) use runner::GuestFlush;
 pub use runner::{
     BrokerGuard, BrokerRegisterRequest, BrokerRegistrar, ClaimContext, ConsoleCapture,
     ConsoleStreamer, FlowMuxIdentitySource, NetworkEndpointSpawnRequest, NetworkEndpointSpawner,

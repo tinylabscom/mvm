@@ -109,7 +109,11 @@ const PRIMITIVES: &[Primitive] = &[
     },
     Primitive {
         pattern: "GuestRequest::SleepPrep",
-        allowed: &[AGENTD, "crates/mvm-vmm/src/driver/fc/stop.rs"],
+        allowed: &[
+            AGENTD,
+            "crates/mvm-vmm/src/driver/fc/stop.rs",
+            "crates/mvm-vmm/src/driver/hvf/guest_flush.rs",
+        ],
     },
     // The one channel that can hand a running guest a new grant: a resume
     // (which carries none), a fork child and a warm claim, each admitted.
@@ -135,6 +139,7 @@ const MUST_NOT_GATE: &[&str] = &[
     "crates/mvm-hostd/src/supervisor/lifecycle/wall_clock.rs",
     "crates/mvm-hostd/src/supervisor/lifecycle/session_expiry.rs",
     "crates/mvm-vmm/src/driver/fc/stop.rs",
+    "crates/mvm-vmm/src/driver/hvf/guest_flush.rs",
 ];
 
 const GATE_CALL: &str = "seal_gate::authorize";

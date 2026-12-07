@@ -175,7 +175,7 @@ jobs:
           # (example and conformance tests), and the flake and deny policy the
           # structure tests parse. Everything else under public/, specs/ and
           # the root markdown still skips the Rust lanes.
-          if grep -zE '^(crates/|src/|tests/|xtask/|scripts/|features/|schema/|model/|assets/|just/|third_party/|examples/|specs/adrs/|\.cargo/|\.config/|\.githooks/|\.github/actions/|\.github/scripts/|\.github/workflows/|nix/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|build\.rs$|install\.sh$|uninstall\.sh$|[Jj]ustfile$|flake\.(nix|lock)$|deny\.toml$|\.gitignore$|(AGENTS|CLAUDE|README|CONFORMANCE|SECURITY)\.md$|(AGENTS|CLAUDE)\.md\.sigstore\.json$|public/src/content/docs/(reference/performance|security/cve-demonstrations|contributing/development|contributing/ai-coding-workflow)\.md$)' "$CHANGED_FILE" >/dev/null; then
+          if grep -zE '^(crates/|src/|tests/|xtask/|scripts/|features/|schema/|model/|assets/|third_party/|examples/|specs/adrs/|\.cargo/|\.config/|\.githooks/|\.github/actions/|\.github/scripts/|\.github/workflows/|nix/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|install\.sh$|uninstall\.sh$|[Jj]ustfile$|flake\.(nix|lock)$|deny\.toml$|\.gitignore$|(AGENTS|CLAUDE|README|CONFORMANCE|SECURITY)\.md$|(AGENTS|CLAUDE)\.md\.sigstore\.json$|public/src/content/docs/(reference/performance|security/cve-demonstrations|contributing/development|contributing/ai-coding-workflow)\.md$)' "$CHANGED_FILE" >/dev/null; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -189,10 +189,10 @@ jobs:
             echo "docs=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Inputs of the docs coverage ledger scenario: the pages and
-          # examples it extracts commands from, the ledger and harness, and
+          # Inputs of the docs contract scenarios: the pages and examples they
+          # extract commands from, their features, ledgers and harness, and
           # the clap tree that decides which commands exist.
-          if grep -zE '^(README\.md$|public/src/content/docs/|examples/|features/suites/s29_doc_examples/|crates/mvm-conformance/|crates/mvm-cli/src/commands/)' "$CHANGED_FILE" >/dev/null; then
+          if grep -zE '^(README\.md$|public/src/content/docs/|examples/|features/suites/(s0_cli|s8_readme_contract|s29_doc_examples)/|crates/mvm-conformance/|crates/mvm-cli/src/commands/)' "$CHANGED_FILE" >/dev/null; then
             echo "docs_ledger=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs_ledger=false" >> "$GITHUB_OUTPUT"
@@ -870,11 +870,12 @@ jobs:
           path: ${{ runner.temp }}/mvm-windows-identity
           if-no-files-found: error
 
-  # The one BDD scenario that ratchets which documented commands carry
-  # coverage. It reads only the docs, the ledger and the built CLI's help
-  # tree, so it needs an mvmctl binary but none of the hermetic suite's other
-  # preparation. Without it a pull request that documents a new command passes
-  # here and breaks main after the merge.
+  # The BDD scenarios that hold the docs and README to the CLI: example
+  # parsing, command coverage, the README contract and top-level help. They
+  # read only the tree and the built CLI, so they need an mvmctl binary but
+  # none of the hermetic suite's other preparation. Without them a pull request
+  # that changes the docs or the CLI passes here and breaks main after the
+  # merge.
   docs-ledger:
     name: Docs coverage ledger
     needs: [scope]
@@ -895,13 +896,13 @@ jobs:
 
       - uses: ./.github/actions/rust-cache
 
-      - name: Run the docs coverage ledger scenario
+      - name: Run the docs contract scenarios
         run: |
           set -euo pipefail
           cargo build --bin mvmctl --features user
           CARGO_BIN_EXE_mvmctl="${CARGO_TARGET_DIR:-target}/debug/mvmctl" \
             cargo test -p mvm-conformance --test conformance --features bdd -- \
-            --name 'documented website commands do not lose their coverage'
+            --name 'documented website commands do not lose their coverage|every documented example parses against the real CLI|README|mvmctl --help lists the documented top-level verbs'
 
   test:
     name: Test

@@ -7,15 +7,14 @@
 //! The two actions order their side effects differently on purpose.
 //! Quarantine commits the ledger first and audits second, so a broken audit
 //! sink can never leave a suspect workload free to relaunch. Replace audits
-//! first and commits the ledger second, so authority is never granted without
-//! a record of it. Stopping the running VM is the caller's job (the existing
+//! the authorization before committing the ledger, and records the outcome
+//! after the commit. Stopping the running VM is the caller's job (the existing
 //! `machine stop` path); this module owns the authority and the evidence.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use mvm_contract::protocol::mailbox::ExecutionEpoch;
-use mvm_core::host_interface::Denial;
 use mvm_core::host_interface::workload::{WorkloadChange, WorkloadCommit, WorkloadLedger};
 use mvm_core::plan::ExecutionPlan;
 
@@ -195,28 +194,38 @@ fn replace_with(
     tenant: &str,
     workload: &str,
 ) -> Result<ExecutionEpoch> {
-    let previous = authority.ledger()?.entry(workload).epoch;
-    let next = previous
-        .checked_next()
-        .ok_or(Denial::EpochExhausted(previous.get()))?;
+    let mut ledger = authority.ledger()?;
+    let before = ledger.entry(workload);
+    let previous = before.epoch;
+    // The ledger's own rule, applied to this copy, numbers what the commit will.
+    let next = ledger.replace(workload)?;
+    let mut labels = vec![
+        ("workload".to_string(), workload.to_owned()),
+        ("previous_epoch".to_string(), previous.get().to_string()),
+        ("epoch".to_string(), next.get().to_string()),
+    ];
+    if let Some(standby) = before.standby {
+        labels.push(("standby_epoch".to_string(), standby.epoch.get().to_string()));
+    }
     emit_operator_event(
         emitter,
         plan,
         tenant,
-        "workload.replaced",
-        [
-            ("workload".to_string(), workload.to_owned()),
-            ("previous_epoch".to_string(), previous.get().to_string()),
-            ("epoch".to_string(), next.get().to_string()),
-        ],
+        "workload.replace_authorized",
+        labels.clone(),
     )?;
     let commit = authority
-        .commit(&WorkloadChange::Replace {
+        .commit(&WorkloadChange::ReplaceObserved {
             workload: workload.to_owned(),
-            from_epoch: previous,
+            expected: before,
         })
         .context("committing the workload ledger")?;
-    debug_assert_eq!(commit.entry.epoch, next);
+    emit_operator_event(emitter, plan, tenant, "workload.replaced", labels).with_context(|| {
+        format!(
+            "replacement committed at epoch {}, but outcome audit failed",
+            commit.entry.epoch.get()
+        )
+    })?;
     Ok(commit.entry.epoch)
 }
 
@@ -269,10 +278,89 @@ mod tests {
         let e = entries(audit.path());
         assert_eq!(e[0]["event"], "workload.quarantined");
         assert_eq!(e[0]["labels"]["reason"], "planted compromise");
-        assert_eq!(e[1]["event"], "workload.replaced");
-        assert_eq!(e[1]["labels"]["previous_epoch"], "1");
-        assert_eq!(e[1]["labels"]["epoch"], "2");
+        assert_eq!(e[1]["event"], "workload.replace_authorized");
+        assert_eq!(e[2]["event"], "workload.replaced");
+        assert_eq!(e[2]["labels"]["previous_epoch"], "1");
+        assert_eq!(e[2]["labels"]["epoch"], "2");
+        assert!(e[2]["labels"].get("standby_epoch").is_none());
         verify_audit_chain(&audit.path().join("local.jsonl"), &vk).expect("chain verifies");
+    }
+
+    #[test]
+    fn replacing_a_unit_with_a_standby_audits_the_epoch_it_commits() {
+        for fenced in [false, true] {
+            let (home, audit) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let emitter =
+                AuditEmitter::with_dir(SigningKey::from_bytes(&[9; 32]), audit.path()).unwrap();
+            let store = OwnedWorkloadStore::open(home.path()).unwrap();
+            let from_epoch = ExecutionEpoch::FIRST;
+            let workload = "suspect".to_string();
+            store
+                .commit(&WorkloadChange::AdmitStandby {
+                    workload: workload.clone(),
+                    from_epoch,
+                    self_promotes: true,
+                })
+                .unwrap();
+            if fenced {
+                store
+                    .commit(&WorkloadChange::Fence {
+                        workload,
+                        from_epoch,
+                    })
+                    .unwrap();
+            }
+
+            let fresh = replace_workload(&store, &emitter, &plan()).unwrap();
+
+            let entry = WorkloadLedger::load_at(home.path())
+                .unwrap()
+                .entry("suspect");
+            assert_eq!(entry.epoch, fresh, "fenced {fenced}");
+            assert_eq!(fresh, ExecutionEpoch::new(3).unwrap());
+            assert!(!entry.fenced && entry.standby.is_none());
+            let events = entries(audit.path());
+            assert_eq!(events[1]["event"], "workload.replaced");
+            let labels = &events[1]["labels"];
+            assert_eq!(labels["previous_epoch"], "1");
+            assert_eq!(labels["epoch"], "3");
+            assert_eq!(labels["standby_epoch"], "2");
+        }
+    }
+
+    #[test]
+    fn a_standby_admitted_after_the_read_prevents_a_stale_operator_replacement() {
+        struct AdmitBeforeCommit(OwnedWorkloadStore);
+
+        impl WorkloadAuthority for AdmitBeforeCommit {
+            fn ledger(&self) -> Result<WorkloadLedger> {
+                self.0.ledger()
+            }
+
+            fn commit(&self, change: &WorkloadChange) -> Result<WorkloadCommit> {
+                self.0.commit(&WorkloadChange::AdmitStandby {
+                    workload: "suspect".into(),
+                    from_epoch: ExecutionEpoch::FIRST,
+                    self_promotes: false,
+                })?;
+                self.0.commit(change)
+            }
+        }
+
+        let (home, audit) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let emitter =
+            AuditEmitter::with_dir(SigningKey::from_bytes(&[9; 32]), audit.path()).unwrap();
+        let store = AdmitBeforeCommit(OwnedWorkloadStore::open(home.path()).unwrap());
+
+        assert!(replace_workload(&store, &emitter, &plan()).is_err());
+        let entry = store.ledger().unwrap().entry("suspect");
+        assert_eq!(entry.epoch, ExecutionEpoch::FIRST);
+        assert_eq!(entry.standby.unwrap().epoch.get(), 2);
+        assert!(
+            entries(audit.path())
+                .iter()
+                .all(|entry| entry["event"] != "workload.replaced")
+        );
     }
 
     #[test]
@@ -323,6 +411,7 @@ mod tests {
                 "plan.admitted",
                 "workload.quarantined",
                 "plan.admission_refused",
+                "workload.replace_authorized",
                 "workload.replaced",
                 "plan.admitted",
                 "plan.launched",

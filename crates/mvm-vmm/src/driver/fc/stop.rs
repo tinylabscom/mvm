@@ -1,14 +1,15 @@
 //! Firecracker stop-time helpers: the guest filesystem flush and the
 //! process-identity binding recorded for canonical kernel custody.
 
-use anyhow::{Context, Result, bail, ensure};
-use mvm_agentd::vsock::{
-    GUEST_AGENT_PORT, GuestRequest, GuestResponse, connect_to_port, send_request_stream,
-};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
+use mvm_agentd::vsock::{GUEST_AGENT_PORT, GuestRequest, connect_to_port, send_request_stream};
 #[cfg(test)]
 use std::time::Instant;
 
 use super::GUEST_STOP_DRAIN_TIMEOUT_SECS;
+use crate::driver::stop_flush::require_guest_filesystem_flush;
 
 /// Observe `pid` and keep the identity only if that process serves this VM's
 /// API socket. A pid file naming another VM's Firecracker, or a process that
@@ -26,20 +27,6 @@ pub(super) fn bind_process_to_socket(
         "process {pid} does not serve the API socket of '{vm}'; refusing to bind its identity"
     );
     Ok(Some(identity))
-}
-
-pub(super) fn require_guest_filesystem_flush(response: GuestResponse) -> Result<()> {
-    match response {
-        GuestResponse::SleepPrepAck { success: true, .. } => Ok(()),
-        GuestResponse::SleepPrepAck {
-            success: false,
-            detail,
-        } => bail!(
-            "guest refused the stop-time filesystem flush: {}",
-            detail.unwrap_or_else(|| "no detail supplied".to_string())
-        ),
-        other => bail!("guest returned an unexpected stop-time flush response: {other:?}"),
-    }
 }
 
 /// File a sealed `machine pause` writes beside `fc.pid`, naming the paused

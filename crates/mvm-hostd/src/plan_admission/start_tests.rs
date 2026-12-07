@@ -861,6 +861,57 @@ fn owned_entrypoint_without_images_holds_no_host_budget() {
     owned_hvf_admission("owned-next", dir.path());
 }
 
+/// A wasm module runs to completion inside the backend start, so nothing is
+/// left running to hold capacity, whether it returned or trapped.
+#[cfg(feature = "wasm-backend")]
+#[test]
+fn a_wasm_run_under_a_host_budget_holds_nothing_once_it_ends() {
+    for (how, body, succeeds) in [("returns", "", true), ("traps", "unreachable", false)] {
+        let (_env, home) = host_with_ceiling(Default::default());
+        let mut cfg = mvm_core::user_config::load(None);
+        cfg.host_budget_memory_mib = Some(256);
+        mvm_core::user_config::save(&cfg, None).unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let module = home.path().join("run.wat");
+        std::fs::write(
+            &module,
+            format!("(module (memory (export \"memory\") 1) (func (export \"_start\") {body}))"),
+        )
+        .unwrap();
+        let backend = mvm_runtime::AnyBackend::from_hypervisor("wasm");
+        let admit = |name: &str| {
+            admit_for_run(
+                &fixture_input(name),
+                &SystemClock,
+                &InMemoryNonceLedger::new(),
+                Some(keys.path()),
+                None,
+                RunPosture::on_backend(Variant::Dev, backend.kind()),
+            )
+        };
+
+        let outcome = start_admitted(StartAdmittedParams {
+            backend: &backend,
+            admitted: admit("wasm-budget").expect("first run fits"),
+            config: VmStartConfig {
+                name: "wasm-budget".into(),
+                rootfs_path: module.display().to_string(),
+                cpus: 1,
+                memory_mib: 256,
+                ..Default::default()
+            },
+            emitter: None,
+            assurance: None,
+        })
+        .map(drop);
+
+        assert_eq!(outcome.is_ok(), succeeds, "{how}: {outcome:?}");
+        admit("wasm-next")
+            .map(drop)
+            .unwrap_or_else(|error| panic!("{how}: {error:#}"));
+    }
+}
+
 #[test]
 fn persistent_dispatch_defers_acceptance_and_spends_the_admission() {
     let (_env, _home) = host_with_ceiling(Default::default());

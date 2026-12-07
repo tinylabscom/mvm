@@ -239,10 +239,16 @@ async fn reconnect_loop<S, F, Fut>(
     let mut attempts = 0_u32;
 
     loop {
-        // Wait for the current session to die.
+        // Wait for the current session to die. Only one that became ready
+        // restores the retry budget: a dial and handshake alone do not.
         loop {
-            if matches!(*state_rx.borrow(), SessionState::Dead(_)) {
-                break;
+            match *state_rx.borrow() {
+                SessionState::Dead(_) => break,
+                SessionState::Ready => {
+                    attempts = 0;
+                    delay = policy.initial_delay;
+                }
+                SessionState::Connecting | SessionState::Reconnecting => {}
             }
             if state_rx.changed().await.is_err() {
                 // The session task dropped its state sender. That is the
@@ -287,8 +293,6 @@ async fn reconnect_loop<S, F, Fut>(
                     return;
                 }
                 *state_rx = state;
-                attempts = 0;
-                delay = policy.initial_delay;
                 info!("FlowMux session re-established");
             }
             Ok(Err(e)) => warn!(error = %e, attempt = attempts, "FlowMux reconnect failed"),
@@ -304,7 +308,10 @@ async fn reconnect_loop<S, F, Fut>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use crate::flowmux::tests::{host_handshake, recv_frame, send_frame};
+    use mvm_contract::protocol::network_flow::Opcode;
+    use mvm_contract::protocol::network_flow::hello::Handshake;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::mpsc;
 
     fn client_in(state: SessionState) -> (Arc<FlowMuxClient>, watch::Sender<SessionState>) {
@@ -400,6 +407,88 @@ mod tests {
                 .expect("the reconnect owner gave up instead of waiting forever");
             owner.await.expect("reconnect owner task");
         });
+    }
+
+    /// Run the reconnect owner against hosts that complete the session
+    /// handshake and then either answer `Hello` or hang up, and report how
+    /// many it dialled before giving up or reaching `enough`.
+    fn dials_against_a_host(answers_hello: bool, enough: u32) -> u32 {
+        let (dead, _dead_state) = client_in(SessionState::Dead(Arc::from("session closed")));
+        let (current_tx, current) = watch::channel(Some(Arc::clone(&dead)));
+        let client = FlowMuxReconnectClient::from_receiver(current);
+        let policy = ReconnectPolicy {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            max_attempts: 2,
+            attempt_timeout: Duration::from_secs(10),
+        };
+        let guest_key = SigningKey::from_bytes(&[7; 32]);
+        let host_key = SigningKey::from_bytes(&[9; 32]);
+        let anchor = host_key.verifying_key();
+        let dials = Arc::new(AtomicU32::new(0));
+        let connector = {
+            let dials = Arc::clone(&dials);
+            move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                let (guest, host) = tokio::io::duplex(4096);
+                let host_key = host_key.clone();
+                tokio::spawn(async move {
+                    let (mut stream, mut session) = host_handshake(host, host_key).await;
+                    recv_frame(&mut stream, &mut session).await;
+                    if answers_hello {
+                        let ack = Handshake::local("test-host").encode();
+                        send_frame(&mut stream, &mut session, Opcode::HelloAck, 0, &ack).await;
+                        // Long enough for the owner to see the session ready.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+                std::future::ready(Ok::<_, FlowMuxError>(guest))
+            }
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let mut state = dead.state();
+            let owner = reconnect_loop(
+                connector,
+                guest_key,
+                anchor,
+                Arc::new(Vec::new()),
+                current_tx,
+                &mut state,
+                policy,
+            );
+            let enough_dials = async {
+                while dials.load(Ordering::SeqCst) < enough {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::select! {
+                    () = owner => {}
+                    () = enough_dials => {}
+                }
+            })
+            .await
+            .expect("the owner either gave up or kept dialling");
+        });
+        drop(client);
+        dials.load(Ordering::SeqCst)
+    }
+
+    /// A session that never becomes ready spends the attempt budget.
+    #[test]
+    fn a_host_that_always_fails_hello_exhausts_the_reconnect_budget() {
+        assert_eq!(dials_against_a_host(false, 10), 2);
+    }
+
+    /// One that does become ready restores it.
+    #[test]
+    fn a_ready_session_restores_the_reconnect_budget() {
+        assert_eq!(dials_against_a_host(true, 5), 5);
     }
 
     /// And when the next session does arrive, the waiting caller gets it.

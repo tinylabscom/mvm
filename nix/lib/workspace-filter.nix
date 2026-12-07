@@ -1,8 +1,6 @@
 # Single source of truth for filtering the host workspace tree into
 # the Nix store when building from it. Used by `nix/flake.nix` for the
-# workspace source its packages and guest recipes build from, which is
-# also what mvm-images' image flakes build through when they take this
-# repository as their `mvm` input.
+# workspace source its packages and guest recipes build from.
 #
 # ## Why this is an allow-list
 #
@@ -18,10 +16,8 @@
 #
 #   Cargo.toml / Cargo.lock  workspace + dependency resolution
 #   rust-toolchain.toml      toolchain pin
-#   build.rs                 root package build script
 #   src/                     root package (`mvmctl`) sources
 #   crates/                  every workspace member
-#   third_party/             workspace-local patched/path dependencies
 #   xtask/                   workspace member
 #   tests/                   root package integration targets; the source-built
 #                            mvmctl derivation leaves doCheck at its default, so
@@ -64,13 +60,11 @@ let
     "Cargo.toml"
     "Cargo.lock"
     "rust-toolchain.toml"
-    "build.rs"
     "src"
     "crates"
     "third_party"
     "xtask"
     "tests"
-    "third_party"
     "schema"
     "nix"
     ".github"

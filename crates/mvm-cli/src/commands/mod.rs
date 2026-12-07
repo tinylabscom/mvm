@@ -212,11 +212,8 @@ pub(in crate::commands) enum Commands {
     /// Internal SDK host-dispatch transport for `MVM_NO_VM=1`.
     #[command(name = "__sdk-no-vm", hide = true)]
     SdkNoVm(vm::sdk_no_vm::Args),
-    /// Prepare the environment and machine infrastructure
-    ///
-    /// Runs host-tooling setup and pre-acquires the builder VM image plus the
-    /// verified workload kernel. Run automatically by install.sh unless
-    /// `MVM_SKIP_BOOTSTRAP=1`.
+    /// Optional environment setup for contributors.
+    #[command(hide = true)]
     Bootstrap(bootstrap::Args),
     /// Internal: bootstrap only the builder VM image cache.
     #[command(name = "__builder-vm-bootstrap", hide = true)]
@@ -227,7 +224,7 @@ pub(in crate::commands) enum Commands {
     /// Internal: run a shell script inside the Linux builder VM.
     #[command(name = "__builder-shell-job", hide = true)]
     BuilderShellJob(builder_shell_job::Args),
-    /// Environment / install lifecycle (bootstrap, update, sign, …)
+    /// Manage the local installation, updates, and signing
     #[command(display_order = 10)]
     Env(env::group::Args),
     /// Manage built manifest slots

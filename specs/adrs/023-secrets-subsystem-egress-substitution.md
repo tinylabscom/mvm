@@ -140,14 +140,14 @@ operator's account, not the provider. Witnessed by
 A `SecretResolver` trait resolves a secret reference (name + auth-type +
 allowed-hosts) to material at substitution time. `LocalResolver` reads named
 credential values through `mvm-core::crypto::secret_store::SecretStore`.
-The network endpoint's local resolver selects the encrypted `FileSecretStore`;
-it does not select the CLI's keyring/auto store. The separate
+The network endpoint's local resolver and the CLI both use the encrypted
+`FileSecretStore`, the only backend. The separate
 `mvm-core::crypto::keystore::KeyProvider` boundary retrieves tenant
-data-encryption keys, not named credential values; `KeyringProvider` implements
-that key-retrieval boundary. Secret values and bindings are configured with
+data-encryption keys, not named credential values; its providers read the
+environment and key files. Secret values and bindings are configured with
 `mvmctl secret set <NAME> --host <allowed-host> --type sigv4|hmac|bearer|basic`.
 The value can be read, on the host and once, from where it already lives —
-`--from env://…`, `file://…`, `keychain://…`, `op://…` or `bw://…` — instead of
+`--from env://…`, `file://…`, `op://…` or `bw://…` — instead of
 being typed. The password-manager CLIs run only from `PATH` directories
 outside the current project and `MVM_HOME`, with validated arguments, a
 scrubbed environment and a timeout.
@@ -309,7 +309,7 @@ layer is stacked on a transport that already authenticates both ends:
 |---|---|---|
 | Fleet coordinator ↔ fleet agent | `mvmd`'s own transport (QUIC through iroh) | TLS native to the transport, authenticated by both nodes' identities; mvm adds no TLS layer of its own |
 | Host ↔ guest control plane | virtio-vsock, no TLS | `SealedFrame` (`mvm_core::net::session`): an AES-GCM sealed payload, an Ed25519 signature over the frame context and ciphertext, and a session id with a monotonic sequence for replay rejection |
-| Host process ↔ OS keystore | Keychain, Secret Service or Credential Manager | `KeyProvider` (`mvm_core::crypto::keystore`) returns key material as `secrecy::SecretBox`, zeroized on drop |
+| Host process ↔ key source | environment variable or key file | `KeyProvider` (`mvm_core::crypto::keystore`) returns key material as `secrecy::SecretBox`, zeroized on drop |
 | Volume and snapshot bytes at rest | local disk | AES-256-GCM (`mvm_core::crypto::snapshot_crypto`), chunked for large snapshots (`snapshot_encryption`), with an HMAC-SHA256 integrity envelope (`snapshot_hmac`) |
 | Outbound HTTPS the host terminates for a workload | TLS | the per-VM name-constrained CA (`mvm_core::crypto::egress_ca`) described above |
 

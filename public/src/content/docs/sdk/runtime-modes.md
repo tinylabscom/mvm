@@ -70,6 +70,9 @@ Use it when you want CI or a review tool to answer:
 - which network and filesystem policy would apply;
 - whether policy admission would fail before a real launch.
 
+A recording that references a keystore secret this host has not stored is
+rejected, even though nothing boots.
+
 Plan mode is not a separate SDK-side `MVM_SDK_MODE`. The CLI owns the plan flow
 and runs the SDK script under the recording transport.
 

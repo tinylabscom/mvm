@@ -1,0 +1,92 @@
+name: Changed-line coverage
+
+# Report-only. It lists production lines a pull request changes that no test
+# executed, and shows what the coverage run costs. It is not part of the `Test`
+# aggregate, so it blocks nothing. Linux only: macOS-only changes show up as
+# unmeasured.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "src/**"
+      - "tests/**"
+      - "Cargo.lock"
+      - ".github/workflows/coverage.yml"
+      - "xtask/src/check_diff_coverage.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  report:
+    name: Changed-line coverage (report only)
+    # ubuntu-24.04 until the 26.04 runner failures are fixed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/free-disk
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+          components: llvm-tools-preview
+
+      - uses: ./.github/actions/apt-deps
+        with:
+          packages: attr cryptsetup-bin lld libcap-ng-dev
+
+      - uses: ./.github/actions/rust-cache
+        with:
+          key: coverage
+
+      - uses: ./.github/actions/install-zigbuild
+
+      - name: Install cargo-nextest and cargo-llvm-cov
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: nextest,cargo-llvm-cov@0.8.7
+
+      # Test failures are the required lanes' verdict, and some tests fail only
+      # under instrumentation, so the report is written whatever they say.
+      - name: Run the tests with coverage
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          base="/tmp/mvm-cov-${GITHUB_RUN_ID}"
+          mkdir -m 700 -- "$base" "$base/home" "$base/mvm"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$(rustup show home)}"
+          cargo fetch --locked
+          HOME="$base/home" MVM_HOME="$base/mvm" cargo llvm-cov nextest \
+            --workspace --exclude xtask --exclude mvm-conformance \
+            --ignore-run-fail \
+            --lcov --output-path "$RUNNER_TEMP/coverage.lcov"
+
+      - name: Report uncovered changed lines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## Changed-line coverage (report only)\n\n```\n'
+            cargo run -q -p xtask -- check-diff-coverage \
+              --base "$BASE_SHA" --lcov "$RUNNER_TEMP/coverage.lcov" --report 2>&1
+            printf '```\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

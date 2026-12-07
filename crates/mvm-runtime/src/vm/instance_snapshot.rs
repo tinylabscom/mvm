@@ -1992,9 +1992,7 @@ mod tests {
         }
         let pid_file_str = pid_file.to_string_lossy();
         let q_pid = shell_quote(&pid_file_str);
-        let _ = run_in_vm(&format!(
-            "sudo kill -9 \"$(cat {q_pid})\" 2>/dev/null; sleep 1"
-        ));
+        let _ = run_in_vm(&format!("kill -9 \"$(cat {q_pid})\" 2>/dev/null; sleep 1"));
     }
 
     #[test]

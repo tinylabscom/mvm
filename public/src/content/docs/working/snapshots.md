@@ -59,7 +59,6 @@ one:
 - `MVM_TENANT_KEY_LOCAL`, set to 64 hex characters. Setting it is an explicit
   choice: it is then the only source `mvmctl` reads, which suits development,
   CI, and recovering a snapshot whose key you hold elsewhere.
-- The OS keystore entry `mvm/local`.
 - `/var/lib/mvm/keys/local.key`, holding the 32 raw bytes, mode `0600` or
   `0400`, readable by the user that runs `mvmctl`.
 - `~/.mvm/keys/local.key` (under `MVM_HOME` when that is set), the same format.

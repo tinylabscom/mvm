@@ -45,13 +45,7 @@ pub(super) fn run_restart(cmd: MachineStartCmd) -> Result<()> {
             boot_nonce,
         };
         let lifecycle = MachineLifecycleLock::acquire(name)?;
-        mvm_client::LocalBackend::new()
-            .stop_machine_in_lifecycle(
-                &mvm_core::client::dto::MachineId(name.clone()),
-                &lifecycle,
-                Some(&expected),
-            )
-            .context("conditional health restart refused; no replacement launched")?;
+        stop_unresponsive_instance(&mvm_client::LocalBackend::new(), &expected, &lifecycle)?;
         let pending = start_machine_in_lifecycle(cmd.start_args_for(name), &lifecycle)?;
         drop(lifecycle);
         return complete_machine_start(pending);
@@ -205,17 +199,48 @@ pub(super) fn complete_machine_start(pending: Option<PendingMachineStart>) -> Re
     finish_machine_start(args, spec, boot_digest, receipt_input)
 }
 
+/// Stop the instance a health probe found unresponsive, before its restart.
+fn stop_unresponsive_instance(
+    client: &mvm_client::LocalBackend,
+    expected: &mvm_core::protocol::hvf_control::HvfInstance,
+    lifecycle: &MachineLifecycleLock,
+) -> Result<()> {
+    client
+        .stop_unresponsive_machine_in_lifecycle(
+            &mvm_core::client::dto::MachineId(expected.vm_id.clone()),
+            lifecycle,
+            expected,
+        )
+        .context("conditional health restart refused; no replacement launched")
+}
+
 fn stop_failed_init(
     name: &str,
     custody: &crate::exec::RuntimeRunCustody,
     lifecycle: &MachineLifecycleLock,
 ) -> Result<()> {
     custody.require_current(lifecycle)?;
-    mvm_client::LocalBackend::new()
+    stop_original_machine(
+        &mvm_client::LocalBackend::new(),
+        name,
+        custody.authenticated_hvf_instance(),
+        lifecycle,
+    )
+}
+
+/// Roll back the machine whose `dev.init` failed. `expected` only pins which
+/// instance is stopped.
+fn stop_original_machine(
+    client: &mvm_client::LocalBackend,
+    name: &str,
+    expected: Option<&mvm_core::protocol::hvf_control::HvfInstance>,
+    lifecycle: &MachineLifecycleLock,
+) -> Result<()> {
+    client
         .stop_machine_in_lifecycle(
             &mvm_core::client::dto::MachineId(name.to_owned()),
             lifecycle,
-            custody.authenticated_hvf_instance(),
+            expected,
         )
         .map_err(Into::into)
 }
@@ -783,6 +808,84 @@ mod init_tests {
         );
         assert!(outcome.is_err(), "stale success must not reach completion");
         assert!(try_lock_resume("init-stale-success").unwrap().is_some());
+    }
+}
+
+/// Which stops may terminate a guest that cannot flush. The mock's guest
+/// refuses every flush, so a stop that requires one leaves the machine running.
+#[cfg(test)]
+#[cfg(feature = "test-support")]
+mod guest_flush_tests {
+    use mvm_client::{LocalBackend, MvmClient as _};
+    use mvm_core::protocol::hvf_control::HvfInstance;
+    use mvm_core::util::test_env::TestEnv;
+    use mvm_runtime::vm::instance_snapshot::MachineLifecycleLock;
+
+    fn machine_with_an_unflushable_guest(
+        name: &str,
+    ) -> (TestEnv, tempfile::TempDir, LocalBackend, HvfInstance) {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = TestEnv::new();
+        env.isolate_mvm_home(home.path());
+        let client =
+            LocalBackend::with_mock(mvm_runtime::MockBackend::new().with_unflushable_guest());
+        let rootfs = home.path().join("rootfs.ext4");
+        std::fs::write(&rootfs, b"hashable-rootfs-bytes\n").unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(
+                client.launch(
+                    mvm_client::launch::LaunchRequest::builder(
+                        mvm_client::launch::LifecycleMode::Persistent,
+                        rootfs.to_string_lossy().parse().expect("test image parses"),
+                    )
+                    .name(name)
+                    .build()
+                    .expect("request"),
+                ),
+            )
+            .expect("launch");
+        let instance = HvfInstance {
+            vm_id: name.into(),
+            boot_nonce: [7; 32],
+        };
+        (env, home, client, instance)
+    }
+
+    fn is_running(client: &LocalBackend, name: &str) -> bool {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(client.list_machines(mvm_client::MachineFilter::all()))
+            .unwrap()
+            .iter()
+            .any(|machine| {
+                machine.name == name && machine.status == mvm_client::MachineStatus::Running
+            })
+    }
+
+    /// A health restart exists because the guest stopped answering, so its
+    /// stop goes ahead without the flush.
+    #[test]
+    fn a_health_restart_stops_a_guest_that_cannot_flush() {
+        let (_env, _home, client, instance) = machine_with_an_unflushable_guest("unresponsive");
+        let lifecycle = MachineLifecycleLock::acquire("unresponsive").unwrap();
+        super::stop_unresponsive_instance(&client, &instance, &lifecycle)
+            .expect("the unresponsive instance is stopped");
+        assert!(!is_running(&client, "unresponsive"));
+    }
+
+    /// A failed `dev.init` names its instance too, but that is identity, not
+    /// permission to lose what the commands wrote: the rollback is an ordinary
+    /// stop and is refused while the guest cannot flush.
+    #[test]
+    fn a_failed_init_rollback_refuses_to_kill_a_guest_that_cannot_flush() {
+        let (_env, _home, client, instance) = machine_with_an_unflushable_guest("init-failed");
+        let lifecycle = MachineLifecycleLock::acquire("init-failed").unwrap();
+        let refused =
+            super::stop_original_machine(&client, "init-failed", Some(&instance), &lifecycle)
+                .unwrap_err();
+        assert!(format!("{refused:#}").contains("flush"), "{refused:#}");
+        assert!(is_running(&client, "init-failed"));
     }
 }
 

@@ -96,9 +96,7 @@
     let
       systems = [
         # microVM images build only on Linux — no macOS/Darwin output.
-        # Cross-builds from macOS need a Linux builder (linux-builder
-        # via nix-darwin, or remote nix-daemon). Documented in
-        # `specs/runbooks/cross-platform-install.md`.
+        # On macOS, `mvmctl` runs Nix inside its builder VM.
         "x86_64-linux"
         "aarch64-linux"
       ];
@@ -166,8 +164,6 @@
 
       # The workspace version, read from the unfiltered root rather than the
       # filtered source store path, the same root `workspaceSrc` is cut from.
-      # Relative to this file it is the workspace root whether this flake is
-      # evaluated as a flake or its `outputs` are called by an image flake.
       workspaceVersion =
         let
           envPath = builtins.getEnv "MVM_WORKSPACE_PATH";
@@ -175,10 +171,7 @@
         in
         (nixpkgs.lib.importTOML manifest).workspace.package.version;
 
-      # The guest recipes, exported for the image flakes (and, later, an
-      # image repository that pins this flake). Called with the same package
-      # set the image flakes import, so a derivation is identical whichever
-      # side evaluates it.
+      # The guest recipes, exported as Linux packages.
       guestPackagesFor =
         system:
         import ./packages/guest.nix {
@@ -255,7 +248,7 @@
         // nixpkgs.lib.optionalAttrs (builtins.elem system systems) {
           internal-minimal-runner = (mkProfile system "minimal").config.microvm.declaredRunner;
         }
-        # Guest recipes: the interface image flakes build through.
+        # Guest recipes.
         // nixpkgs.lib.optionalAttrs (builtins.elem system systems) (guestPackagesFor system)
       );
 

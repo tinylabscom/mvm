@@ -1263,34 +1263,23 @@ fn fresh_install_refuses_a_missing_signature_bundle() {
 }
 
 #[test]
-fn install_sh_prewarms_by_default_and_honors_skip() {
-    let release = Release::new("v9.9.9");
+fn install_sh_does_not_prepare_launch_artifacts() {
+    let release = Release::new("v9.9.9").with_guest_runtime();
     let (base, _stop) = serve_releases(&[&release]);
-
-    let run = |skip_bootstrap: bool| -> String {
-        let host = Host::new();
-        let log = host.root.join("invocations.log");
-        let mut command = host.installer(&base, "v9.9.9");
-        command.env("MVM_TEST_INVOCATION_LOG", &log);
-        if skip_bootstrap {
-            command.env("MVM_SKIP_BOOTSTRAP", "1");
-        } else {
-            command.env_remove("MVM_SKIP_BOOTSTRAP");
-        }
-        assert!(
-            command.status().unwrap().success(),
-            "install.sh should succeed"
-        );
-        std::fs::read_to_string(&log).unwrap_or_default()
-    };
+    let host = Host::new();
+    let log = host.root.join("invocations.log");
+    let output = host
+        .installer(&base, "v9.9.9")
+        .env_remove("MVM_SKIP_BOOTSTRAP")
+        .env("MVM_TEST_INVOCATION_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let invocations = std::fs::read_to_string(log).expect("recorded verifier invocations");
 
     assert!(
-        run(false).contains("bootstrap"),
-        "default install must prepare known launch artifacts"
-    );
-    assert!(
-        !run(true).contains("bootstrap"),
-        "MVM_SKIP_BOOTSTRAP=1 must defer preparation to first use"
+        !invocations.lines().any(|line| line == "bootstrap"),
+        "default install must not invoke environment setup: {invocations}"
     );
 }
 
@@ -1324,6 +1313,11 @@ fn install_sh_stages_the_verified_guest_runtime_beside_mvmctl() {
 
     let output = host.install(&base, "v9.9.9");
     assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).lines().last(),
+        Some("mvmctl machine run --image alpine -- /bin/uname -s"),
+        "the last line must be a ready-to-paste first run"
+    );
     let directory = host.current_target().join("guest-runtime");
     let staged = directory.join(&name);
     assert_eq!(
@@ -1356,8 +1350,14 @@ fn install_sh_installs_a_release_that_predates_the_guest_runtime() {
     let release = Release::new("v9.9.9");
     let (base, _stop) = serve_releases(&[&release]);
     let host = Host::new();
+    let log = host.root.join("invocations.log");
 
-    let output = host.install(&base, "v9.9.9");
+    let output = host
+        .installer(&base, "v9.9.9")
+        .env_remove("MVM_SKIP_BOOTSTRAP")
+        .env("MVM_TEST_INVOCATION_LOG", &log)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("publishes no guest runtime"),
@@ -1365,6 +1365,31 @@ fn install_sh_installs_a_release_that_predates_the_guest_runtime() {
         stderr(&output)
     );
     assert!(!host.current_target().join("guest-runtime").exists());
+    assert!(
+        std::fs::read_to_string(log)
+            .expect("recorded verifier invocations")
+            .lines()
+            .any(|line| line == "bootstrap"),
+        "older releases without a staged runtime retain install-time preparation"
+    );
+}
+
+#[test]
+fn install_sh_refuses_a_missing_runtime_listed_in_the_release_manifest() {
+    let release = Release::new("v9.9.9").with_guest_runtime();
+    let name = release.guest_runtime_name();
+    let mut routes = release.routes();
+    routes.retain(|(path, _)| !path.ends_with(&format!("/{name}")));
+    let (base, _stop) = serve(routes);
+    let host = Host::new();
+
+    let output = host.install(&base, "v9.9.9");
+    assert!(
+        !output.status.success(),
+        "missing runtime must refuse install"
+    );
+    assert!(stderr(&output).contains("is listed but could not be downloaded"));
+    assert!(!host.bin().join("mvmctl").exists());
 }
 
 /// A guest runtime whose bytes the signed manifest does not vouch for stops
@@ -2079,6 +2104,141 @@ fn install_and_uninstall_refuse_while_another_run_holds_the_lock() {
     assert_eq!(host.snapshot(), before);
 }
 
+/// A `sudo` first on `PATH` that records that it was called.
+fn recording_sudo(host: &Host) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake_bin = host.root.join("fake-sudo");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let marker = host.root.join("sudo-called");
+    let sudo = fake_bin.join("sudo");
+    std::fs::write(
+        &sudo,
+        format!("#!/bin/sh\n: > \"{}\"\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (
+        format!("{}:{}", fake_bin.display(), test_tool_path()),
+        marker,
+    )
+}
+
+/// Run `command` with `locked` read-only, or `None` for a user (root) who can
+/// write it regardless.
+fn output_with_read_only(locked: &Path, command: &mut Command) -> Option<Output> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = locked.join(".probe");
+    let output = if std::fs::write(&probe, b"").is_ok() {
+        std::fs::remove_file(&probe).unwrap();
+        None
+    } else {
+        Some(command.output().unwrap())
+    };
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    output
+}
+
+#[test]
+fn install_sh_refuses_an_unwritable_install_before_any_download_and_creates_nothing() {
+    // Nothing listens here: a refusal that came after a download would report
+    // the download instead.
+    const NOWHERE: &str = "http://127.0.0.1:1";
+    let host = Host::new();
+    let (path, sudo_called) = recording_sudo(&host);
+    let local = host.home().join(".local");
+    // (the locked directory, MVM_INSTALL_DIR, the base the message suggests)
+    let cases = [
+        (host.bin(), host.bin(), "$HOME/.local"),
+        (host.root.join("lib"), host.bin(), "$HOME/.local"),
+        (local.join("bin"), local.join("bin"), "$HOME/.mvm-install"),
+    ];
+    for (locked, install_dir, suggested) in cases {
+        std::fs::create_dir_all(&locked).unwrap();
+        let before = host.snapshot();
+        let mut command = host.installer_base(NOWHERE);
+        command
+            .env("PATH", &path)
+            .env("MVM_INSTALL_DIR", &install_dir)
+            .env("MVM_VERSION", "v1.0.0")
+            .args(["--backend", "qemu"]);
+        let Some(output) = output_with_read_only(&locked, &mut command) else {
+            return;
+        };
+
+        assert!(!output.status.success());
+        let message = stderr(&output);
+        for expected in [
+            "never elevates".to_owned(),
+            "MVM_VERSION='v1.0.0' ".to_owned(),
+            "MVM_INSTALL_BACKEND='qemu' ".to_owned(),
+            format!(r#"MVM_INSTALL_DIR="{suggested}/bin""#),
+            format!(r#"MVM_INSTALL_LIB_DIR="{suggested}/lib/mvm""#),
+            format!(r#"export PATH="{suggested}/bin:$PATH""#),
+        ] {
+            assert!(message.contains(&expected), "{expected} in: {message}");
+        }
+        assert!(!sudo_called.exists(), "sudo must never run: {message}");
+        assert_eq!(host.snapshot(), before, "a refusal creates nothing");
+        std::fs::remove_dir_all(&locked).unwrap();
+    }
+}
+
+#[test]
+fn uninstall_of_an_install_it_cannot_remove_does_the_users_part_and_names_the_rest() {
+    let (base, _stop) = serve_releases(&[&Release::new("v1.0.0")]);
+    for locked_lib in [false, true] {
+        let host = Host::new();
+        host.install_ok(&base, "v1.0.0");
+        std::fs::create_dir_all(host.mvm_home()).unwrap();
+        let (path, sudo_called) = recording_sudo(&host);
+        let log = host.root.join("invocations");
+        let locked = if locked_lib { host.lib() } else { host.bin() };
+        let admin = format!(
+            "MVM_INSTALL_DIR='{}' MVM_INSTALL_LIB_DIR='{}' sh -s -- uninstall",
+            host.bin().display(),
+            host.lib().display()
+        );
+
+        let before = host.snapshot();
+        let mut dry_run = host.script("uninstall.sh");
+        dry_run.env("PATH", &path).args(["--dry-run", "--purge"]);
+        let Some(output) = output_with_read_only(&locked, &mut dry_run) else {
+            return;
+        };
+        let said = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(said.contains("would be refused"), "{said}");
+        assert!(said.contains(&admin), "{said}");
+        assert!(!said.contains("would run: rm"), "{said}");
+        assert_eq!(host.snapshot(), before);
+
+        let installed = host.install_snapshot();
+        let mut uninstall = host.script("uninstall.sh");
+        uninstall
+            .env("PATH", &path)
+            .env("MVM_TEST_INVOCATION_LOG", &log)
+            .arg("--purge");
+        let output = output_with_read_only(&locked, &mut uninstall).unwrap();
+
+        assert!(!output.status.success(), "the install is still there");
+        let message = stderr(&output);
+        assert!(message.contains("never elevates"), "{message}");
+        assert!(message.contains("Stop any machines"), "{message}");
+        assert!(message.contains(&admin), "{message}");
+        assert!(!message.contains("sudo "), "{message}");
+        assert!(!sudo_called.exists(), "sudo must never run: {message}");
+        let invoked = std::fs::read_to_string(&log).unwrap();
+        assert!(invoked.contains("env uninstall --quiesce"), "{invoked}");
+        assert!(
+            !host.mvm_home().exists(),
+            "--purge removes the user's state"
+        );
+        let mut after = host.install_snapshot();
+        after.retain(|path| path != &log.display().to_string());
+        assert_eq!(after, installed, "the install is left whole");
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn fake_codesign(host: &Host) -> (String, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -2428,6 +2588,10 @@ fn install_sh_upgrade_removes_the_files_the_table_no_longer_owns() {
     // it and its PATH entry goes with it. The kept v1 release is untouched.
     let output = table_install(&host, &base, "v2.0.0", "26.0", "testalt");
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        !stdout(&output).contains("Choose a backend"),
+        "an explicitly empty MVM_INSTALL_TTY must not open the caller's terminal"
+    );
     assert!(
         !host.bin().join("mvm-hvf-supervisor").exists(),
         "the dropped backend leaves PATH"
@@ -2933,7 +3097,7 @@ impl Spawned {
     }
 
     fn idle_as(program: &Path) -> Self {
-        Self(Some(Command::new(program).args(IDLE_ARGS).spawn().unwrap()))
+        Self(Some(spawn_idler(program)))
     }
 
     fn pid(&self) -> u32 {
@@ -2964,11 +3128,19 @@ fn sleep_binary() -> PathBuf {
 
 /// Arguments that make a copied shell idle until signalled.
 #[cfg(not(target_os = "macos"))]
-const IDLE_ARGS: [&str; 2] = ["-c", "while :; do sleep 1; done"];
+const IDLE_ARGS: [&str; 2] = ["-c", "read -r idle"];
 /// macOS ships a plain `sleep`, and its shell reports its path as `/bin/bash`
 /// whatever the copy is named, so the copy there is `sleep` itself.
 #[cfg(target_os = "macos")]
 const IDLE_ARGS: [&str; 1] = ["60"];
+
+fn spawn_idler(program: &Path) -> Child {
+    Command::new(program)
+        .args(IDLE_ARGS)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
 
 /// A copy of the shell at `path`, runnable under its new name. Not `sleep`:
 /// where coreutils is a multicall binary a renamed copy dispatches on its own
@@ -3409,12 +3581,15 @@ fn uninstall_sh_stops_an_installed_daemon_before_removing_the_install() {
     let (host, _stop) = installed_host();
     let daemon_bin = host.current_target().join("mvm-host-agent");
     copy_idler_to(&daemon_bin);
-    let mut daemon = Command::new(&daemon_bin).args(IDLE_ARGS).spawn().unwrap();
+    let mut daemon = spawn_idler(&daemon_bin);
     assert!(
         daemon.try_wait().unwrap().is_none(),
         "the stand-in daemon must be running before the uninstall"
     );
     let pid = daemon.id();
+    // Child::wait closes its stdin. Keep the writer here so the shell
+    // cannot exit on EOF before the uninstaller signals it.
+    let _idle_input = daemon.stdin.take().unwrap();
     // Reap the daemon the moment it exits, as init would for a real detached
     // daemon; an unreaped zombie still answers kill(pid, 0) on Linux.
     let reaper = thread::spawn(move || daemon.wait().unwrap());

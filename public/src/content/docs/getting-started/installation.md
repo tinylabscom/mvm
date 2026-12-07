@@ -31,9 +31,12 @@ Every release also publishes a `.deb` and an `.rpm` for x86_64 and aarch64
 Linux, named `mvmctl_<version>-1_<arch>.deb` (`amd64`, `arm64`) and
 `mvmctl-<version>-1.<arch>.rpm` (`x86_64`, `aarch64`):
 
+Installing a system package takes administrator rights. `install.sh` above
+needs none, so prefer it unless the package manager must own the files.
+
 ```bash
-sudo apt install ./mvmctl_0.22.0-1_amd64.deb      # Debian, Ubuntu
-sudo dnf install ./mvmctl-0.22.0-1.x86_64.rpm     # Fedora, RHEL, Rocky
+apt install ./mvmctl_0.22.0-1_amd64.deb      # Debian, Ubuntu, as an administrator
+dnf install ./mvmctl-0.22.0-1.x86_64.rpm     # Fedora, RHEL, Rocky, as an administrator
 ```
 
 A package holds exactly the files of the Linux tarball, byte for byte:
@@ -86,7 +89,9 @@ releases are kept; set `MVM_INSTALL_KEEP` to change that. `MVM_INSTALL_DIR` and
 
 The library directory and each release directory carry a marker file
 (`.mvm-lib`, `.mvm-release`), and nothing without one is ever treated as a
-release, pruned or removed. `install.sh` refuses a library directory that
+release, pruned or removed. `install.sh` never elevates: a directory you cannot
+write is refused with the command that installs into `~/.local` instead.
+`install.sh` refuses a library directory that
 already holds files without the marker, and refuses to replace an entry in the
 install dir that it did not create.
 
@@ -129,6 +134,10 @@ curl -fsSL https://runmvm.com/install.sh | sh -s -- uninstall --purge
 ```
 
 Pass the same `MVM_INSTALL_DIR` / `MVM_INSTALL_LIB_DIR` you installed with.
+If you cannot write those directories, the uninstaller still stops your own
+host-agent daemons (and, with `--purge`, removes your state), leaves the install
+in place, prints the command their owner or an administrator runs, and exits
+nonzero. Stop any machines running from that install before it is run.
 Homebrew and `cargo install` installs are removed with their own tools.
 
 ## Install Model
@@ -278,22 +287,16 @@ There is no Docker or container backend on the runtime path. A `qemu`
 
 You don't need Nix on the host. On first build, mvm bootstraps or reuses a Linux builder VM, runs Nix evaluation and `nix build` inside it, and extracts the rootfs back. You run `mvmctl machine build` from the host; you do not need to enter a dev shell first. See [Builder VM](/guides/builder-vm/) for the full model.
 
-### First-Time Setup
+### First Run
 
-`install.sh` prepares the shared guest runtime and workload kernel by default.
-Run your workload with a single `mvmctl machine run` command; an image not
-already cached is still pulled on first use. To keep installation short, set
-`MVM_SKIP_BOOTSTRAP=1` when installing; the first machine command will prepare
-missing artifacts automatically. You can also repeat preparation manually:
+After installing or upgrading a release that ships its prebuilt guest runtime,
+run `mvmctl machine run --image alpine -- /bin/uname -s`. The first run
+prepares the runtime, fetches a missing workload kernel and image, and caches
+them for later runs. No separate setup, image pull, compiler, or builder VM is
+needed. `mvmctl doctor --workflow cli-run` helps diagnose a failed launch.
 
-```bash
-mvmctl bootstrap
-```
-
-This walks through platform detection, dependency installation (Firecracker on Linux; nothing extra for the native HVF backend on macOS), default network setup, and XDG directory creation. Rerunning it is safe: it verifies warm artifacts and only
-rebuilds or downloads what is missing.
-
-Running `mvmctl bootstrap` -- or simply your first `mvmctl machine build` / `mvmctl machine run --flake ...` -- also handles setup automatically: mvm detects your platform, selects the backend, and stages the builder microVM image on first use.
+For an explicit build, `mvmctl machine build` and `mvmctl machine run --flake`
+prepare the builder VM on first use.
 
 You can force a specific backend with `--hypervisor`:
 

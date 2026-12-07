@@ -26,6 +26,14 @@ pub enum Denial {
     EpochNotPromoted { got: u64, current: u64 },
     #[error("execution epoch {0} cannot advance")]
     EpochExhausted(u64),
+    #[error("execution epoch {0} is fenced")]
+    EpochFenced(u64),
+    #[error("execution epoch {0} is not fenced")]
+    NotFenced(u64),
+    #[error("execution epoch {0} is not a standby")]
+    NotStandby(u64),
+    #[error("workload {unit} has no standby at execution epoch {got}")]
+    NoStandby { unit: String, got: u64 },
     #[error("invalid volume grant: {0}")]
     VolumeGrant(String),
     #[error("required bound audit sink cannot append to its journal")]

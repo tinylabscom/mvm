@@ -55,35 +55,49 @@ fn read_owned(path: &Path, limit: usize, forbidden_mode: u32) -> Result<Option<V
     Ok(Some(bytes))
 }
 
+/// How often a file replaced between its open and its inspection is reopened.
+const REPLACED_REOPENS: usize = 128;
+
 fn open_owned(path: &Path, forbidden_mode: u32) -> Result<Option<std::fs::File>> {
-    let fd = match rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let file = std::fs::File::from(fd);
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1,
-        "host accounting file {} is not a regular file with a single link",
+    for _ in 0..REPLACED_REOPENS {
+        let fd = match rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        // No link left: an atomic replace or a removal landed after the open,
+        // and the path now answers for whatever took its place.
+        if meta.nlink() == 0 {
+            continue;
+        }
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "host accounting file {} is not a regular file with a single link",
+            path.display()
+        );
+        ensure!(
+            meta.mode() & forbidden_mode == 0,
+            "host accounting file {path} has unsafe permissions {mode:04o}, which open it \
+             to group or others; restrict it to its owner (for example `chmod 600 {path}`)",
+            path = path.display(),
+            mode = meta.mode() & 0o7777
+        );
+        private_fs::require_current_owner(&meta)?;
+        return Ok(Some(file));
+    }
+    anyhow::bail!(
+        "host accounting file {} kept being replaced while it was opened",
         path.display()
-    );
-    ensure!(
-        meta.mode() & forbidden_mode == 0,
-        "host accounting file {path} has unsafe permissions {mode:04o}, which open it \
-         to group or others; restrict it to its owner (for example `chmod 600 {path}`)",
-        path = path.display(),
-        mode = meta.mode() & 0o7777
-    );
-    private_fs::require_current_owner(&meta)?;
-    Ok(Some(file))
+    )
 }
 
 pub(super) fn current_owner() -> Result<String> {
@@ -108,9 +122,9 @@ pub(super) fn owner_is_confirmed_dead(owner: &str) -> bool {
     let Some(record) = EndpointPid::parse(owner) else {
         return false;
     };
-    // SAFETY: signal zero only observes this positive process ID.
-    if unsafe { libc::kill(record.pid, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    // An exited child its parent has not reaped is dead too.
+    if !mvm_vmm::host::process_liveness::pid_is_alive(record.pid) {
+        return true;
     }
     let current = EndpointPid::of_child(record.pid as u32);
     matches!((record.started, current.started), (Some(old), Some(now)) if old != now)
@@ -133,10 +147,26 @@ pub(super) fn machine_is_confirmed_dead(directory: &Path) -> Result<bool> {
     Ok(found)
 }
 
+/// The bytes of `directory`'s `name` marker. A live-handoff child's marker is a
+/// link to the same-named marker of the standby parent whose VMM it took over:
+/// that one shape is followed, once, into a sibling state dir, and the file it
+/// names is read with the same no-follow and ownership checks. Any other link is
+/// read as itself, which the reader refuses.
+fn read_marker(directory: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let path = directory.join(name);
+    let parent = std::fs::read_link(&path).ok().filter(|target| {
+        target.file_name() == Some(name.as_ref())
+            && target.parent().is_some_and(|state| {
+                state.file_name().is_some() && state.parent() == directory.parent()
+            })
+    });
+    read_legacy(parent.as_deref().unwrap_or(&path), 256)
+}
+
 pub(super) fn machine_identity(directory: &Path) -> Result<Option<String>> {
     let mut found = None;
     for name in mvm_vmm::host::process_liveness::PID_FILE_NAMES {
-        let Some(bytes) = read_legacy(&directory.join(name), 256)? else {
+        let Some(bytes) = read_marker(directory, name)? else {
             continue;
         };
         let text = std::str::from_utf8(&bytes)?.trim();

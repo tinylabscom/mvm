@@ -751,9 +751,18 @@ fn an_unbound_required_secret_slot_refuses_the_launch() {
 /// binding, which carries a keystore address and never a value.
 #[test]
 fn a_bound_required_secret_slot_admits_the_launch() {
+    use mvm_core::crypto::secret_store::{FileSecretStore, SecretStore as _, default_secrets_dir};
+
     let fixture = InstalledFixture::with_members(vec![mvm_core::plan::BundleMember::Environment(
         slot_environment(),
     )]);
+    FileSecretStore::with_dir(default_secrets_dir().expect("secrets dir"))
+        .put(
+            "local",
+            "agent-token",
+            &secrecy::SecretBox::new(Box::new("value".to_string())),
+        )
+        .expect("store secret");
     let (_, kernel, _, rootfs, _) =
         mvm_runtime::vm::template::lifecycle::template_artifacts_for_boot(&fixture.sha256)
             .expect("installed bundle resolves");

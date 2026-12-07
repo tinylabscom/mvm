@@ -112,6 +112,9 @@ pub(super) fn undo_launch_with(
     audit_policy: FailureAuditPolicy,
 ) -> anyhow::Error {
     let stopped = rollback();
+    if stopped.is_ok() {
+        undo.admitted.settle_ended_launch(&undo.vm_id.0);
+    }
     if let Err(stop_err) = &stopped {
         tracing::warn!(
             error = %stop_err,
@@ -348,7 +351,10 @@ fn record_charge_with_rollback(
     rollback: impl FnOnce() -> Result<()>,
     audit_policy: FailureAuditPolicy,
 ) -> Result<()> {
-    admitted.host_budget.record_started(vm_name).map_err(|err| {
+    let recorded = admitted
+        .host_budget
+        .record_started_on(vm_name, backend.kind());
+    recorded.map_err(|err| {
         undo_launch_with(
             UndoLaunch {
                 backend,

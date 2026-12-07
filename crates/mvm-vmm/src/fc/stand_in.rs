@@ -4,16 +4,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// Spawn `bin_dir/firecracker` (a copy of `/bin/sh`) running `script`, with
-/// `args` as `$0` onward. Takes the env lock, and retries while exec answers
-/// ETXTBSY: a fork elsewhere in the test process can still hold the copy's
-/// write descriptor for a moment.
+/// Spawn `bin_dir/firecracker` (a copy of `/bin/sh`) blocked on a pipe without
+/// any descendants, with `args` as `$0` onward. Takes the env lock, and retries
+/// while exec answers ETXTBSY: a fork elsewhere in the test process can still
+/// hold the copy's write descriptor for a moment.
 #[cfg(test)]
-pub(crate) fn spawn(
-    bin_dir: &Path,
-    script: &str,
-    args: &[&std::ffi::OsStr],
-) -> std::process::Child {
+pub(crate) fn spawn(bin_dir: &Path, args: &[&std::ffi::OsStr]) -> std::process::Child {
     let _env = mvm_core::util::test_env::TestEnv::new();
     let binary = bin_dir.join("firecracker");
     if !binary.exists() {
@@ -21,9 +17,9 @@ pub(crate) fn spawn(
     }
     for _ in 0..100 {
         match std::process::Command::new(&binary)
-            .args([std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(script)])
+            .args(["-c", "read -r idle"])
             .args(args)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

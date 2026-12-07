@@ -10,6 +10,7 @@ pub mod prepared_disks;
 #[cfg(unix)]
 pub mod readonly_data;
 pub mod spec;
+pub mod stop_flush;
 pub mod traits;
 
 pub use traits::{

@@ -113,7 +113,7 @@ resolver = "3"
 [workspace.package]
 version = "0.28.0-rc.11"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/tinylabscom/mvm"
 authors = ["mvm contributors"]
@@ -259,10 +259,6 @@ anyhow = "1"
 # Decodes OTLP exporter header values, which the OpenTelemetry environment
 # convention percent-encodes. Already in mvmctl's closure through `url`.
 percent-encoding = "2"
-# OS-native keystore (macOS Keychain / Linux Secret Service / Windows
-# Credential Manager). Plan 63 W3 — KeyringProvider impl uses this for
-# per-tenant DEK storage outside env vars or world-readable disk.
-keyring = "3"
 tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "json", "env-filter"] }
@@ -581,7 +577,6 @@ trusted-apfs = ["mvm-cli/trusted-apfs", "mvm-runtime/trusted-apfs"]
 # revision.
 arrayref = { path = "third_party/arrayref" }
 notify = { path = "third_party/notify-8.2.0" }
-io-extras = { path = "third_party/io-extras-0.19.0" }
 
 [profile.release]
 opt-level = 3
@@ -626,6 +621,10 @@ panic = "abort"
 # LTO for developer turnaround.
 lto = true
 codegen-units = 1
+
+# Size-only optimization slowed bulk snapshot crypto.
+[profile.release-min.package.mvm-crypto]
+opt-level = 3
 
 # Speed up `cargo test --workspace` by dropping debug info to line tables only.
 # Test binaries don't need full DWARF; we just need clean panic

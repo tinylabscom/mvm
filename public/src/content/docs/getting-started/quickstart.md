@@ -24,11 +24,9 @@ mvmctl machine run --name local-demo --profile dev \
   -- /bin/sh -c 'printf "hello from a microVM\n"; /bin/uname -s'
 ```
 
-`install.sh` prewarms shared launch artifacts by default. The first run
-fetches an uncached image and caches it; no separate `bootstrap` or image-pull
-command is required. Run `mvmctl doctor --workflow cli-run` if launch fails.
-Bootstrap creates the host snapshot key used for encrypted warm standbys at
-`~/.mvm/keys/local.key`; keep a copy of it.
+The first run prepares the prebuilt guest runtime and fetches any missing
+kernel and image. No separate setup or image-pull command is required.
+Run `mvmctl doctor --workflow cli-run` if launch fails.
 The named foreground run above is transient and cold; it tears down on exit
 and requests no standby. The digest pin identifies prepared content; it is
 not a publisher signature or production-policy approval.
@@ -63,17 +61,11 @@ mvmctl machine exec alpine-dev -- uname -a
 mvmctl machine stop alpine-dev
 ```
 
-## 2. Prepare the Builder VM (optional)
-
-```bash
-mvmctl bootstrap
-```
+## 2. Build from a Flake (optional)
 
 `nix build` for a `--flake` source runs inside a **headless builder
-VM** — a build engine, not something you get a shell into. It
-auto-bootstraps the first time you run `mvmctl machine build` or
-`mvmctl machine run --flake ...`; `mvmctl bootstrap` pre-fetches it
-ahead of time so that first build isn't slowed by a cold-start fetch.
+VM** — a build engine, not something you get a shell into. It is prepared
+the first time you run `mvmctl machine build` or `mvmctl machine run --flake ...`.
 **Builds run in a builder microVM that mvm sets up automatically — you
 don't need Nix on your host.** The builder owns its own `/nix/store`
 and keeps it warm across builds. Where the builder VM runs depends on
@@ -98,18 +90,20 @@ host dependencies. For an interactive shell, boot a workload instead — see
 :::note
 The builder image (~200MB) is downloaded and verified against the image lock
 on first use. It is built locally only when an `mvm-images` checkout is
-selected, through `MVM_IMAGES_DIR` or a clone beside this one: image
-construction lives in that repository.
+selected with `MVM_IMAGES_DIR` and `MVM_ALLOW_LOCAL_BUILDER_BUILD=1` is set:
+image construction lives in that repository.
 :::
 
 ## 3. Day-to-Day Commands
 
 ```bash
-mvmctl machine ps # List every microVM (alias: ls)
+mvmctl machine ps # List workload machines (alias: ls)
 mvmctl machine stop --all       # Stop all running VMs
 mvmctl doctor     # Check system dependencies and configuration
 mvmctl machine attach vm # Interactive shell into a running VM (PTY-over-vsock)
 ```
+
+Unclaimed warm standbys are not workloads. Use `mvmctl pool status` to see them.
 
 ## 4. Build and Run
 

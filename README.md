@@ -25,36 +25,31 @@ There is no SSH server in any guest.
 ```bash
 # Release binary: macOS 26+ Apple Silicon (HVF) or Linux x86_64/aarch64 with /dev/kvm
 curl -fsSL https://runmvm.com/install.sh | sh
-
-# From source (run ./target/release/mvmctl from the checkout)
-git clone https://github.com/tinylabscom/mvm.git && cd mvm
-cargo build --release
-
-# Language SDKs
-pip install mvm
-npm install @runmvm/mvm
 ```
 
 Nothing else is required for a release install: no Docker, no host Nix, no
 Homebrew packages. On macOS below 26 the installer and `mvmctl` refuse and
 name the supported hosts.
-`mvmctl doctor` checks the host and says what is missing. Source builds have a
-few extra steps, covered in
+The release includes a signed, prebuilt guest runtime matched to the CLI.
+Running a prebuilt image does not compile anything. A checkout build is a
+contributor workflow, not a release install; see
 [Building from source](public/src/content/docs/guides/building-from-source.md).
+
+Language SDKs are available through `pip install mvm` and `npm install @runmvm/mvm`.
 
 ## Quick start
 
 ```bash
-mvmctl doctor --workflow cli-run
 mvmctl machine run --name local-demo --profile dev \
   --image alpine \
   --cpus 1 --memory 256M --timeout 30 \
   -- /bin/sh -c 'printf "hello from a microVM\n"; /bin/uname -s'
 ```
 
-The first run fetches the kernel and image and prepares the release guest runtime;
-subsequent runs reuse the cache. `mvmctl bootstrap` and `mvmctl image pull alpine`
-can prewarm these artifacts ahead of time.
+The first run fetches any missing artifacts and prepares the release guest
+runtime from prebuilt binaries; subsequent runs reuse the cache. No separate
+setup or image-pull command is required. If launch fails, run
+`mvmctl doctor --workflow cli-run` for diagnostics.
 
 The named foreground run above is transient and cold: its workload VM is torn
 down on exit, with no persistent volume or standby requested. It needs no

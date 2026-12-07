@@ -215,6 +215,8 @@ jobs:
         run: |
           cargo nextest run -p mvm-runtime --features wasm-backend -E 'test(/wasm/)'
           cargo nextest run -p mvm-hostd --features wasm-backend --test wasm_egress_witness
+          cargo nextest run -p mvm-hostd --features wasm-backend --lib -E 'test(/wasm/)'
+          cargo nextest run -p mvm-cli --features wasm-backend,test-support --lib -E 'test(/wasm/)'
 
       # End-user release builds enable an acquisition policy that contributor
       # builds deliberately omit: checkout proximity must never select a local
@@ -1315,7 +1317,7 @@ jobs:
       - name: Restore Nix binary cache
         uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-${{ hashFiles('nix/**', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'src/**', 'third_party/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs') }}
+          primary-key: nix-${{ hashFiles('nix/**', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'src/**', 'third_party/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-
 
       - name: Eval-check every flake

@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_child_that_never_reads_stalls_neither_delivery_nor_its_own_output() {
-        let mut child = spawn("/bin/sh", &["-c", "echo ready; echo more; sleep 5"]);
+        let mut child = spawn("/bin/sh", &["-c", "echo ready; echo more; exec sleep 5"]);
         let mut sink = InputSink::new(child.stdin.take().expect("piped stdin"));
         let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
 
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn input_past_the_queue_budget_is_refused_rather_than_queued() {
-        let mut child = spawn("/bin/sh", &["-c", "sleep 5"]);
+        let mut child = spawn("sleep", &["5"]);
         let mut sink = InputSink::new(child.stdin.take().expect("piped stdin"));
 
         // Four times the budget, into a child that reads none of it. The pipe

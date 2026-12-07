@@ -214,12 +214,9 @@ mod tests {
 
     #[test]
     fn public_c_abi_returns_metadata_miss_and_failure_without_cli() {
-        use mvm_core::crypto::secret_store::BACKEND_ENV;
-
         let temp = tempfile::tempdir().unwrap();
         let mut env = mvm_core::util::test_env::TestEnv::new();
         env.isolate_mvm_home(temp.path());
-        env.set(BACKEND_ENV, "file");
         let service = SecretService::local().unwrap();
         service
             .put(

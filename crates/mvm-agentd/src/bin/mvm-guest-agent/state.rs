@@ -114,11 +114,11 @@ impl AgentBootState {
         }
     }
 
-    pub(crate) fn activation_state(&self) -> ActivationState {
-        self.inner
-            .lock()
-            .map(|s| s.activation.clone())
-            .unwrap_or_default()
+    /// `None` when the state can no longer be read. A poisoned lock says
+    /// nothing about how far activation got, so it is never reported as
+    /// still awaiting.
+    pub(crate) fn activation_state(&self) -> Option<ActivationState> {
+        self.inner.lock().ok().map(|s| s.activation.clone())
     }
 
     pub(crate) fn new(profile: AgentProfile, boot_at: Instant) -> Self {
@@ -813,19 +813,37 @@ mod tests {
     #[test]
     fn boot_state_tracks_activation_transitions() {
         let bs = AgentBootState::new(AgentProfile::default(), Instant::now());
-        assert_eq!(bs.activation_state(), ActivationState::Awaiting);
+        assert_eq!(bs.activation_state(), Some(ActivationState::Awaiting));
         bs.set_activation(ActivationState::Activating);
-        assert_eq!(bs.activation_state(), ActivationState::Activating);
+        assert_eq!(bs.activation_state(), Some(ActivationState::Activating));
         bs.set_activation(ActivationState::Activated);
-        assert_eq!(bs.activation_state(), ActivationState::Activated);
+        assert_eq!(bs.activation_state(), Some(ActivationState::Activated));
         bs.set_activation(ActivationState::Failed {
             message: "boom".to_string(),
         });
         assert_eq!(
             bs.activation_state(),
-            ActivationState::Failed {
+            Some(ActivationState::Failed {
                 message: "boom".to_string()
-            }
+            })
         );
+    }
+
+    /// A poisoned lock drops later transitions, so what it last held says
+    /// nothing; in particular it is not reported as still awaiting.
+    #[test]
+    fn a_poisoned_boot_state_has_no_known_activation() {
+        let bs = std::sync::Arc::new(AgentBootState::new(AgentProfile::default(), Instant::now()));
+        bs.set_activation(ActivationState::Activated);
+        let poisoner = std::sync::Arc::clone(&bs);
+        std::thread::spawn(move || {
+            let _held = poisoner.inner.lock().unwrap();
+            panic!("poison the boot state");
+        })
+        .join()
+        .unwrap_err();
+        assert_eq!(bs.activation_state(), None);
+        bs.set_activation(ActivationState::Awaiting);
+        assert_eq!(bs.activation_state(), None);
     }
 }

@@ -25,6 +25,7 @@ pub(in crate::commands) enum EnvCmd {
     /// Explicitly enroll or inspect the native caller identity
     CallerIdentity(caller_identity::Args),
     /// Full environment setup from scratch
+    #[command(hide = true)]
     Bootstrap(bootstrap::Args),
     /// Remove old dev-build artifacts and run Nix garbage collection
     Cleanup(cleanup::Args),

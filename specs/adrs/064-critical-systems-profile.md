@@ -11,6 +11,12 @@ Accepted. On a single host they are reached only through
 `mvmctl topology admit`. Sections 4 to 8 and 10 to 14 remain Proposed, each
 until its evidence item at the end is met.
 
+**Amended 2026-12-04** (owner decisions, sections 4, 5 and 7, still
+Proposed): the controller decides a worker's failover and the host carries it
+out; supervision of the controller by the host is a topology setting; every
+backend supports supervision, and only core placement depends on the operating
+system; unanswered calls follow ADR-057 D4, now accepted.
+
 **Folded in 2026-12-02** (#4839): decision record 059, "Immutable read leases
 for warm boot inputs" (Accepted direction; its own status says no backend or
 launch path consumes the lease), as the section 'Decision record 059' below.
@@ -78,6 +84,14 @@ the host cannot enforce). A backend states, in the resource-controls matrix,
 what it enforces for each requirement; admission compares the two and refuses
 with the unmet requirement named.
 
+Everything this record requires is opt-in. Other uses, such as short-lived
+hosted sandboxes, are to be a separate profile that declares no topology and
+inherits none of these requirements; it is not designed here. Sharing a host
+with a sealed topology costs such workloads something today: a tenant with an
+admitted topology launches only what the topology binds, and while any tenant
+holds cores exclusively, every launch on the host must be on Firecracker and
+none claims a warm standby (section 2).
+
 ### 2. The topology is one signed document
 
 Standby pairs, core maps and write authority span several workloads, so a plan
@@ -90,7 +104,7 @@ per VM cannot express them. A **topology** names the whole system:
 | Standby | Class (resident, warm, cold or none), its placement, recovery bound |
 | State cells | ID, size, the one writer unit, the reader units |
 | Edges | Every mailbox route, stream edge and egress destination |
-| Supervision | The ADR-062 restart policy, plus the controller succession order |
+| Supervision | The supervision tree, each supervisor's strategy, restart types and intensity (section 16), the controller succession order, and who supervises the root pair (section 7) |
 | Suite | Signature and key-establishment algorithms |
 
 Each unit still boots from its own signed plan, as claim 8 requires. The plan
@@ -331,6 +345,15 @@ convention the deployment may follow.
 - **Floating** placement leaves scheduling to the host. This is today's
   behaviour and the default.
 
+An exclusive placement is also marked **required** or **preferred** (decided
+2026-12-04). A host that cannot pin refuses a required placement. It loads a
+preferred one on reserved core slots: the same core numbers, no more units than
+the host has cores for, a higher scheduling priority as a hint, and every record
+saying the unit is not pinned. Reserved slots are not placement and claim no
+isolation. A development admission may treat required as preferred; it marks the
+topology and every record as unpinned and is never accepted for production or by
+`mvmd`. Pinning is the only requirement a Mac refuses.
+
 Enforcement, by host:
 
 | Host | Mechanism | Read back |
@@ -345,6 +368,33 @@ The spawn scope exists only on a host with a systemd user session, and the
 cpuset controller must be delegated to it. Without either, the other bounds
 fall back to declared; a placement requirement is refused instead. `mvmctl
 doctor` reports both conditions.
+
+Placement is the only requirement that depends on the operating system.
+Supervision, standby, state cells, mailboxes and audit are to work on every
+backend, including a host with no general operating system; a topology that asks for no placement is not refused for lacking it.
+On Linux, libkrun, QEMU (development only) and Wasm are to gain placement
+through the same spawn scope as Firecracker; none has it today. macOS offers no
+mechanism: on Apple Silicon with macOS 27.0.1 the kernel answers a thread
+affinity request with "not supported" (tried 2026-12-04).
+
+Every backend is held to the launch budgets of the product requirements (cold
+under 300 ms and warm under 50 ms, admission included); they are requirements,
+not current results. Replacement standbys on a host with exclusive cores must be
+able to start warm on their reserved cores. Today no launch claims a warm
+standby while any core is held (section 2), so that has to change.
+
+Devices differ in which row applies:
+
+- A Raspberry Pi running Linux with KVM is the Firecracker row. Firecracker has
+  booted a guest on a Pi 4; placement through MVM has not been run there.
+- A Raspberry Pi with no operating system needs the in-house VMM running as the
+  hypervisor, which assigns cores statically. No such driver exists, and the
+  signing, audit and admission process separation has to be re-founded there
+  before it carries the same claims.
+- An ESP32 has no hypervisor mode, so it takes the task tier of section 8: a
+  unit is a task pinned to a core, with weaker isolation, which the unit's
+  recorded tier states. A single-core part cannot give the controller a core of
+  its own. No such driver exists.
 
 The achieved placement is read back and recorded in the same audit entry as
 the other enforced bounds. MVM does not reconfigure the host kernel. Whether
@@ -386,8 +436,9 @@ epoch may perform an operation, and every host service calls it: the mailbox,
 the egress gate, the cell service and the host-service broker. No service
 compares epochs itself, and a build check fails if one does. The gate's rule
 is one table with a default of refusal: a current epoch may do what its plan
-grants, a standby epoch may read its unit's cells, and every other epoch is
-refused. Fencing a failed epoch and promoting its standby are therefore one
+grants; a standby epoch may read its unit's cells, signal its own liveness and,
+where section 7 grants it, receive the host's report and order its own
+promotion; and every other epoch is refused. Fencing a failed epoch and promoting its standby are therefore one
 update to the gate's input, not a message to each service.
 
 The gate is keyed by unit. One epoch covers a unit's mailbox, its egress and
@@ -492,11 +543,17 @@ plan's unit and epoch or is refused:
 - A pause on HVF leaves the supervisor running, so a paused unit that misses
   its deadline is fenced like any other silent unit.
 
-Expiry fences and reports, and that is all it does. The expired epoch is
-replaced in the workload ledger, every gate refuses it from then on, and one
+Expiry fences and reports, and that is all it does. In the workload ledger the
+expired epoch is fenced where the unit holds a standby, which makes no other
+epoch current, and replaced otherwise, or when the ledger will not take the
+fence, which drops the standby. Every gate refuses it from then on, and one
 `liveness.epoch_replaced` entry is written. The fenced guest is left running
 with nothing it sends accepted. No standby is promoted and no successor is
 started: failover does not exist yet.
+
+An older binary cannot read a ledger that records a standby or a fenced unit:
+it refuses every unit, not only that one, until the entry is removed. A host
+that has admitted standbys is therefore not downgraded.
 
 The admitted period is 1.5 seconds to one hour, for at most 64 units of a
 topology. The floor is measured, not chosen. The pass that fences a unit makes
@@ -519,26 +576,128 @@ period. A shorter period needs a cheaper fence or a figure measured on the
 host at admission, as a recovery bound needs a measured failover.
 `liveness::lateness_tests` in `mvm-hostd` reproduces the figures.
 
-Failover is one host-applied sequence, each step a host-witnessed event:
+Only a unit runs a workload's work. Neither the host nor the controller ever
+stands in for a failed unit; its own standby takes over.
 
-1. Fence the failed epoch. Every broker, cell and mailbox refuses it from this
-   point. The fence is a durable record of the unit's current epoch, written
-   before step 2. It is not the mailbox journal's store fence, which closes a
+Failover is one sequence, the same for every pair. Who orders step 3 and step 4
+is the pair's supervisor: the controller for a worker pair, and for the
+controller pair whatever section 7 says.
+
+1. **Detect.** The host sees the exit or the missed deadline.
+2. **Fence.** The host fences the failed epoch at once, by the sealed
+   topology's rule and without asking anyone. Every broker, cell and mailbox
+   refuses it from this point. The fence is a durable record of the unit's
+   current epoch. It is not the mailbox journal's store fence, which closes a
    store to every later writer and exists for store migration; using that here
-   would lock the promoted standby out of the unit's own journal.
-2. Promote the standby: its epoch becomes the unit's current epoch, the
-   unit's mailbox is delivered to it under ADR-057's epoch fencing, and it
-   gains write authority over the unit's cells. No resolver is involved; a
-   unit has one mailbox address before and after.
-3. Provision the next standby of the declared class.
+   would lock the promoted standby out of the unit's own journal. The host then
+   reports the fenced epoch to the supervisor as a mailbox event.
+3. **Promote.** The supervisor orders promotion. The host accepts the order
+   only for the standby the topology names, and only once the active epoch is
+   fenced, so two copies are never current. The standby's epoch becomes the
+   unit's current epoch, the unit's mailbox is delivered to it under ADR-057's
+   epoch fencing, and it gains write authority over the unit's cells. No
+   resolver is involved; a unit has one mailbox address before and after.
+4. **Replace.** The supervisor orders the next standby of the declared class,
+   and the host boots it on the placement the topology gives it.
 
-Under ADR-057 as it stands, a call still waiting for its reply when the epoch
-ends resolves as unavailable, so a failover would lose every such call.
-Failover does not ship until ADR-057 decides what happens to those calls.
+Rules the sequence relies on:
 
-The crashed guest's memory is never resumed (ADR-062 section 4). A failover
-that cannot complete step 3 leaves the unit running without a standby; that is
-a reported condition that goes to the escalation mailbox, not a silent state.
+- **One identity per pair.** The active unit's workload ID names the pair, its
+  mailbox and its cells; standby is a role. After a promotion the vacated role
+  is filled by a new boot of the same recipe under a new epoch and a newly
+  synthesized plan bound to the same topology generation. The signed topology grants a limited local right
+  to replace, with its own expiry and a maximum rate, set for the deployment's
+  mission and independent of the window for admitting it. When it expires,
+  replacement stops and an existing standby can still be promoted.
+- **Fenced means no current copy.** Fencing does not make the standby's higher
+  epoch current. The promotion order names the fenced epoch and the standby
+  epoch, and a stale order is refused.
+- **The failed copy is gone before promotion.** After fencing, the host destroys
+  the failed VM and its helper processes and waits until they have exited, so it holds no
+  volume, connection or shared core. If the exit cannot be
+  confirmed, the host retries for a short stated time. It then promotes only if
+  the standby shares no exclusive core and no writable volume with the failed VM
+  and every path out of that VM is blocked; otherwise it resets the machine by
+  watchdog. Either way the supervisor is told. A standby may share its active
+  unit's cores, at the price of that reset, so a function that must take over
+  places its standby on its own core.
+- **Silence is mandatory to declare.** Every controller and every worker with a
+  standby has a liveness period. A resident standby signals against a deadline
+  of its own, which resets nothing of the active unit's, so a hung standby is
+  found and replaced before it is needed. A warm or cold standby runs nothing
+  and cannot signal; where it has a standing order the host starts it under
+  that order.
+- **One executor.** One resident host process carries out fences, exits,
+  promotions and boots, including for a unit whose own supervisor process died.
+  It is kept running by the host's service mechanism, with a hardware watchdog
+  where the device has one, and it finishes a half-done failover from the
+  durable epoch records. A
+  promotion not ordered within the pair's recovery bound is recorded as
+  exceeded and escalated.
+- **Restart limits stop replacement only.** Exhausting the topology's restart
+  rate never blocks promoting a standby that already exists and never
+  quarantines the current copy, unless its supervisor declared Erlang's
+  behaviour (section 16). The host's supervision of a controller pair has
+  no such limit.
+- **Boot.** Booting a topology, first or after a host reboot, has the host boot
+  the controller pair under either setting, and the controller boots and
+  checks the workers, with the topology's roles and fresh, higher epochs.
+- **Detection needs a process of ours beside the VM.** Firecracker and QEMU are
+  to gain one, as libkrun and HVF have, and Wasm a unit timer. Losing that
+  process is a failure of its unit. Browser-hosted runs are outside this.
+- **Hosts.** The rules above are for a pair on one host. Section 15 says what
+  changes when the two are on different hosts.
+
+A call still waiting for its reply when the epoch ends follows ADR-057 D4: it
+resolves as unavailable, unless both the conversation and the signed plan opted
+into carrying it to the next epoch. A pair's mailbox therefore needs an acceptance
+that outlives an epoch; an ephemeral acceptance closes with it and is refused
+for a pair.
+
+| State at the fence | What happens |
+| --- | --- |
+| Accepted, never delivered | Owed to the promoted standby |
+| Call delivered, unanswered | ADR-057 D4 |
+| Cast delivered, unacknowledged | Redelivered only if marked safe to repeat as D4 requires; otherwise recorded unavailable |
+| Supervision report or order | Never dropped: a newly current controller also reconciles from the host's epoch record |
+
+A Call that ADR-057 D4 allows to be carried, and that a copy held when it
+failed, is handed once to the promoted standby: one attempt, recorded durably
+before delivery. If that copy also fails while holding it, it is closed with a
+signed gave-up record, the sender is told, and no third copy receives it. For
+such a Call this replaces the attempt limit of ADR-057 section 7 once a copy has
+failed. A message no failed copy received does not use this allowance. Delivery
+to a pair depends on audited acceptance, retention and epoch-bound recovery of
+the mailbox journal (#4622), which are not built.
+
+Where a message is sealed to one recipient's key,
+as the end-to-end envelope intends, the standby cannot open it as sent; how it
+is delivered then is part of that envelope's design (ADR-057 D1).
+
+State reaches the standby through state cells (section 6). The crashed guest's
+memory is never resumed (ADR-062 section 4). A snapshot of a healthy boot may be
+used to prepare a warm or replacement standby faster; it carries no state from
+the failed unit. A replacement that cannot be completed leaves the unit running
+without a standby; that is a reported condition that goes to the escalation
+mailbox, not a silent state.
+
+The design targets, on hosts with flash storage and a resident standby, are 500
+ms after a crash and 2 s after a hang, and lower where measurement allows. They
+are goals to prove; no failover has been measured. The bound runs from the
+failure to the promoted standby having read its cells, so it includes the
+report to the supervisor, its order and any restart of the destination mailbox
+authority inside that time. It does not include step 4. Of the
+parts, only the fence is measured (the table above); report, order, promotion
+and cell read are not. For a hang the bound also includes the liveness period,
+whose 1.5 second floor leaves little room under 2 s on the slower measured
+host, so the floor is to become a figure each host measures. If the worker and
+the controller's primary fail together, the worker waits for the controller's
+failover first; that combined case has its own bound and its own measurement.
+
+A deployment that needs less than about 100 ms needs both copies running on the
+same inputs with the host selecting whose output counts. That is not designed
+here. The epoch gate, the fence and the booted standby are meant to carry over
+to it.
 
 The recovery bound is checked twice. Admission refuses a bound when the
 performance budget registry holds no measured failover figure for that host,
@@ -571,7 +730,7 @@ is built on the host:
   **follow**. The host then signals that the cell changed and the standby
   reads the latest value when it next runs. Signals coalesce: a slow standby
   skips intermediate values, and there is no queue to fall behind on.
-- On failover, write authority moves in step 2 of section 5.
+- On failover, write authority moves in step 3 of section 5.
 
 The controller's cell follows the same rule. A backup controller gains write
 authority only by promotion; there is no separate recovery-mode write path.
@@ -602,31 +761,65 @@ store.
 
 A topology belongs to one tenant, and so does every cell in it. A cell is a
 fourth state class beside the three of ADR-062 section 2: it survives an epoch
-because the host holds it, and it does not move between hosts.
+because the host holds it, and it does not move between hosts, except as the replica of section 15.
 
 ### 7. The controller is a role, not a privilege level
 
-A controller is the unit whose job is to decide when to start, stop and fail
-over other units. It may be a small host process or a VM. In both forms:
+A controller (a coordinator) is the unit whose only job is to supervise the
+other units: confirm they are booted where the topology places them, order
+promotion when the host reports a fenced epoch, order replacement standbys and
+escalate. It runs no application work. It may be a small host process or a VM.
+In both forms:
 
-- Its only authority is a mailbox capability to send launch, stop and promote
-  requests for units the sealed topology names.
+- Its only authority to act is a mailbox capability to send launch, stop and
+  promote requests for units the sealed topology names. It also reads its cells
+  and the host's record of current and fenced epochs.
 - The host interface admits each request through the fail-closed preflight. A
   controller cannot introduce a unit, alter a plan, or reach a hypervisor.
+- Its ability to order replacements does not run out over a long life. Restarts
+  are bounded by the topology's rate limit, not by a lifetime count.
 - Requests for units on another host travel over `mvmd`'s transport, which
   ADR-057 makes the owner of cross-host delivery.
 - A controller VM is as isolated as any guest. Compromising it yields the
   ability to request admitted transitions, which the host audits.
 
-The topology lists the controller succession in order. For a deployment with
-core-bound units there is no election: the backup is resident, and it takes
-over by the failover sequence of section 5. Election is permitted only when
-every affected unit is floating and the topology asks for it; the commit
-authority is then `mvmd`'s replicated store, never gossip.
+The controller is itself a primary and a resident standby. The core they share
+or hold is a placement like any other; core 0 is a deployment's choice. For a
+deployment with core-bound units there is no election. Election is permitted
+only when every affected unit is floating and the topology asks for it; the
+commit authority is then `mvmd`'s replicated store, never gossip.
 
-If every controller in the succession is gone, the host applies the topology's
-static restart policy itself. Supervision does not depend on a controller
-being alive.
+Who supervises the controller pair (in a tree, section 16, the root pair) is a
+topology setting:
+
+| Setting | Controller primary fails | Both controllers are lost |
+| --- | --- | --- |
+| Pair | The host fences it and tells the controller standby, which orders its own promotion and then a replacement | Nothing restores supervision until the host boots the topology again or an operator acts |
+| Host | The host fences, promotes the standby and boots a replacement itself | The host boots a fresh pair, retrying with increasing delay and never giving up, each attempt audited |
+
+In this profile a production topology states one of the two; there is no
+default. A development setup defaults to host. A topology may add a watchdog
+reset to either, which reboots the machine and boots the topology afresh when no
+controller is current, interrupting every healthy unit too. A second machine
+taking over is section 15.
+
+Under the pair setting, and for a worker standby with a standing order (below),
+the standby epoch gains two operations beyond reading cells: receiving the
+host's report about its own active epoch, and ordering its own
+promotion, which the gate accepts only once that primary is fenced. Under the
+host setting the host's supervision runs on the cores the topology does not
+hold exclusively. Admission reports which setting a topology uses.
+
+The host never supervises worker units. A lost or stuck controller must still
+not leave a failed worker down, so a worker standby has a standing order in the
+signed topology: it is told when its active epoch is fenced, and if no
+controller has ordered its promotion within a stated part of the recovery
+bound, it orders its own. The gate accepts it on the same condition as the
+controller's order, and whichever arrives second is refused as stale. This is
+on by default and may be turned off per pair. It covers one failure per pair:
+ordering a replacement stays with the controller, which on return reads its
+cells and the host's record of current and fenced epochs and handles what is
+outstanding.
 
 ### 8. One profile, several isolation mechanisms
 
@@ -727,8 +920,9 @@ establishment, then hybrid signatures on long-lived artifacts. This ADR adds:
 - Runs a fixed primary and backup controller for deployments that forbid
   election (tinylabscom/mvmd#256, tinylabscom/mvmd#260).
 - Relocates a unit to another host only when it is floating, with the fencing
-  the host interface already requires. A core-bound unit fails over on its own
-  host only.
+  the host interface already requires. A core-bound unit is never relocated; it
+  fails over to the standby its topology declares, on the same host or on a
+  second one (section 15).
 
 ### 14. An off-host witness sink is required at admission
 
@@ -772,6 +966,99 @@ undetectable.
 
 `mvmd` is the natural sink, and has none yet.
 
+### 15. Pairs across hosts
+
+Proposed 2026-12-04; nothing here exists. A topology may place a unit's standby
+on a second named host, with that host's own placement. This covers the loss of
+a whole machine, which a pair on one host cannot.
+
+A host that stops answering may be dead or only cut off, and a failed copy
+there cannot be destroyed or confirmed gone from here. So across hosts:
+
+- **Authority is a lease.** A unit is current only while its host holds an
+  unexpired lease for it. A host that cannot
+  renew destroys the unit by its own clock. Expiry is also checked at every
+  effect boundary, so a host that stalled or slept cannot act on a lapsed lease
+  before it destroys the unit. No host boots or promotes either half of a
+  cross-host pair without a lease, including after its own reboot. The lease
+  protocol (who grants, how a vote survives a restart, how a holder is named)
+  is specified before any of this is built. The other host promotes the standby only after the lease and a stated
+  clock margin have passed.
+- **A third voter is required.** With two hosts alone, a cut link leaves a
+  choice between stopping both and running both. Leases are granted by two of
+  three: the two hosts and a witness on the same local network or bus, which
+  needs no cloud connection. A cross-host pair without a witness is refused.
+- **State is replicated.** The active host sends each cell version to the
+  standby host. By default this does not delay the writer, so the standby may
+  be behind; the unit declares the greatest age it accepts, and an older value
+  is reported at promotion. A cell may instead require the standby host's
+  acknowledgement before a write succeeds, at the cost of write latency. A cell
+  holding operation IDs for critical messages must. A replica never replaces a
+  value with an older version.
+- **The recovery bound grows** by the lease term and the clock margin, and is
+  measured and admitted separately from the single-host bound.
+- **Supervision is unchanged.** The controller orders, each host enforces, and
+  the controller pair may itself span the two hosts.
+- **Ownership.** `mvm` defines the lease, its verification and the gate, and
+  works with no fleet service. `mvmd` carries the topology, the transport
+  between hosts and the cell replication (ADR-057 D7), and is a natural place
+  for the witness.
+
+Open: the lease term and clock source that meet the bound, what hardware the
+witness may be, and how a sealed mailbox follows a unit to the second host
+(ADR-057 section 10, #4631). Single-host pairs are built first.
+
+### 16. Supervision follows the Erlang model
+
+Decided in design on 2026-12-04; nothing here exists. The programming model is
+Erlang's (processes with their own mailboxes, monitors, process groups and
+supervisor trees); the delivery and safety rules underneath are MVM's. A unit, usually a
+primary and standby pair, stands where Erlang has a process.
+
+**Trees.** A topology declares a tree. Each unit has at most one supervisor, a
+supervisor is itself a controller pair, there are no cycles, and the depth is
+bounded and checked at admission. A supervisor's authority covers its direct
+children only. The host supervises nothing but the root pair, so the setting and
+the table of section 7 are about the root; every other controller pair is a
+child of its parent. A standing order (section 7) applies at each level.
+Booting a topology has the host boot the root, and each supervisor boot and
+confirm its children.
+
+**Strategies and restart types**, per supervisor and per child:
+
+- One-for-one, one-for-all and rest-for-one, the last in the order the topology
+  lists the children. The first is the default. The other two
+  fence the affected siblings and boot them again as fresh pairs, in the listed
+  order, so they apply only where declared. A standing order restores only the
+  failed unit; a group strategy waits for the supervisor.
+- Permanent children are always recovered, transient ones only after an
+  abnormal exit, temporary ones never; a temporary child declares no standby.
+  Normal and abnormal are what the host observed.
+- Restart intensity is a number of replacements within a time window. When a
+  supervisor exceeds it, it stops replacing and reports to its own supervisor,
+  or to the escalation mailbox at the root, and leaves healthy children running;
+  an existing standby is still promoted. A supervisor may instead declare
+  Erlang's behaviour: stop all its children and itself.
+
+**Monitors.** Whoever the plan permits to watch a unit receives the host's
+signed down message, over the mailbox in the supervision priority class, when
+that unit's epoch is fenced.
+
+**Groups.** A unit joins a named group and members can be listed and watched.
+There is no shared mailbox: a sender picks one member to share work, or sends to
+each to reach everyone. In this profile only members the signed topology
+declares can join; a pair is one member across a promotion, and a fenced member
+with no standby drops out until replaced. Other profiles may let members join
+freely. Order holds only between one sender and one receiver. Work retried on a
+different member may run again. Named groups need no resolver of the kind
+ADR-062 section 8 proposes; whether pools that scale from zero still do is open.
+
+**Where this differs from Erlang:** delivery keeps ADR-057's acceptance and
+storage rules; a promoted caller can read its predecessor's reply (ADR-057,
+replies); a partition across hosts is settled by leases (section 15); and a
+promoted standby stays current. Moving work back to a preferred machine is
+opt-in, because it is a second interruption.
+
 ## Consequences
 
 - The plan gains a topology binding, and a new signed topology format exists.
@@ -785,6 +1072,10 @@ undetectable.
 - Under this profile, balloon-based reclaim is unavailable, so a critical unit
   is charged its configured memory for its whole life. Density comes from the
   floating units that share the remaining cores.
+- ADR-062 section 4's quarantine at the restart limit does not apply to units
+  in a topology (sections 5 and 16).
+- ADR-062 section 4 says the host applies supervision. For units in a
+  topology the controller orders it and the host enforces it.
 - ADR-062's restart policy gains failover to an admitted standby as a
   strategy, its section 3 gains the standby epoch, and its section 2 gains
   host-held cells as a state class.
@@ -807,6 +1098,11 @@ undetectable.
   at once for nothing, and a deadline reset by ordinary traffic covers hangs.
 - **Election among core-bound units.** A unit that cannot move cannot be
   elected elsewhere, and a partitioned device must not produce two writers.
+- **The host decides every worker's failover.** Faster by one message round
+  trip and independent of the controller, but it makes the host the supervisor
+  of the application. The owner rejected it on 2026-12-04.
+- **`mvmd` as the controller.** It has no health check, automatic restart or
+  core placement, and a fleet daemon is not an on-device supervisor.
 - **A single "critical" switch.** Deployments differ in which requirements
   they need, and an all-or-nothing switch would force refusals on hosts that
   could meet the subset asked for.
@@ -814,17 +1110,13 @@ undetectable.
 
 ## Open decisions
 
-- What a failover does with a call that is still waiting for its reply. This
-  is ADR-057's to decide, and section 5's failover waits on it. State cells
-  and the explicit liveness signal do not.
 - Whether a promoted standby inherits its unit's mailbox quota or starts with
   a fresh one, and whether a call ended by a failover gets its own audit
   entry. Both follow from ADR-057's open decisions.
-- Whether the liveness floor becomes a figure each host measures for itself.
-  It is one constant today, 1.5 seconds, set by the slowest host measured
-  (section 5), and a host with faster storage could hold a shorter period.
-  The shortest period that causes no false failover under load is a separate
-  question and needs the failover measurements.
+- How a host measures its own liveness floor (section 5; one constant today),
+  and the shortest period that causes no false failover under load.
+- ADR-057's send decisions are accepted (2026-12-04); its quota limit values
+  and the V3 encoding are open.
 - The partition driver's contract with a third-party hypervisor, which needs a
   concrete target before it can be written.
 - When, if ever, the CNSA 2.0 suite may run without the classical algorithm.
@@ -851,7 +1143,22 @@ and the rest are open.
   build check.
 - Killing an active unit promotes its standby within the declared bound, and a
   next standby is provisioned; an exceeded bound is recorded as exceeded.
-- With every controller killed, the host applies the static restart policy.
+- With the controller primary killed under each setting, its standby becomes
+  current and a replacement is booted. With both killed, the host setting boots
+  a fresh pair, and the pair setting reports the loss; under neither does the
+  host promote a worker.
+- A promotion order for a standby whose active epoch is not fenced is refused.
+- A supervisor's order for anything but its direct child is refused; exceeding
+  its restart intensity stops replacement, reports upward and leaves healthy
+  children running unless it declared otherwise.
+- Only declared units join a group, and each member is delivered and
+  acknowledged on its own.
+- With the controller pair lost or silent, a failed worker's standby promotes
+  itself within the bound.
+- With the link between two hosts cut, or either host stopped, at most one copy
+  of a cross-host unit is ever current.
+- Failover passes on every backend; a placement requirement is refused on
+  macOS.
 - A controller's request for a unit the topology does not name is refused.
 - An edge absent from the topology is refused.
 - Met for cold units (#5733): the resource report reproduces within a stated

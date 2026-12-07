@@ -1,7 +1,7 @@
 //! Tenant key provisioning for the encryption-at-rest path.
 //!
 //! `KeyProvider` is the trait every encryption-at-rest caller
-//! consumes; three impls layer from dev-friendly to ops-friendly:
+//! consumes; two impls layer from dev-friendly to ops-friendly:
 //!
 //! - [`EnvKeyProvider`] reads `MVM_TENANT_KEY_<TENANT_ID>` (hex).
 //!   Dev / CI use only — never in production.
@@ -9,15 +9,11 @@
 //!   `/var/lib/mvm/keys/<tenant_id>.key`, mode 0600 / 0400. Node-
 //!   local key provisioning for fleets that pre-distribute keys via
 //!   config management.
-//! - `KeyringProvider` (with the `os-keyring` feature) reads a hex-encoded key from the
-//!   OS-native keystore (macOS Keychain, Linux Secret Service,
-//!   Windows Credential Manager). Lives at service=`"mvm"`,
-//!   user=`<tenant_id>`.
 //!
 //! [`default_provider`] auto-detects the providers available on the
 //! current host and tries them in strength order for each tenant:
-//! KeyringProvider if a backend is reachable, FileKeyProvider if
-//! `/var/lib/mvm/keys/` exists, then EnvKeyProvider for dev / CI.
+//! FileKeyProvider if `/var/lib/mvm/keys/` exists, then EnvKeyProvider for
+//! dev / CI.
 //!
 //! Returned keys wrap `SecretBox<Vec<u8>>` — guarantees zeroize-on-
 //! drop AND forbids accidental `Debug`/`Display` at compile time (you
@@ -43,20 +39,6 @@ pub const KEY_SIZE: usize = 32;
 /// `<KEYS_DIR>/<tenant_id>.key` as raw 32 bytes.
 #[cfg(feature = "host-state")]
 pub const DEFAULT_KEYS_DIR: &str = "/var/lib/mvm/keys";
-
-/// Service name passed to the OS-native keystore by
-/// [`KeyringProvider`]. macOS Keychain, Linux Secret Service, and
-/// Windows Credential Manager all key entries by `(service, user)`;
-/// the user half is the tenant id.
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-pub const KEYRING_SERVICE: &str = "mvm";
-
-/// macOS Keychain item-target used for disambiguation when multiple
-/// generic-password items share `(service, user)`. Passed via
-/// `keyring::Entry::new_with_target` on macOS to keep mvm entries
-/// confined to one logical group.
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-pub const KEYRING_TARGET: &str = "mvm-tenant-keys";
 
 /// Resolves a tenant's data-encryption key.
 #[cfg(feature = "host-state")]
@@ -170,76 +152,6 @@ impl KeyProvider for FileKeyProvider {
     }
 }
 
-/// Reads hex-encoded keys from the OS-native keystore. The keystore
-/// entry uses `(KEYRING_SERVICE, tenant_id)` keyed against
-/// [`KEYRING_TARGET`] on macOS for item-disambiguation.
-///
-/// Construct via [`KeyringProvider::default`]. Falls back to
-/// `Entry::new` on non-macOS where `new_with_target` is unnecessary.
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-pub struct KeyringProvider;
-
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-impl KeyringProvider {
-    /// Open the keyring entry for a given tenant. Used by both
-    /// `get_data_key` here and by the `mvmctl secret` CLI.
-    pub fn entry(tenant_id: &str) -> Result<keyring::Entry> {
-        validate_shell_id(tenant_id)
-            .with_context(|| format!("Invalid tenant_id for keyring lookup: {tenant_id:?}"))?;
-        #[cfg(target_os = "macos")]
-        {
-            keyring::Entry::new_with_target(KEYRING_TARGET, KEYRING_SERVICE, tenant_id)
-                .with_context(|| {
-                    format!("opening macOS Keychain entry for {KEYRING_SERVICE}:{tenant_id}")
-                })
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            keyring::Entry::new(KEYRING_SERVICE, tenant_id)
-                .with_context(|| format!("opening keyring entry for {KEYRING_SERVICE}:{tenant_id}"))
-        }
-    }
-
-    /// Cheap reachability check: can we construct an [`keyring::Entry`]
-    /// at all on this host? Used by [`default_provider`] to decide
-    /// whether to layer `KeyringProvider` first.
-    pub fn backend_reachable() -> bool {
-        // Constructing an entry doesn't talk to the backend yet on
-        // every OS; this is a heuristic that the keyring crate's
-        // constructor succeeds (i.e., a backend is compiled in and
-        // reachable). False positives are acceptable — a real
-        // `get_password` may still fail with NoEntry; callers fall
-        // through to the next provider.
-        Self::entry("__mvm_probe__").is_ok()
-    }
-}
-
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-impl Default for KeyringProvider {
-    fn default() -> Self {
-        Self
-    }
-}
-
-#[cfg(all(feature = "host-state", feature = "os-keyring"))]
-impl KeyProvider for KeyringProvider {
-    fn get_data_key(&self, tenant_id: &str) -> Result<SecretBox<Vec<u8>>> {
-        let entry = Self::entry(tenant_id)?;
-        let hex = entry
-            .get_password()
-            .with_context(|| format!("reading keyring entry for {tenant_id}"))?;
-        let key = hex_decode(&hex)
-            .with_context(|| format!("decoding hex key from keyring for {tenant_id}"))?;
-        if key.len() != KEY_SIZE {
-            anyhow::bail!(
-                "keyring entry for {tenant_id} decoded to {} bytes (expected {KEY_SIZE})",
-                key.len()
-            );
-        }
-        Ok(SecretBox::new(Box::new(key)))
-    }
-}
-
 /// Ordered fallback provider used by [`default_provider`].
 #[cfg(feature = "host-state")]
 struct FallbackKeyProvider {
@@ -275,11 +187,8 @@ impl KeyProvider for FallbackKeyProvider {
 /// Order is biased toward stronger sources first and falls through
 /// per tenant when a stronger backend has no key configured:
 ///
-/// 1. `KeyringProvider` (with the `os-keyring` feature) — if an OS-native keystore entry can be
-///    constructed (macOS Keychain / Linux Secret Service /
-///    Windows Cred Mgr).
-/// 2. [`FileKeyProvider`] — if [`DEFAULT_KEYS_DIR`] exists.
-/// 3. [`EnvKeyProvider`] — last resort; dev / CI only.
+/// 1. [`FileKeyProvider`] — if [`DEFAULT_KEYS_DIR`] exists.
+/// 2. [`EnvKeyProvider`] — last resort; dev / CI only.
 ///
 /// The function never fails — it always returns a fallback provider,
 /// even if no key is actually configured for any tenant. Whether a
@@ -287,12 +196,6 @@ impl KeyProvider for FallbackKeyProvider {
 #[cfg(feature = "host-state")]
 pub fn default_provider() -> Box<dyn KeyProvider> {
     let mut providers: Vec<Box<dyn KeyProvider>> = Vec::new();
-    #[cfg(feature = "os-keyring")]
-    {
-        if KeyringProvider::backend_reachable() {
-            providers.push(Box::new(KeyringProvider));
-        }
-    }
     if FileKeyProvider::keys_dir_present(Path::new(DEFAULT_KEYS_DIR)) {
         providers.push(Box::new(FileKeyProvider::default()));
     }
@@ -349,14 +252,6 @@ impl KeyLookupFailure {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return Some(match io.kind() {
                 std::io::ErrorKind::NotFound => Self::NotConfigured,
-                _ => Self::Unavailable,
-            });
-        }
-        #[cfg(feature = "os-keyring")]
-        if let Some(keystore) = cause.downcast_ref::<keyring::Error>() {
-            return Some(match keystore {
-                keyring::Error::NoEntry => Self::NotConfigured,
-                keyring::Error::BadEncoding(_) => Self::Invalid,
                 _ => Self::Unavailable,
             });
         }
@@ -624,47 +519,14 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────────────────
-    // KeyringProvider
-    //
-    // The keyring crate's behaviour depends on a backend being
-    // reachable (macOS Keychain / Linux Secret Service via D-Bus /
-    // Windows Cred Mgr). CI Linux runners typically have no D-Bus
-    // session, so these tests are written to *not* require a live
-    // backend — they exercise the validation guards and the
-    // backend-reachable probe's structure.
-    // ──────────────────────────────────────────────────────────────
-
-    #[cfg(all(feature = "host-state", feature = "os-keyring"))]
-    #[test]
-    fn keyring_provider_rejects_unsafe_tenant_id_before_backend_call() {
-        // Even if no backend is reachable, validate_shell_id should
-        // fail first — the test never touches the keystore.
-        let provider = KeyringProvider;
-        assert!(provider.get_data_key("../../etc").is_err());
-        assert!(provider.get_data_key("foo;rm").is_err());
-    }
-
-    #[cfg(all(feature = "host-state", feature = "os-keyring"))]
-    #[test]
-    fn keyring_provider_entry_constructor_validates_tenant() {
-        // The entry() constructor must reject shell-unsafe tenant
-        // names *before* hitting the keyring backend, so CLI surfaces
-        // that take a tenant flag can't escape through it.
-        assert!(KeyringProvider::entry("").is_err());
-        assert!(KeyringProvider::entry("foo bar").is_err());
-        assert!(KeyringProvider::entry("../../etc").is_err());
-    }
-
-    // ──────────────────────────────────────────────────────────────
     // default_provider + has_key
     // ──────────────────────────────────────────────────────────────
 
     #[cfg(feature = "host-state")]
     #[test]
     fn default_provider_returns_some_provider_always() {
-        // Either a keyring or file or env provider — never panics.
-        // We don't assert *which* impl since that depends on the
-        // host's keystore availability + filesystem layout.
+        // Either a file or env provider — never panics. We don't assert
+        // *which* impl since that depends on the host's filesystem layout.
         let _provider = default_provider();
     }
 
@@ -777,26 +639,6 @@ mod tests {
         assert_eq!(
             KeyLookupFailure::classify(&denied),
             KeyLookupFailure::Unavailable
-        );
-        #[cfg(feature = "os-keyring")]
-        {
-            let locked =
-                anyhow::Error::new(keyring::Error::NoStorageAccess("keychain locked".into()))
-                    .context("reading keyring entry");
-            assert_eq!(
-                KeyLookupFailure::classify(&locked),
-                KeyLookupFailure::Unavailable
-            );
-        }
-    }
-
-    #[cfg(all(feature = "host-state", feature = "os-keyring"))]
-    #[test]
-    fn an_absent_keyring_entry_is_not_configured() {
-        let absent = anyhow::Error::new(keyring::Error::NoEntry).context("reading keyring entry");
-        assert_eq!(
-            KeyLookupFailure::classify(&absent),
-            KeyLookupFailure::NotConfigured
         );
     }
 }

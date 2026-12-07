@@ -25,6 +25,9 @@ use mvm_hostd::supervisor::endpoint::network_endpoint::{
 use secrecy::SecretBox;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mvm-network-endpoint");
+// Gate probes evaluate policy without dialing. Use TEST-NET-1 so endpoint
+// startup doesn't need to resolve a public hostname.
+const GATE_PROBE_FIXTURE_HOST: &str = "192.0.2.1";
 
 #[path = "network_endpoint_bin/audit.rs"]
 mod audit;
@@ -378,7 +381,7 @@ fn gate_probe_control_serves_wire_and_flowmux_without_creating_a_guest_session()
             gate_probe_socket: Some(probe.clone()),
             session_marker: Some(marker.clone()),
             network_policy: Some(mvm_core::network_policy::NetworkPolicy::allow_list(vec![
-                mvm_core::network_policy::HostPort::new("example.com", 443),
+                mvm_core::network_policy::HostPort::new(GATE_PROBE_FIXTURE_HOST, 443),
             ])),
             flowmux_identity: Some(FlowMuxIdentity {
                 session_id: "gate-probe".into(),
@@ -419,12 +422,12 @@ fn gate_probe_control_serves_wire_and_flowmux_without_creating_a_guest_session()
         let request = GateProbeRequest {
             samples: vec![
                 GateProbeSample {
-                    host: "example.com".into(),
+                    host: GATE_PROBE_FIXTURE_HOST.into(),
                     port: 443,
                     expect: GateProbeExpect::Admit,
                 },
                 GateProbeSample {
-                    host: "example.com".into(),
+                    host: GATE_PROBE_FIXTURE_HOST.into(),
                     port: 80,
                     expect: GateProbeExpect::Deny,
                 },
@@ -874,7 +877,7 @@ fn detached_allow_host_flowmux_endpoint_keeps_gate_control_until_stop() {
         egress_mode: EgressMode::FlowMux,
         gate_probe_socket: Some(control.clone()),
         network_policy: Some(mvm_core::network_policy::NetworkPolicy::allow_list(vec![
-            mvm_core::network_policy::HostPort::new("example.com", 443),
+            mvm_core::network_policy::HostPort::new(GATE_PROBE_FIXTURE_HOST, 443),
         ])),
         flowmux_identity: Some(FlowMuxIdentity {
             session_id: "detached-gate".into(),
@@ -906,7 +909,7 @@ fn detached_allow_host_flowmux_endpoint_keeps_gate_control_until_stop() {
         &mut stream,
         &GateProbeRequest {
             samples: vec![GateProbeSample {
-                host: "example.com".into(),
+                host: GATE_PROBE_FIXTURE_HOST.into(),
                 port: 443,
                 expect: GateProbeExpect::Admit,
             }],
@@ -973,6 +976,70 @@ fn a_kept_endpoint_serves_after_its_launcher_exits_until_its_vm_stops() {
         !process_liveness_settles_to(keeper, false),
         "the keeper exits with its endpoint"
     );
+}
+
+#[test]
+fn a_kept_endpoint_serves_through_a_vmm_swap_and_stops_if_no_vmm_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("vm");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    // The gap in a restore: the old VMM is gone and no new one is recorded.
+    let swap = mvm_vmm::host::process_liveness::lock_vmm_swap(&state_dir).expect("swap lock");
+
+    let keeper = launch_from_a_launcher_that_exits(
+        dir.path(),
+        &[
+            std::ffi::OsStr::new(mvm_hostd::vm_lifetime::VM_LIFETIME_FLAG),
+            state_dir.as_os_str(),
+        ],
+    );
+    let _guard = KillPid(keeper);
+    let connector = dir.path().join("connector.sock");
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        connector_serving_settles_to(&connector, true),
+        "a swap in progress must not stop the endpoint"
+    );
+
+    drop(swap);
+    assert!(
+        !connector_serving_settles_to(&connector, false),
+        "a swap that ended with no VMM must stop the endpoint"
+    );
+    assert!(
+        !process_liveness_settles_to(keeper, false),
+        "the keeper exits with its endpoint"
+    );
+}
+
+#[test]
+fn signalling_a_keeper_during_a_vmm_swap_still_stops_its_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("vm");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let _swap = mvm_vmm::host::process_liveness::lock_vmm_swap(&state_dir).expect("swap lock");
+
+    let keeper = launch_from_a_launcher_that_exits(
+        dir.path(),
+        &[
+            std::ffi::OsStr::new(mvm_hostd::vm_lifetime::VM_LIFETIME_FLAG),
+            state_dir.as_os_str(),
+        ],
+    );
+    let _guard = KillPid(keeper);
+    let connector = dir.path().join("connector.sock");
+    assert!(connector_serving_settles_to(&connector, true));
+
+    // SAFETY: signalling the keeper this test started.
+    unsafe {
+        libc::kill(keeper, libc::SIGTERM);
+    }
+    assert!(
+        !connector_serving_settles_to(&connector, false),
+        "a swap in progress must not shield the endpoint from a stop"
+    );
+    assert!(!process_liveness_settles_to(keeper, false));
 }
 
 #[test]

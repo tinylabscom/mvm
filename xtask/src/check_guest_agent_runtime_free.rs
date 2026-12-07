@@ -13,7 +13,7 @@
 //! The same scan runs over `mvm-builder-guest` and `mvm-setpriv`, the other
 //! two binaries shipped inside a guest, and additionally name-bans the crates
 //! only a `host-state`-gated `mvm-core` module can pull in (`bs58`,
-//! `unicode-normalization`, `keyring`, the `toml` parser stack, and the
+//! `unicode-normalization`, the `toml` parser stack, and the
 //! `regex` stack): a guest binary resolving one of those means it started
 //! depending on a host-state-gated `mvm-core` module, which is the boundary
 //! the feature exists to draw. `tar` and `aho-corasick` are owned by the
@@ -76,7 +76,6 @@ const FORBIDDEN: &[&str] = &[
 const HOST_STATE_OWNED: &[&str] = &[
     "bs58",
     "unicode-normalization",
-    "keyring",
     "toml",
     "toml_edit",
     "toml_datetime",

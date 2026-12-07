@@ -308,6 +308,11 @@ pub(crate) const NOT_IN_LINT_LANE: &[(&str, &str)] = &[
          nothing to check. Run it yourself when you write a note",
     ),
     (
+        "check-diff-coverage",
+        "needs lcov files from a coverage run of the test suite; coverage.yml \
+         runs it report-only",
+    ),
+    (
         "check-binary-size",
         "needs a release binary; runs in release.yml",
     ),

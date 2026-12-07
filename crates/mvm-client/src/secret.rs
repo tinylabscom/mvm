@@ -20,9 +20,8 @@
 //!
 //! ## Composition
 //!
-//! - Values: [`mvm_core::crypto::secret_store::SecretStore`] (OS keyring
-//!   preferred, encrypted file store everywhere else — the existing
-//!   backend selection and migration behavior is reused verbatim).
+//! - Values: [`mvm_core::crypto::secret_store::SecretStore`] (the
+//!   encrypted file store).
 //! - Bindings: [`mvm_hostd::keyholder::BindingStore`] — the auth-type +
 //!   destination allow-list the egress proxy enforces.
 //! - References: [`refs`] — per-machine sidecars naming which secrets a
@@ -228,8 +227,7 @@ pub struct SecretService {
 }
 
 impl SecretService {
-    /// The fully wired local service: default stores (honoring `MVM_HOME`
-    /// and the keyring/file selection), JSONL audit at
+    /// The fully wired local service: default stores (honoring `MVM_HOME`), JSONL audit at
     /// `~/.mvm/audit/secrets.jsonl`, and a best-effort chain recorder.
     pub fn local() -> Result<Self, SecretServiceError> {
         Self::builder()
@@ -1042,7 +1040,7 @@ mod tests {
     // ── Store-failure propagation ─────────────────────────────────────
 
     /// A value store whose every operation fails, standing in for an
-    /// unreachable keyring or unreadable secrets dir.
+    /// unreadable secrets dir.
     struct FailingStore;
 
     impl SecretStore for FailingStore {
