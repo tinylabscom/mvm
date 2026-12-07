@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mvm_core::atomic_io;
@@ -16,6 +17,25 @@ use super::signer::AuditError;
 enum FailureKind {
     JournalAppend,
     Other,
+}
+
+const APPEND_IN_FLIGHT: u8 = 1;
+const STOP_REQUESTED: u8 = 2;
+const HEALTH_PERSIST_FAILED: u8 = 4;
+
+#[cfg(test)]
+type AfterFailed = Arc<dyn Fn(&Mutex<AuditHealth>, u64) + Send + Sync>;
+
+/// Local audit observation only; it does not authenticate an owner or command a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AuditStopSnapshot {
+    /// A required record is being attempted; its outcome is not yet known.
+    pub append_in_flight: bool,
+    /// The production workload crossed the third classified append failure.
+    pub stop_requested: bool,
+    /// Health evidence could not be persisted during this endpoint lifetime.
+    pub health_persist_failed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,6 +85,9 @@ pub struct BoundRecorder {
     binding: Binding,
     health_file: PathBuf,
     state: Mutex<AuditHealth>,
+    observation: AtomicU8,
+    #[cfg(test)]
+    after_failed: Option<AfterFailed>,
 }
 
 impl std::fmt::Debug for BoundRecorder {
@@ -123,6 +146,19 @@ impl BoundRecorder {
         *self.state.lock().expect("bound audit state poisoned")
     }
 
+    /// Observe this recorder without taking its streak lock or consulting health storage.
+    ///
+    /// This is local state, not an authenticated report or proof of native cessation.
+    #[must_use]
+    pub fn stop_snapshot(&self) -> AuditStopSnapshot {
+        let flags = self.observation.load(Ordering::SeqCst);
+        AuditStopSnapshot {
+            append_in_flight: flags & APPEND_IN_FLIGHT != 0,
+            stop_requested: flags & STOP_REQUESTED != 0,
+            health_persist_failed: flags & HEALTH_PERSIST_FAILED != 0,
+        }
+    }
+
     fn health_bytes(&self, state: &AuditHealth) -> io::Result<Vec<u8>> {
         serde_json::to_vec(&HealthRecord {
             binding: &self.binding,
@@ -145,17 +181,25 @@ impl BoundRecorder {
             .map_err(io::Error::other)
     }
 
-    fn failed(
-        &self,
-        mut state: std::sync::MutexGuard<'_, AuditHealth>,
-        error: io::Error,
-        kind: FailureKind,
-    ) -> io::Error {
+    fn failed(&self, state: &mut AuditHealth, error: io::Error, kind: FailureKind) -> io::Error {
         match kind {
-            FailureKind::JournalAppend => state.record_failure(),
+            FailureKind::JournalAppend => {
+                let before = state.consecutive_write_failures;
+                state.record_failure();
+                if before == 2
+                    && self
+                        .context
+                        .plan()
+                        .is_some_and(|plan| plan.agent_verbs.is_some())
+                {
+                    self.observation.fetch_or(STOP_REQUESTED, Ordering::SeqCst);
+                }
+            }
             FailureKind::Other => state.record_incomplete(),
         }
-        if let Err(health_error) = self.persist(&state) {
+        if let Err(health_error) = self.persist(state) {
+            self.observation
+                .fetch_or(HEALTH_PERSIST_FAILED, Ordering::SeqCst);
             tracing::error!(
                 binding = ?self.binding,
                 error = %health_error,
@@ -204,6 +248,9 @@ impl BoundRecorderBuilder {
                 .health_file
                 .ok_or_else(|| io::Error::other("audit sink has no health file"))?,
             state: Mutex::new(AuditHealth::default()),
+            observation: AtomicU8::new(0),
+            #[cfg(test)]
+            after_failed: None,
         };
         // Reserve the epoch exclusively before publishing its initial health.
         // A crash can leave an empty reservation: it still refuses a restart,
@@ -255,9 +302,13 @@ impl AuditSink for BoundRecorder {
         let mut state = self.state.lock().expect("bound audit state poisoned");
         let category = match category(event) {
             Ok(category) => category,
-            Err(error) => return Err(self.failed(state, error, FailureKind::Other)),
+            Err(error) => return Err(self.failed(&mut state, error, FailureKind::Other)),
         };
-        match self
+        // Publish before the potentially blocking signer/append. The same atomic
+        // word carries the latch, so a snapshot cannot miss both at threshold.
+        self.observation
+            .fetch_or(APPEND_IN_FLIGHT, Ordering::SeqCst);
+        let result = match self
             .runtime
             .block_on(self.recorder.record_audit_context_direct(
                 &self.context,
@@ -275,9 +326,19 @@ impl AuditSink for BoundRecorder {
                 } else {
                     FailureKind::Other
                 };
-                Err(self.failed(state, io::Error::other(error), kind))
+                let error = self.failed(&mut state, io::Error::other(error), kind);
+                #[cfg(test)]
+                if let Some(after_failed) = &self.after_failed {
+                    after_failed(&self.state, state.consecutive_write_failures);
+                }
+                Err(error)
             }
-        }
+        };
+        // Keep the streak guard until this clear. Otherwise the next writer
+        // could set the shared in-flight bit before this writer clears it.
+        self.observation
+            .fetch_and(!APPEND_IN_FLIGHT, Ordering::SeqCst);
+        result
     }
 
     fn suppress_denial(&self) {
@@ -288,10 +349,14 @@ impl AuditSink for BoundRecorder {
     }
 
     fn flush_health(&self) -> io::Result<()> {
-        let state = self.state.lock().expect("bound audit state poisoned");
+        let mut state = self.state.lock().expect("bound audit state poisoned");
         match self.persist(&state) {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(state, error, FailureKind::Other)),
+            Err(error) => {
+                self.observation
+                    .fetch_or(HEALTH_PERSIST_FAILED, Ordering::SeqCst);
+                Err(self.failed(&mut state, error, FailureKind::Other))
+            }
         }
     }
 }
