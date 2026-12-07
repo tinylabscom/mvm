@@ -4,16 +4,15 @@
 //! and loads the key; it deliberately exposes no signing operation.
 
 use std::fs::File;
-use std::io::Read as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use mvm_core::atomic_io::{NewFile, write_private_new};
 use mvm_core::private_fs::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, require_current_owner};
 use rand::TryRng as _;
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, open, openat};
 use zeroize::Zeroizing;
 
 const FILE_NAME: &str = "firecracker-control-v1.ed25519";
@@ -91,23 +90,106 @@ fn private_installation(home: &Path) -> Result<File> {
     }
 }
 
+// Keep the staging name tied to the verified installation FD even if the
+// pathname is moved while enrollment is in progress.
+struct Staged<'a> {
+    directory: &'a File,
+    name: String,
+    present: bool,
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if self.present {
+            let _ = rustix::fs::unlinkat(self.directory, self.name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+fn publish_seed(directory: &File, seed: &[u8; SEED_BYTES]) -> Result<()> {
+    let mut random = Zeroizing::new([0u8; 16]);
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for _ in 0..8 {
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut *random)
+            .context("generating private staging name")?;
+        let mut staged = Staged {
+            directory,
+            name: format!(".firecracker-control-{}.tmp", hex::encode(*random)),
+            present: false,
+        };
+        let fd = match openat(
+            directory,
+            staged.name.as_str(),
+            flags,
+            Mode::from_raw_mode(PRIVATE_FILE_MODE),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => return Err(error).context("opening private staging file"),
+        };
+        staged.present = true;
+        let mut file = File::from(fd);
+        file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        file.write_all(seed)?;
+        file.sync_all()?;
+        match rustix::fs::renameat_with(
+            directory,
+            staged.name.as_str(),
+            directory,
+            FILE_NAME,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => staged.present = false,
+            Err(rustix::io::Errno::EXIST) => {
+                bail!("Firecracker control credential already exists; refusing replacement")
+            }
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
+            ) => {
+                // linkat is exclusive even when no-replace rename is unavailable.
+                match rustix::fs::linkat(
+                    directory,
+                    staged.name.as_str(),
+                    directory,
+                    FILE_NAME,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {}
+                    Err(rustix::io::Errno::EXIST) => {
+                        bail!("Firecracker control credential already exists; refusing replacement")
+                    }
+                    Err(error) => return Err(error).context("publishing private credential"),
+                }
+                rustix::fs::unlinkat(directory, staged.name.as_str(), AtFlags::empty())
+                    .context("removing private staging name")?;
+                staged.present = false;
+            }
+            Err(error) => return Err(error).context("publishing private credential"),
+        }
+        directory
+            .sync_all()
+            .context("syncing private credential directory")?;
+        return Ok(());
+    }
+    bail!("private credential staging names unavailable")
+}
+
 fn enroll_at(home: &Path) -> Result<VerifyingKey> {
+    enroll_at_with(home, || Ok(()))
+}
+
+// The hook lets the native test move the pathname after the verified open,
+// exercising the complete enrollment path rather than only its writer.
+fn enroll_at_with(home: &Path, after_open: impl FnOnce() -> Result<()>) -> Result<VerifyingKey> {
     let directory =
         private_installation(home).context("opening Firecracker control installation")?;
+    after_open()?;
     let mut seed = Zeroizing::new([0; SEED_BYTES]);
     rand::rngs::SysRng
         .try_fill_bytes(seed.as_mut())
         .context("generating Firecracker control credential")?;
-    // The ancestry checks exclude other UIDs from redirecting this path.
-    // This store is not a boundary against the installation UID or root.
-    match write_private_new(&home.join(FILE_NAME), seed.as_ref())
-        .context("durably publishing Firecracker control credential")?
-    {
-        NewFile::Created => {}
-        NewFile::AlreadyPresent => {
-            bail!("Firecracker control credential already exists; refusing replacement");
-        }
-    }
+    publish_seed(&directory, &seed).context("durably publishing Firecracker control credential")?;
     let expected = SigningKey::from_bytes(&seed).verifying_key();
     Ok(load_from_directory(&directory, &expected)?.public_key())
 }

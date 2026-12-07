@@ -1,5 +1,6 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use mvm_core::atomic_io::write_private_new;
+use std::os::unix::fs::symlink;
 
 fn test_pin() -> VerifyingKey {
     SigningKey::from_bytes(&[77; SEED_BYTES]).verifying_key()
@@ -134,4 +135,48 @@ fn malformed_existing_file_is_never_replaced() {
         assert!(load_at(home.path(), &test_pin()).is_err());
         assert_eq!(std::fs::metadata(path).unwrap().len(), len as u64);
     }
+}
+
+#[test]
+fn enrollment_publishes_only_in_the_verified_directory_after_a_path_swap() {
+    let base = private_home();
+    let home = base.path().join("control-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
+    let parked = base.path().join("parked-home");
+    let substitute = base.path().join("substitute");
+    std::fs::create_dir(&substitute).unwrap();
+    let pin = enroll_at_with(&home, || {
+        std::fs::rename(&home, &parked)?;
+        symlink(&substitute, &home)?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(parked.join(FILE_NAME).is_file());
+    assert!(!substitute.join(FILE_NAME).exists());
+    assert_eq!(load_at(&parked, &pin).unwrap().public_key(), pin);
+    assert!(load_at(&home, &pin).is_err());
+}
+
+#[test]
+fn changed_seed_cannot_use_the_enrolled_public_pin() {
+    let home = private_home();
+    let pin = enroll_at(home.path()).unwrap();
+    let path = home.path().join(FILE_NAME);
+    std::fs::write(&path, [41; SEED_BYTES]).unwrap();
+    assert!(load_at(home.path(), &pin).is_err());
+    assert!(enroll_at(home.path()).is_err());
+}
+
+#[test]
+fn wrong_file_owner_refuses_when_run_as_root() {
+    if rustix::process::geteuid().as_raw() != 0 {
+        return;
+    }
+    let home = private_home();
+    let pin = enroll_at(home.path()).unwrap();
+    let path = home.path().join(FILE_NAME);
+    std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+    assert!(load_at(home.path(), &pin).is_err());
 }

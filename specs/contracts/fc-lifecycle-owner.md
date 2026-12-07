@@ -101,7 +101,8 @@ A missing, unreadable, symlinked or insecurely owned credential at Start
 refuses a new production birth. The Linux storage component
 `mvm_hostd::fc_control_credential` puts one dedicated credential in an existing
 owner-only MVM installation directory. It validates trusted ancestry and
-publishes without replacement before returning a public key. Loading is
+publishes without replacement through the verified directory descriptor,
+syncing and re-reading there before returning a public key. Loading is
 read-only and requires an independently pinned public key. A failed or
 ambiguous publication is not an enrollment acknowledgement; never recover by
 overwriting the record. This component exposes no proof, CLI enrollment, or
