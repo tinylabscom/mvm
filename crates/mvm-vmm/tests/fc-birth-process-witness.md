@@ -180,3 +180,35 @@ the original A API peer's observer pidfd reported exit, and B advanced from
 `4` to `6`. B's owner then stopped and reaped B.
 The API-process-only control test passed separately with the same runner.
 Post-run checks found neither witness Firecracker processes nor witness cgroups.
+
+## Last-check and dual-loss counterexample
+
+Run only on a disposable test host with an operator able to rescue the
+printed exact leaf if the test driver itself dies. With the Firecracker and
+cgroup environment described above (no boot fixture required):
+
+```sh
+cargo test --locked -p mvm-vmm --test fc_birth_process_witness -- \
+    --ignored --exact native_watchdog_birth_gap_and_dual_loss_counterexample --nocapture
+```
+
+This test schedules actual watchdog death after the final liveness
+observation but before `clone3`. Firecracker is
+nevertheless born into A. The driver kills A's owner before its bounded
+recovery begins and verifies that the **same** A API peer still responds.
+Only then does the driver use its independently pre-opened rescue FD. It
+requires A's leaf to be empty and the original peer's observer pidfd to
+report exit, while the sibling still responds and its live owner reaps it.
+No A original reap or automatic recovery is claimed.
+
+After cleanup, an attempt to launch through the still-open, retired A
+cgroup FD must fail. Removal is a candidate kernel fence after
+cessation, not an authority that runs automatically or a proof of the
+concurrent remove-versus-birth protocol.
+
+On 2026-12-07 this counterexample passed on the same AMD KVM host, Firecracker
+`v1.17.0`, delegated subtree and UID 30033 as the running-guest witness.
+The retired directory FD refused `clone3` with `ENOENT`. The existing
+before-birth refusal and after-birth unknown/stop tests also passed. Post-run
+checks found no witness VMMs or cgroups. This case observes API-level VMM
+liveness, not guest execution or a fixed production containment path.

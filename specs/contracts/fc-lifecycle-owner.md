@@ -162,6 +162,12 @@ The [running-guest Linux witness](../../crates/mvm-vmm/tests/fc-birth-process-wi
 checks one owner-death case on delegated cgroup v2: the exact leaf becomes
 empty while a sibling guest continues writing. It does not supply original
 reap evidence after owner death or qualify a production owner.
+The [dual-loss counterexample](../../crates/mvm-vmm/tests/fc-birth-process-witness.md#last-check-and-dual-loss-counterexample)
+shows why an arm acknowledgement and a final liveness check are insufficient:
+the watchdog can die before `clone3`, and Firecracker can outlive both roles.
+Do not connect the two-role mechanism by itself. A qualifying design needs
+containment that survives those two losses and prevents late birth after
+retirement, with closure of external effect holders witnessed separately.
 Once the proposed owner path is implemented, new production launches will
 refuse before birth if these prerequisites cannot be established. Today's
 direct-drive production path remains unchanged and does not establish the
