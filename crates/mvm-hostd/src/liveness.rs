@@ -111,6 +111,9 @@ pub struct Expiry {
 pub struct UnitPass {
     /// The fence this pass committed, if the unit's deadline had passed.
     pub expired: Option<Expiry>,
+    /// The caller's own epoch was fenced or replaced. Quarantine alone is
+    /// not retirement, and this says nothing about process cessation.
+    pub retired: bool,
     /// When the next pass is due: the unit's stored deadline, or one period
     /// from now while no deadline is armed. `None` once the caller's epoch can
     /// never act again (fenced, replaced or quarantined) or the admitted topology
@@ -346,21 +349,31 @@ impl LivenessDeadlines<'_> {
             &mut expired,
             suspended,
         )?;
-        let expired = expired.pop();
+        if let Some(expired) = expired.pop() {
+            // The fence and report are already durable. Do not lose their
+            // result to a second ledger read just to schedule a finished watch.
+            return Ok(UnitPass {
+                expired: Some(expired),
+                retired: true,
+                next: None,
+            });
+        }
         let Some(period) = topology
             .as_ref()
             .and_then(|t| liveness_period(t, caller.unit))
         else {
-            return Ok(UnitPass {
-                expired,
-                next: None,
-            });
+            return Ok(UnitPass::default());
         };
         let gate = CommandGate::load_at(home).context("loading the epoch gate's record")?;
+        let admission = gate.admit(&caller.unit.0, caller.epoch);
+        let retired = matches!(
+            admission,
+            Err(Denial::StaleEpoch { .. } | Denial::EpochFenced(_))
+        );
         // A standby epoch not yet promoted may still become current; any other
         // refusal is final for the caller's epoch.
         let ended = matches!(
-            gate.admit(&caller.unit.0, caller.epoch),
+            admission,
             Err(denial) if !matches!(denial, Denial::EpochNotPromoted { .. })
         );
         let next = if ended {
@@ -377,7 +390,11 @@ impl LivenessDeadlines<'_> {
                     .checked_add(std::time::Duration::from_millis(u64::from(period.get()))),
             }
         };
-        Ok(UnitPass { expired, next })
+        Ok(UnitPass {
+            expired: None,
+            retired,
+            next,
+        })
     }
 
     /// Expire `only` the named unit, or every unit, of `tenant`. Returns the
