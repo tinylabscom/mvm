@@ -776,7 +776,7 @@ or, for a repeatable message, its attempt deadline passes.
 | Leased, carried | Retry later, refused, deadline, boot end or takeover | Finished (given up, or dead-lettered if refused); a carried message has no attempts remaining, and unavailable applies only to a message never carried |
 | Any unfinished | Expiry | Finished (expired) |
 | Any unfinished | Permission revoked or expired | Finished (permission stopped); no further permit is issued. A permit already issued stays valid to its deadline, which the handling-time ceiling bounds |
-| Finished | Anything | Unchanged and no effect, except a late reply or a late acknowledgement, which is refused and audited. No permit is ever issued again |
+| Finished | Anything | Unchanged and no effect, except a late reply, which is refused and audited, and a late acknowledgement, which is refused and counted. No permit is ever issued again |
 | Supervision class, leased with its attempt cap used | Takeover | Finished (given up): no attempt remains to return it to |
 
 For a supervision message, "pending, held" in the table means pending, never delivered, with the held epoch cleared, as stated below. A permit is refused when the host's time is at or after the core's expiry or when its deadline would pass the expiry. A deadline is not due until the host's time reaches the deadline plus the doubt margin; before that an acknowledgement still wins and a deadline event is refused as not due.
@@ -797,6 +797,24 @@ applied yet. A reply to a finished call is refused and audited as a late reply
 whatever epoch it names; a retry of the committed reply is not a late reply. A recorded boot end
 likewise refuses that boot's acknowledgements, fetches and extension requests at
 once, though a reply it signed is still accepted as above.
+
+The records of takeovers and boot ends apply in the order they became durable,
+live and after a restart alike. From an epoch record until a message's takeover
+transition is applied, only expiry and a permission stop act on that message
+first: a lapsed deadline or a boot end does not. A boot end often comes before
+the takeover it causes, so a message a takeover could still carry (its three
+carry gates hold, the handover is unused and a standby is enrolled) is not given
+up for want of an attempt: it stays held with no further permit until a takeover
+carries it, a new boot enrolls for the same epoch (then given up), or it expires.
+
+Once the extension is used, still working on any later lease is "a second
+time". After an extension, a final acknowledgement naming either permit of the
+lease is accepted under the extended deadline. A takeover moves the execution
+epoch only: a device permit names the roster version, a device request needs no
+promotion, and a takeover retires neither. A device permit is retired when its
+session is retired or its device leaves the roster. An authority restart between
+the audit entry and the release spends that attempt or handover: the same request
+sent after the restart does not get the permit back.
 
 Extension: after a still-working acknowledgement the guest sends a new receive
 request for the same core, and the authority answers with a second permit for
