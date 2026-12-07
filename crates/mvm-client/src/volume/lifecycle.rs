@@ -10,7 +10,7 @@
 //! back to a terminal state by [`recover_local_volume_catalog`] before any
 //! new lifecycle operation proceeds.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
