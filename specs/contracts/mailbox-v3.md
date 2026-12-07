@@ -776,6 +776,19 @@ For a supervision message, "pending, held" in the table means pending, never del
 
 An extension is offered only on the lease whose acknowledgement said still working, and an offer ends with that lease. A committed reply, a device answer and a part carry the host's time and are refused at or after the core's expiry, and an answer needs a device permit that is live (neither past its deadline nor retired). A committed reply names the epoch and boot of the permit it answers and is refused for any other. A duplicate acceptance of a message identifier returns the original receipt when the core is the same and is refused otherwise. A late reply writes one chain entry per reply digest and then aggregates; a late acknowledgement and a repeated lock-missing notice write no chain entry and are counted in a refusal aggregate. The receive session, counter and exact-repeat memory belong to one principal and boot, and a boot end or takeover starts a new scope.
 
+A still-working acknowledgement sent again for the same permit is a repeat and
+changes nothing; "a second time" means one that names the extension permit. Only
+an issued extension permit uses the message's one extension, so an offer that
+ends unclaimed does not. An exact repeat of a receive request returns its permit
+only while that permit is the current lease of an unfinished message, and
+otherwise answers "no message". A reply naming the permit's epoch and boot is
+still accepted after that boot ends, in the states the table accepts a reply,
+because it may have been signed before the boot ended. Once the epoch has moved,
+every record under an older permit (acknowledgement, fetch, extension request or
+reply) is refused, whether or not each message's takeover transition has been
+applied yet. A reply to a finished call is refused and audited as a late reply
+whatever epoch it names; a retry of the committed reply is not a late reply.
+
 Extension: after a still-working acknowledgement the guest sends a new receive
 request for the same core, and the authority answers with a second permit for
 the same attempt number and a later deadline, within the same caps, once per
@@ -783,7 +796,7 @@ message. Its digest differs, so replay and audit checks treat it as a new permit
 A permit's attempt number is 1 to 9: the ninth is the handover permit.
 
 An acknowledgement is accepted only for the message's current lease and before its
-permit's deadline plus the doubt margin; a later one is refused and counted in a refusal aggregate, and
+permit's deadline plus the doubt margin, and before the core's and the capability's expiry; a later one is refused and counted in a refusal aggregate, and
 the first final acknowledgement for a lease wins.
 
 Redelivery without an acknowledgement is allowed only for a core marked safe to
@@ -856,7 +869,7 @@ both.
   (bit 1, which implies safe to repeat), the capability and the signed plan to
   allow it (ADR-057 D4); a cast needs the same three and is safe to repeat. A
   reply or result part is never carried: one leased, held or awaiting at takeover
-  finishes unavailable, and the caller then sees its call expire. A message accepted and never delivered is simply owed to the
+  finishes unavailable, and the caller then sees its call expire. This covers every unit sent as result parts, whether or not it answers a call. A message accepted and never delivered is simply owed to the
   promoted standby.
 - Anything carried gets one handover and one attempt, recorded durably first.
 - A replacement booted later cannot open older messages. The sender keeps an
