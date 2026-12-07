@@ -806,6 +806,9 @@ the takeover it causes, so a message a takeover could still carry (its three
 carry gates hold, the handover is unused and a standby is enrolled) is not given
 up for want of an attempt: it stays held with no further permit until a takeover
 carries it, a new boot enrolls for the same epoch (then given up), or it expires.
+This holds at a lapsed deadline, a boot end and a second still working; retry
+later from a live receiver follows the table. A message that would begin to wait
+after the new boot has already enrolled is given up at once.
 
 Once the extension is used, still working on any later lease is "a second
 time". After an extension, a final acknowledgement naming either permit of the
@@ -891,7 +894,9 @@ both.
 - Promotion: the gate tells the promoted guest its new epoch over the launch-bound
   channel; the authority then publishes a new directory version in which that entry
   has role active, the new epoch and the same enrollment digest and keys, and the
-  guest refuses a permit whose epoch it has not been told.
+  guest refuses a permit whose epoch it has not been told. An epoch is promoted
+  once: a repeated confirmation changes nothing, and does not move the active
+  boot.
 - Takeover: the old VM is destroyed and confirmed gone, or its isolation proven
   as ADR-064 section 5 allows (across hosts, its lease has lapsed), the gate
   moves the epoch, the old permits die, then the promoted copy may receive
