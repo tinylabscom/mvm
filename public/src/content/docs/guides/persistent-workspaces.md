@@ -95,10 +95,33 @@ that follows it. Which lock that is depends on who unlocked it:
   releases its leases. A volume you unlocked explicitly is left unlocked.
 - **Attachment** (`volume mount`) only registers the volume for a machine; it
   needs the volume already unlocked and never unlocks it.
+- **Interrupted unlock** can leave a staging file. Recovery only removes or
+  adopts a file whose identity matches the recorded unlock stage. Before
+  writing plaintext, unlock requires an owner-only directory and filesystem
+  creation identities for both the directory and the stage. Older in-flight
+  unlocks without that record are not supported; recovery refuses them without
+  searching for or deleting their files.
 - **Locking** writes only ciphertext. It streams the plaintext into a private
   staging directory beside the archive and renames the result into place, so
-  no plaintext copy is ever made next to the ciphertext. An interrupted lock
-  recovers to the unlocked image with its writes intact.
+  no plaintext copy is ever made next to the ciphertext. If the process is
+  interrupted before publication is recorded, recovery returns to the unlocked
+  image with its writes intact. Once publication is recorded, recovery verifies
+  the replacement archive and removes the plaintext before marking it locked.
+
+### Time and disk space
+
+Unlock and re-seal still process the whole declared volume, not just used or
+changed blocks. Unlock streams the archive into one plaintext staging file:
+the archive and plaintext together take about twice the declared size at peak,
+down from about three times when unlock also made an encrypted staging copy.
+Lock/re-seal can still reach about three times the declared size while the
+plaintext, old archive, and new archive coexist. These operations hold the
+host-wide volume lifecycle lock. A contending operation can exhaust its
+five-second wait before the holder finishes; retry once the holder completes.
+
+The lifecycle lock serializes MVM writers. The identity check and subsequent
+rename or unlink are separate operations; they do not protect against a
+compromised host or another process running as the same user.
 
 ### Where unlocked plaintext may live
 
