@@ -20,6 +20,8 @@ COMMANDS = [
      "--bin", "emit_protocol_schema"],
     ["cargo.sh", "build", "-p", "mvm-core", "--features", "schema",
      "--bin", "emit_broker_schema"],
+    ["cargo.sh", "build", "-p", "mvm-hostlib", "--features", "schema",
+     "--bin", "emit_host_abi_schema"],
     ["cargo.sh", "build", "-p", "mvm-sdk", "--bin", "emit_sdk_env",
      "--bin", "emit_sdk_errors", "--bin", "emit_sdk_ctors"],
     ["just", "setup", "typescript"],
@@ -29,7 +31,7 @@ COMMANDS = [
 ]
 PHASES = ["mvmctl-build", "schema-emitters", "typescript-preparation",
           "conformance-compile-and-run"]
-COMMAND_PHASES = [PHASES[0]] + [PHASES[1]] * 5 + [PHASES[2]] * 2 + [PHASES[3]]
+COMMAND_PHASES = [PHASES[0]] + [PHASES[1]] * 6 + [PHASES[2]] * 2 + [PHASES[3]]
 
 
 class BddPhaseTimings(unittest.TestCase):
