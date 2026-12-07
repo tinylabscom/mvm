@@ -607,8 +607,8 @@ impl HostAgentDaemon {
     /// Replay the persisted live registration set after the daemon itself
     /// restarts. Each replay goes through the normal `register` path, so tenant
     /// checks, vm-id validation, socket bind, and signer-helper rebind all
-    /// remain fail-closed. A VM that fails to replay is logged and skipped, so
-    /// it cannot keep the others from being served.
+    /// remain fail-closed. A VM that fails to replay is skipped, so it cannot
+    /// keep the others from being served, and its chain is told.
     ///
     /// # Errors
     ///
@@ -646,7 +646,36 @@ impl HostAgentDaemon {
         {
             return Err(error);
         }
+        for registration in self.unrestored.values() {
+            self.record_restore_failure(registration);
+        }
         Ok(restored)
+    }
+
+    /// The worker's stderr goes nowhere, so a skipped VM's own chain is where
+    /// the skip shows. Best effort: a fault that stops the chain stops this.
+    fn record_restore_failure(&self, r: &RegisterVm) {
+        if r.tenant_id != self.tenant_id || validate_vm_id(&r.vm_id).is_err() {
+            return;
+        }
+        let sink = HealthAuditSink {
+            helper_uds: self.signer_helper_uds_path.clone(),
+            tenant_id: self.tenant_id.clone(),
+            max_frame_bytes: self.max_frame_bytes,
+            workload_ids: HashMap::from([(
+                r.vm_id.clone(),
+                r.workload_id.clone().unwrap_or_else(|| r.vm_id.clone()),
+            )]),
+        };
+        let written = self.register_helper_vm(r).and_then(|()| {
+            sink.append(
+                &r.vm_id,
+                serde_json::json!({ "event": "registration.restore_failed" }),
+            )
+        });
+        if let Err(e) = written.and(self.deregister_helper_vm(&r.vm_id)) {
+            warn!(vm_id = %r.vm_id, error = %e, "restore failure not recorded");
+        }
     }
 
     fn persist_registrations(&self) -> Result<()> {
@@ -1918,6 +1947,37 @@ mod tests {
             matches!(response, AppendEntryResponse::Err { .. }),
             "the helper still serves the failed VM: {response:?}"
         );
+
+        helper_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_skipped_restore_is_recorded_on_that_vms_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_sock = dir.path().join("signer-helper.sock");
+        let key_path = dir.path().join("tenant-key.ed25519");
+        std::fs::write(&key_path, [12u8; 32]).unwrap();
+        let helper_task = start_helper(helper_sock.clone(), "local", key_path).await;
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let mut bad = register(dir.path(), "vm-1", "local", None);
+        bad.broker_listen_socket = blocker.join("b.sock").to_string_lossy().into_owned();
+        let good = register(dir.path(), "vm-2", "local", None);
+        let journal_path = dir.path().join("registrations.json");
+        RegistrationJournal::new(journal_path.clone())
+            .store([&bad, &good].into_iter())
+            .unwrap();
+
+        let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+        let mut d = HostAgentDaemon::new("local", vk, 64 * 1024)
+            .with_signer_helper(&helper_sock)
+            .with_registration_journal(&journal_path);
+        assert_eq!(d.restore_journaled_registrations().unwrap(), 1);
+
+        let entries = chain_entries(Path::new(&bad.workload_chain_path));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["category"], HOST_AUDIT_CATEGORY);
+        assert_eq!(entries[0]["fields"]["event"], "registration.restore_failed");
 
         helper_task.abort();
     }

@@ -267,7 +267,9 @@ impl CapabilityAudit {
         result
     }
 
-    /// Record a refusal of a call nothing serves, at the throttle's rate.
+    /// Record a refusal of a call nothing serves, at the throttle's rate. A
+    /// failed write is not retried before its window ends: these calls spend
+    /// no budget, so a retry per call would let a guest hammer the signer.
     pub(super) async fn record_unserved(
         &self,
         service: &ServiceId,
@@ -284,7 +286,7 @@ impl CapabilityAudit {
             suppressed: admitted.suppressed,
         };
         if let Err(error) = self.sink.record(&entry).await {
-            self.unserved.failed(admitted);
+            self.unserved.missed(admitted);
             tracing::warn!(error = %format!("{error:#}"), "refused call not recorded");
         }
     }

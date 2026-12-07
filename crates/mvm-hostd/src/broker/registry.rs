@@ -22,6 +22,7 @@ use mvm_core::protocol::broker::{ServiceErrorCode, ServiceId};
 use mvm_core::protocol::handler::{
     ServiceCallCtx, ServiceDispatchResult, ServiceError, ServiceHandler,
 };
+use mvm_core::protocol::host_beacon::HOST_BEACON_SERVICE;
 
 /// How many times one unbound name may be refused with a teaching message
 /// before further attempts are answered tersely.
@@ -352,9 +353,14 @@ impl Registry {
             ));
         }
         let Some(handler) = self.handlers.get(service) else {
-            self.audit
-                .record_unserved(service, verb, CapabilityFailureCode::NotRegistered)
-                .await;
+            // The platform's own guest agent sends this once per boot, and the
+            // resident daemon does not serve it: recording it would put a
+            // refusal on every healthy workload's chain.
+            if !(service.as_str() == HOST_BEACON_SERVICE && verb == "report") {
+                self.audit
+                    .record_unserved(service, verb, CapabilityFailureCode::NotRegistered)
+                    .await;
+            }
             return Err(self.teaching_refusal(
                 ServiceErrorCode::NotBound,
                 &service.to_string(),
@@ -1812,6 +1818,85 @@ mod tests {
             log.0.lock().expect("entry log").last(),
             Some(CapabilityAuditEntry::Unserved { suppressed: 49, .. })
         ));
+    }
+
+    #[derive(Clone, Default)]
+    struct DeadSink(EntryLog);
+
+    impl CapabilityAuditSink for DeadSink {
+        fn record<'a>(
+            &'a self,
+            entry: &'a CapabilityAuditEntry,
+        ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+            self.0.0.lock().expect("entry log").push(entry.clone());
+            Box::pin(async { anyhow::bail!("signer down") })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_signer_is_not_retried_for_unserved_calls_before_the_next_window() {
+        use crate::audit::refusal::{MAX_TRACKED_REFUSAL_KINDS, REFUSAL_AUDIT_INTERVAL};
+
+        let sink = DeadSink::default();
+        let clock = Arc::new(StepClock(Mutex::new(
+            mvm_contract::timestamp::UtcTimestamp::from_unix(1_800_000_000, 0).unwrap(),
+        )));
+        let registry = Registry::with_sink(Arc::new(sink.clone()), clock.clone());
+        let attempts = || sink.0.0.lock().expect("entry log").len();
+        let call = |name: String| {
+            let registry = &registry;
+            async move {
+                let service = ServiceId::parse(name).unwrap();
+                registry
+                    .dispatch(&ctx(), &service, "get", serde_json::json!({}))
+                    .await
+                    .expect_err("refused")
+            }
+        };
+
+        for _ in 0..100 {
+            call("host.same.v1".into()).await;
+        }
+        assert_eq!(attempts(), 1);
+        for n in 0..100 {
+            call(format!("host.n{n}.v1")).await;
+        }
+        assert_eq!(attempts(), MAX_TRACKED_REFUSAL_KINDS + 1);
+
+        {
+            let mut now = clock.0.lock().expect("clock");
+            *now = now.checked_add(REFUSAL_AUDIT_INTERVAL).unwrap();
+        }
+        call("host.same.v1".into()).await;
+        call("host.same.v1".into()).await;
+        assert_eq!(attempts(), MAX_TRACKED_REFUSAL_KINDS + 2);
+        // The attempt carries every refusal of the name that never landed.
+        assert!(matches!(
+            sink.0.0.lock().expect("entry log").last(),
+            Some(CapabilityAuditEntry::Unserved {
+                suppressed: 100,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_platform_agents_unbound_boot_beacon_is_not_recorded() {
+        let log = EntryLog::default();
+        let registry = Registry::with_sink(
+            Arc::new(log.clone()),
+            Arc::new(mvm_core::util::time::SystemClock),
+        );
+        let beacon =
+            ServiceId::parse(mvm_core::protocol::host_beacon::HOST_BEACON_SERVICE).unwrap();
+        for (verb, recorded) in [("report", 0), ("other", 1)] {
+            let refused = registry
+                .dispatch(&ctx(), &beacon, verb, serde_json::json!({}))
+                .await
+                .expect_err("refused");
+            assert_eq!(refused.code, ServiceErrorCode::NotBound);
+            assert_eq!(log.0.lock().expect("entry log").len(), recorded, "{verb}");
+        }
     }
 
     #[tokio::test]

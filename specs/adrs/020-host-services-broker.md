@@ -205,7 +205,11 @@ signer and fsynced before the broker goes on:
 - `capability.refused` for a call nothing serves, typed or not, carrying the
   digest of the guest's service and verb instead of the text. The first of
   each of 8 distinct names is written at once and later names share one
-  window, so a guest choosing names gets at most 9 such entries per 10 s.
+  window, so a guest choosing names gets at most 9 such entries, or failed
+  attempts at one, per 10 s. A failed write is counted in `suppressed` and not
+  retried before its window ends. One call is left out: an unbound untyped
+  `host.beacon.v1` `report`, which the platform's guest agent sends at every
+  boot and the resident daemon does not serve.
 
 Every typed call to a registered capability spends one token of a per-registration budget of 20
 calls/s. Only the lookup of the named capability and the check that the
@@ -356,7 +360,10 @@ Negative:
 - Registration writes its entry synchronously while the daemon holds its
   lock, on the launch path, and a daemon restart writes it again for every
   restored VM (#6068). A VM that cannot be restored while others can is
-  skipped, unserved until a later restart retries it from the journal.
+  skipped, unserved until a later restart retries it from the journal. The
+  skip is a `registration.restore_failed` `host` entry on that VM's chain,
+  written if the chain can still be written; nothing else reports it, because
+  the daemon's output is discarded.
 - `host.beacon.v1` is registered only by the per-VM `mvm-broker`; on the
   default resident-daemon path the guest agent's report returns `NotBound`
   and is dropped.
