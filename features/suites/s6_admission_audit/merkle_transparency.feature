@@ -126,10 +126,9 @@ Feature: Merkle roots, inclusion proofs and consistency proofs over the audit ch
     And the output contains '"old_size": 2,'
     And the output contains '"new_size": 4,'
     When the output is saved to "consistency.json"
-    # Exit status is the only witness: the verb skips the startup that applies
-    # --verbose, so its success line is never printed.
-    And I run mvmctl in the scratch directory with "trust audit verify-consistency --proof consistency.json --old-root old.json --new-root new.json"
+    And I run mvmctl in the scratch directory with "trust audit verify-consistency --proof consistency.json --old-root old.json --new-root new.json --verbose"
     Then the command exits with code 0
+    And the output contains "not a freshness or complete execution-history claim"
 
   Scenario: prove-consistency refuses a candidate root whose signed fields were altered
     When I run mvmctl in the scratch directory with "trust audit publish-root"

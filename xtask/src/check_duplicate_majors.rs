@@ -9,9 +9,9 @@
 //! unified it on single majors. This gate stops the set from *growing* and
 //! ratchets down as the remaining duplicates are removed.
 //!
-//! The scan reads `cargo metadata` (the full resolved graph from `Cargo.lock`,
-//! every platform), so the result is deterministic regardless of the host
-//! running it. Two versions are "duplicate majors" when their compatibility
+//! The scan reads `cargo metadata` (the graph resolved from `Cargo.lock` with
+//! default features, every platform), so the result is deterministic regardless
+//! of the host running it. Two versions are "duplicate majors" when their compatibility
 //! key differs: the major for `>=1.0.0`, or the minor for `0.x` (where a minor
 //! bump is breaking under Cargo's semver rules).
 
@@ -20,33 +20,31 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-/// Crates known to resolve at more than one major today. Baseline recaptured
-/// 2026-12-07 from `cargo metadata --locked` (ratcheted 44 → 13 entries;
-/// previous 16-entry list had 3 stale entries: itertools resolved to a single
-/// minor after cucumber and derive-more were removed; nom 8 from the fuzz
-/// tooling is gone; windows-core is now a single version).
+/// Crates known to resolve at more than one major today.
 /// Remove an entry freely once the duplication is gone (the gate flags stale
 /// entries); adding one must be justified in the PR that does — it admits a
 /// new duplicate major into the build.
 ///
-/// This list is measured over `cargo metadata --locked`: the full graph, all
-/// targets and features, dev-dependencies included. `deny.toml`'s `skip` list
-/// ratchets the same property over cargo-deny's *filtered* graph, which drops
-/// dev-only edges and unenabled optional deps — so this list is strictly the
-/// larger of the two. An entry here with no counterpart there is expected
-/// whenever the duplication is dev-only or sits behind an optional dep nobody
-/// enables; it is not evidence that either list has rotted.
+/// This list is measured over `cargo metadata --locked`: all targets, default
+/// features, dev-dependencies included. A duplicate reachable only through a
+/// non-default feature is not seen here, even though `Cargo.lock` lists both
+/// versions. `deny.toml`'s `skip` list is cargo-deny's own baseline, so compare
+/// the two by what each tool resolves, not entry for entry.
 const ALLOWLIST: &[&str] = &[
     // Both bitflags majors are transitive; mvm depends on neither directly.
     // The 1.x side comes from vmm-sys-util, whose latest release still declares
     // bitflags ^1.0 with no feature selecting 2.x. See deny.toml's matching
     // entry for the full audit.
     "bitflags",
-    // ring 0.17 uses getrandom 0.2, rand_core 0.9 uses 0.3, the workspace 0.4.
+    // ring 0.17 uses getrandom 0.2, the workspace 0.4.
     "getrandom",
     // wasmparser 0.244, object and aya-obj use hashbrown 0.15, gimli 0.16 and
     // indexmap 0.17; their requirements have no feature-only unification.
     "hashbrown",
+    // The 0.1 side is hashbrown 0.15's hasher (aya-obj, Linux); serde_json
+    // requires 0.2 for `preserve_order` from the release that fixes its
+    // RawValue advisories.
+    "foldhash",
     // sigstore-verify 0.15 aligned on RustCrypto 0.11, so most of the old
     // 0.10-vs-0.11 duplicates are gone. block-buffer/const-oid/cpufeatures/
     // crypto-common/digest still appear because `sha1-checked` (Git object
@@ -57,8 +55,8 @@ const ALLOWLIST: &[&str] = &[
     "crypto-common",
     "digest",
     "ryu-js",
-    // sysinfo still depends on windows-sys 0.52, while Tokio and the current
-    // Windows support crates use 0.61.
+    // ring 0.17 uses windows-sys 0.52, while Tokio and the current Windows
+    // support crates use 0.61.
     "windows-sys",
     // sigstore-crypto 0.15 uses der 0.7 / spki 0.7 / pem-rfc7468 0.6, while
     // p256 0.14 (the CryptoProvider backend) pulls der 0.8 / spki 0.8 /

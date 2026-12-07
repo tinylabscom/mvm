@@ -433,6 +433,8 @@ fn run_command() -> Result<()> {
     // Offline proofs and coordinator observation bypass telemetry and update
     // checks as well as configuration, command recording and signer creation.
     if cli.command.skips_startup() {
+        // Startup applies `--verbose`; a verb that skips it still reports through it.
+        mvm_client::ui::set_verbose(cli.verbose > 0);
         return cli
             .command
             .try_run_early()
