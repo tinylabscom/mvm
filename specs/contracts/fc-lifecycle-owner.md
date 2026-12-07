@@ -158,6 +158,10 @@ watchdog authority loss and bounded cessation require a reviewed failure
 policy and Linux witness. Parent-death signaling alone is not qualified
 containment. Frontend death must not kill a deliberately detached owner.
 Quarantine is a refusal record, not execution containment or terminal evidence.
+The [running-guest Linux witness](../../crates/mvm-vmm/tests/fc-birth-process-witness.md#running-guest-isolation-witness)
+checks one owner-death case on delegated cgroup v2: the exact leaf becomes
+empty while a sibling guest continues writing. It does not supply original
+reap evidence after owner death or qualify a production owner.
 Once the proposed owner path is implemented, new production launches will
 refuse before birth if these prerequisites cannot be established. Today's
 direct-drive production path remains unchanged and does not establish the
