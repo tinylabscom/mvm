@@ -64,9 +64,11 @@ plan pins a kernel digest, `--boot` also needs `--kernel <path>` so the file
 can be checked against that digest, and `--image-sha256` must be the digest of
 the resume point's rootfs, because that is what boots.
 
-The admission, or its refusal, is written to the audit chain under the dev
-tier's best-effort durability: a chain write that fails is reported, and does not
-by itself refuse the resume.
+The admission, or an admission refusal, is written to the audit chain under the
+dev tier's best-effort durability: a chain write that fails is reported, and does
+not by itself refuse the resume. A resume without `--boot` that succeeds leaves
+its admission open: the chain holds `plan.admitted` with no later end entry for
+that plan.
 
 A cold-tier resume stages the retained filesystem into a fresh boot and grants
 fresh authority from that newly signed plan. It is not a same-identity

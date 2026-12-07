@@ -279,11 +279,12 @@ pub struct ResumedSession {
 
 /// The posture a resume that does not boot is admitted under.
 ///
-/// `without_backend` because that resume stops at an admitted plan: there is no backend object to measure a declared grant against,
-/// and `RunPosture`'s own doc says guessing a tier from a label is the mistake
-/// that lets a mislabelled plan pick its own resource controls. `Dev` because
-/// the resume path has no way yet to carry a sealed-production request — when
-/// it grows one, this becomes a field of `ResumeRequest` rather than a constant.
+/// `without_backend` because that resume stops at an admitted plan: there is no
+/// backend object to measure a declared grant against, and `RunPosture`'s own
+/// doc says guessing a tier from a label is the mistake that lets a mislabelled
+/// plan pick its own resource controls. `Dev` because the resume path has no way
+/// yet to carry a sealed-production request — when it grows one, this becomes a
+/// field of `ResumeRequest` rather than a constant.
 fn resume_posture() -> RunPosture<'static> {
     RunPosture::without_backend(Variant::Dev)
 }
@@ -301,8 +302,11 @@ fn resume_posture() -> RunPosture<'static> {
 /// already signed a plan. That is the right place for them — they are the
 /// store's invariants and duplicating them here is how the two copies start
 /// disagreeing — and it costs nothing that matters, because the store writes
-/// only on success. The plan admitted for a fence-refused resume is dropped
-/// unused; it reaches no backend.
+/// only on success. The plan admitted for a fence-refused resume reaches no
+/// backend, and its admission is ended with `plan.failed` and a seal.
+///
+/// A resume that succeeds here leaves its admission open: `plan.admitted` is
+/// recorded and no end follows, because nothing launched and nothing failed.
 ///
 /// A resume is a re-admission and not an inheritance: the plan it admits names
 /// this session, is freshly signed, and carries its own nonce and validity
@@ -375,9 +379,9 @@ fn end_unlaunched(
 }
 
 /// End the session of a boot the shared tail refused, which has already written
-/// `plan.failed`. The session is sealed and the host hold settled only when the
-/// machine is proven stopped; otherwise the end is recorded as unsealed and the
-/// hold stays counted.
+/// `plan.failed`. The session is sealed only when settling the host hold
+/// confirms the machine is gone; otherwise the end is recorded as unsealed and
+/// the hold stays counted.
 fn end_failed_boot(
     emitter: Option<&AuditEmitter>,
     plan: &ExecutionPlan,
@@ -385,33 +389,34 @@ fn end_failed_boot(
     error: anyhow::Error,
 ) -> anyhow::Error {
     let name = &plan.workload.0;
-    let proven = if error.is::<UndoLaunchFailure>() {
+    let released = if error.is::<UndoLaunchFailure>() {
         Err(error)
     } else {
         mvm_runtime::backend::release_confirmed_start_failure(error)
     };
-    match proven {
+    let (error, gone) = match released {
         Ok(error) => {
-            if let Err(settle) = hold.settle_failed_launch(name) {
+            let gone = hold.settle_failed_launch(name).unwrap_or_else(|settle| {
                 tracing::warn!(
                     vm = %name,
                     error = %settle,
-                    "boot proven stopped, but its host budget hold was not settled; it stays counted"
+                    "refused boot's host budget hold was not settled; it stays counted"
                 );
-            }
-            if let Some(emitter) = emitter {
-                seal_failed_session(emitter, plan);
-            }
-            error
+                false
+            });
+            (error, gone)
         }
-        Err(error) => {
-            record_unsealed_end(
-                emitter.map(|emitter| (emitter, plan)),
-                UnsealedEnd::new(name, UnsealedReason::StopFailed).error(audited_reason(&error)),
-            );
-            error
-        }
+        Err(error) => (error, false),
+    };
+    if !gone {
+        record_unsealed_end(
+            emitter.map(|emitter| (emitter, plan)),
+            UnsealedEnd::new(name, UnsealedReason::StopFailed).error(audited_reason(&error)),
+        );
+    } else if let Some(emitter) = emitter {
+        seal_failed_session(emitter, plan);
     }
+    error
 }
 
 /// [`resume_session`], with whether the caller goes on to boot folded into the
@@ -2289,6 +2294,151 @@ mod tests {
         )
         .map(drop)
         .expect_err("a possibly running machine stays counted");
+    }
+
+    /// A PID marker naming a live process: this one.
+    fn mark_machine_live(name: &str) {
+        let dir = mvm_core::config::vm_state_dir(name);
+        mvm_core::config::create_private_dir(&dir).unwrap();
+        mvm_core::atomic_io::write_private(
+            &dir.join("hvf.pid"),
+            std::process::id().to_string().as_bytes(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_boot_whose_machine_may_be_running_stays_unsealed() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let runtime = tempfile::tempdir().unwrap();
+        let (emitter, chain) = audited(&fx);
+        mark_machine_live("sess-alpha");
+
+        boot_with(
+            &fx,
+            &fx.request(&rec, &m),
+            &kernel,
+            Some(&emitter),
+            select_release(release_fixture(runtime.path())),
+        )
+        .expect_err("the mock backend refuses a verified release");
+
+        let events = chain_events(&chain);
+        assert_eq!(count(&events, "plan.failed"), 1, "{events:?}");
+        assert_eq!(count(&events, "session.sealed"), 0, "{events:?}");
+        assert_eq!(count(&events, "plan.teardown_failed"), 1, "{events:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfirmed_native_start_under_context_stays_unsealed() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let rec = parked_with_resume_point(&fx);
+        let (emitter, chain) = audited(&fx);
+        let resumed = fx.resume(&fx.request(&rec, &material())).expect("resumes");
+
+        let error = end_failed_boot(
+            Some(&emitter),
+            resumed.admitted.plan(),
+            &resumed.admitted.host_budget_permit(),
+            mvm_runtime::backend::uncertain_native_start_failure_for_test()
+                .context("backend start after signed-plan admission"),
+        );
+        mvm_runtime::backend::reap_uncertain_native_start_failure_for_test(error);
+
+        let events = chain_events(&chain);
+        assert_eq!(count(&events, "session.sealed"), 0, "{events:?}");
+        assert_eq!(count(&events, "plan.teardown_failed"), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_post_start_refusal_records_one_failure_and_seals() {
+        let (_env, _home) = isolated_host_with_runtime_overlay();
+        let fx = Fixture::new();
+        let (rec, m, kernel) = boot_fixture(&fx, ParkReason::RetentionDemotion);
+        let (emitter, chain) = audited(&fx);
+        // A directory where the boot's charge record goes refuses the launch
+        // after the machine started.
+        std::fs::create_dir_all(
+            mvm_core::config::vm_state_dir("sess-alpha").join("admitted-charge.json"),
+        )
+        .unwrap();
+
+        let error = boot_with(
+            &fx,
+            &fx.request(&rec, &m),
+            &kernel,
+            Some(&emitter),
+            crate::run::attach_guest_runtime_selection,
+        )
+        .expect_err("the charge cannot be recorded");
+
+        assert!(format!("{error:#}").contains("charge"), "{error:#}");
+        let events = chain_events(&chain);
+        assert_eq!(count(&events, "plan.failed"), 1, "{events:?}");
+        assert_eq!(count(&events, "session.sealed"), 1, "{events:?}");
+        assert_eq!(count(&events, "plan.launched"), 0, "{events:?}");
+    }
+
+    #[test]
+    fn a_resume_that_loses_to_an_identical_one_ends_its_own_admission() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let rec = parked_with_resume_point(&fx);
+        let (emitter, chain) = audited(&fx);
+        let m = material();
+        let req = fx.request(&rec, &m);
+
+        let outcome = resume_session_as(
+            &fx.sessions,
+            &fx.checkpoints,
+            &req,
+            false,
+            Some(&emitter),
+            |record, _| {
+                // The other caller applies between the retry check and the write.
+                fx.resume(&req).expect("the other resume applies");
+                let synthesis = synthesis_for_resume(record, &m);
+                admit_synthesized_recording(
+                    &resume_admission(
+                        &synthesis,
+                        VmStartConfig::default(),
+                        &req,
+                        Some(&emitter),
+                        &crate::plan_admission::SystemClock,
+                        &crate::plan_admission::InMemoryNonceLedger::new(),
+                    ),
+                    resume_posture(),
+                    None,
+                )
+            },
+        )
+        .expect("answered as a replay");
+
+        assert!(matches!(outcome, ResumeOutcome::Replayed(_)), "{outcome:?}");
+        let events = chain_events(&chain);
+        assert_eq!(count(&events, "plan.admitted"), 1, "{events:?}");
+        assert_eq!(count(&events, "plan.failed"), 1, "{events:?}");
+        assert_eq!(count(&events, "session.sealed"), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_resume_whose_chain_write_fails_still_resumes() {
+        let (_env, _home) = isolated_host(GrantCeiling::default());
+        let fx = Fixture::new();
+        let rec = parked_with_resume_point(&fx);
+        let (emitter, chain) = audited(&fx);
+        let dir = chain.parent().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::write(dir, b"not a directory").unwrap();
+
+        let outcome = resume_recording(&fx, &fx.request(&rec, &material()), &emitter)
+            .expect("best-effort durability does not refuse");
+
+        assert!(matches!(outcome, ResumeOutcome::Resumed(_)), "{outcome:?}");
     }
 
     #[test]

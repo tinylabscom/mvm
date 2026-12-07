@@ -2,8 +2,36 @@
 
 use anyhow::Result;
 use mvm_core::vm_backend::VmStartConfig;
+use mvm_runtime::vm::instance_snapshot::MachineLifecycleLock;
 
-use super::{CliStartFailure, LaunchSource};
+use super::CliStartFailure;
+
+pub(crate) enum LaunchSource<'a> {
+    OperatorTrial {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    Persistent {
+        lifecycle: &'a MachineLifecycleLock,
+    },
+    FilesystemFork {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    CliCold {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    LocalTransient {
+        lifecycle: &'a MachineLifecycleLock,
+    },
+    Entrypoint {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    PortableEntrypoint {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+    SessionResume {
+        backend_kind: mvm_core::vm_backend::BackendKind,
+    },
+}
 
 pub(crate) struct PreparedLaunch<A> {
     pub(crate) config: VmStartConfig,
