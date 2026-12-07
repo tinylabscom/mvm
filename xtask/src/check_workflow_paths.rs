@@ -2354,6 +2354,10 @@ mod tests {
                 "crates/mvm-fs/",
                 "crates/mvm-runtime/",
                 "crates/mvm-vmm/",
+                // The rule switches of the mailbox delivery model, built and
+                // run by its own state-space step in ci.yml.
+                "crates/mvm-contract/src/protocol/mailbox/v3/",
+                "crates/mvm-contract/tests/mailbox_v3_state_space.rs",
                 // Enabled only through mvm-client's and mvm-cli's
                 // dev-dependency, so their test lanes compile and run it.
                 "crates/mvm-hostd/src/seal_gate.rs",
