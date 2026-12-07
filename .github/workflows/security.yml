@@ -573,6 +573,25 @@ jobs:
             crates/mvm-core/fuzz/corpus/
             crates/mvm-core/fuzz/artifacts/
 
+  # The searches too large for a pull request: the larger delivery scenarios,
+  # three epochs, and the check that those scenarios notice a removed rule. A
+  # job of its own: the fuzz job's time limit has no room for them.
+  v3-delivery-model:
+    name: V3 delivery model (slow searches)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+
+      # One at a time: the largest search needs about 7.5 GB by itself.
+      - name: Explore the V3 delivery state space (slow searches)
+        run: cargo test -p mvm-contract --release --features test-support --test mailbox_v3_state_space -- --ignored --test-threads=1
+
   # ── Lane 5: Hash-verify regression ─────────────────────────────────
   # The tests exercise PublishedImageSet's production acquisition path.
   # Run them in isolation so a regression is visible here even when

@@ -54,6 +54,9 @@ tempfile.workspace = true
 [features]
 default = ["protocol"]
 protocol = []
+# Lets tests switch off one delivery rule at a time; production builds never
+# enable it, and the rule switches cannot be named without it.
+test-support = []
 volume = ["dep:anyhow", "dep:bytes"]
 local = ["volume", "dep:tokio"]
 # Derive `schemars::JsonSchema` on the Workload IR types so
