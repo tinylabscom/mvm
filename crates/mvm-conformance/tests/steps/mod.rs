@@ -7,6 +7,7 @@ mod agent_session;
 mod agent_workload;
 mod apple_container;
 mod asset_identity;
+mod audit_verbs;
 mod claim;
 pub(crate) mod cli;
 mod cold_launch;

@@ -78,6 +78,12 @@ const RUN_STEPS: &[(&str, Channel, &[&str], Quoted)] = &[
         Quoted::Values,
     ),
     (
+        "I compute the asset identity of ",
+        Channel::Cli,
+        &["trust", "audit", "asset", "id"],
+        Quoted::Values,
+    ),
+    (
         "I run remote volume catalog without gateway configuration",
         Channel::Cli,
         &["machine", "volume", "catalog"],
