@@ -92,3 +92,39 @@ async fn machine_logs_for_a_machine_with_no_console_is_a_backend_error() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn an_id_that_names_anything_but_a_machine_is_refused_before_any_path_is_touched() {
+    let _host = Host::new();
+    let outside = tempfile::tempdir().expect("tempdir");
+    std::fs::write(outside.path().join("console.log"), "OUTSIDE").expect("write");
+    let be = LocalBackend::with_hypervisor("firecracker");
+    for id in [
+        outside.path().to_str().expect("utf-8 path").to_owned(),
+        "../../escape".to_owned(),
+    ] {
+        let id = MachineId(id);
+        let refusals = [
+            be.machine_logs(&id, LogOpts::default()).await.map(drop),
+            be.telemetry_status(&id).await.map(drop),
+            be.telemetry_records(&id, TelemetryReadRequest::default())
+                .await
+                .map(drop),
+            be.pause_machine(&id, PauseOpts::default()).await.map(drop),
+            be.resume_machine(&id, ResumeOpts::default())
+                .await
+                .map(drop),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(refusal, Err(MvmError::InvalidSpec { .. })),
+                "{id:?}: {refusal:?}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(outside.path()).expect("read dir").count(),
+        1,
+        "a refused call wrote outside the mvm home"
+    );
+}
