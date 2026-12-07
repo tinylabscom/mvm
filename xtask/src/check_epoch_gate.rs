@@ -76,6 +76,12 @@ const GATE: &[Entry] = &[
 
 const AGREEMENT: &[Entry] = &[
     (
+        "crates/mvm-hostd/src/liveness.rs",
+        "names_epoch",
+        1,
+        "a stored deadline names the epoch the supervisor watches",
+    ),
+    (
         "crates/mvm-core/src/host_interface/workload.rs",
         "promote",
         1,

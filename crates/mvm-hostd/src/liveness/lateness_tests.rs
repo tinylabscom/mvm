@@ -189,6 +189,7 @@ fn report_how_late_an_expiry_fences_past_its_deadline() {
         let committed = Arc::new(Mutex::new(None));
         let timer = UnitTimer {
             liveness: Some(LivenessWatch {
+                home: home.path().to_path_buf(),
                 tenant: tenant.clone(),
                 unit: unit.clone(),
                 epoch,
