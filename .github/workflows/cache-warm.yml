@@ -155,6 +155,7 @@ jobs:
             -p mvm-fs -p mvm-build
           cargo test --no-run -p mvmctl --features test-support \
             --test audit_emissions_live
+          cargo test --no-run -p mvm-hostd --features test-support --test mission_demo
 
   # Historical trial, before ordinary tests moved to the common stable pin:
   # those lanes used a nightly this workflow did not write for, so they restored
