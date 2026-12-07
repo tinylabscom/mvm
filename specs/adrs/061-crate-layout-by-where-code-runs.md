@@ -1086,6 +1086,9 @@ production launch will refuse before native birth when the required delegated
 cgroup, birth-time placement, original handle or watchdog arming is unavailable;
 there is no PID-marker or detached-shell fallback on that path. This is
 conditional unsupported-host behavior, not a blanket refusal on healthy hosts.
+After owner death, kernel PID-namespace or empty-cgroup cessation evidence
+cannot be relabeled as the original owner's direct-child reap, nor can it
+release quarantine before independent effect-holder and audit closure.
 The supported Linux host provides a one-time administrator-delegated cgroup-v2
 subtree with the invoking launcher already inside a bounded leaf. Neither a
 writable target outside its placement ancestry nor per-launch `sudo` or

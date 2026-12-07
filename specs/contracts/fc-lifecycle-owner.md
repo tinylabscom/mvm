@@ -113,14 +113,26 @@ if no child was born, use child-free abort, otherwise stop and reap the
 unreleased original child. A latch or loss ordered after release initiates
 the same bounded stop of that child. Failure to acquire or retain the
 interlock refuses activation; it is not a reason to release and check again
-later. Missing or conflicting generation binding refuses activation, never
-discards the pending stop or guesses from VM state.
+later. After any blocking native birth or startup, recheck the monotonic
+health-observation deadline and watchdog liveness immediately before
+releasing **the retained original generation**. Holding the interlock does
+not stop time or prove the watchdog survived. An expired observation or
+lost watchdog prevents release and requires bounded stop and uncertainty
+handling. Missing or conflicting generation binding refuses activation,
+never discards the pending stop or guesses from VM state.
 
 Receipt of a report is not a stop acknowledgement. The owner must issue a
 bounded stop through its original child handle **if born**, confirm that
 child exited and was reaped, and close every operation-bound effect holder
 before asking the key-holder to record canonical closure. A child-free abort
 instead proves no native birth and the same cleanup/audit obligations.
+Direct-child reap is a fact only a surviving original owner can establish.
+After owner death, a PID-namespace-init exit or empty generation cgroup may
+establish kernel-enforced cessation, but not original-owner reap, effect
+closure or authority to retire quarantine. The watchdog and key-holder
+retain distinct evidence and closure duties; an unknown terminal result
+remains quarantined until independent reconciliation.
+
 A later successful append cannot cancel the stop. A separate bounded,
 owner-initiated health exchange must observe a fresh latch and any required
 append still in flight **without** waiting for the recorder's streak lock,
