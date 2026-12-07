@@ -99,6 +99,7 @@ pub use containment_recheck::{
 };
 pub use extension_packs::{AdmittedExtension, ExtensionAdmissionContext};
 pub use fs_quick::{PreparedFilesystemFork, prepare_filesystem_fork};
+pub use grant_validation::refuse_name_rules_under_unrestricted_egress;
 pub use launch_substrate::{
     persists_plan_before_start, populate_audit_substrate, stash_plan_and_mint_verb_grant,
     stash_plan_for_bridge, thread_cpu_grant, thread_tenant_id,

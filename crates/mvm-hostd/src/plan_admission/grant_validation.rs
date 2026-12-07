@@ -6,12 +6,46 @@ use mvm_contract::grants::{CpuGrant, Grants};
 use mvm_contract::protocol::capability_negotiation::negotiate_grants;
 use mvm_contract::protocol::mailbox::{MailboxGrant, MailboxRetentionPolicy};
 use mvm_contract::protocol::resource_controls::ResourceControls;
-use mvm_core::plan::{ExecutionPlan, Variant};
+use mvm_core::network_policy::NetworkPolicy;
+use mvm_core::plan::{ExecutionPlan, SecretBinding, Variant};
+use mvm_core::policy::{RedactionPolicy, ReversibleReplacementPolicy};
 use mvm_core::spawn_scope;
 use mvm_core::vm_backend::BackendKind;
 use mvm_vmm::quota::QuotaConfig;
 
 use super::{RunPosture, display_grants};
+
+/// Refuse unrestricted egress alongside anything written for a host name.
+///
+/// Such a rule cannot hold there: the workload can reach the same address under
+/// any other name, so the endpoint never gets to apply it.
+pub fn refuse_name_rules_under_unrestricted_egress(
+    policy: &NetworkPolicy,
+    secrets: &[SecretBinding],
+    redaction: &RedactionPolicy,
+    replacement: &ReversibleReplacementPolicy,
+) -> Result<()> {
+    if !policy.is_unrestricted() {
+        return Ok(());
+    }
+    let present: Vec<&str> = [
+        (!policy.routes().is_empty(), "endpoint route rules"),
+        (!secrets.is_empty(), "secret bindings"),
+        (!redaction.profiles.is_empty(), "redaction profiles"),
+        (!replacement.profiles.is_empty(), "replacement profiles"),
+    ]
+    .into_iter()
+    .filter_map(|(set, what)| set.then_some(what))
+    .collect();
+    anyhow::ensure!(
+        present.is_empty(),
+        "unrestricted egress cannot be combined with {}: a workload could reach the same \
+         address under another name. Use an allow-list that names the hosts instead \
+         (--allow-host HOST:PORT, or [network] allow_hosts in mvm.toml)",
+        present.join(", ")
+    );
+    Ok(())
+}
 
 pub(super) fn enforce_mailbox_retention(
     mailbox: Option<&MailboxGrant>,
@@ -226,4 +260,37 @@ fn refuse_or_warn(variant: Variant, detail: String) -> Result<()> {
          not enforced"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod name_rule_tests {
+    use super::*;
+    use mvm_core::policy::{ReversibleReplacementAction, ReversibleReplacementProfile};
+
+    #[test]
+    fn a_replacement_profile_is_refused_only_under_unrestricted_egress() {
+        let replacement = ReversibleReplacementPolicy {
+            profiles: vec![ReversibleReplacementProfile {
+                host: "api.example.com".into(),
+                action: ReversibleReplacementAction::default(),
+            }],
+            ..Default::default()
+        };
+        let check = |policy: &NetworkPolicy, replacement| {
+            refuse_name_rules_under_unrestricted_egress(
+                policy,
+                &[],
+                &RedactionPolicy::default(),
+                replacement,
+            )
+        };
+        let open = NetworkPolicy::unrestricted();
+        let error = check(&open, &replacement).unwrap_err();
+        assert!(
+            error.to_string().contains("replacement profiles"),
+            "{error}"
+        );
+        check(&NetworkPolicy::deny_all(), &replacement).unwrap();
+        check(&open, &ReversibleReplacementPolicy::default()).unwrap();
+    }
 }

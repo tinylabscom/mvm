@@ -1203,6 +1203,10 @@ never served from a standby and always boots cold.
 | `mvmctl trust receipt verify <path>`                                | Verify a signed run receipt against `~/.mvm/keys/host-signer.pub`                                                                                                                                                                                                                                                                                                                     |
 | `mvmctl trust receipt verify <path> --pubkey <path>`                | Verify a signed run receipt against an explicit raw Ed25519 public key                                                                                                                                                                                                                                                                                                                |
 
+`--allow-endpoint`, `--secret` and `--redact` apply to named hosts. Admission
+refuses any of them under an unrestricted network policy, which no flag selects;
+see [Network egress policy](/guides/network-egress-policy/#endpoint-rules).
+
 For `run` and `machine run`, caller environment variables cannot override
 host-provisioned egress variables, including secret placeholders, proxy settings,
 and CA settings. A collision refuses command dispatch and reports only the
