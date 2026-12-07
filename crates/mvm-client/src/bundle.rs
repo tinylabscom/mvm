@@ -205,7 +205,7 @@ pub fn template_artifact_digests(template: &str) -> Result<TemplateArtifactDiges
     let (_, vmlinux, initrd, rootfs, _) =
         mvm_runtime::vm::template::lifecycle::template_artifacts_dispatched(template)
             .with_context(|| format!("resolving the artifacts of {template}"))?;
-    let (verity, _) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs);
+    let (verity, _) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs)?;
     let digest = |path: &str| {
         mvm_core::crypto::image_verify::sha256_file(Path::new(path))
             .with_context(|| format!("hashing {path}"))
@@ -350,7 +350,7 @@ pub fn stage_template(template: &str, export: TemplateExport) -> Result<StagedBu
         .or_else(|| template_provenance(&spec.flake_ref, installed_export));
     let source_arch =
         installed_arch.unwrap_or_else(|| mvm_core::arch::GuestArch::host().to_string());
-    let (verity_path, roothash) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs);
+    let (verity_path, roothash) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs)?;
     let verity_bytes = verity_path
         .as_deref()
         .map(|path| {

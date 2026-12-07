@@ -4,14 +4,6 @@
 //! so concrete VMM backends can build kernel cmdlines and Firecracker API
 //! bodies without depending on `mvm-runtime`.
 
-/// Probe the directory containing `rootfs_path` for the dm-verity sidecar
-/// files emitted by mkGuest when `verifiedBoot = true`. The rootfs and its
-/// sidecars are host files the VMM attaches as block devices, so the probe
-/// reads the host filesystem directly — it must not shell into a builder/dev
-/// VM, which both missed the real host sidecars and woke a heavyweight VM on
-/// every run. Returns `(Some(verity_path), Some(roothash))` when both files
-/// are present and the roothash decodes to a 64-char hex string; otherwise
-/// `(None, None)` so callers fall back to the unverified-boot path.
 /// The host's current wall clock as an `mvm.hostepoch=<unix_seconds>` cmdline
 /// token. The libkrun + hvf builder VMMs expose no RTC, so the guest boots with a
 /// ~1970 clock; PID 1 reads this token and seeds the wall clock from it.
@@ -23,29 +15,51 @@ pub fn builder_hostepoch_cmdline_token() -> String {
     format!("mvm.hostepoch={secs}")
 }
 
-pub fn probe_verity_sidecar(rootfs_path: &str) -> (Option<String>, Option<String>) {
+/// Probe the directory containing `rootfs_path` for the dm-verity sidecar
+/// files emitted by mkGuest when `verifiedBoot = true`. The rootfs and its
+/// sidecars are host files the VMM attaches as block devices, so the probe
+/// reads the host filesystem directly — it must not shell into a builder/dev
+/// VM, which both missed the real host sidecars and woke a heavyweight VM on
+/// every run. Returns `(Some(verity_path), Some(roothash))` for a pair whose
+/// roothash is a 64-char hex string, and `(None, None)` (the unverified-boot
+/// path) only when neither file is there at all.
+///
+/// # Errors
+///
+/// Anything between the two (one half, an empty or malformed roothash, a
+/// dangling link, a file that cannot be read) is a damaged sealed image and
+/// must not boot.
+pub fn probe_verity_sidecar(rootfs_path: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+    use anyhow::Context;
     use std::path::Path;
 
     let Some(parent) = Path::new(rootfs_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     else {
-        return (None, None);
+        return Ok((None, None));
     };
     let verity = parent.join("rootfs.verity");
     let roothash_file = parent.join("rootfs.roothash");
 
-    if !verity.is_file() {
-        return (None, None);
+    let absent = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if absent(&verity) && absent(&roothash_file) {
+        return Ok((None, None));
     }
-    let Ok(raw) = std::fs::read_to_string(&roothash_file) else {
-        return (None, None);
+    let damaged = || {
+        format!(
+            "damaged or partial dm-verity pair beside {rootfs_path}; refusing to boot it \
+             unverified, rebuild the image"
+        )
     };
+    anyhow::ensure!(verity.is_file(), damaged());
+    let raw = std::fs::read_to_string(&roothash_file).with_context(damaged)?;
     let hash = raw.trim().to_string();
-    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return (None, None);
-    }
-    (Some(verity.to_string_lossy().into_owned()), Some(hash))
+    anyhow::ensure!(
+        hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        damaged()
+    );
+    Ok((Some(verity.to_string_lossy().into_owned()), Some(hash)))
 }
 
 /// Whether this boot attached the universal initramfs (as opposed to a
@@ -461,7 +475,7 @@ mod tests {
         )
         .unwrap();
 
-        let (verity, roothash) = probe_verity_sidecar(rootfs.to_str().unwrap());
+        let (verity, roothash) = probe_verity_sidecar(rootfs.to_str().unwrap()).unwrap();
         assert_eq!(
             verity.as_deref(),
             Some(dir.path().join("rootfs.verity").to_str().unwrap()),
@@ -476,18 +490,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rootfs = dir.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"data").unwrap();
-        assert_eq!(probe_verity_sidecar(rootfs.to_str().unwrap()), (None, None));
+        assert_eq!(
+            probe_verity_sidecar(rootfs.to_str().unwrap()).unwrap(),
+            (None, None)
+        );
     }
 
+    /// A pair a power loss left damaged or partial must refuse the boot: read
+    /// as "no pair", it would boot a sealed rootfs unverified.
     #[test]
-    fn probe_verity_sidecar_rejects_malformed_roothash() {
-        // A present-but-garbage roothash must fail closed to unverified
-        // boot rather than feed a bogus hash into the kernel cmdline.
-        let dir = tempfile::tempdir().unwrap();
-        let rootfs = dir.path().join("rootfs.ext4");
-        std::fs::write(&rootfs, b"data").unwrap();
-        std::fs::write(dir.path().join("rootfs.verity"), b"hash-tree").unwrap();
-        std::fs::write(dir.path().join("rootfs.roothash"), b"not-a-hex-roothash").unwrap();
-        assert_eq!(probe_verity_sidecar(rootfs.to_str().unwrap()), (None, None));
+    fn probe_verity_sidecar_refuses_a_damaged_or_partial_pair() {
+        const TREE: (&str, &str) = ("rootfs.verity", "tree");
+        for (what, files) in [
+            ("empty root hash", &[TREE, ("rootfs.roothash", "")][..]),
+            ("malformed root hash", &[TREE, ("rootfs.roothash", "nope")]),
+            ("tree without root hash", &[TREE]),
+            (
+                "root hash without tree",
+                &[("rootfs.roothash", ROOTFS_HASH)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let rootfs = dir.path().join("rootfs.ext4");
+            std::fs::write(&rootfs, b"data").unwrap();
+            for (name, bytes) in files {
+                std::fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            let probed = probe_verity_sidecar(rootfs.to_str().unwrap());
+            assert!(probed.is_err(), "{what}: {probed:?}");
+        }
     }
 }

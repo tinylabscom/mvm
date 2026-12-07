@@ -880,7 +880,7 @@ fn boot_session_core(
     let bundle_archive = mvm_runtime::vm::template::lifecycle::installed_bundle_archive(slot)?;
     let backend = resolve_backend(backend_name)?;
     let vm_name = vm_name.resolve();
-    let (verity_path, roothash) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs);
+    let (verity_path, roothash) = mvm_runtime::microvm::probe_verity_sidecar(&rootfs)?;
 
     let start_config = VmStartConfig {
         name: vm_name.clone(),

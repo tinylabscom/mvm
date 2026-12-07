@@ -296,7 +296,8 @@ impl LocalBackend {
         {
             LaunchSource::Image(image) => {
                 let rootfs = crate::local::resolve_local_rootfs(image, &params.name).await?;
-                let (verity, hash) = crate::local::host_verity_sidecars(&rootfs);
+                let (verity, hash) = crate::local::host_verity_sidecars(&rootfs)
+                    .map_err(|e| crate::local::backend_err(format!("{e:#}")))?;
                 (
                     rootfs,
                     Self::resolve_workload_kernel(&backend)?,
