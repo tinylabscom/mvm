@@ -1,8 +1,8 @@
 //! The common prefix, the signature trailer, record digests and the signing
 //! transcript shared by every V3 record.
 
+use crate::crypto::sha256;
 use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
 
 use super::wire::{Reader, WireError, Writer};
 
@@ -120,10 +120,6 @@ fn check_max<R: Record>(len: usize, trailer: usize) -> Result<(), WireError> {
     } else {
         Ok(())
     }
-}
-
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
 }
 
 /// SHA-256 of a public key: the key identifier.

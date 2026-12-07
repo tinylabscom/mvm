@@ -2,8 +2,8 @@
 //! approval core, the digest every device recomputes from what it shows, and
 //! the operation identifier of one approval.
 
+use crate::crypto::sha256_parts;
 use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
 
 use super::Id;
 use super::wire::{Reader, WireError, Writer};
@@ -71,11 +71,7 @@ impl TypedRequest {
 
     /// SHA-256 of `"mvm.approval.request"` followed by the request bytes.
     pub fn digest(&self) -> Result<Id, WireError> {
-        Ok(Sha256::new()
-            .chain_update(REQUEST_DOMAIN)
-            .chain_update(self.to_bytes()?)
-            .finalize()
-            .into())
+        Ok(sha256_parts(&[REQUEST_DOMAIN, &self.to_bytes()?]))
     }
 }
 
@@ -84,10 +80,5 @@ impl TypedRequest {
 /// identifier (a durable monotonic counter held by the host component).
 #[must_use]
 pub fn operation_id(box_identity: &Id, approval_identifier: &[u8; 32]) -> Id {
-    Sha256::new()
-        .chain_update(OPERATION_DOMAIN)
-        .chain_update(box_identity)
-        .chain_update(approval_identifier)
-        .finalize()
-        .into()
+    sha256_parts(&[OPERATION_DOMAIN, box_identity, approval_identifier])
 }

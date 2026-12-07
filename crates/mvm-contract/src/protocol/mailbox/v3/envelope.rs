@@ -1,8 +1,8 @@
 //! Per-reader key locks and the envelope that carries a core, its locks and
 //! the sealed body.
 
+use crate::crypto::{sha256, sha256_parts};
 use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
 
 use super::Id;
 use super::core::{Core, Kind, MAX_PADDED, ReaderSlot, Role};
@@ -30,12 +30,13 @@ pub const TAG_LEN: usize = 16;
 /// recomputes it from its key and refuses a mismatch before decrypting.
 #[must_use]
 pub fn key_commitment(key: &[u8; 32], nonce: &[u8; 12]) -> Id {
-    Sha256::new()
-        .chain_update(b"mvm.mailbox.v3.keycommit\0")
-        .chain_update(key)
-        .chain_update(nonce)
-        .finalize()
-        .into()
+    // Joined on the stack: the parts helper may copy the key to the heap.
+    const LABEL: &[u8] = b"mvm.mailbox.v3.keycommit\0";
+    let mut input = [0u8; LABEL.len() + 32 + 12];
+    input[..LABEL.len()].copy_from_slice(LABEL);
+    input[LABEL.len()..LABEL.len() + 32].copy_from_slice(key);
+    input[LABEL.len() + 32..].copy_from_slice(nonce);
+    sha256(&input)
 }
 
 /// Why a lock that decoded is still refused.
@@ -182,8 +183,7 @@ impl ReaderLock {
             .entries
             .iter()
             .filter(|e| {
-                e.principal == self.principal
-                    && Sha256::digest(e.key_agreement_key).as_slice() == self.key_id
+                e.principal == self.principal && sha256(&e.key_agreement_key) == self.key_id
             })
             .map(|e| e.key_state)
             .peekable();
@@ -324,12 +324,7 @@ impl Envelope {
         if !is_part && !core.readers.iter().all(covered) {
             return Err(EnvelopeError::MissingReaderLock);
         }
-        let commitment: Id = Sha256::new()
-            .chain_update(self.nonce)
-            .chain_update(&self.ciphertext)
-            .chain_update(self.key_commitment)
-            .finalize()
-            .into();
+        let commitment: Id = sha256_parts(&[&self.nonce, &self.ciphertext, &self.key_commitment]);
         if commitment != core.body_commitment {
             return Err(EnvelopeError::CommitmentMismatch);
         }
