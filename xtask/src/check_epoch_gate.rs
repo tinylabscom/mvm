@@ -100,6 +100,48 @@ const AGREEMENT: &[Entry] = &[
         "a capability's minimum epoch is not above its maximum",
     ),
     (
+        "crates/mvm-contract/src/protocol/mailbox/v3/authority.rs",
+        "request_until",
+        1,
+        "a verified permit request names the model's supplied durable authority epoch; this does not admit a runtime epoch",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/state.rs",
+        "permit",
+        1,
+        "a held message's epoch agrees with the permit's: record agreement only",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/state.rs",
+        "extend",
+        1,
+        "an extension names the lease's epoch: record agreement only",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/authority.rs",
+        "apply_until",
+        1,
+        "a reply names the model's supplied durable authority epoch; this does not admit a runtime epoch",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/state.rs",
+        "committed_reply",
+        1,
+        "a reply's epoch agrees with the permit's: record agreement only",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/authority.rs",
+        "needs_takeover",
+        1,
+        "takeover recovery selects older recorded permits; a future permit is invalid; this does not admit a runtime epoch",
+    ),
+    (
+        "crates/mvm-contract/src/protocol/mailbox/v3/authority.rs",
+        "promote",
+        1,
+        "a promotion confirmation names the epoch it confirms; this does not admit a runtime epoch",
+    ),
+    (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "check_scope",
         2,

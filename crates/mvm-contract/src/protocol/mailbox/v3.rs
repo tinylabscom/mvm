@@ -8,7 +8,7 @@
 macro_rules! wire_enum {
     ($(#[$meta:meta])* $name:ident($repr:ty) { $($variant:ident = $value:literal),+ $(,)? }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $name { $($variant),+ }
 
         impl $name {
@@ -31,6 +31,7 @@ macro_rules! wire_enum {
 
 pub mod any;
 pub mod approval;
+pub mod authority;
 pub mod channel;
 pub mod core;
 pub mod delivery;
@@ -38,6 +39,7 @@ pub mod envelope;
 pub mod frame;
 pub mod policy;
 pub mod sandbox;
+pub mod state;
 pub mod trust;
 pub mod wire;
 
