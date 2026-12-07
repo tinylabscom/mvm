@@ -237,8 +237,6 @@ covered = [
     "mvmctl manifest verify",
     "mvmctl manifest verify --check-signature",
     "mvmctl manifest verify ./my-worker",
-    "mvmctl network create myproject",
-    "mvmctl network list",
     "mvmctl pack info runtime/node",
     "mvmctl pack ls",
     "mvmctl pack verify runtime/node",

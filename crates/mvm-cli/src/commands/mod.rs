@@ -243,9 +243,6 @@ pub(in crate::commands) enum Commands {
     /// Operational / observability commands (metrics, config, MCP)
     #[command(display_order = 14)]
     Ops(ops::group::Args),
-    /// Manage named dev networks
-    #[command(display_order = 12)]
-    Network(ops::network::Args),
     /// Browse the bundled image catalog
     #[command(display_order = 11)]
     Catalog(catalog::Args),

@@ -13,8 +13,6 @@
 //! - `mvmctl cache prune` → `CachePrune`
 //! - `mvmctl cache prune --dry-run` → **no** audit entry
 //!   (dry-runs are read-only; pinning the negative)
-//! - `mvmctl network create <name>` → `NetworkCreate`
-//! - `mvmctl network remove <name>` → `NetworkRemove`
 //! - `mvmctl manifest prune --orphans` (empty registry) → `SlotPrune`
 //!   (emitted with `count=0` — every state-
 //!   changing verb emits one record per attempt, even on no-op)
@@ -505,67 +503,6 @@ fn cache_prune_dry_run_does_not_emit_audit_entry() {
         hits, 0,
         "dry-run must not write audit entries, got {hits} cache_prune \
          entry/entries. Full log:\n{log}"
-    );
-}
-
-#[test]
-fn network_create_emits_network_create_audit_entry() {
-    let sandbox = AuditSandbox::new();
-
-    let output = sandbox
-        .mvmctl()
-        .args(["network", "create", "test-audit-net"])
-        .output()
-        .expect("spawn mvmctl");
-    assert!(
-        output.status.success(),
-        "mvmctl network create failed: stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let log = read_audit_log(&sandbox.audit_log_path());
-    let hits = count_entries_with_kind(&log, "network_create");
-    assert!(
-        hits >= 1,
-        "expected ≥1 network_create entry in audit log, got {hits}. \
-         Full log:\n{log}"
-    );
-}
-
-#[test]
-fn network_remove_emits_network_remove_audit_entry() {
-    // Create a network first, then remove it. Two audit entries
-    // are expected: one `network_create`, one `network_remove`.
-    let sandbox = AuditSandbox::new();
-
-    let create = sandbox
-        .mvmctl()
-        .args(["network", "create", "test-rm-audit-net"])
-        .output()
-        .expect("spawn mvmctl create");
-    assert!(
-        create.status.success(),
-        "create failed: stderr={}",
-        String::from_utf8_lossy(&create.stderr)
-    );
-
-    let remove = sandbox
-        .mvmctl()
-        .args(["network", "remove", "test-rm-audit-net"])
-        .output()
-        .expect("spawn mvmctl remove");
-    assert!(
-        remove.status.success(),
-        "remove failed: stderr={}",
-        String::from_utf8_lossy(&remove.stderr)
-    );
-
-    let log = read_audit_log(&sandbox.audit_log_path());
-    let hits = count_entries_with_kind(&log, "network_remove");
-    assert!(
-        hits >= 1,
-        "expected ≥1 network_remove entry in audit log, got {hits}. \
-         Full log:\n{log}"
     );
 }
 

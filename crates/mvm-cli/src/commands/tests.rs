@@ -3509,54 +3509,6 @@ fn a_resolved_manifest_excludes_every_policy_flag() {
     }
 }
 
-// --- Network CLI tests ---
-
-#[test]
-fn test_network_list_json_parses() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "list", "--json"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Network(ops::network::Args {
-            action: ops::network::NetworkAction::List { json: true }
-        })
-    ));
-}
-
-#[test]
-fn test_network_inspect_json_parses() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "inspect", "isolated", "--json"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Commands::Network(ops::network::Args {
-            action: ops::network::NetworkAction::Inspect { json: true, .. }
-        })
-    ));
-}
-
-#[test]
-fn test_network_list_help() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "list"]);
-    assert!(cli.is_ok());
-}
-
-#[test]
-fn test_network_create_help() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "create", "mynet"]);
-    assert!(cli.is_ok());
-}
-
-#[test]
-fn test_network_inspect_help() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "inspect", "mynet"]);
-    assert!(cli.is_ok());
-}
-
-#[test]
-fn test_network_remove_help() {
-    let cli = Cli::try_parse_from(["mvmctl", "network", "remove", "mynet"]);
-    assert!(cli.is_ok());
-}
-
 // --- Snapshot CLI tests ---
 
 #[test]
@@ -6185,7 +6137,6 @@ fn top_level_help_shows_user_facing_groups_and_hides_internal_tooling() {
         "image",
         "catalog",
         "cache",
-        "network",
         "pool",
         "secret",
         "trust",
@@ -6385,10 +6336,6 @@ fn infra_commands_still_invoke() {
     assert!(
         Cli::try_parse_from(["mvmctl", "cache", "info"]).is_ok(),
         "cache must still parse when hidden"
-    );
-    assert!(
-        Cli::try_parse_from(["mvmctl", "network", "list"]).is_ok(),
-        "network must still parse when hidden"
     );
     assert!(
         Cli::try_parse_from(["mvmctl", "catalog", "list"]).is_ok(),

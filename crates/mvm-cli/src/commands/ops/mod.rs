@@ -1,4 +1,4 @@
-//! Operational commands — config, networks, audit, metrics, MCP, cache.
+//! Operational commands — config, audit, metrics, MCP, cache.
 //! (`mvmctl security` is folded into `mvmctl doctor`.)
 
 pub(super) mod attest;
@@ -9,7 +9,6 @@ pub(super) mod config;
 pub(super) mod group;
 pub(super) mod mcp;
 pub(super) mod metrics;
-pub(super) mod network;
 pub(super) mod reconcile;
 pub(super) mod secret;
 pub(super) mod transcript;

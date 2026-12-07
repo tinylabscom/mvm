@@ -21,7 +21,7 @@ top-level daily verbs + a small set of noun groups; internals hidden.
 deferred to Task 7 — see plan.)
 
 **Already-grouped domains kept top-level** (each owns subcommands):
-`image` · `catalog` · `manifest` · `artifact` · `network` · `secret`
+`image` · `catalog` · `manifest` · `artifact` · `secret`
 · `bundle` · `deps` · `storage` · `cache` · `pool` · `session` · `volume`
 · `snapshot`
 
@@ -71,5 +71,5 @@ Lift `dev`/`doctor`/`init` OUT of `env/` to their own top-level modules so
 
 ## Settled decisions
 - D1 `build` group (not `pkg`). D2 image/catalog/manifest/artifact separate.
-- D3 no `net` (keep `network`); `forward`→`vm`. D4 no `store`.
+- D3 no `net`; `forward`→`vm`. D4 no `store`.
 - D5 `env` group; dev/doctor/init top-level. D6 run-family → Task 7 (intended).

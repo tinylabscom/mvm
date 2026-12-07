@@ -288,7 +288,6 @@ impl Commands {
             Commands::ShellInit(_) => "shell-init",
             // `ops <sub>` delegates to the per-op verb (metrics/config/MCP).
             Commands::Ops(a) => a.action.verb_name(),
-            Commands::Network(_) => "network",
             Commands::Catalog(_) => "catalog",
             Commands::Cache(_) => "cache",
             Commands::Pool(_) => "pool",

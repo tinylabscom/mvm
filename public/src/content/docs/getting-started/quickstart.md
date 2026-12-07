@@ -193,17 +193,7 @@ restores the captured state instead of re-provisioning from scratch, so
 repeat runs skip the first-run setup cost.
 See the [Sandboxed Exec](/guides/exec/) guide for details.
 
-## 9. Named Networks
-
-Create isolated networks for different projects:
-
-```bash
-mvmctl network create myproject
-mvmctl machine run --flake .
-mvmctl network list
-```
-
-## 10. Diagnostics & Security
+## 9. Diagnostics & Security
 
 ```bash
 mvmctl doctor           # Deps, available backends, and security posture (one report)
