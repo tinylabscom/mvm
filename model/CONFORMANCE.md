@@ -47,7 +47,7 @@ The three honesty levels (R2):
 
 | ID | Level | Statement | Witnesses |
 | --- | --- | --- | --- |
-| `MVM-SEC-21` | `build` | OCI base images are OS-package- and kernel-inventoried, CVE-scanned against OSV, and SBOM-enumerated at pull time, and production admission refuses a missing scan, a sidecar bound to another digest, or any high/critical finding | `fn:inventory_rootfs`, `fn:scan_inventory`, `fn:apply_base_image_gate`, `fn:a_prod_run_refuses_a_base_image_with_no_scan`, `fn:a_prod_run_refuses_a_base_image_with_a_high_severity_finding` |
+| `MVM-SEC-21` | `build` | OCI base images are OS-package- and kernel-inventoried, CVE-scanned against OSV, and SBOM-enumerated at pull time; production pull and run refuse a missing scan, a sidecar bound to another digest, unsupported inventory at the two standard RPM paths, or any high/critical finding | `fn:inventory_rootfs`, `fn:scan_inventory`, `fn:apply_base_image_gate`, `fn:rpm_inventory_refuses_fresh_prod_pull_and_cached_prod_run`, `fn:cached_v1_sidecar_cannot_admit_prod`, `fn:cached_rpm_and_v1_scans_refuse_prod_while_clean_v2_resolves`, `fn:a_prod_run_refuses_a_base_image_with_no_scan`, `fn:a_prod_run_refuses_a_base_image_with_a_high_severity_finding` |
 
 ## bundle_boot
 

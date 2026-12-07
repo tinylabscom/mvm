@@ -91,6 +91,10 @@ one guest device at ordinal `0`; the endpoint maps it to the selected host
 device and refuses any other guest ordinal. An unavailable host ordinal is a
 startup error rather than a fallback to another device.
 
+GPU opt-in (`--gpu`, manifest `gpu = true`, or `--gpu-device N`) is not part of the default
+machine surface and uses a cold boot; it does not claim or refill a warm standby. A launch requiring
+a warm claim refuses this shape rather than silently cold-booting.
+
 ## Host And Guest Architecture Support
 
 Supported host/runtime combinations are listed in

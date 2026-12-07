@@ -8,7 +8,7 @@
 //! A standby is claimable by a launch whose kernel, resources, **rootfs image**
 //! and **guest egress enablement** all match (`StandbyCompat`, exact equality) and whose
 //! shape a shared parent can serve at all (`warm_eligible_launch` — read-only mounts only,
-//! through the parent's late-volume slots).
+//! through the parent's late-volume slots; GPU launches are cold-only).
 //! Anything else boots cold, and records why. An unnamed run of an eligible shape
 //! leaves a standby of its image behind for the next run (`refill`). Both halves of
 //! the pool build that key and that eligibility test through one function each, because
@@ -453,6 +453,9 @@ fn compat_for_launch(cfg: &VmStartConfig) -> Result<StandbyCompat> {
 ///   carry predates the claim handshake: it refuses the claiming plan's seccomp
 ///   tier, so every claim would be refused. Such a launch keeps its cold path
 ///   until a bundle can pin a guest runtime that takes the handshake.
+/// - **GPU requests** — the parent boots its GPU channel and selected device
+///   before a child is restored, but the compatibility key cannot distinguish
+///   either from a parent that booted without them.
 ///
 /// A launch of an installed bundle that pins no boot assets is keyed rather
 /// than excluded. Its template identity is the bundle's verified archive digest
@@ -480,12 +483,19 @@ fn compat_for_launch(cfg: &VmStartConfig) -> Result<StandbyCompat> {
 /// the parent boots placeholder slots, and the claim points them at the
 /// launch's own images before the child resumes.
 fn warm_eligible_launch(cfg: &VmStartConfig, late_volume_slots: u8) -> bool {
-    cfg.bundle_boot_assets.is_none()
+    gpu_warm_eligible(cfg.gpu, cfg.gpu_device)
+        && cfg.bundle_boot_assets.is_none()
         && late_volumes_attachable(cfg, late_volume_slots)
         && !mvm_vmm::host::egress_shared::launch_terminates_egress_tls(cfg)
         // A standby parent boots without the `mvm.mailbox` token and its host
         // process is per launch, so a granted launch cold-boots.
         && mvm_vmm::host::egress_bridge::mailbox_cmdline_token(cfg).is_none()
+}
+
+/// A GPU channel or device selection is a boot-time shape absent from the
+/// standby compatibility key; neither may reuse or replenish a shared parent.
+pub(in crate::commands) fn gpu_warm_eligible(gpu: bool, gpu_device: Option<u32>) -> bool {
+    !gpu && gpu_device.is_none()
 }
 
 /// A launch admission placed on host cores: a standby's scope was created
@@ -544,16 +554,13 @@ fn claim_for_launch(
     admission: &std::cell::RefCell<Option<mvm_client::admission::CliAdmission>>,
     preloaded: Option<&mvm_client::standby::PreloadedReservation>,
 ) -> Result<WarmClaimOutcome> {
-    if let Err(reason) = claim_gate(cfg, user_named, backend.late_volume_slots()) {
-        if claim_required() {
-            return outcome_for_refusal(
-                WarmClaimRefusal::PreparationFailed {
-                    reason: format!("required warm claim is ineligible: {}", reason.label()),
-                },
-                true,
-            );
-        }
-        return Ok(WarmClaimOutcome::Cold(reason));
+    if let Some(outcome) = gated_claim_outcome(
+        cfg,
+        user_named,
+        backend.late_volume_slots(),
+        claim_required(),
+    ) {
+        return outcome;
     }
     if !backend.capabilities().standby_pool {
         if unsupported_standby_pool_is_fatal(residency_source()) {
@@ -589,6 +596,25 @@ fn claim_for_launch(
     )? {
         Some(outcome) => map_client_claim_outcome(outcome, claim_required()),
         None => outcome_for_refusal(WarmClaimRefusal::NoCompatibleParent, claim_required()),
+    }
+}
+
+/// Refuse an ineligible launch when the caller requires a warm claim.
+fn gated_claim_outcome(
+    cfg: &VmStartConfig,
+    user_named: bool,
+    late_volume_slots: u8,
+    required: bool,
+) -> Option<Result<WarmClaimOutcome>> {
+    match claim_gate(cfg, user_named, late_volume_slots) {
+        Ok(()) => None,
+        Err(reason) if required => Some(outcome_for_refusal(
+            WarmClaimRefusal::PreparationFailed {
+                reason: format!("required warm claim is ineligible: {}", reason.label()),
+            },
+            true,
+        )),
+        Err(reason) => Some(Ok(WarmClaimOutcome::Cold(reason))),
     }
 }
 
@@ -1397,6 +1423,44 @@ mod tests {
                     WarmClaimOutcome::Cold(ColdStartReason::IneligibleShape)
                 ),
                 "{why} must cold-boot rather than claim"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_requests_are_cold_only_even_without_a_gpu_grant() {
+        let backend = AnyBackend::from_hypervisor("libkrun");
+        assert!(warm_eligible_launch(&eligible_cfg(), 0));
+        for (why, gpu, device) in [
+            ("gpu opt-in", true, None),
+            ("device without gpu opt-in", false, Some(0)),
+            ("gpu with selected device", true, Some(2)),
+        ] {
+            let mut cfg = eligible_cfg();
+            cfg.gpu = gpu;
+            cfg.gpu_device = device;
+            assert!(!warm_eligible_launch(&cfg, 0), "{why}");
+            assert_eq!(
+                claim_gate(&cfg, false, 0),
+                Err(ColdStartReason::IneligibleShape),
+                "{why}"
+            );
+            assert!(
+                matches!(
+                    try_warm_claim(&backend, &cfg, false).unwrap(),
+                    WarmClaimOutcome::Cold(ColdStartReason::IneligibleShape)
+                ),
+                "{why} must not claim a parent"
+            );
+            let required = gated_claim_outcome(&cfg, false, 0, true)
+                .expect("GPU shape must be ineligible")
+                .expect_err("required warm claim must refuse the GPU shape");
+            assert!(
+                matches!(
+                    required.downcast_ref::<WarmClaimRefusal>(),
+                    Some(WarmClaimRefusal::PreparationFailed { .. })
+                ),
+                "{why}: {required:#}"
             );
         }
     }

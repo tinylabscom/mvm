@@ -32,7 +32,7 @@ use thiserror::Error;
 /// Schema marker on the `cve.json` sidecar. The admission gate refuses a
 /// scan file that does not carry it, which is what distinguishes a real
 /// base-image scan from the app-deps empty-tool stub shape.
-pub const CVE_SCHEMA: &str = "mvm.base-image-cve/v1";
+pub const CVE_SCHEMA: &str = "mvm.base-image-cve/v2";
 
 /// The default OSV API base. Package metadata and advisory ids are the
 /// only payload — no secrets cross this connection.
@@ -85,6 +85,8 @@ pub struct BaseImageScanReport {
     pub findings: Vec<BaseImageFinding>,
     #[serde(default)]
     pub limitations: Vec<String>,
+    /// Package databases discovered but not completely inventoried.
+    pub unsupported: Vec<String>,
 }
 
 impl BaseImageScanReport {
@@ -459,6 +461,7 @@ pub fn scan_inventory(
         components_scanned: components.len(),
         findings,
         limitations: inventory.limitations.clone(),
+        unsupported: inventory.unsupported.clone(),
     })
 }
 
@@ -508,6 +511,7 @@ pub fn render_cve_sidecar(report: &BaseImageScanReport) -> serde_json::Value {
             "unknown_severity": unknown,
         },
         "limitations": report.limitations,
+        "unsupported": report.unsupported,
     })
 }
 
@@ -900,6 +904,7 @@ mod tests {
             components_scanned: 1,
             findings: Vec::new(),
             limitations: vec!["rpm gap".to_string()],
+            unsupported: vec!["rpm_db_binary_format".to_string()],
         };
         let value = render_cve_sidecar(&report);
         // The app-deps empty stub is exactly {"results":[]} with no
@@ -991,6 +996,7 @@ mod tests {
                 fixed_version: Some("3.0.12".to_string()),
             }],
             limitations: Vec::new(),
+            unsupported: Vec::new(),
         };
         let json = serde_json::to_string(&report).expect("serialize");
         let back: BaseImageScanReport = serde_json::from_str(&json).expect("deserialize");

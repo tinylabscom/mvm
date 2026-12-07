@@ -534,6 +534,11 @@ pub(in crate::commands) enum ReceiptAction {
     },
 }
 
+/// A device ordinal is an opt-in to the same GPU capability as the flag.
+fn gpu_requested(gpu: bool, gpu_device: Option<u32>) -> bool {
+    gpu || gpu_device.is_some()
+}
+
 impl RunArgs {
     /// What this run's flags name as its image, for
     /// [`crate::exec::boots_oci_image`]. `resolved` is a source a caller
@@ -573,7 +578,7 @@ impl RunArgs {
             healthcheck: self.healthcheck,
             hypervisor: self.hypervisor,
             host_service: self.host_service,
-            gpu: self.gpu,
+            gpu: gpu_requested(self.gpu, self.gpu_device),
             gpu_device: self.gpu_device,
         }
     }
@@ -786,8 +791,9 @@ pub(in crate::commands) fn run_secure_started(
     let admit_host_services =
         super::host_services::parse_host_service_bindings(&args.host_service)?;
     let admit_pty = args.pty;
-    // The start config arms the GPU endpoint from this same flag.
-    let admit_gpu = args.gpu;
+    // An ordinal selects the same GPU authority as --gpu, including when it
+    // comes from a manifest. Admission and the eventual boot must agree.
+    let admit_gpu = gpu_requested(args.gpu, args.gpu_device);
     let admit_has_argv = !args.argv.is_empty();
     let admit_is_dev = matches!(args.profile, RunProfile::Dev);
     let admit_prod = args.prod;
@@ -1266,6 +1272,8 @@ fn build_exec_request(
         cpus: args.cpus,
         memory_mib,
         egress: network_policy.admits_outbound(),
+        gpu: gpu_requested(args.gpu, args.gpu_device),
+        gpu_device: args.gpu_device,
     });
     Ok(crate::exec::ExecRequest {
         name: args.vm_name,
@@ -1287,7 +1295,7 @@ fn build_exec_request(
         stdin: args.stdin,
         healthcheck: args.healthcheck,
         hypervisor: args.hypervisor,
-        gpu: args.gpu,
+        gpu: gpu_requested(args.gpu, args.gpu_device),
         gpu_device: args.gpu_device,
         sdk_host_services,
         declared_libc: args.detected_libc,
@@ -1752,6 +1760,39 @@ mod tests {
             request.target,
             crate::exec::ExecTarget::Inline { ref argv } if argv.is_empty()
         ));
+    }
+
+    #[test]
+    fn gpu_device_and_flag_resolve_to_the_same_run_authority() {
+        for (flag, device, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(1), true),
+            (true, Some(2), true),
+        ] {
+            let mut run = run_args(RunProfile::Dev);
+            run.gpu = flag;
+            run.gpu_device = device;
+            let args = run.into_exec_args();
+            assert_eq!(args.gpu, expected, "flag={flag}, device={device:?}");
+            assert_eq!(gpu_requested(args.gpu, args.gpu_device), expected);
+
+            let request = build_exec_request(
+                args,
+                "test run",
+                ImageSelection {
+                    image_ref: None,
+                    prod: false,
+                    runtime_pack: false,
+                },
+                mvm_core::network_policy::NetworkPolicy::deny_all(),
+                Some(crate::exec::ImageSource::Template("fixture".to_string())),
+                &OciProvenanceSink::default(),
+            )
+            .expect("GPU run request");
+            assert_eq!(request.gpu, expected, "flag={flag}, device={device:?}");
+            assert_eq!(request.gpu_device, device);
+        }
     }
 
     #[test]
