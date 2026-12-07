@@ -212,3 +212,43 @@ The retired directory FD refused `clone3` with `ENOENT`. The existing
 before-birth refusal and after-birth unknown/stop tests also passed. Post-run
 checks found no witness VMMs or cgroups. This case observes API-level VMM
 liveness, not guest execution or a fixed production containment path.
+
+## Kernel lifetime prototype
+
+The prototype makes the owner PID 1 of a per-generation PID namespace.
+Linux ends the other processes in that namespace when PID 1 dies,
+independently of whether the watchdog can act. The driver creates PID 1
+with an original pidfd and birth-time cgroup placement. The child blocks
+until the driver has mapped only its invoking UID and GID (to themselves)
+and disabled `setgroups`; it sets `no_new_privs` before executing the test
+role. There is no privileged helper, shell or post-spawn migration inside
+the prototype. It does not fall back to the uncontained launch if namespace
+creation or mapping fails.
+
+With the delegated cgroup and guest fixture configured above, and
+unprivileged user namespaces enabled, run:
+
+```sh
+cargo test --locked -p mvm-vmm --test fc_birth_process_witness -- \
+    --ignored --exact pid_namespace::native_pid_namespace_dual_loss_before_clone_has_no_birth --nocapture
+cargo test --locked -p mvm-vmm --test fc_birth_process_witness -- \
+    --ignored --exact pid_namespace::native_pid_namespace_stops_guest_on_dual_loss --nocapture
+```
+
+Both commands passed on AMD KVM with Firecracker `v1.17.0`, Linux
+`6.1.0-54-amd64` and invoking UID 30033. With the watchdog already dead,
+killing PID 1 before `clone3` left no birth attempt or API socket. In the
+running case, A's guest advanced from `0` to `2` after watchdog death. The
+driver killed only the original PID 1 via its pidfd, without signaling
+Firecracker or writing `cgroup.kill`. The original VMM exited, both A leaves
+emptied, and B advanced from `4` to `6` after A's namespace exited. B's owner
+then stopped and reaped B. No witness VMMs or cgroups remained.
+
+This qualifies a native containment candidate on that host, not a production
+launcher. In this prototype the watcher is also in the private PID namespace;
+it cannot perform post-owner-death cleanup outside that namespace. It also
+does not prevent a still-live owner from entering the birth syscall after
+watchdog loss. The running test deliberately does that to exercise kernel
+cessation. A production design must preserve watchdog-loss refusal and
+withdrawal of effect authority, place and bind the watchdog for independent
+closure, and retain quarantine until effect-holder and audit evidence exist.

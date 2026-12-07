@@ -168,6 +168,13 @@ the watchdog can die before `clone3`, and Firecracker can outlive both roles.
 Do not connect the two-role mechanism by itself. A qualifying design needs
 containment that survives those two losses and prevents late birth after
 retirement, with closure of external effect holders witnessed separately.
+The [kernel lifetime prototype](../../crates/mvm-vmm/tests/fc-birth-process-witness.md#kernel-lifetime-prototype)
+uses a per-generation PID namespace with the owner as PID 1. On the tested
+Linux host, the kernel ended an already-running Firecracker when PID 1 died
+with its watchdog already gone, without terminating a sibling. This is a
+candidate for independent containment, not authority to activate or release
+quarantine. Production role placement, the spawn/mapping handoff, refusal
+on unsupported hosts, and external effect-holder closure still require review.
 Once the proposed owner path is implemented, new production launches will
 refuse before birth if these prerequisites cannot be established. Today's
 direct-drive production path remains unchanged and does not establish the

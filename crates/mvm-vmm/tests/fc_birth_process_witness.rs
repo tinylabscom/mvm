@@ -36,6 +36,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "fc_birth_process_witness/pid_namespace.rs"]
+mod pid_namespace;
+
 const CGROUP2_SUPER_MAGIC: i128 = 0x6367_7270;
 const CLONE_INTO_CGROUP: u64 = 1 << 33;
 const CLONE_PIDFD: u64 = 0x0000_1000;
@@ -869,6 +872,8 @@ fn owner_role() -> io::Result<()> {
         std::env::var_os("MVM_TEST_SOCKET")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing API socket"))?,
     );
+    let namespace_witness = std::env::var_os("MVM_TEST_ROLE").as_deref()
+        == Some(std::ffi::OsStr::new("namespace-owner"));
     let report = PathBuf::from(
         std::env::var_os("MVM_TEST_REPORT")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing report"))?,
@@ -915,6 +920,14 @@ fn owner_role() -> io::Result<()> {
             &report.with_extension("watcher-sigkill"),
             "original watcher SIGKILL confirmed before clone\n",
         )?;
+        if std::env::var_os("MVM_TEST_HOLD_BEFORE_CLONE").is_some() {
+            println!("\ngap-before-clone");
+            io::stdout().flush()?;
+            // No caller action should release a faulted pre-birth owner.
+            // If the driver stalls or dies, refuse instead of cloning.
+            poll_fd(libc::STDIN_FILENO, Duration::from_secs(5))?;
+            return Err(io::Error::other("test pre-clone hold ended without birth"));
+        }
     }
     drop(kill);
     let cgroup = OpenOptions::new().read(true).open(&leaf)?;
@@ -942,6 +955,11 @@ fn owner_role() -> io::Result<()> {
         Ok(())
     })();
     if let Err(error) = observation {
+        if namespace_witness {
+            // When PID 1 exits, the kernel is the only cessation mechanism
+            // under test. Do not send Firecracker a userspace stop here.
+            return Err(error);
+        }
         if inject_birth_gap {
             return match fc.stop_and_reap() {
                 Ok(_) => Err(error),
@@ -961,6 +979,15 @@ fn owner_role() -> io::Result<()> {
         signal_pidfd(&watcher_pidfd, libc::SIGKILL)?;
         wait_original_child(&mut watcher, &watcher_pidfd)?;
         return Err(error);
+    }
+    if namespace_witness {
+        println!("\ngap-child-live");
+        io::stdout().flush()?;
+        // EOF, input, timeout, or injected SIGKILL all end PID 1 without
+        // signaling the VMM in userspace. On normal observation the driver
+        // leaves this channel idle and kills through the original init pidfd.
+        poll_fd(libc::STDIN_FILENO, Duration::from_secs(30))?;
+        return Err(io::Error::other("namespace witness hold ended"));
     }
     if inject_birth_gap {
         // Let the test driver observe a real FC peer before this owner reacts
@@ -1235,10 +1262,14 @@ impl NativeOwnerRun {
     // Second observer, not the clone3-created owner pidfd: the API socket
     // peer is live when pidfd_open runs. The owner retains its original FD.
     fn live_fc_pidfd(&self) -> io::Result<(OwnedFd, libc::pid_t)> {
-        let stream = connect_api(&self.socket)?;
+        Self::observe_fc(&self.socket, &self.leaf)
+    }
+
+    fn observe_fc(socket: &Path, leaf: &Path) -> io::Result<(OwnedFd, libc::pid_t)> {
+        let stream = connect_api(socket)?;
         let pid = peer_pid(&stream)?;
         let pidfd = pidfd_open(pid)?;
-        let members = fs::read_to_string(self.leaf.join("cgroup.procs"))?;
+        let members = fs::read_to_string(leaf.join("cgroup.procs"))?;
         if !members.lines().any(|line| line == pid.to_string())
             || poll_fd(pidfd.as_raw_fd(), Duration::ZERO)?
         {
@@ -1246,22 +1277,22 @@ impl NativeOwnerRun {
                 "original API peer not live in its exclusive leaf",
             ));
         }
-        original_peer(&connect_api(&self.socket)?, pid)?;
+        original_peer(&connect_api(socket)?, pid)?;
         Ok((pidfd, pid))
     }
 
     fn api_roundtrip(&self, expected_pid: libc::pid_t) -> io::Result<()> {
-        self.api_request(expected_pid, "GET /machine-config", None, 200)
+        Self::api_request(&self.socket, expected_pid, "GET /machine-config", None, 200)
     }
 
     fn api_request(
-        &self,
+        socket: &Path,
         expected_pid: libc::pid_t,
         route: &str,
         body: Option<serde_json::Value>,
         expected_status: u16,
     ) -> io::Result<()> {
-        let mut stream = connect_api(&self.socket)?;
+        let mut stream = connect_api(socket)?;
         original_peer(&stream, expected_pid)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -1452,13 +1483,14 @@ impl GuestFixture {
         })
     }
 
-    fn boot(&self, owner: &NativeOwnerRun, pid: libc::pid_t) -> io::Result<File> {
+    fn boot(&self, socket: &Path, pid: libc::pid_t) -> io::Result<File> {
         use serde_json::json;
 
-        let disk = owner.socket.with_extension("heartbeat");
+        let disk = socket.with_extension("heartbeat");
         let heartbeat = File::create_new(&disk)?;
         heartbeat.set_len(4096)?;
-        owner.api_request(
+        NativeOwnerRun::api_request(
+            socket,
             pid,
             "PUT /boot-source",
             Some(json!({
@@ -1468,13 +1500,15 @@ impl GuestFixture {
             })),
             204,
         )?;
-        owner.api_request(
+        NativeOwnerRun::api_request(
+            socket,
             pid,
             "PUT /machine-config",
             Some(json!({"vcpu_count": 1, "mem_size_mib": 128})),
             204,
         )?;
-        owner.api_request(
+        NativeOwnerRun::api_request(
+            socket,
             pid,
             "PUT /drives/heartbeat",
             Some(json!({
@@ -1486,7 +1520,8 @@ impl GuestFixture {
             })),
             204,
         )?;
-        owner.api_request(
+        NativeOwnerRun::api_request(
+            socket,
             pid,
             "PUT /actions",
             Some(json!({"action_type": "InstanceStart"})),
@@ -1577,8 +1612,8 @@ fn owner_death_isolation(fixture: Option<&GuestFixture>) -> Result<(), Box<dyn s
         let (a_pidfd, a_pid) = a.live_fc_pidfd()?;
         let (b_pidfd, b_pid) = b.live_fc_pidfd()?;
         let guest_disks = if let Some(fixture) = fixture {
-            let a_disk = fixture.boot(&a, a_pid)?;
-            let b_disk = fixture.boot(&b, b_pid)?;
+            let a_disk = fixture.boot(&a.socket, a_pid)?;
+            let b_disk = fixture.boot(&b.socket, b_pid)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             println!(
                 "guest heartbeats before owner death: A={}, B={}",
