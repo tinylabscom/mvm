@@ -63,6 +63,36 @@ pub(crate) mod write_faults {
         RotationDirectorySync,
         RequiredDirectorySync,
         AuditAncestorSync,
+        SegmentCreateDirectorySync,
+    }
+    thread_local! {
+        static SYNCED: std::cell::RefCell<std::collections::HashMap<u64, u64>> = Default::default();
+    }
+    pub(super) fn record_synced(file: &std::fs::File) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        SYNCED.with_borrow_mut(|synced| synced.insert(meta.ino(), meta.len()));
+        Ok(())
+    }
+    pub(super) fn was_synced(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let ino = std::fs::metadata(path).unwrap().ino();
+        SYNCED.with_borrow(|synced| synced.contains_key(&ino))
+    }
+    /// Model a power loss: cut every chain file in `dir` back to what this
+    /// thread last synced of it.
+    pub(super) fn lose_unsynced(dir: &std::path::Path) {
+        use std::os::unix::fs::MetadataExt;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let ino = file.metadata().unwrap().ino();
+            let durable = SYNCED.with_borrow(|synced| synced.get(&ino).copied());
+            file.set_len(durable.unwrap_or(0)).unwrap();
+        }
     }
     thread_local! { static STATE: Cell<Option<(Boundary, bool)>> = const { Cell::new(None) }; }
     pub(crate) struct Guard(Option<(Boundary, bool)>);
@@ -87,6 +117,14 @@ pub(crate) mod write_faults {
             false
         }
     }
+}
+
+/// `sync_data` for a chain segment; tests record what it made durable.
+fn sync_segment(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_data()?;
+    #[cfg(test)]
+    write_faults::record_synced(file)?;
+    Ok(())
 }
 
 /// Chain-signed file signer. Holds an Ed25519 private key, a base
@@ -657,6 +695,34 @@ impl FileAuditSigner {
             .open(path)
             .map_err(|e| AuditError::Io(e.to_string()))?;
 
+        // An empty segment's name may not be durable yet. Sync it before the
+        // first record, so a failure leaves the file empty and a retry syncs.
+        if file
+            .metadata()
+            .map_err(|e| AuditError::Io(e.to_string()))?
+            .len()
+            == 0
+        {
+            #[cfg(test)]
+            if write_faults::take(write_faults::Boundary::SegmentCreateDirectorySync) {
+                return Err(AuditError::Io(
+                    "injected new segment directory sync failure".into(),
+                ));
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|dir| {
+                    dir.sync_all()?;
+                    #[cfg(test)]
+                    write_faults::record_synced(&dir)?;
+                    Ok(())
+                })
+                .map_err(|e| AuditError::Io(format!("syncing {}: {e}", parent.display())))?;
+        }
+
         // One `write_all` of record-plus-terminator, then fsync.
         //
         // `writeln!` goes through `write_fmt`, which issues a syscall per
@@ -706,8 +772,7 @@ impl FileAuditSigner {
                 if write_faults::take(write_faults::Boundary::Sync) {
                     return Err(AuditError::Io("injected audit fsync failure".into()));
                 }
-                file.sync_data()
-                    .map_err(|e| AuditError::Io(e.to_string()))?;
+                sync_segment(&file).map_err(|e| AuditError::Io(e.to_string()))?;
                 self.pending_sync
                     .lock()
                     .expect("pending_sync poisoned")

@@ -369,6 +369,12 @@ standby, or `mode=cold` with a `cold_reason` of `no_standby_ready`, `named`,
 An admission writes its burst of entries and syncs them once before the boot
 proceeds.
 
+Segment names are synced as well as their contents. A new segment file, whether
+the first of a chain or the successor of a rotation, takes no record until the
+audit directory has been synced. A rotation also syncs the segment it seals
+before renaming it, even inside a batch, and syncs the directory again once the
+successor is written. A failed sync fails the append.
+
 For a sealed production or signed-release workload without a serving native
 network endpoint, the host also appends a plan- and epoch-bound
 `audit.journal.ready` record before cold boot or warm activation. On actor
