@@ -28,6 +28,9 @@ use crate::workspace_graph::{
 /// (`nix/packages/mvm-setpriv.nix`).
 pub const SETPRIV_PACKAGE: &str = "mvm-setpriv";
 
+/// Cargo profile selected for static-musl guest executables and Nix setpriv.
+pub(crate) const GUEST_EXECUTABLE_PROFILE: &str = "guest_executable";
+
 /// Fold the identity of every input `package` is compiled from.
 ///
 /// Fails rather than hashing less than it should: a workspace without the
@@ -176,9 +179,12 @@ fn build_settings(
     if package == SETPRIV_PACKAGE {
         let profile = root_manifest
             .get("profile")
-            .and_then(|p| p.get(crate::guest_agent_build::GUEST_EXECUTABLE_PROFILE))
+            .and_then(|p| p.get(GUEST_EXECUTABLE_PROFILE))
             .context("the Nix setpriv recipe selects a missing guest_executable profile")?;
-        settings.push(render_table_entry("profile.guest_executable", profile)?);
+        settings.push(render_table_entry(
+            &format!("profile.{GUEST_EXECUTABLE_PROFILE}"),
+            profile,
+        )?);
     }
     if let Some(patch) = root_manifest.get("patch") {
         settings.push(render_table_entry("patch", patch)?);

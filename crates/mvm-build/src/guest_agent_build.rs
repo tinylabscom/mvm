@@ -75,8 +75,7 @@ pub struct GuestRuntimeBinaryPaths<'a> {
 /// outputs produced through an incompatible build-cache contract.
 const GUEST_SOURCE_CACHE_EPOCH: u32 = 5;
 
-/// Output directory and profile for static-musl guest executables only.
-pub(crate) const GUEST_EXECUTABLE_PROFILE: &str = "guest_executable";
+pub(crate) use crate::source_closure::GUEST_EXECUTABLE_PROFILE;
 
 impl GuestAgentLayout {
     /// `cache_key` names the cache generation: an mvmctl `version` for a
