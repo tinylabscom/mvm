@@ -20,9 +20,6 @@ pub(in crate::commands) enum NetworkAction {
     Create {
         /// Network name (lowercase alphanumeric + hyphens)
         name: String,
-        /// Subnet CIDR (auto-assigned if omitted)
-        #[arg(long)]
-        subnet: Option<String>,
     },
     /// List all dev networks
     List {
@@ -49,7 +46,7 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
     use mvm_core::dev_network::{DevNetwork, network_path, networks_dir, validate_network_name};
 
     match args.action {
-        NetworkAction::Create { name, subnet: _ } => {
+        NetworkAction::Create { name } => {
             validate_network_name(&name)?;
             let dir = networks_dir();
             std::fs::create_dir_all(&dir)?;
@@ -133,6 +130,7 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
             Ok(())
         }
         NetworkAction::Inspect { name, json } => {
+            validate_network_name(&name)?;
             let path = network_path(&name);
             if !std::path::Path::new(&path).exists() {
                 anyhow::bail!("Network {:?} not found", name);
@@ -147,6 +145,7 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
             Ok(())
         }
         NetworkAction::Remove { name } => {
+            validate_network_name(&name)?;
             if name == "default" {
                 anyhow::bail!("Cannot remove the default network");
             }
