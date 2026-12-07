@@ -24,6 +24,8 @@ mod rootfs;
 mod rootfs_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod seal_gate_tests;
+#[cfg(all(test, feature = "test-support"))]
+mod spec_refusal_tests;
 mod state;
 
 pub use rootfs::materialize_image_rootfs;
@@ -992,6 +994,15 @@ fn telemetry_err(e: crate::telemetry::TelemetryReadError) -> MvmError {
     }
 }
 
+/// A machine id becomes a directory name under the mvm home, so refuse one that
+/// could name anything else before building a path from it.
+fn checked_name(id: &MachineId) -> Result<&str> {
+    mvm_core::naming::validate_vm_name(&id.0).map_err(|e| MvmError::InvalidSpec {
+        reason: format!("{e:#}"),
+    })?;
+    Ok(&id.0)
+}
+
 #[async_trait]
 impl MvmClient for LocalBackend {
     async fn backend_capabilities(&self) -> Result<BackendCapabilityReport> {
@@ -1021,7 +1032,7 @@ impl MvmClient for LocalBackend {
     }
 
     async fn telemetry_status(&self, id: &MachineId) -> Result<TelemetryStatus> {
-        let reader = crate::telemetry::LocalTelemetryReader::for_machine(&id.0);
+        let reader = crate::telemetry::LocalTelemetryReader::for_machine(checked_name(id)?);
         if !reader.state_dir_exists() {
             // Defined but never booted is "not provisioned"; unknown is
             // "not found". The inspect path already draws that line.
@@ -1036,7 +1047,7 @@ impl MvmClient for LocalBackend {
         id: &MachineId,
         request: TelemetryReadRequest,
     ) -> Result<TelemetryReadResponse> {
-        let reader = crate::telemetry::LocalTelemetryReader::for_machine(&id.0);
+        let reader = crate::telemetry::LocalTelemetryReader::for_machine(checked_name(id)?);
         if !reader.state_dir_exists() {
             self.inspect_machine(id).await?;
             return Ok(TelemetryReadResponse {
@@ -1181,6 +1192,7 @@ impl MvmClient for LocalBackend {
     }
 
     async fn pause_machine(&self, id: &MachineId, opts: PauseOpts) -> Result<PauseOutcome> {
+        checked_name(id)?;
         let name = &id.0;
         authorize_change(name, Mutation::Pause)?;
         let backend = self.lifecycle_backend_for(name);
@@ -1241,7 +1253,7 @@ impl MvmClient for LocalBackend {
     }
 
     async fn resume_machine(&self, id: &MachineId, opts: ResumeOpts) -> Result<ResumeOutcome> {
-        authorize_change(&id.0, Mutation::Resume)?;
+        authorize_change(checked_name(id)?, Mutation::Resume)?;
         let _barrier = mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()
             .map_err(backend_err)?;
         crate::policy_profiles::coordinator::recover_workload_ledger().map_err(backend_err)?;
@@ -1309,10 +1321,11 @@ impl MvmClient for LocalBackend {
     }
 
     async fn machine_logs(&self, id: &MachineId, opts: LogOpts) -> Result<Vec<u8>> {
+        let name = checked_name(id)?;
         let lines = opts.tail_lines.unwrap_or(200);
         let text = self
             .backend
-            .logs(&VmId(id.0.clone()), lines, false)
+            .logs(&VmId(name.to_owned()), lines, false)
             .map_err(backend_err)?;
         Ok(text.into_bytes())
     }

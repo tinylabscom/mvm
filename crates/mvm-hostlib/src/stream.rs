@@ -1308,6 +1308,55 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_log_stream_releases_it_and_only_it() {
+        let table = StreamTable::new();
+        let source = records(vec![record(0, StreamKind::Stdout, "x")]);
+        let (_, body) = logs_call(&table, &source, LOGS_OPEN, serde_json::json!({"id": "web"}));
+        let log_stream = body["stream"].as_u64().unwrap();
+        let proc_stream = open_on(&table, unused());
+
+        let (status, _) = logs_call(
+            &table,
+            &source,
+            LOGS_CLOSE,
+            serde_json::json!({"stream": proc_stream}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_OK);
+        assert_eq!(
+            table.open_count(),
+            2,
+            "the log family cannot close a process stream"
+        );
+
+        let (status, _) = logs_call(
+            &table,
+            &source,
+            LOGS_CLOSE,
+            serde_json::json!({"stream": log_stream, "extra": 1}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_INVALID_INPUT);
+        assert_eq!(table.open_count(), 2);
+
+        for _ in 0..2 {
+            let (status, body) = logs_call(
+                &table,
+                &source,
+                LOGS_CLOSE,
+                serde_json::json!({"stream": log_stream}),
+            );
+            assert_eq!((status, body), (MVM_HOSTLIB_OK, serde_json::json!({})));
+            assert_eq!(table.open_count(), 1);
+        }
+        let (status, _) = logs_call(
+            &table,
+            &source,
+            LOGS_NEXT,
+            serde_json::json!({"stream": log_stream}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_INVALID_INPUT);
+    }
+
+    #[test]
     fn log_requests_refuse_unknown_fields_and_unknown_channels() {
         let table = StreamTable::new();
         let source = records(Vec::new());

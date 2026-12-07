@@ -1193,6 +1193,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "mvm-guest-agent/extension_dispatch_tests.rs"]
+mod extension_dispatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mvm_agentd::vsock::GuestCapability;
@@ -1203,7 +1207,7 @@ mod tests {
 
     /// Only side effects/OS observations are adapted. Authentication, dispatch,
     /// continuation, response writes and every request gate are production code.
-    struct DispatchEffects {
+    pub(crate) struct DispatchEffects {
         calls: Arc<Mutex<Vec<&'static str>>>,
         activation: Result<(), &'static str>,
         uid: Option<u32>,
@@ -1272,16 +1276,16 @@ mod tests {
         }
     }
 
-    struct DispatchFixture {
-        stream: UnixStream,
-        session: AuthenticatedSession,
+    pub(crate) struct DispatchFixture {
+        pub(crate) stream: UnixStream,
+        pub(crate) session: AuthenticatedSession,
         thread: std::thread::JoinHandle<()>,
         calls: Arc<Mutex<Vec<&'static str>>>,
-        boot: Arc<AgentBootState>,
+        pub(crate) boot: Arc<AgentBootState>,
     }
 
     impl DispatchFixture {
-        fn start(profile: AgentProfile, effects: DispatchEffects) -> Self {
+        pub(crate) fn start(profile: AgentProfile, effects: DispatchEffects) -> Self {
             let (mut stream, guest) = UnixStream::pair().unwrap();
             for socket in [&stream, &guest] {
                 socket
@@ -1331,12 +1335,12 @@ mod tests {
             }
         }
 
-        fn call(&mut self, request: &GuestRequest) -> GuestResponse {
+        pub(crate) fn call(&mut self, request: &GuestRequest) -> GuestResponse {
             self.session.write(&mut self.stream, request).unwrap();
             self.session.read(&mut self.stream).unwrap()
         }
 
-        fn finish(self) -> Vec<&'static str> {
+        pub(crate) fn finish(self) -> Vec<&'static str> {
             match self.stream.shutdown(std::net::Shutdown::Both) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
@@ -1347,7 +1351,7 @@ mod tests {
         }
     }
 
-    fn dispatch_effects() -> DispatchEffects {
+    pub(crate) fn dispatch_effects() -> DispatchEffects {
         DispatchEffects {
             calls: Arc::new(Mutex::new(vec![])),
             activation: Ok(()),
@@ -1356,7 +1360,7 @@ mod tests {
         }
     }
 
-    fn dispatch_activation() -> GuestRequest {
+    pub(crate) fn dispatch_activation() -> GuestRequest {
         GuestRequest::ActivateEnvironment(mvm_agentd::vsock::ActivateEnvironment {
             rootfs: mvm_agentd::vsock::RootfsConfig {
                 data_dev: "/dev/vda".into(),
