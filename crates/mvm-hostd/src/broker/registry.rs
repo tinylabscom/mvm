@@ -343,12 +343,18 @@ impl Registry {
         payload: serde_json::Value,
     ) -> ServiceDispatchResult {
         if self.capability_only_services.contains(service) {
+            self.audit
+                .record_unserved(service, verb, CapabilityFailureCode::AdmissionDenied)
+                .await;
             return Err(ServiceError::new(
                 ServiceErrorCode::CapabilityDenied,
                 "this service requires an admitted typed capability invocation",
             ));
         }
         let Some(handler) = self.handlers.get(service) else {
+            self.audit
+                .record_unserved(service, verb, CapabilityFailureCode::NotRegistered)
+                .await;
             return Err(self.teaching_refusal(
                 ServiceErrorCode::NotBound,
                 &service.to_string(),
@@ -375,11 +381,18 @@ impl Registry {
     ) -> ServiceDispatchResult {
         let capability = match CapabilityId::new(service.clone(), verb.to_string()) {
             Ok(capability) => capability,
-            Err(_) => return Err(capability_error(CapabilityFailureCode::ProtocolMismatch)),
+            Err(_) => {
+                let code = CapabilityFailureCode::ProtocolMismatch;
+                self.audit.record_unserved(service, verb, code).await;
+                return Err(capability_error(code));
+            }
         };
         // Both misses below are surface-discovery failures rather than
         // malformed requests, so they teach: see `teaching_refusal`.
         let Some(registration) = self.capabilities.get(&capability) else {
+            self.audit
+                .record_unserved(service, verb, CapabilityFailureCode::NotRegistered)
+                .await;
             return Err(self.teaching_refusal(
                 ServiceErrorCode::NotBound,
                 &capability.to_string(),
@@ -815,6 +828,7 @@ mod tests {
             match entry {
                 CapabilityAuditEntry::Event { event, .. } => events.push(event.clone()),
                 CapabilityAuditEntry::Registration(staged) => events.extend(staged.iter().cloned()),
+                CapabilityAuditEntry::Unserved { .. } => {}
             }
             Box::pin(async { Ok(()) })
         }
@@ -1489,6 +1503,7 @@ mod tests {
                     .expect("kind")
                     .to_string(),
                 CapabilityAuditEntry::Registration(_) => "registration".to_string(),
+                CapabilityAuditEntry::Unserved { .. } => "refused".to_string(),
             };
             let fails = kind == self.fails;
             Box::pin(async move {
@@ -1612,7 +1627,8 @@ mod tests {
                     CapabilityAuditEntry::Event { event, suppressed } => {
                         Some((event.clone(), *suppressed))
                     }
-                    CapabilityAuditEntry::Registration(_) => None,
+                    CapabilityAuditEntry::Registration(_)
+                    | CapabilityAuditEntry::Unserved { .. } => None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1716,6 +1732,86 @@ mod tests {
             (invoked as f64) <= allowed,
             "{invoked} invocations went through a budget of {allowed}"
         );
+    }
+
+    #[tokio::test]
+    async fn refusals_of_unserved_names_are_recorded_at_a_bounded_rate_without_the_names() {
+        use crate::audit::refusal::{MAX_TRACKED_REFUSAL_KINDS, REFUSAL_AUDIT_INTERVAL};
+
+        let log = EntryLog::default();
+        let clock = Arc::new(StepClock(Mutex::new(
+            mvm_contract::timestamp::UtcTimestamp::from_unix(1_800_000_000, 0).unwrap(),
+        )));
+        let mut registry = Registry::with_sink(Arc::new(log.clone()), clock.clone());
+        registry.register(Arc::new(EchoHandler));
+        registry.require_capability(descriptor().id.service);
+        let written = || log.0.lock().expect("entry log").len();
+
+        let unbound = ServiceId::parse("host.guest-chosen-text.v1").unwrap();
+        let untyped = |service: ServiceId, verb: &'static str| {
+            let registry = &registry;
+            async move {
+                registry
+                    .dispatch(&ctx(), &service, verb, serde_json::json!({}))
+                    .await
+                    .expect_err("refused")
+            }
+        };
+        let typed = |verb: &'static str| {
+            let registry = &registry;
+            async move {
+                let invocation = CapabilityInvocation::from_payload(
+                    descriptor().binding(),
+                    AgentRequestId::parse("unregistered").expect("request id"),
+                    &serde_json::json!({}),
+                )
+                .expect("invocation");
+                registry
+                    .dispatch_capability(
+                        &ctx(),
+                        &descriptor().id.service,
+                        verb,
+                        &invocation,
+                        serde_json::json!({}),
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .expect_err("refused")
+            }
+        };
+
+        // An unbound service, an untyped call to a typed-only service, an
+        // unregistered capability and a verb that names none: one entry each,
+        // however often each repeats.
+        for _ in 0..50 {
+            untyped(unbound.clone(), "get").await;
+            untyped(descriptor().id.service, "echo").await;
+            typed("never-registered").await;
+            typed("Not A Verb").await;
+        }
+        assert_eq!(written(), 4);
+        let text = format!("{:?}", log.0.lock().expect("entry log"));
+        for name in ["guest-chosen-text", "never-registered", "Not A Verb"] {
+            assert!(!text.contains(name), "{text}");
+        }
+
+        // Names are the guest's to choose; choosing new ones cannot buy more
+        // than the throttle's fixed number of entries per interval.
+        for n in 0..100 {
+            let service = ServiceId::parse(format!("host.n{n}.v1")).unwrap();
+            untyped(service, "get").await;
+        }
+        assert_eq!(written(), MAX_TRACKED_REFUSAL_KINDS + 1);
+
+        {
+            let mut now = clock.0.lock().expect("clock");
+            *now = now.checked_add(REFUSAL_AUDIT_INTERVAL).unwrap();
+        }
+        untyped(unbound, "get").await;
+        assert!(matches!(
+            log.0.lock().expect("entry log").last(),
+            Some(CapabilityAuditEntry::Unserved { suppressed: 49, .. })
+        ));
     }
 
     #[tokio::test]

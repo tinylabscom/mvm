@@ -7,8 +7,9 @@
 //! `capability.registration` entry, so a launch pays one fsync for them.
 //! Each admitted call writes `capability.invoked` before its handler runs and
 //! `capability.completed` before its output is returned. Refusals, failures,
-//! timeouts and cancellations go through a [`RecordThrottle`], and every
-//! typed call first takes a token from a per-registration budget, so a guest
+//! timeouts and cancellations go through a [`RecordThrottle`]. So do refusals
+//! of a name nothing serves, typed or not, which carry only its digest. Every
+//! typed call to a registered capability first takes a token from a per-registration budget, so a guest
 //! cannot turn the chain into an fsync loop.
 
 use std::future::Future;
@@ -16,8 +17,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mvm_contract::protocol::agent_capability::{
-    CapabilityAuditEvent, CapabilityFailureCode, CapabilityId,
+    CapabilityAuditEvent, CapabilityFailureCode, CapabilityId, payload_digest,
 };
+use mvm_core::protocol::broker::ServiceId;
 use mvm_core::util::time::Clock;
 
 use crate::audit::audit_client::{AuditClient, BLOCKING_APPEND_DEADLINE, block_on_bounded};
@@ -38,6 +40,13 @@ pub enum CapabilityAuditEntry {
     /// throttle left out since the last one written.
     Event {
         event: CapabilityAuditEvent,
+        suppressed: u64,
+    },
+    /// A call refused because nothing serves it. The service and verb are the
+    /// guest's own text, so only their digest is recorded.
+    Unserved {
+        name_digest: [u8; 32],
+        code: CapabilityFailureCode,
         suppressed: u64,
     },
     /// Every admission and registration of one registry, written once.
@@ -148,6 +157,23 @@ fn entry_fields(
                 .map_or_else(|| name.clone(), str::to_string);
             Ok((fields, name, correlation))
         }
+        CapabilityAuditEntry::Unserved {
+            name_digest,
+            code,
+            suppressed,
+        } => {
+            let name = "capability.refused".to_string();
+            let mut fields = serde_json::json!({
+                "event": name,
+                "kind": "refused",
+                "name_digest": name_digest,
+                "code": code,
+            });
+            if *suppressed > 0 {
+                fields["suppressed"] = (*suppressed).into();
+            }
+            Ok((fields, name.clone(), name))
+        }
         CapabilityAuditEntry::Registration(events) => {
             let name = "capability.registration".to_string();
             let fields = serde_json::json!({ "event": name, "events": events });
@@ -172,12 +198,15 @@ impl CapabilityAuditSink for NoopCapabilityAuditSink {
 /// What the throttle tells apart: the capability, the event kind, the code.
 type ThrottleKey = (CapabilityId, &'static str, Option<CapabilityFailureCode>);
 
-/// One registry's sink, with the staged registration entry, the throttle for
+/// One registry's sink, with the staged registration entry, the throttles for
 /// refusal-like events and the per-registration call budget.
 pub(super) struct CapabilityAudit {
     sink: Arc<dyn CapabilityAuditSink>,
     staged: Vec<CapabilityAuditEvent>,
     throttle: RecordThrottle<ThrottleKey>,
+    /// Apart from `throttle`, so guest-chosen names cannot crowd out the
+    /// admitted capabilities' own entries.
+    unserved: RecordThrottle<(CapabilityFailureCode, [u8; 32])>,
     budget: std::sync::Mutex<TokenBucket>,
 }
 
@@ -186,7 +215,8 @@ impl CapabilityAudit {
         Self {
             sink,
             staged: Vec::new(),
-            throttle: RecordThrottle::new(clock),
+            throttle: RecordThrottle::new(Arc::clone(&clock)),
+            unserved: RecordThrottle::new(clock),
             budget: std::sync::Mutex::new(TokenBucket::new(CAPABILITY_CALLS_PER_SEC)),
         }
     }
@@ -235,6 +265,28 @@ impl CapabilityAudit {
             tracing::warn!(error = %format!("{error:#}"), "capability audit event not recorded");
         }
         result
+    }
+
+    /// Record a refusal of a call nothing serves, at the throttle's rate.
+    pub(super) async fn record_unserved(
+        &self,
+        service: &ServiceId,
+        verb: &str,
+        code: CapabilityFailureCode,
+    ) {
+        let name_digest = payload_digest(&serde_json::json!([service.as_str(), verb]));
+        let Some(admitted) = self.unserved.admit((code, name_digest)) else {
+            return;
+        };
+        let entry = CapabilityAuditEntry::Unserved {
+            name_digest,
+            code,
+            suppressed: admitted.suppressed,
+        };
+        if let Err(error) = self.sink.record(&entry).await {
+            self.unserved.failed(admitted);
+            tracing::warn!(error = %format!("{error:#}"), "refused call not recorded");
+        }
     }
 
     /// Record the event of a call that is already refused or failed, at the
