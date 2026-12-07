@@ -3097,7 +3097,7 @@ impl Spawned {
     }
 
     fn idle_as(program: &Path) -> Self {
-        Self(Some(Command::new(program).args(IDLE_ARGS).spawn().unwrap()))
+        Self(Some(spawn_idler(program)))
     }
 
     fn pid(&self) -> u32 {
@@ -3128,11 +3128,19 @@ fn sleep_binary() -> PathBuf {
 
 /// Arguments that make a copied shell idle until signalled.
 #[cfg(not(target_os = "macos"))]
-const IDLE_ARGS: [&str; 2] = ["-c", "while :; do sleep 1; done"];
+const IDLE_ARGS: [&str; 2] = ["-c", "read -r idle"];
 /// macOS ships a plain `sleep`, and its shell reports its path as `/bin/bash`
 /// whatever the copy is named, so the copy there is `sleep` itself.
 #[cfg(target_os = "macos")]
 const IDLE_ARGS: [&str; 1] = ["60"];
+
+fn spawn_idler(program: &Path) -> Child {
+    Command::new(program)
+        .args(IDLE_ARGS)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
 
 /// A copy of the shell at `path`, runnable under its new name. Not `sleep`:
 /// where coreutils is a multicall binary a renamed copy dispatches on its own
@@ -3573,12 +3581,15 @@ fn uninstall_sh_stops_an_installed_daemon_before_removing_the_install() {
     let (host, _stop) = installed_host();
     let daemon_bin = host.current_target().join("mvm-host-agent");
     copy_idler_to(&daemon_bin);
-    let mut daemon = Command::new(&daemon_bin).args(IDLE_ARGS).spawn().unwrap();
+    let mut daemon = spawn_idler(&daemon_bin);
     assert!(
         daemon.try_wait().unwrap().is_none(),
         "the stand-in daemon must be running before the uninstall"
     );
     let pid = daemon.id();
+    // Child::wait closes its stdin. Keep the writer here so the shell
+    // cannot exit on EOF before the uninstaller signals it.
+    let _idle_input = daemon.stdin.take().unwrap();
     // Reap the daemon the moment it exits, as init would for a real detached
     // daemon; an unreaped zombie still answers kill(pid, 0) on Linux.
     let reaper = thread::spawn(move || daemon.wait().unwrap());

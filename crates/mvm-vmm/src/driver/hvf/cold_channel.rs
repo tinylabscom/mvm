@@ -321,8 +321,8 @@ impl ColdHvfBootFailure {
     #[cfg(all(feature = "test-support", unix))]
     #[doc(hidden)]
     pub fn uncertain_test_fixture() -> Self {
-        let child = mvm_core::env_hygiene::helper_command("sh")
-            .args(["-c", "while :; do sleep 60; done"])
+        let child = mvm_core::env_hygiene::helper_command("sleep")
+            .arg("60")
             .spawn()
             .expect("spawn synthetic uncertain native child");
         Self {

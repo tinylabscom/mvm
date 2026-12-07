@@ -2844,12 +2844,9 @@ mod tests {
     /// Firecracker that took over a dead child's pid would be.
     #[cfg(all(test, target_os = "linux"))]
     fn another_vms_firecracker(dir: &Path) -> std::process::Child {
-        // Its own `sleep` outlives a kill of the shell; with no inherited
-        // output it holds nothing of the test runner's open.
         let socket = dir.join("other").join("fc.socket");
         let child = crate::fc::stand_in::spawn(
             dir,
-            "sleep 60; :",
             &[
                 "firecracker".as_ref(),
                 "--api-sock".as_ref(),

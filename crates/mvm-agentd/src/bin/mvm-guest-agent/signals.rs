@@ -563,7 +563,7 @@ mod tests {
         // configured grace deadline so a buggy `before_stop.sh`
         // can't wedge teardown.
         let tmp = tempfile::tempdir().expect("tempdir");
-        let script = write_hook_script(tmp.path(), "slow.sh", "#!/bin/sh\nsleep 5\n");
+        let script = write_hook_script(tmp.path(), "slow.sh", "#!/bin/sh\nexec sleep 5\n");
         let err = lifecycle_hooks::run_shutdown_hook(
             &script,
             Duration::from_millis(200),

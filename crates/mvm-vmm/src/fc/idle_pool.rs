@@ -1409,15 +1409,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    /// A child standing in for a pool process: `sh -c 'sleep 30'` in its own
-    /// session, its argv naming `entry` the way a reaper's does.
+    /// A stand-in reaper whose argv names `entry`, in its own session.
+    /// The shell blocks on its stdin without spawning a grandchild.
     fn session_child(entry: &Path) -> std::process::Child {
         // Another test may have emptied the process-wide PATH; taking the env lock keeps
         // this spawn out of that window.
         let _env = mvm_core::util::test_env::TestEnv::new();
         let child = std::process::Command::new("setsid")
-            .args(["sh", "-c", "sleep 30", "mvm-fc-idle-reaper"])
+            .args(["sh", "-c", "read -r idle", "mvm-fc-idle-reaper"])
             .arg(entry)
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn a stand-in process");
         wait_until_exec(&child, entry);
@@ -1960,12 +1961,12 @@ mod tests {
         )
     }
 
-    /// A looping stand-in Firecracker with `args`, then `socket`, after `-c`.
+    /// A blocking stand-in Firecracker with `args`, then `socket`, after `-c`.
     #[cfg(target_os = "linux")]
     fn named_firecracker(bin_dir: &Path, args: &[&str], socket: &Path) -> std::process::Child {
         let mut argv: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
         argv.push(socket.as_os_str());
-        let child = super::super::stand_in::spawn(bin_dir, "while :; do sleep 1; done", &argv);
+        let child = super::super::stand_in::spawn(bin_dir, &argv);
         wait_until_exec(&child, socket);
         child
     }
