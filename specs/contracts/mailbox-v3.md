@@ -896,7 +896,7 @@ both.
   has role active, the new epoch and the same enrollment digest and keys, and the
   guest refuses a permit whose epoch it has not been told. An epoch is promoted
   once: a repeated confirmation changes nothing, and does not move the active
-  boot.
+  boot. A boot whose end is recorded can neither enroll nor be promoted.
 - Takeover: the old VM is destroyed and confirmed gone, or its isolation proven
   as ADR-064 section 5 allows (across hosts, its lease has lapsed), the gate
   moves the epoch, the old permits die, then the promoted copy may receive
