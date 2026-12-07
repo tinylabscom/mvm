@@ -130,8 +130,9 @@ pub use start::{
     start_entrypoint, start_fs_quick_fork, start_owned_entrypoint, start_persistent,
 };
 pub(crate) use start::{
-    LaunchSource, admit_synthesized_with_verified_release, prepare_launch,
-    start_admitted_with_verified_release, start_operator_trial_with_verified_release,
+    LaunchSource, admit_synthesized_recording, admit_synthesized_with_verified_release,
+    prepare_launch, start_admitted_with_verified_release,
+    start_operator_trial_with_verified_release,
 };
 pub use topology_binding::{
     CORE_PLACEMENT_STAGE, LIVENESS_OWNER_STAGE, TOPOLOGY_BINDING_STAGE, topology_refusal_reason,
@@ -198,15 +199,19 @@ impl AdmittedPlan {
     }
 
     /// Settle the hold of a launch that is over. A machine that may still run
-    /// stays counted, and so does a hold the ledger cannot settle.
-    fn settle_ended_launch(&self, vm_name: &str) {
-        if let Err(error) = self.settle_failed_host_budget_launch(vm_name) {
-            tracing::warn!(vm = %vm_name, %error, "ended launch's host hold not settled; it stays counted");
-        }
+    /// stays counted, and so does a hold the ledger cannot settle. `true` when
+    /// the settlement confirmed the machine is gone.
+    fn settle_ended_launch(&self, vm_name: &str) -> bool {
+        self.settle_failed_host_budget_launch(vm_name)
+            .unwrap_or_else(|error| {
+                tracing::warn!(vm = %vm_name, %error, "ended launch's host hold not settled; it stays counted");
+                false
+            })
     }
 
     /// Settle the host hold after this admission's launch of `vm_name` failed.
-    pub fn settle_failed_host_budget_launch(&self, vm_name: &str) -> Result<()> {
+    /// See [`crate::admission_budget::HostBudgetPermit::settle_failed_launch`].
+    pub fn settle_failed_host_budget_launch(&self, vm_name: &str) -> Result<bool> {
         self.host_budget.settle_failed_launch(vm_name)
     }
 

@@ -736,6 +736,7 @@ fn resume_record(
     args: &ResumeArgs,
 ) -> Result<ResumeOutcome> {
     let inputs = ResumeInputs::parse(sessions, args)?;
+    let emitter = host_audit_emitter()?;
     // The nonce ledger is per-invocation, so it refuses a replay within one
     // command and not across two. That is the same posture every other CLI
     // admission path runs under.
@@ -743,6 +744,7 @@ fn resume_record(
         sessions,
         checkpoints,
         &inputs.request(),
+        Some(&emitter),
         &SystemClock,
         &InMemoryNonceLedger::new(),
     )
@@ -1416,6 +1418,7 @@ mod tests {
         ResumeArgs {
             boot: true,
             backend: "mock".to_string(),
+            image_sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(SEEDED_ROOTFS)),
             kernel: Some(kernel.to_path_buf()),
             ..resume_args(session_id)
         }
@@ -1470,6 +1473,10 @@ mod tests {
         .unwrap();
     }
 
+    /// The rootfs bytes of the seeded resume point.
+    #[cfg(feature = "test-support")]
+    const SEEDED_ROOTFS: &[u8] = b"fake-ext4-bytes";
+
     #[cfg(feature = "test-support")]
     fn seed_resume_checkpoint(
         store: &CheckpointStore,
@@ -1479,7 +1486,7 @@ mod tests {
         use mvm_runtime::checkpoint::{CaptureFsQuickParams, capture_fs_quick};
 
         let rootfs = dir.join("rootfs.ext4");
-        std::fs::write(&rootfs, b"fake-ext4-bytes").unwrap();
+        std::fs::write(&rootfs, SEEDED_ROOTFS).unwrap();
         capture_fs_quick(
             store,
             CaptureFsQuickParams {

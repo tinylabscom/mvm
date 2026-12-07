@@ -96,7 +96,7 @@ The three honesty levels (R2):
 
 | ID | Level | Statement | Witnesses |
 | --- | --- | --- | --- |
-| `MVM-SEC-12` | `build` | Every host-side service binding is plan-gated and audited | `fn:unbound_service_returns_not_bound`, `fn:a_policy_refusal_is_audited_without_the_argument_value`, `fn:service_call_rejects_unknown_envelope_fields` |
+| `MVM-SEC-12` | `build` | Every host-side service binding is plan-gated; typed capability calls are audited | `fn:unbound_service_returns_not_bound`, `fn:a_policy_refusal_is_audited_without_the_argument_value`, `fn:service_call_rejects_unknown_envelope_fields` |
 
 ## host_shares
 

@@ -172,18 +172,7 @@ impl super::AuditContinuation {
     }
 }
 
-pub(crate) fn seal_recorded_failure(emitter: &AuditEmitter, plan: &ExecutionPlan) {
-    if let Err(error) = emitter.seal_session(plan, mvm_hostd::audit::session::SealReason::Failed) {
-        crate::launch::record_unsealed_end(
-            Some((emitter, plan)),
-            crate::launch::UnsealedEnd::new(
-                &plan.workload.0,
-                crate::launch::UnsealedReason::SealFailed,
-            )
-            .error(format!("{error:#}")),
-        );
-    }
-}
+pub(crate) use mvm_hostd::audit::unsealed::seal_failed_session as seal_recorded_failure;
 
 fn emit_failure(emitter: &AuditEmitter, plan: &ExecutionPlan, class: &str, err: &anyhow::Error) {
     // The fixed reason only; the error itself reaches the operator.

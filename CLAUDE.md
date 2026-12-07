@@ -75,7 +75,7 @@ claims" and §"Appendix: Claim implementation notes". Eighteen numbered claims
 | 9 | Every published bundle is content-addressed, key_id-pinned, re-verified at fetch and admit |
 | 10 | No untrusted workload reaches the network unless policy admits it |
 | 11 | Application-dependency volumes are CVE-scanned and SBOM-enumerated when sealed |
-| 12 | Every broker service is bound to a signed plan binding, enforced and audited |
+| 12 | Every broker service is bound to a signed plan binding and enforced; typed capability calls are audited |
 | 13 | The managed substitution path hands the guest placeholders, never raw secrets |
 | 14 | Every OCI image admission records provenance in the audit log |
 | 15 | A sealed production microVM has no shell, no DevOnly verbs, no PTY |

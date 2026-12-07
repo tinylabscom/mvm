@@ -269,7 +269,9 @@ New definitions are scaffolded with both codes, 10 a minute, 5 minutes and 7
 days. A plan with an `ask` it cannot send is refused. A plan declaring `task` is
 refused without a supervisor, without `egress`, or with an allowed destination
 the endpoint cannot hold to method and path; such a destination with no rules
-gets writes that ask.
+gets writes that ask. The sandbox supervisor's capability must allow a
+handling time per attempt no shorter than the approval expiry; a plan whose
+supervisor capability allows less is refused.
 
 ## Devices and owner recovery
 

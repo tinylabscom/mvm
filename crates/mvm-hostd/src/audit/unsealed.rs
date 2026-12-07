@@ -54,6 +54,18 @@ impl<'a> UnsealedEnd<'a> {
     }
 }
 
+/// Seal the session of a launch that failed with nothing left running, or record
+/// why it stays unsealed.
+pub fn seal_failed_session(emitter: &AuditEmitter, plan: &ExecutionPlan) {
+    if let Err(error) = emitter.seal_session(plan, crate::audit::session::SealReason::Failed) {
+        record_unsealed_end(
+            Some((emitter, plan)),
+            UnsealedEnd::new(&plan.workload.0, UnsealedReason::SealFailed)
+                .error(format!("{error:#}")),
+        );
+    }
+}
+
 /// Put on the record why a session that ended was not sealed, so its end never
 /// goes unrecorded. With an admitted plan the record is a chain-signed
 /// `plan.teardown_failed` bound to the session; with no plan, or a chain that
