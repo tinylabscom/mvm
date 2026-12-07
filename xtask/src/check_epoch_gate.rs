@@ -94,6 +94,12 @@ const AGREEMENT: &[Entry] = &[
         "a grant's minimum is not above its maximum",
     ),
     (
+        "crates/mvm-contract/src/protocol/mailbox/v3/policy.rs",
+        "check",
+        1,
+        "a capability's minimum epoch is not above its maximum",
+    ),
+    (
         "crates/mvm-contract/src/protocol/mailbox.rs",
         "check_scope",
         2,

@@ -496,8 +496,9 @@ lists for it (or the standby role of a listed active principal when none was
 enrolled at acceptance; "listed" here means listed by the core), from the core's sender or the plan's keeper, for a current
 key in the directory (or, for a keeper or investigator reader, the plan's key
 for it), on an
-unfinished message. This holds whoever signed the lock: a retiring key gets no
-new lock. Principal and role must both match, for a permit's caller readers too. Locks are identified by
+unfinished message. This holds whoever signed the lock, and for the sender's
+own locks at submission: a retiring key gets no new lock, including one the
+directory lists as retiring under any role of that principal. Principal and role must both match, for a permit's caller readers too. Locks are identified by
 (principal, reader key identifier): a lock is never replaced while its key is in
 the directory, so a promoted standby keeps the lock it was given even though its
 directory role is now active and a new standby is added. Only locks for retired
@@ -725,7 +726,7 @@ ciphertext length equals the padded size plus the tag; a result part carries no 
 and core digest, all locks before the next check; every lock names a listed
 principal (else an unlisted reader) in a listed role (else an unlisted role),
 each lock for both before the next lock, with lock-list order part of the full
-decode; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
+decode; every lock's key is one a new lock may use; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
 destination derives from the plan, the standby rule and the investigator list;
 body commitment equals the digest of the submitted nonce, ciphertext and key commitment.
 Only an envelope passing all

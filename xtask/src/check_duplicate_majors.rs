@@ -49,6 +49,10 @@ const ALLOWLIST: &[&str] = &[
     // wasmparser 0.244, object and aya-obj use hashbrown 0.15, gimli 0.16 and
     // indexmap 0.17; their requirements have no feature-only unification.
     "hashbrown",
+    // The 0.1 side is hashbrown 0.15's hasher (aya-obj, Linux); serde_json
+    // requires 0.2 for `preserve_order` from the release that fixes its
+    // RawValue advisories.
+    "foldhash",
     // nom 8 is pulled only by the cargo-fuzz tooling in the fuzz member crates.
     // nom 7 used to enter behind rcgen's `x509-parser` feature; dropping that
     // feature took the whole ASN.1 stack with it, so the shipped closure now

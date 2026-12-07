@@ -395,6 +395,13 @@ jobs:
                      .githooks/pre-commit \
                      .githooks/pre-commit.test.sh
 
+      - name: V3 mailbox second implementation against the vectors
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        # Decodes, re-encodes, digests and strictly verifies every vector with
+        # code written from the spec alone; exits non-zero on any mismatch.
+        run: python3 -I crates/mvm-contract/tests/second_impl/mailbox_v3.py crates/mvm-contract/tests/fixtures/mailbox_v3
+
       - name: Release-asset verifier gate tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"

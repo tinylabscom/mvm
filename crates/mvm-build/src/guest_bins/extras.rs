@@ -2,7 +2,7 @@
 //! not carry: `mvm-setpriv`, the initramfs agent, and the guest shared objects
 //! for both libcs.
 //!
-//! Each is one `cargo zigbuild` through the same pinned toolchain, target dir
+//! Each is one pinned Cargo invocation through the same toolchain, target dir
 //! and locks as [`crate::guest_agent_build`], with the flags the image recipes
 //! build it with. Every crate gets its own invocation, so no artifact inherits a
 //! feature or profile another one asked for.
@@ -43,7 +43,7 @@ const SIZE_PROFILE: [(&str, &str); 3] = [
     ("CARGO_PROFILE_RELEASE_STRIP", "symbols"),
 ];
 
-/// One `cargo zigbuild` and the single archive member it produces.
+/// One guest Cargo invocation and the single archive member it produces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExtraBuild {
     /// The member the output becomes.
@@ -63,7 +63,15 @@ pub(crate) struct ExtraBuild {
 impl ExtraBuild {
     pub(crate) fn args(&self) -> Vec<String> {
         let mut args = vec![
-            "zigbuild".to_string(),
+            if matches!(
+                &self.member,
+                GuestBinsMember::Executable { .. } | GuestBinsMember::InitramfsAgent { .. }
+            ) {
+                "build"
+            } else {
+                "zigbuild"
+            }
+            .to_string(),
             "--release".to_string(),
             "--target".to_string(),
             self.target.clone(),
@@ -337,9 +345,9 @@ pub fn resolve_or_build_guest_extras(
     guest_agent_build::ensure_rust_targets(&spec, &targets)?;
     // Several builds write the same output name (the agent) into one target
     // directory, so the lock is held from each build through its copy out.
-    let zigbuild_lock = guest_agent_build::acquire_guest_zigbuild_lock(&spec.target_dir)?;
+    let build_lock = guest_agent_build::acquire_guest_zigbuild_lock(&spec.target_dir)?;
     for build in &builds {
-        guest_agent_build::run_zigbuild(&zigbuild_lock, &spec, &build.args(), &build.env)?;
+        guest_agent_build::run_guest_cargo(&build_lock, &spec, &build.args(), &build.env)?;
         install_checked(build, &spec.target_dir, &layout.path_of(&build.member))?;
     }
     layout
@@ -521,12 +529,30 @@ mod tests {
     #[test]
     fn setpriv_is_its_own_static_package_build() {
         let setpriv = by_path(GuestArch::Aarch64, "aarch64/bin/mvm-setpriv");
+        assert_eq!(setpriv.args()[0], "build");
         assert_eq!(setpriv.target, "aarch64-unknown-linux-musl");
         assert_eq!(
             setpriv.selection,
             ["-p", "mvm-setpriv", "--bin", "mvm-setpriv"]
         );
         assert!(setpriv.env.is_empty());
+    }
+
+    #[test]
+    fn only_static_executables_use_plain_cargo_on_both_architectures() {
+        for arch in [GuestArch::Aarch64, GuestArch::X86_64] {
+            for build in extra_builds(arch).unwrap() {
+                let expected = if matches!(
+                    &build.member,
+                    GuestBinsMember::Executable { .. } | GuestBinsMember::InitramfsAgent { .. }
+                ) {
+                    "build"
+                } else {
+                    "zigbuild"
+                };
+                assert_eq!(build.args()[0], expected, "{}", build.member.path());
+            }
+        }
     }
 
     #[test]

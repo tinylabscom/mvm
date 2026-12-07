@@ -48,9 +48,9 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      # The guest artifacts are cross-compiled with cargo-zigbuild under the
-      # pinned toolchain, for the musl and glibc targets of both arches; this
-      # action installs zig, cargo-zigbuild and all four targets.
+      # Static musl executables use pinned Cargo and rust-lld; shared objects
+      # still use cargo-zigbuild. Install Zig and all four Rust targets for the
+      # complete two-architecture archive.
       - uses: ./.github/actions/install-zigbuild
 
       # Manual rehearsals only: when release.yml calls this workflow for a tag
