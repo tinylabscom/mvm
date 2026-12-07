@@ -10,7 +10,13 @@ use mvm_core::audit_sink::{AuditContext, AuditHealth, AuditSink};
 use mvm_core::private_fs::{OpenOptionsModeExt as _, PRIVATE_FILE_MODE};
 use serde::Serialize;
 
-use super::audit_recorder::{EventCategory, Recorder};
+use super::audit_recorder::{EventCategory, Recorder, RecorderError};
+use super::signer::AuditError;
+
+enum FailureKind {
+    JournalAppend,
+    Other,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
@@ -143,8 +149,12 @@ impl BoundRecorder {
         &self,
         mut state: std::sync::MutexGuard<'_, AuditHealth>,
         error: io::Error,
+        kind: FailureKind,
     ) -> io::Error {
-        state.record_failure();
+        match kind {
+            FailureKind::JournalAppend => state.record_failure(),
+            FailureKind::Other => state.record_incomplete(),
+        }
         if let Err(health_error) = self.persist(&state) {
             tracing::error!(
                 binding = ?self.binding,
@@ -243,22 +253,30 @@ fn category(event: &str) -> io::Result<EventCategory> {
 impl AuditSink for BoundRecorder {
     fn record(&self, event: &str, labels: BTreeMap<String, String>) -> io::Result<()> {
         let mut state = self.state.lock().expect("bound audit state poisoned");
-        let result = category(event).and_then(|category| {
-            self.runtime
-                .block_on(self.recorder.record_audit_context_direct(
-                    &self.context,
-                    category,
-                    event,
-                    labels,
-                ))
-                .map_err(io::Error::other)
-        });
-        match result {
+        let category = match category(event) {
+            Ok(category) => category,
+            Err(error) => return Err(self.failed(state, error, FailureKind::Other)),
+        };
+        match self
+            .runtime
+            .block_on(self.recorder.record_audit_context_direct(
+                &self.context,
+                category,
+                event,
+                labels,
+            )) {
             Ok(()) => {
                 state.record_success();
                 Ok(())
             }
-            Err(error) => Err(self.failed(state, error)),
+            Err(error) => {
+                let kind = if matches!(error, RecorderError::Signer(AuditError::Io(_))) {
+                    FailureKind::JournalAppend
+                } else {
+                    FailureKind::Other
+                };
+                Err(self.failed(state, io::Error::other(error), kind))
+            }
         }
     }
 
@@ -273,7 +291,7 @@ impl AuditSink for BoundRecorder {
         let state = self.state.lock().expect("bound audit state poisoned");
         match self.persist(&state) {
             Ok(()) => Ok(()),
-            Err(error) => Err(self.failed(state, error)),
+            Err(error) => Err(self.failed(state, error, FailureKind::Other)),
         }
     }
 }

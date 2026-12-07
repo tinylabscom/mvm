@@ -70,6 +70,7 @@ impl OwnedClientBoot {
                 &mut resources.admission.admitted,
                 &mut resources.config,
                 resources.verified_runtime.as_deref(),
+                Some(&resources.admission.emitter),
                 &mut resources.built_runtime,
                 &mut group.runtime,
             )
