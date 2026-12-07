@@ -436,6 +436,41 @@ fn an_hvf_runner_reaches_the_launch_checks_instead_of_a_blanket_refusal() {
     }
 }
 
+/// A launch path that never retired a dead fork's mark must not boot under it:
+/// reconcile would later stop the new machine.
+#[test]
+fn a_state_dir_still_marked_by_a_fork_is_not_booted_over() {
+    let _guard = crate::base::runtime_meta::HOME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_env, _home) = isolated_runtime_home();
+    let runner = WorkloadRunner::new(
+        MockDriver::default(),
+        RecordingSpawner::new("/run/ep.sock"),
+        RecordingBrokerRegistrar::new(),
+    );
+    let cfg = config("marked-by-a-fork");
+    crate::vm::admission::record_unacknowledged_fork(&mvm_core::config::vm_state_dir(&cfg.name))
+        .unwrap();
+
+    let error = runner
+        .start_workload(&WorkloadLaunchInputs {
+            config: &cfg,
+            tenant: "local",
+            secrets: &[],
+            redaction: &RedactionPolicy::default(),
+            network_policy: &cfg.network_policy,
+            cmdline: String::new(),
+        })
+        .map(|_| ())
+        .expect_err("the mark is not retired");
+    assert!(
+        format!("{error:#}").contains("unconfirmed fork"),
+        "{error:#}"
+    );
+    assert!(runner.driver.booted_specs().is_empty());
+}
+
 /// A named HVF machine writes its supervisor pid file but no console log.
 /// Listing only console-logged directories made `machine ls` report such a
 /// running machine as stopped.

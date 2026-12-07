@@ -5,7 +5,7 @@ mod assurance_audit;
 mod portable_entrypoint;
 mod preparation;
 pub(super) use assurance_audit::{attach_assurance_proxy, launch_decision_record};
-pub(crate) use preparation::{PreparedLaunch, prepare_launch};
+pub(crate) use preparation::{LaunchSource, PreparedLaunch, prepare_launch};
 
 pub use portable_entrypoint::prepare_portable_entrypoint;
 
@@ -251,30 +251,6 @@ pub struct PreparedPersistent<C> {
     pub admission: LaunchAdmission<C>,
     /// Exact post-gate config handed to the backend and mailbox owner.
     pub config: VmStartConfig,
-}
-
-pub(crate) enum LaunchSource<'a> {
-    OperatorTrial {
-        backend_kind: mvm_core::vm_backend::BackendKind,
-    },
-    Persistent {
-        lifecycle: &'a MachineLifecycleLock,
-    },
-    FilesystemFork {
-        backend_kind: mvm_core::vm_backend::BackendKind,
-    },
-    CliCold {
-        backend_kind: mvm_core::vm_backend::BackendKind,
-    },
-    LocalTransient {
-        lifecycle: &'a MachineLifecycleLock,
-    },
-    Entrypoint {
-        backend_kind: mvm_core::vm_backend::BackendKind,
-    },
-    PortableEntrypoint {
-        backend_kind: mvm_core::vm_backend::BackendKind,
-    },
 }
 
 /// An ordinary entrypoint prepared through attachment, runtime verification and admission.
@@ -731,6 +707,7 @@ fn start_admitted_with_finalization(
     let fork = matches!(finalization, StartFinalization::FsQuickFork);
     let entrypoint = matches!(finalization, StartFinalization::Entrypoint);
     let operator_trial = matches!(finalization, StartFinalization::OperatorTrial);
+    let immediate = matches!(finalization, StartFinalization::Immediate);
     let backend = params.backend;
     let mut admitted = params.admitted;
     anyhow::ensure!(
@@ -887,7 +864,7 @@ fn start_admitted_with_finalization(
     // bridge stash below replaces it with the signed envelope, which reads as
     // the same plan.
     if let Err(err) = crate::seal_gate::persist_sealed_plan(&vm_name, admitted.plan()) {
-        if (persistent || entrypoint)
+        if (persistent || entrypoint || immediate)
             && let Some(emitter) = params.emitter
             && let Err(e) = emitter.emit_failed(
                 admitted.plan(),
@@ -1345,7 +1322,18 @@ fn start_admitted_with_finalization(
             } else {
                 (err, false)
             };
-            if persistent_stop_uncertain {
+            // The backend refused: nothing of this launch is left to run unless
+            // the failure still holds a child, and the ledger keeps any machine
+            // whose markers say it may be running. An actor's hold belongs to
+            // its coordinator.
+            let mut err = err;
+            let machine_gone = !persistent_stop_uncertain
+                && actor_owner.is_none()
+                && !mvm_runtime::backend::start_failure_may_hold_vmm(&mut err)
+                && admitted.settle_ended_launch(&vm_name);
+            // A persistent caller seals every other refusal, so one not proven
+            // stopped has to leave here as uncertain.
+            if persistent && !machine_gone {
                 crate::audit::unsealed::record_unsealed_end(
                     params.emitter.map(|emitter| (emitter, admitted.plan())),
                     crate::audit::unsealed::UnsealedEnd::new(
@@ -1358,15 +1346,6 @@ fn start_admitted_with_finalization(
                     )),
                 );
                 return Err(CliStartFailure::UncertainStop(err).into());
-            }
-            // The backend refused: nothing of this launch is left to run unless
-            // the failure still holds a child, and the ledger keeps any machine
-            // whose markers say it may be running. An actor's hold belongs to
-            // its coordinator.
-            let mut err = err;
-            if actor_owner.is_none() && !mvm_runtime::backend::start_failure_may_hold_vmm(&mut err)
-            {
-                admitted.settle_ended_launch(&vm_name);
             }
             if !cli_transient
                 && !fork
@@ -1462,7 +1441,16 @@ pub(crate) fn admit_synthesized_with_verified_release(
     let posture = RunPosture::on_backend(params.variant, backend.kind())
         .with_runtime(Some(&params.config))
         .with_verified_runtime(verified_runtime);
+    admit_synthesized_recording(params, posture, verified_runtime)
+}
 
+/// Synthesize, admit under `posture`, and put the admission or its refusal on
+/// the chain, at the durability the caller states.
+pub(crate) fn admit_synthesized_recording(
+    params: &AdmitAndStartParams<'_>,
+    posture: RunPosture<'_>,
+    verified_runtime: Option<&mvm_runtime::runtime_evidence::VerifiedRuntimeSet>,
+) -> Result<AdmittedPlan> {
     // Synthesize the plan up-front so a refusal can be recorded with the
     // plan context if admission fails. Synthesis failures have no plan to
     // anchor to; they propagate without a chain entry.

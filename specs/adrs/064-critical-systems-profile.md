@@ -538,10 +538,20 @@ plan's unit and epoch or is refused:
 - A warm claim of a resident HVF standby: the standby's supervisor, which
   booted with no plan, starts it from the claiming plan carried in the signed
   handoff, before the claim commits; a timer it cannot start fails the claim.
-- A same-identity restore of a checkpoint: refused for a unit with a period,
-  because the restored supervisor is handed no plan.
+- A same-identity restore of a checkpoint: refused, so a checkpoint restore
+  never starts a machine without a plan to hold its deadline.
 - A pause on HVF leaves the supervisor running, so a paused unit that misses
   its deadline is fenced like any other silent unit.
+
+The supervisor persists the first deadline when arming, before guest code
+runs. A workload that sends no signal can therefore expire. Re-arming the
+same epoch preserves its deadline; if it already expired, the supervisor
+handles the expiry and refuses to start that epoch. The expiry record names
+the time of arming instead of a last signal when none arrived.
+Arming starts the clock even if boot or claim subsequently fails; canceling
+an attempt does not erase an epoch's deadline. Older supervisors cannot read
+a tenant deadline file containing an initial, unsignaled deadline, so mixing
+supervisor versions or downgrading with one present is unsupported.
 
 Expiry fences and reports, and that is all it does. In the workload ledger the
 expired epoch is fenced where the unit holds a standby, which makes no other

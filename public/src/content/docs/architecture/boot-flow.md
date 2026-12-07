@@ -105,6 +105,8 @@ vsock port. The message carries:
 - **Rootfs config** — one of two shapes: a dm-verity block root (`/dev/vda`
   - `/dev/vdb` + roothash, from the launch config or the `rootfs.roothash`
     sidecar), or an unverified plain-block root (`/dev/vda` only).
+    A rootfs with only part of its `rootfs.verity` / `rootfs.roothash` pair, or
+    an unreadable or malformed one, is refused rather than booted unverified.
 - **Runtime overlay config** — `/dev/vdc`, `/dev/vdd`, and its roothash, when
   the boot carries an overlay. A rootfs-only boot sends no overlay.
 - **Volumes** — the guest mountpoint, read-only flag and ext4 volume label for

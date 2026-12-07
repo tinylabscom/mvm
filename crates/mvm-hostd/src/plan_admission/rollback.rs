@@ -56,6 +56,11 @@ pub(super) fn undo_cli_launch(undo: UndoLaunch<'_>) -> anyhow::Error {
 #[error("host-budget dispatch refused")]
 pub struct HostBudgetRefused;
 
+/// A forked child whose guest did not confirm its post-restore renewal.
+#[derive(Debug, thiserror::Error)]
+#[error("post-restore dispatch refused")]
+pub struct ForkPostRestoreRefused;
+
 /// A post-start refusal whose compensating stop could not be confirmed.
 #[derive(Debug, thiserror::Error)]
 #[error("{primary:#}; rollback remains unconfirmed: {stop:#}")]

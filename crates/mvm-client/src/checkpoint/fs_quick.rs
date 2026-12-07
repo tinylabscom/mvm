@@ -526,8 +526,21 @@ impl MaterializedFsQuickFork {
         let (mut config, verified_runtime, admission) = prepared.into_parts();
         populate_fork_rootfs_verity(&mut config, &rootfs)?;
         crate::admission::populate_audit_substrate(&mut config, &admission.admitted)?;
-        crate::admission::FsQuickBootAdmission::new(admission, self, verified_runtime)?
-            .start(&backend, config)
+        let child = mvm_core::vm_backend::VmId(self.child_name().to_string());
+        crate::admission::FsQuickBootAdmission::new(admission, self, verified_runtime)?.start(
+            &backend,
+            config,
+            // The child runs a copy of the parent's disk, so a parent contained
+            // while it booted takes the child with it.
+            || {
+                mvm_hostd::containment::authorize_continuation(
+                    &self.parent_meta().vm_name,
+                    Some(self.parent_plan()),
+                )
+            },
+            || backend.abort_start(&child).map(drop),
+        )?;
+        Ok(())
     }
 
     /// Require the real admitted owner before the adapter reaches its backend.
@@ -570,22 +583,11 @@ fn populate_fork_rootfs_verity(
     start_config: &mut mvm_core::vm_backend::VmStartConfig,
     rootfs: &Path,
 ) -> Result<()> {
-    let rootfs_dir = rootfs.parent().unwrap_or(Path::new("."));
-    let verity = rootfs_dir.join("rootfs.verity");
-    let roothash = rootfs_dir.join("rootfs.roothash");
-    if verity.exists() && roothash.exists() {
-        start_config.verity_path = Some(
-            verity
-                .to_str()
-                .context("non-UTF8 fork verity path")?
-                .to_string(),
-        );
-        start_config.roothash = Some(
-            std::fs::read_to_string(&roothash)
-                .with_context(|| format!("reading fork roothash {}", roothash.display()))?
-                .trim()
-                .to_string(),
-        );
+    if let (Some(verity), Some(roothash)) =
+        mvm_runtime::microvm::probe_verity_sidecar(&rootfs.to_string_lossy())?
+    {
+        start_config.verity_path = Some(verity);
+        start_config.roothash = Some(roothash);
     }
     Ok(())
 }
@@ -958,6 +960,9 @@ mod guarded {
         preflight_store(&service.store)?;
         mvm_runtime::checkpoint::verify_lineage(&service.store, request.checkpoint, &anchor)?;
         let plan = original_plan(&home, &anchor, &parent)?;
+        // The child boots a copy of the parent's disk.
+        mvm_hostd::containment::authorize_continuation(&parent.vm_name, Some(&plan))
+            .context("the fork parent is no longer admitted")?;
         let dropped = plan
             .secrets
             .iter()

@@ -461,6 +461,9 @@ fn run_inner(
         .as_ref()
         .or(preloaded.as_ref().map(|reserved| &reserved.lifecycle))
         .context("transient launch holds no lifecycle gate")?;
+    mvm_runtime::vm::admission::retire_stale_fork_mark(&mvm_core::config::vm_state_dir(
+        requested_lifecycle.name(),
+    ))?;
     check_admitted_projection(audit_owner, &start_config)?;
     mvm_core::launch_trace::lap("gate.lifecycle_lock_and_projection");
     let mut boot_attempt = BootAttempt {
@@ -918,7 +921,7 @@ fn resolve_boot_strategy(
     let (verity_path, roothash) = if backend.name() == "wasm" {
         (None, None)
     } else {
-        mvm_runtime::microvm::probe_verity_sidecar(&resolved.rootfs)
+        mvm_runtime::microvm::probe_verity_sidecar(&resolved.rootfs)?
     };
     sub.finish(SubPhase::ArtifactVerify);
 

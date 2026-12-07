@@ -47,3 +47,24 @@ path = "fuzz_targets/fuzz_substitution_positions.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_mailbox_v3_records"
+path = "fuzz_targets/fuzz_mailbox_v3_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mailbox_v3_envelope"
+path = "fuzz_targets/fuzz_mailbox_v3_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mailbox_v3_body"
+path = "fuzz_targets/fuzz_mailbox_v3_body.rs"
+test = false
+doc = false
+bench = false

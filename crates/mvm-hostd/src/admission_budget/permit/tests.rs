@@ -553,6 +553,78 @@ fn a_held_machine_with_a_torn_charge_record_is_counted_once_through_its_hold() {
     );
 }
 
+/// A launcher that stops the VMM it spawned settles the hold while that child
+/// is still its own to reap: exited, but answering signal zero.
+#[test]
+fn a_failed_launch_settled_before_its_own_exited_child_is_reaped_releases_the_hold() {
+    for recorded_start in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let running = mvm_vmm::host::network_endpoint_spawn::EndpointPid::of_child(child.id());
+        let marker = if recorded_start {
+            running.render()
+        } else {
+            child.id().to_string()
+        };
+        let permit =
+            HostBudgetPermit::reserve_at(home.path(), &budget(), "first", charge()).unwrap();
+        let plan = plan("first");
+        permit.bind_plan(&plan).unwrap();
+        permit.mark_dispatching(&plan).unwrap();
+        let directory = mvm_core::config::vm_state_dir_at(home.path(), "first");
+        mvm_core::config::create_private_dir(&directory).unwrap();
+        atomic_io::write_private(&directory.join("hvf.pid"), marker.as_bytes()).unwrap();
+
+        child.kill().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while mvm_vmm::host::process_liveness::pid_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        permit.settle_failed_launch("first").unwrap();
+        drop(permit);
+
+        let next = HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge());
+        child
+            .wait()
+            .expect("the settle leaves the exit status to the owner");
+        next.unwrap_or_else(|error| panic!("start recorded {recorded_start}: {error:#}"));
+    }
+}
+
+#[test]
+fn a_failed_launch_settled_while_its_child_runs_keeps_the_hold() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let permit = HostBudgetPermit::reserve_at(home.path(), &budget(), "first", charge()).unwrap();
+    let plan = plan("first");
+    permit.bind_plan(&plan).unwrap();
+    permit.mark_dispatching(&plan).unwrap();
+    let directory = mvm_core::config::vm_state_dir_at(home.path(), "first");
+    mvm_core::config::create_private_dir(&directory).unwrap();
+    atomic_io::write_private(
+        &directory.join("hvf.pid"),
+        child.id().to_string().as_bytes(),
+    )
+    .unwrap();
+    permit.settle_failed_launch("first").unwrap();
+    drop(permit);
+    let next = HostBudgetPermit::reserve_at(home.path(), &budget(), "second", charge());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(next.is_err(), "a running child stays counted");
+}
+
 #[test]
 fn retiring_a_dead_machine_with_a_torn_charge_record_does_not_refuse_the_next_boot() {
     let home = tempfile::tempdir().unwrap();
@@ -1346,21 +1418,40 @@ fn budgeted_config() -> (tempfile::TempDir, std::path::PathBuf) {
 /// follow rather than evidence to refuse.
 #[test]
 fn a_config_replaced_while_it_is_read_never_refuses_the_read() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let (home, config) = budgeted_config();
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let replaced = AtomicUsize::new(0);
     let outcome = std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            // At most one replacement per finished read: it still races the next
+            // one, but cannot outrun the bounded reopen however slow the host is.
+            let mut seen = 0;
+            while !done.load(Ordering::Relaxed) {
+                let now = reads.load(Ordering::Relaxed);
+                if now == seen {
+                    std::thread::yield_now();
+                    continue;
+                }
+                seen = now;
                 atomic_io::write_private_ephemeral(&config, b"host_budget_memory_mib = 512\n")
                     .unwrap();
-                // Back-to-back replacements can outrun every bounded reopen.
-                std::thread::sleep(std::time::Duration::from_micros(200));
+                replaced.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let outcome = (0..20_000).try_for_each(|_| budget_at(home.path()).map(drop));
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let outcome = (0..20_000).try_for_each(|_| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            budget_at(home.path()).map(drop)
+        });
+        done.store(true, Ordering::Relaxed);
         outcome
     });
+    assert!(
+        replaced.load(Ordering::Relaxed) > 100,
+        "the reads were never raced"
+    );
     outcome.expect("every read sees one whole config");
 }
 

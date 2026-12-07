@@ -11,6 +11,9 @@ pub mod claims;
 pub mod containment;
 pub mod doc_examples;
 pub mod journey;
+/// Which guest requests, host services and library calls are proven to succeed
+/// and to refuse.
+pub mod operation_coverage;
 /// Same-page-merge confinement policy used by the warm-restore scenarios.
 pub mod page_merge;
 pub mod prepared_once;
@@ -19,6 +22,8 @@ pub mod sharding;
 pub mod source_commands;
 /// Tells a run's registered standby apart from leaked VM state.
 pub mod standby_audit;
+/// Which CLI verbs the feature files prove to succeed and to fail.
+pub mod verb_coverage;
 /// Stops host processes a scenario left running against a home it owned.
 pub mod vmm_reaper;
 

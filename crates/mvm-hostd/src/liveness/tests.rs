@@ -235,19 +235,197 @@ fn refusal(err: &anyhow::Error) -> &LivenessRefusal {
 }
 
 #[test]
-fn a_same_identity_resume_is_refused_only_for_a_unit_with_a_period() {
+fn an_initial_deadline_survives_rearming_and_fences_without_a_signal() {
     let host = Host::admitted();
-    let err = refuse_unwatched_resume(&tenant(), &id("controller"), None).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains(&format!("{PERIOD_MS} ms liveness period")),
-        "{err:#}"
+    admit_standby(&host);
+    let store = host.store();
+    let (tenant, unit) = (tenant(), id("controller"));
+    let caller = LivenessCaller {
+        tenant: &tenant,
+        unit: &unit,
+        epoch: epoch(1),
+    };
+    let topology = topology(1, PERIOD_MS);
+    let deadlines = host.deadlines();
+    let armed_at = host.clock.now();
+    deadlines.arm(&caller, &topology, &store).unwrap();
+    let before = load(&host.path()).unwrap();
+
+    host.clock.advance_ms(i64::from(PERIOD_MS) - 1);
+    host.deadlines().arm(&caller, &topology, &store).unwrap();
+    assert_eq!(
+        load(&host.path()).unwrap(),
+        before,
+        "re-arm keeps the deadline"
     );
-    refuse_unwatched_resume(&tenant(), &id("reader"), None).expect("no period, nothing to hold");
-    refuse_unwatched_resume(&tenant(), &id("not-a-unit"), None).expect("not in the topology");
-    refuse_unwatched_resume(&TenantId("other".into()), &id("controller"), None)
-        .expect("a tenant with no topology");
-    drop(host);
+    assert!(
+        host.deadlines()
+            .expire_unit(&caller, &store)
+            .unwrap()
+            .expired
+            .is_none()
+    );
+
+    host.clock.advance_ms(1);
+    let err = host
+        .deadlines()
+        .arm(&caller, &topology, &store)
+        .unwrap_err();
+    assert!(err.to_string().contains("before the unit could start"));
+    let entry = entry(&host);
+    assert!(entry.fenced);
+    assert_eq!(entry.epoch, epoch(1));
+    assert_eq!(entry.standby.unwrap().epoch, epoch(2));
+    let events = host.events(LIVENESS_EPOCH_REPLACED_EVENT);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["labels"]["armed_at"],
+        armed_at.to_rfc3339_offset()
+    );
+    assert!(events[0]["labels"].get("last_signal").is_none());
+}
+
+#[test]
+fn the_first_signal_extends_the_initial_deadline() {
+    let host = Host::admitted();
+    let store = host.store();
+    let (tenant, unit) = (tenant(), id("controller"));
+    let caller = LivenessCaller {
+        tenant: &tenant,
+        unit: &unit,
+        epoch: epoch(1),
+    };
+    host.deadlines()
+        .arm(&caller, &topology(1, PERIOD_MS), &store)
+        .unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS) - 1);
+    host.deadlines().signal(&caller).unwrap();
+    host.clock.advance_ms(1);
+    let pass = host.deadlines().expire_unit(&caller, &store).unwrap();
+    assert!(pass.expired.is_none(), "the initial deadline was reset");
+    assert!(!load(&host.path()).unwrap()["controller"].awaiting_first_signal);
+
+    host.clock.advance_ms(i64::from(PERIOD_MS) - 1);
+    assert!(
+        host.deadlines()
+            .expire_unit(&caller, &store)
+            .unwrap()
+            .expired
+            .is_some()
+    );
+    let events = host.events(LIVENESS_EPOCH_REPLACED_EVENT);
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["labels"].get("last_signal").is_some());
+    assert!(events[0]["labels"].get("armed_at").is_none());
+}
+
+#[test]
+fn an_old_owner_cannot_expire_the_replacements_deadline() {
+    let host = Host::admitted();
+    let store = host.store();
+    store
+        .commit(&WorkloadChange::Replace {
+            workload: "controller".into(),
+            from_epoch: epoch(1),
+        })
+        .unwrap();
+    host.signal("controller", 2).unwrap();
+    host.clock.advance_ms(i64::from(PERIOD_MS));
+
+    let (tenant, unit) = (tenant(), id("controller"));
+    let stale = LivenessCaller {
+        tenant: &tenant,
+        unit: &unit,
+        epoch: epoch(1),
+    };
+    let before = load(&host.path()).unwrap();
+    assert!(
+        host.deadlines()
+            .arm(&stale, &topology(1, PERIOD_MS), &store)
+            .is_err(),
+        "an old owner cannot arm a deadline"
+    );
+    assert_eq!(
+        host.deadlines().expire_unit(&stale, &store).unwrap(),
+        UnitPass::default()
+    );
+    assert_eq!(host.current("controller"), epoch(2));
+    assert_eq!(load(&host.path()).unwrap(), before);
+    assert!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).is_empty());
+}
+
+#[test]
+fn arming_a_replacement_finishes_the_predecessors_pending_report() {
+    let host = Host::admitted();
+    let store = host.store();
+    let (tenant, unit) = (tenant(), id("controller"));
+    let topology = topology(1, PERIOD_MS);
+    let original = LivenessCaller {
+        tenant: &tenant,
+        unit: &unit,
+        epoch: epoch(1),
+    };
+    host.deadlines().arm(&original, &topology, &store).unwrap();
+    let mut records = load(&host.path()).unwrap();
+    records.get_mut("controller").unwrap().state = State::Fencing;
+    super::store(&host.path(), &records).unwrap();
+    store
+        .commit(&WorkloadChange::Replace {
+            workload: "controller".into(),
+            from_epoch: epoch(1),
+        })
+        .unwrap();
+
+    let replacement = LivenessCaller {
+        epoch: epoch(2),
+        ..original
+    };
+    let error = host.deadlines().signal(&replacement).unwrap_err();
+    assert!(matches!(
+        refusal(&error),
+        LivenessRefusal::DeadlinePassed { .. }
+    ));
+    assert_eq!(load(&host.path()).unwrap(), records);
+    host.deadlines()
+        .arm(&replacement, &topology, &store)
+        .unwrap();
+    let events = host.events(LIVENESS_EPOCH_REPLACED_EVENT);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["labels"]["fenced_epoch"], "1");
+    let records = load(&host.path()).unwrap();
+    assert_eq!(records["controller"].epoch, epoch(2));
+    assert_eq!(records["controller"].state, State::Watching);
+}
+
+#[test]
+fn rearming_a_fenced_epoch_reports_the_pending_expiry_and_refuses_to_boot() {
+    let host = Host::admitted();
+    admit_standby(&host);
+    let store = host.store();
+    let (tenant, unit) = (tenant(), id("controller"));
+    let topology = topology(1, PERIOD_MS);
+    let caller = LivenessCaller {
+        tenant: &tenant,
+        unit: &unit,
+        epoch: epoch(1),
+    };
+    let deadlines = host.deadlines();
+    deadlines.arm(&caller, &topology, &store).unwrap();
+    let mut records = load(&host.path()).unwrap();
+    records.get_mut("controller").unwrap().state = State::Fencing;
+    super::store(&host.path(), &records).unwrap();
+    store
+        .commit(&WorkloadChange::Fence {
+            workload: "controller".into(),
+            from_epoch: epoch(1),
+        })
+        .unwrap();
+
+    assert!(deadlines.arm(&caller, &topology, &store).is_err());
+    assert!(deadlines.arm(&caller, &topology, &store).is_err());
+    assert!(load(&host.path()).unwrap().is_empty());
+    assert!(entry(&host).fenced);
+    assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
 }
 
 #[test]
@@ -856,6 +1034,7 @@ mod owner {
         let signer =
             crate::audit::host_keypair::load_or_init_at(&keys_dir(host.home.path())).unwrap();
         LivenessWatch {
+            home: host.home.path().to_path_buf(),
             tenant: tenant(),
             unit: id("controller"),
             epoch: epoch(epoch_n),

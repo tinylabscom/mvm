@@ -125,6 +125,42 @@ impl super::AuditContinuation {
         }
     }
 
+    /// Close the record of a filesystem fork child that booted and may not keep
+    /// running: failed once its stop is confirmed; otherwise an unsealed end,
+    /// with its plan kept on record for the stop still owed.
+    pub(crate) fn refuse_booted_fork(
+        &self,
+        refusal: anyhow::Error,
+        stopped: anyhow::Result<()>,
+    ) -> anyhow::Error {
+        use mvm_hostd::plan_admission::{AuditedReason, CONTAINMENT_REASON};
+
+        let refusal = refusal.context(AuditedReason::new(CONTAINMENT_REASON));
+        let outcome = match stopped {
+            Ok(()) => {
+                self.emit_failed("workload-contained", &refusal);
+                "the child was stopped".to_string()
+            }
+            Err(stop) => {
+                if let Err(error) =
+                    mvm_hostd::audit::plan_persist::write_plan(&self.plan().workload.0, self.plan())
+                {
+                    tracing::warn!(%error, "persisting fork plan failed (non-fatal)");
+                }
+                crate::launch::record_unsealed_end(
+                    Some((&self.emitter, self.plan())),
+                    crate::launch::UnsealedEnd::new(
+                        &self.plan().workload.0,
+                        crate::launch::UnsealedReason::StopFailed,
+                    )
+                    .error(CONTAINMENT_REASON.to_string()),
+                );
+                format!("stopping the child failed ({stop:#}); stop it by hand")
+            }
+        };
+        refusal.context(format!("the fork parent is no longer admitted; {outcome}"))
+    }
+
     /// Record and seal a command, output or teardown failure on this plan's chain.
     pub fn emit_failed(&self, class: &str, err: &anyhow::Error) {
         emit_failure(&self.emitter, self.plan(), class, err);
@@ -136,18 +172,7 @@ impl super::AuditContinuation {
     }
 }
 
-pub(crate) fn seal_recorded_failure(emitter: &AuditEmitter, plan: &ExecutionPlan) {
-    if let Err(error) = emitter.seal_session(plan, mvm_hostd::audit::session::SealReason::Failed) {
-        crate::launch::record_unsealed_end(
-            Some((emitter, plan)),
-            crate::launch::UnsealedEnd::new(
-                &plan.workload.0,
-                crate::launch::UnsealedReason::SealFailed,
-            )
-            .error(format!("{error:#}")),
-        );
-    }
-}
+pub(crate) use mvm_hostd::audit::unsealed::seal_failed_session as seal_recorded_failure;
 
 fn emit_failure(emitter: &AuditEmitter, plan: &ExecutionPlan, class: &str, err: &anyhow::Error) {
     // The fixed reason only; the error itself reaches the operator.

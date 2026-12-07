@@ -49,6 +49,7 @@ mod kernel;
 mod stop;
 pub use config::FcApiPut;
 use config::fc_drive_puts;
+pub use dial::HeldGuestDials;
 use dial::fc_guest_dial_socket;
 #[cfg(all(test, unix))]
 use kernel::fc_descriptor_recipe;

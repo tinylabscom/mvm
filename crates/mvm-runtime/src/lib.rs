@@ -72,8 +72,7 @@ pub mod driver;
 // Firecracker host mechanics moved to mvm_vmm::fc; re-exported so
 // `mvm_runtime::firecracker::<name>` keeps resolving for mvm-cli.
 pub use mvm_vmm::fc::host as firecracker;
-/// The HVF end of the checkpoint restore seams (fork into a fresh identity,
-/// same-identity resume) — the counterpart of the capture control the HVF
+/// The HVF end of the checkpoint fork seam — the counterpart of the capture control the HVF
 /// driver hands back through `vm_full_control`.
 pub mod hvf_restore;
 pub mod image;

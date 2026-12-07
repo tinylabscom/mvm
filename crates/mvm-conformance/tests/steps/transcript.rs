@@ -38,7 +38,12 @@ async fn sealed_transcript_with_chain_anchor(world: &mut CliWorld) {
         let capture_dir = root.join("audit/transcripts/local").join(CAPTURE_ID);
         let keys_dir = root.join("keys");
         let audit_dir = root.join("audit");
-        std::fs::create_dir_all(&capture_dir).expect("create transcript fixture directory");
+        // Private like `transcript arm` makes it: disarm and reconcile refuse
+        // to lease a capture directory others can read.
+        for dir in capture_dir.ancestors().take(3) {
+            std::fs::create_dir_all(dir).expect("create transcript fixture directory");
+            mvm_core::private_fs::ensure_private_dir(dir).expect("make transcript dir private");
+        }
 
         let kek = transcript::load_or_init_kek(&keys_dir).expect("create transcript KEK");
         let data_key = aead::Key::from_bytes([9u8; 32]);

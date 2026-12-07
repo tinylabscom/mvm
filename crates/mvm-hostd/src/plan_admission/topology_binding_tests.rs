@@ -250,6 +250,51 @@ fn an_unbound_plan_is_refused_without_spending_its_nonce_and_the_refusal_is_audi
 }
 
 #[test]
+fn a_launch_whose_bound_plan_cannot_be_persisted_records_one_plan_failed() {
+    let host = Host::new();
+    let unbound = plan();
+    let topology = topology_for(&unbound, 1);
+    host.admit_topology_for(&topology, mvm_core::vm_backend::BackendKind::Mock, false);
+    let admitted = host
+        .admit_on(
+            &bind(unbound, &topology, UNIT),
+            mvm_core::vm_backend::BackendKind::Mock,
+        )
+        .expect("admitted");
+    // The plan is written through this name, so a directory there refuses it.
+    std::fs::create_dir_all(mvm_core::config::vm_state_dir(UNIT).join("plan.json.tmp")).unwrap();
+    let emitter = emitter(host.home.path(), &host.keys());
+
+    let error = start_admitted(StartAdmittedParams {
+        backend: &mvm_runtime::AnyBackend::from_hypervisor("mock"),
+        admitted,
+        config: VmStartConfig {
+            name: UNIT.into(),
+            rootfs_path: "/store/rootfs.ext4".into(),
+            ..Default::default()
+        },
+        emitter: Some(&emitter),
+        assurance: None,
+    })
+    .map(drop)
+    .expect_err("the bound plan cannot be persisted");
+
+    assert!(
+        format!("{error:#}").contains("persisting the plan"),
+        "{error:#}"
+    );
+    let chain = std::fs::read_to_string(
+        host.home
+            .path()
+            .join("audit")
+            .join(format!("{}.jsonl", topology.tenant.0)),
+    )
+    .unwrap();
+    assert_eq!(chain.matches("\"plan.failed\"").count(), 1, "{chain}");
+    assert!(chain.contains("seal-plan"), "{chain}");
+}
+
+#[test]
 fn a_bound_plan_on_a_host_with_no_topology_is_refused() {
     let host = Host::new();
     let plan = plan();

@@ -1677,6 +1677,11 @@ mod tests {
             let entry = only_entry(dir.path(), "local");
             assert_eq!(entry["event"], "plan.admitted");
             assert_eq!(
+                entry["labels"]["execution_epoch"],
+                plan.execution_epoch.to_string(),
+                "the signed admission must identify the epoch independently of later decisions"
+            );
+            assert_eq!(
                 entry["labels"][stream_audit::LABEL_RETENTION],
                 expected,
                 "the admitted retention mode must be a label on the chain entry: {entry}"

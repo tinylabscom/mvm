@@ -155,3 +155,32 @@ fn a_failed_start_that_may_still_hold_a_vmm_keeps_its_hold() {
         );
     }
 }
+
+#[test]
+fn a_refused_persistent_start_with_a_live_machine_marker_is_an_uncertain_stop() {
+    let launch = Launch::on(MockBackend::new());
+    launch
+        .backend
+        .start(&Launch::config())
+        .expect("occupy the name");
+    let dir = mvm_core::config::vm_state_dir(NAME);
+    mvm_core::config::create_private_dir(&dir).unwrap();
+    mvm_core::atomic_io::write_private(
+        &dir.join("hvf.pid"),
+        std::process::id().to_string().as_bytes(),
+    )
+    .unwrap();
+
+    let error = start_persistent(launch.params(), None, Vec::new())
+        .map(drop)
+        .expect_err("the backend refuses a second start");
+
+    assert!(
+        matches!(
+            error.downcast_ref::<CliStartFailure>(),
+            Some(CliStartFailure::UncertainStop(_))
+        ),
+        "{error:#}"
+    );
+    assert!(launch.budget_is_free().is_err());
+}

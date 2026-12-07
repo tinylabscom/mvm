@@ -19,10 +19,16 @@
 //! wipe, and a filesystem may keep the old blocks.
 
 use std::io::{Error, ErrorKind, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(any(test, feature = "test-support"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
@@ -40,7 +46,9 @@ use mvm_core::mailbox::OpenContext;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::mailbox_service::{GuestSealer, MailboxLimits, MailboxPolicy, MailboxService};
+use crate::mailbox_service::{GuestSealer, MailboxLimits, MailboxPolicy};
+#[cfg(any(test, feature = "test-support"))]
+use crate::mailbox_service::{MailboxService, UnitGate};
 
 pub mod actor_template;
 
@@ -55,13 +63,18 @@ const TEMPLATE_FILE: &str = "mailbox-template.json";
 /// Dials at the fast cadence while the guest is coming up or just sent a frame
 /// (about 30 s), then at the slow one for as long as the VM lives, so a workload that writes its
 /// outbox late is still forwarded without an idle VM being polled hard.
+#[cfg(any(test, feature = "test-support"))]
 const FAST_DIAL_ATTEMPTS: u32 = 300;
+#[cfg(any(test, feature = "test-support"))]
 const FAST_DIAL_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(any(test, feature = "test-support"))]
 const SLOW_DIAL_INTERVAL: Duration = Duration::from_secs(2);
 /// Pause after a served frame, so a burst is picked up without spinning.
+#[cfg(any(test, feature = "test-support"))]
 const POST_FRAME_PAUSE: Duration = Duration::from_millis(10);
 
 /// How long to wait after the `attempt`th failed dial (0-based).
+#[cfg(any(test, feature = "test-support"))]
 fn dial_delay(attempt: u32, fast_attempts: u32) -> Duration {
     if attempt < fast_attempts {
         FAST_DIAL_INTERVAL
@@ -71,6 +84,7 @@ fn dial_delay(attempt: u32, fast_attempts: u32) -> Duration {
 }
 
 /// Sleep `delay` in short slices so a stop is noticed promptly.
+#[cfg(any(test, feature = "test-support"))]
 fn sleep_unless_stopped(stop: &AtomicBool, delay: Duration) {
     let deadline = std::time::Instant::now() + delay;
     while !stop.load(Ordering::SeqCst) {
@@ -502,13 +516,15 @@ fn default_template(d: &Derived, grant: &MailboxGrant, now_ms: i64) -> MailboxTe
     }
 }
 
-/// A running launch-time mailbox. Dropping it tells the serving thread to
+/// A running mailbox fixture. Dropping it tells the serving thread to
 /// give up; it never waits on the guest, so teardown cannot hang on one.
+#[cfg(any(test, feature = "test-support"))]
 pub struct MailboxLaunch {
     stop: Arc<AtomicBool>,
     service: Arc<OnceLock<MailboxService>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MailboxLaunch {
     /// The oldest plaintext the guest sent that has not been read.
     pub fn receive(&self) -> Option<Vec<u8>> {
@@ -516,13 +532,15 @@ impl MailboxLaunch {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for MailboxLaunch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
 }
 
-/// Where the guest's mailbox port is reached, and where the host serves.
+/// Where a mailbox fixture dials and listens.
+#[cfg(any(test, feature = "test-support"))]
 pub struct ServePaths {
     pub socket: PathBuf,
     pub intent_dir: Option<PathBuf>,
@@ -530,40 +548,40 @@ pub struct ServePaths {
     pub route: mvm_core::vm_backend::HostDialRoute,
 }
 
-/// Bind the mailbox and dial for the VM lifetime: fast until a quiet window,
-/// slow while idle, and fast again after a guest frame. Returns immediately.
-/// `current` is the receiving unit's epoch, read from the epoch gate at bind
-/// ([`crate::mailbox_service::bound_epoch`]).
+/// Bind a test mailbox and admit frames only while its bound epoch is authorized.
+/// Returns immediately; the serving thread checks the ledger on each admission.
+#[cfg(any(test, feature = "test-support"))]
 pub fn serve_derived(
     grant: MailboxGrant,
     keys: DerivedMailboxKeys,
     paths: ServePaths,
     limits: MailboxLimits,
-    current: ExecutionEpoch,
+    gate: UnitGate,
 ) -> MailboxLaunch {
-    serve_derived_with(grant, keys, paths, limits, current, FAST_DIAL_ATTEMPTS)
+    serve_derived_with(grant, keys, paths, limits, gate, FAST_DIAL_ATTEMPTS)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn serve_derived_with(
     grant: MailboxGrant,
     keys: DerivedMailboxKeys,
     paths: ServePaths,
     limits: MailboxLimits,
-    current: ExecutionEpoch,
+    gate: UnitGate,
     fast_attempts: u32,
 ) -> MailboxLaunch {
     let stop = Arc::new(AtomicBool::new(false));
     let service = Arc::new(OnceLock::new());
     let (thread_stop, thread_service) = (stop.clone(), service.clone());
     std::thread::spawn(move || {
-        let (trust, mut sealer) = keys.trust(current);
+        let (trust, mut sealer) = keys.trust(gate.epoch());
         sealer.intent_dir = paths.intent_dir;
         let (Ok(trust), Ok(mut sealer)) = (trust.with_grant(&grant), sealer.with_grant(&grant))
         else {
             tracing::warn!("mailbox launch refused mismatched host-held grant");
             return;
         };
-        let Ok(served) = MailboxService::bind_live(&paths.socket, limits, trust) else {
+        let Ok(served) = MailboxService::bind_live(&paths.socket, limits, trust.gated(gate)) else {
             tracing::warn!("mailbox service could not bind");
             return;
         };
@@ -572,7 +590,9 @@ fn serve_derived_with(
         while !thread_stop.load(Ordering::SeqCst) {
             // Ok means a frame arrived, delivered or refused; Err means the
             // guest had nothing yet (or was not up). Neither ends the loop.
-            match served.serve_guest_until(&paths.route, &mut sealer, &thread_stop) {
+            match served.serve_guest_while(&paths.route, &mut sealer, || {
+                !thread_stop.load(Ordering::SeqCst)
+            }) {
                 Ok(()) => {
                     attempts = 0;
                     sleep_unless_stopped(&thread_stop, POST_FRAME_PAUSE);
@@ -812,7 +832,7 @@ mod tests {
             keys,
             serve_paths(dir.path()),
             LAUNCH_LIMITS,
-            epoch(1),
+            UnitGate::bind(dir.path(), "guest").unwrap(),
             0,
         );
         std::thread::sleep(Duration::from_millis(300));
@@ -854,7 +874,7 @@ mod tests {
                 keys,
                 serve_paths(dir.path()),
                 LAUNCH_LIMITS,
-                epoch(1),
+                UnitGate::bind(dir.path(), "guest").unwrap(),
                 0,
             );
             launch.stop.clone()
@@ -867,25 +887,36 @@ mod tests {
 
     type Verdict = std::result::Result<(), mvm_core::mailbox::frame::Refusal>;
 
-    /// A guest that accepts every dial and forwards whatever its outbox holds.
-    fn fake_guest(dir: &Path) -> (PathBuf, std::sync::mpsc::Receiver<Verdict>) {
+    /// A guest that forwards its outbox until it has sent the requested verdicts.
+    fn fake_guest(
+        dir: &Path,
+        verdicts: usize,
+    ) -> (
+        PathBuf,
+        std::sync::mpsc::Receiver<Verdict>,
+        std::thread::JoinHandle<()>,
+    ) {
         let listener = std::os::unix::net::UnixListener::bind(dir.join("port.sock")).unwrap();
         let outbox = dir.join("outbox");
         std::fs::create_dir(&outbox).unwrap();
         let (path, (tx, rx)) = (outbox.clone(), std::sync::mpsc::channel());
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
+        let guest = std::thread::spawn(move || {
+            let observed = listener.incoming().flatten().filter_map(|mut stream| {
                 let v = mvm_agentd::mailbox_outbox::forward_outbox(&mut stream, &path);
-                if !matches!(
+                (!matches!(
                     v,
                     Err(mvm_core::mailbox::frame::Refusal::Malformed
                         | mvm_core::mailbox::frame::Refusal::Unavailable)
-                ) {
-                    let _ = tx.send(v);
+                ))
+                .then_some(v)
+            });
+            for verdict in observed.take(verdicts) {
+                if tx.send(verdict).is_err() {
+                    break;
                 }
             }
         });
-        (outbox, rx)
+        (outbox, rx, guest)
     }
 
     /// Leave a message for `recipient`, and return the verdict the host gave.
@@ -909,13 +940,54 @@ mod tests {
     fn launch_against(dir: &Path, limits: MailboxLimits) -> MailboxLaunch {
         let grant = grant(dir, [7; 32]);
         let keys = derive_launch_keys(dir, &grant, &test_secret()).unwrap();
-        serve_derived_with(grant, keys, serve_paths(dir), limits, epoch(1), 300)
+        let gate = UnitGate::bind(dir, "guest").unwrap();
+        serve_derived(grant, keys, serve_paths(dir), limits, gate)
+    }
+
+    #[test]
+    fn a_running_launch_refuses_new_messages_after_fence_or_replacement() {
+        use crate::policy_generation::workload_store::OwnedWorkloadStore;
+        use mvm_core::host_interface::Denial;
+        use mvm_core::host_interface::workload::WorkloadChange;
+        use mvm_core::mailbox::frame::Refusal;
+
+        for (change, denial) in [
+            (
+                WorkloadChange::Fence {
+                    workload: "guest".into(),
+                    from_epoch: epoch(1),
+                },
+                Denial::EpochFenced(1),
+            ),
+            (
+                WorkloadChange::Replace {
+                    workload: "guest".into(),
+                    from_epoch: epoch(1),
+                },
+                Denial::StaleEpoch { got: 1, current: 2 },
+            ),
+        ] {
+            let dir = keys_dir();
+            let store = OwnedWorkloadStore::open(dir.path()).unwrap();
+            let (outbox, rx, guest) = fake_guest(dir.path(), 2);
+            let launch = launch_against(dir.path(), LAUNCH_LIMITS);
+            assert_eq!(send_one(&outbox, &rx, 7, b"before"), Ok(()));
+            assert_eq!(launch.receive().as_deref(), Some(b"before".as_slice()));
+
+            store.commit(&change).unwrap();
+            assert_eq!(
+                send_one(&outbox, &rx, 7, b"after"),
+                Err(Refusal::Mailbox(denial.to_string())),
+            );
+            assert!(launch.receive().is_none());
+            guest.join().unwrap();
+        }
     }
 
     #[test]
     fn every_message_is_served_in_order_and_a_refusal_or_flood_changes_nothing() {
         let dir = keys_dir();
-        let (outbox, rx) = fake_guest(dir.path());
+        let (outbox, rx, guest) = fake_guest(dir.path(), 4);
         let limits = MailboxLimits {
             max_depth: 2,
             ..LAUNCH_LIMITS
@@ -935,6 +1007,7 @@ mod tests {
         assert_eq!(launch.receive().unwrap(), b"first");
         assert_eq!(launch.receive().unwrap(), b"second");
         assert!(launch.receive().is_none());
+        guest.join().unwrap();
     }
 
     fn assert_dialer_exits_after_drop(launch: MailboxLaunch) {
@@ -950,7 +1023,6 @@ mod tests {
     #[test]
     fn dropping_the_launch_ends_an_idle_dialer_and_one_stuck_on_a_silent_guest() {
         let idle = keys_dir();
-        let (_outbox, _rx) = fake_guest(idle.path());
         assert_dialer_exits_after_drop(launch_against(idle.path(), LAUNCH_LIMITS));
 
         let silent = keys_dir();

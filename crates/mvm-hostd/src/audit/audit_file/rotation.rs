@@ -5,6 +5,7 @@ use super::write_faults;
 use super::{
     AuditError, CURSOR_TAIL_WINDOW, FileAuditSigner, OpenOptions, Path, PathBuf, PlanAuditEntry,
     SignedEnvelope, SyncPolicy, TailScan, before_append, hash_line, last_line, read_tail,
+    sync_segment,
 };
 
 impl FileAuditSigner {
@@ -104,7 +105,7 @@ impl FileAuditSigner {
         OpenOptions::new()
             .append(true)
             .open(active)
-            .and_then(|file| file.sync_data())
+            .and_then(|file| sync_segment(&file))
             .map_err(|e| AuditError::Io(e.to_string()))?;
         self.pending_sync
             .lock()
@@ -130,7 +131,7 @@ impl FileAuditSigner {
         OpenOptions::new()
             .append(true)
             .open(active)
-            .and_then(|file| file.sync_data())
+            .and_then(|file| sync_segment(&file))
             .map_err(|e| AuditError::Io(e.to_string()))?;
         self.pending_sync
             .lock()
@@ -477,6 +478,63 @@ mod tests {
             "the predecessor must be synced before the chain lock is released"
         );
         assert!(owed.contains(&active), "successor was not synced");
+        signer.end_batch().unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_loss_after_a_rotation_inside_a_batch_keeps_the_chain() {
+        let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+        let dir = tempfile::tempdir().unwrap();
+        let signer = FileAuditSigner::open(fresh_key(), dir.path())
+            .unwrap()
+            .with_rotation(RotationPolicy::at_bytes(1));
+        signer.begin_batch();
+        for event in ["plan.admitted", "audit.journal.ready"] {
+            signer
+                .sign_and_emit(&make_entry("local", event))
+                .await
+                .unwrap();
+        }
+        write_faults::lose_unsynced(dir.path());
+
+        mvm_core::audit_verify::set::verify_segment_set(
+            dir.path(),
+            "local",
+            &signer.verifying_key(),
+        )
+        .expect("the chain must survive losing every unsynced byte");
+        let sealed = std::fs::read_to_string(
+            dir.path()
+                .join(mvm_core::config::audit_segment_file_name("local", 1)),
+        )
+        .unwrap();
+        assert!(sealed.contains("plan.admitted"), "{sealed}");
+    }
+
+    #[tokio::test]
+    async fn a_new_segment_takes_no_record_until_its_name_is_synced() {
+        let (_env, _home) = crate::test_fixtures::isolated_mvm_home();
+        let dir = tempfile::tempdir().unwrap();
+        let signer = FileAuditSigner::open(fresh_key(), dir.path()).unwrap();
+        let active = dir.path().join("local.jsonl");
+        signer.begin_batch();
+        // Twice: the retry finds the file present but still empty.
+        for _ in 0..2 {
+            let fault =
+                write_faults::Guard::arm(write_faults::Boundary::SegmentCreateDirectorySync);
+            signer
+                .sign_and_emit(&make_entry("local", "plan.admitted"))
+                .await
+                .expect_err("an unsynced segment name must refuse the append");
+            assert!(fault.consumed());
+            assert_eq!(std::fs::read(&active).unwrap(), b"");
+        }
+        assert!(!write_faults::was_synced(dir.path()));
+        signer
+            .sign_and_emit(&make_entry("local", "plan.admitted"))
+            .await
+            .unwrap();
+        assert!(write_faults::was_synced(dir.path()));
         signer.end_batch().unwrap();
     }
 

@@ -51,6 +51,7 @@ impl<S: NetworkEndpointSpawner + 'static, B: BrokerRegistrar + 'static>
         );
         self.require_caller_registration_shape(config)?;
         let lifecycle = crate::runtime_evidence::RuntimeLifecycleLease::acquire(&config.name)?;
+        crate::vm::admission::refuse_unconfirmed_fork(&vm_state_dir(&config.name))?;
         let (config, mut unsynced) = lifecycle.bind_unsynced(config, release)?;
         let launch = crate::kernel_custody::KernelBoundLaunch::bind(
             config,
@@ -568,6 +569,7 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
         self.require_caller_registration_shape(inputs.config)?;
         let lifecycle =
             crate::runtime_evidence::RuntimeLifecycleLease::acquire(&inputs.config.name)?;
+        crate::vm::admission::refuse_unconfirmed_fork(&vm_state_dir(&inputs.config.name))?;
         anyhow::ensure!(
             !crate::kernel_custody::has_retained_kernel(&lifecycle)?,
             "canonical kernel lifetime for this VM is still unresolved"

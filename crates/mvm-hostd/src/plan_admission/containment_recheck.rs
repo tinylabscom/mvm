@@ -100,24 +100,35 @@ pub(crate) fn still_admitted(
         .context(AuditedReason::new(CONTAINMENT_REASON))
 }
 
-/// A restored fork is live; stop it if contained, retaining custody on uncertain stop.
+/// A restored fork is live; stop it if the child or the parent whose memory it
+/// runs is contained, retaining custody on uncertain stop.
 pub(super) fn recheck_live_fork(
     admitted: &super::AdmittedPlan,
+    authorize_parent: &dyn Fn() -> Result<()>,
     child_name: &str,
     stop_child: &dyn Fn(&str) -> Result<()>,
 ) -> Result<()> {
-    if let Err(error) = still_admitted(admitted.plan(), admitted.allowed_cpus()) {
-        return Err(match stop_child(child_name) {
-            Ok(()) => error,
-            Err(stop) => mvm_runtime::checkpoint::ForkStopUncertain {
-                name: child_name.to_string(),
-                primary: error,
-                stop,
-            }
-            .into(),
-        });
+    still_admitted(admitted.plan(), admitted.allowed_cpus())
+        .and_then(|()| authorize_parent().context(AuditedReason::new(CONTAINMENT_REASON)))
+        .map_err(|error| stop_failed_fork(child_name, error, stop_child))
+}
+
+/// Stop a fork child that failed with `error` after its restore. A stop that
+/// cannot be confirmed stays a typed outcome carrying both failures.
+pub(super) fn stop_failed_fork(
+    child_name: &str,
+    error: anyhow::Error,
+    stop_child: &dyn Fn(&str) -> Result<()>,
+) -> anyhow::Error {
+    match stop_child(child_name) {
+        Ok(()) => error,
+        Err(stop) => mvm_runtime::checkpoint::ForkStopUncertain {
+            name: child_name.to_string(),
+            primary: error,
+            stop,
+        }
+        .into(),
     }
-    Ok(())
 }
 
 /// The rollback of a launch refused by [`still_admitted`]: the VM is live, so

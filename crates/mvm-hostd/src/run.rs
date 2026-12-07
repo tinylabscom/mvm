@@ -191,6 +191,7 @@ pub(crate) fn attach_runtime_overlay_from_cache(
 /// runtime-lean rootfs then has no `/init` at all: the guest panics before
 /// userspace and the host sees only an agent that never answers. The
 /// initramfs comes from the same resolution every other launch path uses.
+#[cfg(test)]
 pub(crate) fn attach_guest_runtime(
     config: &mut VmStartConfig,
     backend_name: &str,

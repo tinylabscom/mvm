@@ -24,10 +24,11 @@ Firecracker pause/resume writes sealed instance state and verifies it before res
 
 ```sh
 cargo run -- machine checkpoint create agent-sandbox --class vm-full
-cargo run -- machine checkpoint restore <checkpoint-id>
+cargo run -- machine restore <checkpoint-id> --as agent-sandbox-restored
 ```
 
-`checkpoint restore` takes the checkpoint's own id, not the VM name.
+`machine restore` takes the checkpoint's own id, not the VM name, and brings it
+up as a new machine.
 
 Full-VM checkpoints capture full machine state. Current selectable runners report `live-memory` for Firecracker on KVM and `save-restore` for `hvf` and `apple-container`; `libkrun`, `qemu`, and `wasm` report `unsupported`. Check `mvmctl doctor` for the backend and capability on your host before relying on one. The checkpoint metadata digest (including the snapshot-store ID when present) is bound into the signed audit chain, and restore verifies it against that chain before loading saved state.
 

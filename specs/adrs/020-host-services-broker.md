@@ -201,12 +201,20 @@ signer and fsynced before the broker goes on:
 - `capability.refused`, `capability.failed`, `capability.timed_out` and
   `capability.canceled` at most once per kind (capability, event, code) per
   10 s, however many calls arrive at once, with a `suppressed` count of the
-  ones left out.
+  ones left out;
+- `capability.refused` for a call nothing serves, typed or not, carrying the
+  digest of the guest's service and verb instead of the text. The first of
+  each of 8 distinct names is written at once and later names share one
+  window, so a guest choosing names gets at most 9 such entries, or failed
+  attempts at one, per 10 s. A failed write is counted in `suppressed` and not
+  retried before its window ends. One call is left out: an unbound untyped
+  `host.beacon.v1` `report`, which the platform's guest agent sends at every
+  boot and the resident daemon does not serve.
 
-Every typed call spends one token of a per-registration budget of 20
+Every typed call to a registered capability spends one token of a per-registration budget of 20
 calls/s. Only the lookup of the named capability and the check that the
-registration entry is on the chain come first, and neither writes
-anything; a call over budget is refused `RateLimitExceeded` before it is
+registration entry is on the chain come first, and a registered capability
+writes nothing at either; a call over budget is refused `RateLimitExceeded` before it is
 recorded or dispatched. The number matches `host.audit.v1`'s own limit, but
 a token is not one write: an admitted call writes `invoked` and
 `completed`, so a typed `host.audit.v1` emit costs up to three fsynced
@@ -339,17 +347,24 @@ Positive:
 
 Negative:
 
-- Per-call audit covers typed capability calls only. A `host.time.v1` or
-  `host.kv.v1` call, an untyped call refused `NotBound`, and a typed call
-  for an unregistered capability (`NotRegistered`) go through the untyped
-  dispatch and leave only a tracing line; the binding that admitted a
-  served call is on the chain through the signed plan, the individual call
-  is not. Whether to type those services, audit the untyped path, or narrow
-  ADR-001 claim 12 is an open owner decision (#6068).
+- Per-call audit covers typed capability calls only. A served
+  `host.time.v1` or `host.kv.v1` call goes through the untyped dispatch and
+  leaves no chain entry: the binding that admitted it is on the chain through
+  the signed plan, the individual call is not. A call nothing serves (an
+  unbound service, an untyped call to a capability-only service, an
+  unregistered or malformed capability) is recorded as `capability.refused`
+  with the digest of the guest's service and verb, at a bounded rate, not once
+  per call; the refusal stands even if the entry cannot be written. ADR-001
+  claim 12 therefore promises a per-call entry for typed capability calls only:
+  the workload sets the rate of served calls and the chain is never deleted, so
+  these two services are not recorded per call (decided 2026-12-07, #6068).
 - Registration writes its entry synchronously while the daemon holds its
   lock, on the launch path, and a daemon restart writes it again for every
-  restored VM; one VM whose entry cannot be written stops the restore of
-  every VM (#6068).
+  restored VM (#6111). A VM that cannot be restored while others can is
+  skipped, unserved until a later restart retries it from the journal. The
+  skip is a `registration.restore_failed` `host` entry on that VM's chain,
+  written if the chain can still be written; nothing else reports it, because
+  the daemon's output is discarded.
 - `host.beacon.v1` is registered only by the per-VM `mvm-broker`; on the
   default resident-daemon path the guest agent's report returns `NotBound`
   and is dropped.
