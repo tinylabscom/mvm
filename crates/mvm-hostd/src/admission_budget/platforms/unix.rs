@@ -58,6 +58,13 @@ fn read_owned(path: &Path, limit: usize, forbidden_mode: u32) -> Result<Option<V
 /// How often a file replaced between its open and its inspection is reopened.
 const REPLACED_REOPENS: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread, between the next open and its inspection.
+    pub(super) static AFTER_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn open_owned(path: &Path, forbidden_mode: u32) -> Result<Option<std::fs::File>> {
     for _ in 0..REPLACED_REOPENS {
         let fd = match rustix::fs::open(
@@ -73,6 +80,10 @@ fn open_owned(path: &Path, forbidden_mode: u32) -> Result<Option<std::fs::File>>
             Err(error) => return Err(error.into()),
         };
         let file = std::fs::File::from(fd);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_OPEN.take() {
+            hook();
+        }
         let meta = file.metadata()?;
         // No link left: an atomic replace or a removal landed after the open,
         // and the path now answers for whatever took its place.
