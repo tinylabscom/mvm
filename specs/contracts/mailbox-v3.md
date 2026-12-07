@@ -363,9 +363,27 @@ operations (`ct_eq`, `ct_select` in `decapsulation_key.rs`). That is a reading
 of the source, not a timing measurement, and a wasm engine compiles to native
 code that may not keep it.
 
-Gate: adoption still needs a timing check or a cryptographer's statement for
-the wasm build, and review by a cryptographer of how the protocol binds the
-output. The security posture document must be rewritten when the dependency
+Internal review on 2026-12-06 (one reviewer, not an independent audit; no
+external cryptographer has reviewed this): crates read were `x-wing` 0.1.1,
+`ml-kem` 0.3.4, `module-lattice` 0.2.4, `ctutils` 0.4.9, `cmov` 0.5.4 and
+`sha3` 0.12.0. Source reading found the rejection path constant-time by
+construction. A timing experiment on an Apple M4 Max (300,000 samples per
+class, host heavily loaded) showed no ciphertext-dependent timing, valid versus
+rejected included, but could not separate key-dependent timing in key
+generation and decapsulation from a branch-predictor effect, so that is not
+established. Not established for x86-64 Linux, aarch64 Linux or wasm; the
+wasm build takes the `cmov` software backend, which its own source says cannot
+promise branch-free output, so V3 makes no constant-time claim for wasm, and a
+secret key is kept out of any wasm module unless that exact engine is
+measured. The suite pins these crate versions with the `zeroize` feature on,
+any version change re-runs the vectors, and the HPKE suite identifiers are KEM
+0x647a, KDF 0x0001 and AEAD 0x0002. Zeroization is shallow (transient hasher
+and expansion state are not wiped), so a key lives in a short-lived service and
+is never cloned. Non-contributory X25519 input is accepted by the library by
+default and is not exploitable because the combiner binds the X25519
+ciphertext; a version change must re-check that.
+
+Gate: adoption still needs a cryptographer's statement for the wasm build and the other targets, and a cryptographer's review of how the protocol binds the output. The security posture document must be rewritten when the dependency
 lands, or the post-quantum claims check fails.
 
 ### Records
@@ -453,15 +471,13 @@ encrypts it once (a result's later parts reuse part 0's key) with a random 12-by
 `"mvm.mailbox.v3.body" || 0x00 || sender principal || body ID || record version
 (2) || suite (2)`, so the members of a group share one body. The fingerprint is
 `SHA-256("mvm.mailbox.v3.key" || 0x00 || key)` and every reader checks it before
-using the key. The commitment is the SHA-256 of nonce, ciphertext and tag. A
+using the key. A key commitment, `SHA-256("mvm.mailbox.v3.keycommit" || 0x00 || key || nonce)`, travels with the body, and a reader recomputes it from its key and refuses a mismatch before decrypting: AES-GCM alone does not bind one ciphertext to one key, and without this a sender could craft one ciphertext that two members of a group decrypt to different plaintexts under two keys, each under its own signed core. The commitment is the SHA-256 of nonce, ciphertext, tag and key commitment. A
 reader refuses a content type that does not fit the core's class.
 
 **Reader lock**: core digest; reader principal; role (1); reader boot
 (optional; absent for keeper and investigator); reader key identifier;
 encapsulation algorithm (2); encapsulated key (variable); sealed message key
-(48); lock signer (1: sender 1, keeper 2). Sealing uses the context
-`"mvm.mailbox.v3.lock" || 0x00 || core digest || reader principal || role` and
-the core digest as associated data. A hardware keeper adds an algorithm value;
+(48); lock signer (1: sender 1, keeper 2). Sealing uses the context `"mvm.mailbox.v3.hpke.lock" || 0x00 || core digest || reader principal || role || reader key identifier` and the core digest as associated data. A reader refuses a lock whose boot is not its own, or whose key identifier is neither its current nor its retiring key. A lock signed by a keeper is accepted only for a principal and key that the directory lists, and a lock for a principal the core does not list is refused. A hardware keeper adds an algorithm value;
 the record does not change.
 
 A signed record from an authority is accepted only under a certificate that names
@@ -559,7 +575,7 @@ retires generations up to (4; 0 in the first certificate).
 
 **Challenge:** mailbox; principal; boot; host time (8); encapsulation algorithm
 (2); encapsulated key (variable); sealed 32-byte secret (48), with context
-`"mvm.mailbox.v3.challenge" || 0x00 || mailbox || principal || boot`.
+`"mvm.mailbox.v3.hpke.challenge" || 0x00 || mailbox || principal || boot`.
 
 **Enrollment:** mailbox; principal; plan identity; boot; epoch (8); signing
 public key (32); key-agreement public key (1,216); challenge digest; secret
@@ -679,7 +695,7 @@ a delivery from the bundle alone.
 | 6 | refusal | the request's digest (32); reason (2) |
 | 7 | certificate request | key identifier (32); generation (4) |
 | 8 | certificate | a working-key certificate record |
-| 9 | session challenge request | mailbox; principal; boot (32 each); for a device also a signature (64) by its signing key over `"mvm.mailbox.v3.session" || those 96 bytes` |
+| 9 | session challenge request | mailbox; principal; boot (32 each); for a device also a signature (64) by its signing key over `"mvm.mailbox.v3.session" || 0x00 || those 96 bytes` |
 | 10 | session challenge | a challenge record |
 | 11 | record submission | a record (4-byte length), submitted by a guest, device or host component; answered by kind 12 or kind 6 |
 | 12 | record delivery | a record (4-byte length): a receipt, roster, owner recovery, recovery cancellation, recovery effective, generation statement or approval answer |
@@ -703,7 +719,7 @@ permit's deadline, a takeover, a finish or a permission stop.
 
 Length and prefix; full decode; sender signature against enrolled keys;
 capability, tenant, epoch, time and revocation; quota and evidence reservation;
-body commitment equals the digest of the submitted nonce and ciphertext;
+body commitment equals the digest of the submitted nonce, ciphertext and key commitment;
 ciphertext length equals the padded size plus the tag; every lock's signature
 and core digest; every required reader has a lock (a part has none to check), and the core's required readers equal the set the
 destination derives from the plan, the standby rule and the investigator list.
@@ -1046,7 +1062,7 @@ disk, clock and link.
 | Threat | Answer | Limit |
 | --- | --- | --- |
 | Service reads bodies | Bodies sealed in the guest | Compromised host on ordinary hardware reads guest memory and can enroll a false key |
-| Sender shows readers different values | Signed key fingerprint and body commitment | None known |
+| Sender shows readers different values | Signed key fingerprint, key commitment and body commitment | None known; the key commitment closes the shared-ciphertext attack on groups |
 | Sender omits the standby | Required readers derived by the destination | A pair with no enrolled standby is accepted and the receipt says so |
 | Replay, reorder, duplicate | Message identity, byte-identical core, permits, bounded dedup | At-least-once; handlers must be idempotent |
 | Stale copy acts | Gate, destroy before promote, permits die | Cross-host needs the lease protocol |
