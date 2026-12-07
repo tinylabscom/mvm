@@ -554,6 +554,114 @@ mod tests {
         assert_eq!(error.code, ServiceErrorCode::NotImplemented);
     }
 
+    async fn put_one(handler: &HostKvV1Handler, workload: &str) {
+        handler
+            .dispatch(
+                &context(workload),
+                "put",
+                serde_json::json!({"key": "k", "value": [1]}),
+            )
+            .await
+            .expect("put");
+    }
+
+    async fn listed(handler: &HostKvV1Handler, workload: &str, prefix: &str) -> Vec<String> {
+        let value = handler
+            .dispatch(
+                &context(workload),
+                "list",
+                serde_json::json!({"prefix": prefix}),
+            )
+            .await
+            .expect("list");
+        serde_json::from_value::<KvListResponse>(value)
+            .expect("decode list")
+            .keys
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_bad_key_and_removes_nothing() {
+        let (handler, _dir) = handler();
+        put_one(&handler, "w1").await;
+        let long = "k".repeat(257);
+        for (key, reason) in [
+            ("../../etc/passwd", "only printable ASCII"),
+            ("a/k", "only printable ASCII"),
+            ("..", "only printable ASCII"),
+            ("", "must not be empty"),
+            (long.as_str(), "longer than 256 bytes"),
+        ] {
+            let error = handler
+                .dispatch(&context("w1"), "delete", serde_json::json!({"key": key}))
+                .await
+                .expect_err("a bad key must be refused");
+            assert_eq!(error.code, ServiceErrorCode::BadRequest, "{key:?}");
+            assert!(error.message.contains(reason), "{key:?}: {}", error.message);
+        }
+        assert_eq!(listed(&handler, "w1", "").await, ["k"]);
+    }
+
+    #[tokio::test]
+    async fn delete_and_list_refuse_an_unknown_field() {
+        let (handler, _dir) = handler();
+        put_one(&handler, "w1").await;
+        for (verb, payload) in [
+            (
+                "delete",
+                serde_json::json!({"key": "k", "workload_id": "w1"}),
+            ),
+            ("list", serde_json::json!({"workload_id": "w1"})),
+        ] {
+            let error = handler
+                .dispatch(&context("w2"), verb, payload)
+                .await
+                .expect_err("an unknown field must be refused");
+            assert_eq!(error.code, ServiceErrorCode::BadRequest, "{verb}");
+            assert!(
+                error.message.contains("unknown field `workload_id`"),
+                "{verb}: {}",
+                error.message
+            );
+        }
+        assert_eq!(listed(&handler, "w1", "").await, ["k"]);
+    }
+
+    /// A prefix is only a string filter over the caller's own keys, so a
+    /// traversal-shaped one matches nothing, whoever else has entries.
+    #[tokio::test]
+    async fn delete_and_a_traversal_prefix_stay_inside_the_callers_namespace() {
+        let (handler, _dir) = handler();
+        put_one(&handler, "w1").await;
+        for prefix in ["../", "..", "/"] {
+            assert!(listed(&handler, "w2", prefix).await.is_empty(), "{prefix}");
+        }
+        let value = handler
+            .dispatch(&context("w2"), "delete", serde_json::json!({"key": "k"}))
+            .await
+            .expect("delete");
+        let deleted: KvDeleteResponse = serde_json::from_value(value).expect("decode");
+        assert!(!deleted.removed);
+        assert_eq!(listed(&handler, "w1", "").await, ["k"]);
+    }
+
+    #[tokio::test]
+    async fn delete_and_list_are_refused_for_a_workload_with_no_binding() {
+        let registry = crate::broker::registry::Registry::new(
+            crate::broker::registry::ChainCapabilityAudit::new(None, "w1", "tenant"),
+        );
+        let service = ServiceId::parse(HOST_KV_SERVICE).expect("service id");
+        for (verb, payload) in [
+            ("delete", serde_json::json!({"key": "k"})),
+            ("list", serde_json::json!({})),
+        ] {
+            let error = registry
+                .dispatch(&context("w1"), &service, verb, payload)
+                .await
+                .expect_err("an unbound service must be refused");
+            assert_eq!(error.code, ServiceErrorCode::NotBound, "{verb}");
+        }
+    }
+
     #[test]
     fn a_value_with_an_embedded_frame_header_still_decodes() {
         // The value is opaque bytes: it may legitimately begin with something

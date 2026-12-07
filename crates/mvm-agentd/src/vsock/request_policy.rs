@@ -248,7 +248,7 @@ impl GuestRequest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use mvm_contract::stream::input::{CloseInput, InputFrame};
     use mvm_contract::stream::{DisplayInputEvent, DisplayInputFrame};
@@ -269,11 +269,76 @@ mod tests {
     // profile classifier
     // ========================================================================
 
-    /// One representative value per `GuestRequest` variant. Both the
-    /// classification test and the `prod_safe_verb_names` guard share
-    /// this list — a single source of truth that must grow with the enum.
-    fn every_guest_request_variant() -> Vec<GuestRequest> {
+    /// One representative value per `GuestRequest` variant. The
+    /// classification, refusal and grant tests all derive their tables from
+    /// it, and `the_fixture_has_one_request_per_verb` keeps it complete.
+    pub(in crate::vsock) fn every_guest_request_variant() -> Vec<GuestRequest> {
+        let id = |value: &str| mvm_contract::assurance::AssuranceId::parse(value).unwrap();
+        let extension_id =
+            mvm_contract::protocol::extension_pack::ExtensionId::parse("org.example.fixture")
+                .expect("fixture extension id");
+        let grant_digest: mvm_contract::assurance::Sha256Digest =
+            serde_json::from_value(serde_json::json!(format!("sha256:{}", "a".repeat(64))))
+                .expect("fixture digest");
         vec![
+            GuestRequest::ActivateEnvironment(ActivateEnvironment {
+                rootfs: RootfsConfig {
+                    data_dev: "/dev/vda".to_string(),
+                    hash_dev: None,
+                    roothash: None,
+                    virtiofs_tag: None,
+                    in_place: false,
+                },
+                runtime: None,
+                volumes: Vec::new(),
+                extensions: Vec::new(),
+                verb_grant_envelope: None,
+            }),
+            GuestRequest::DriveOpen {
+                program_id: mvm_contract::grants::DriveProgramId::parse("agent")
+                    .expect("fixture program id"),
+                cwd: "/w".into(),
+                env: Vec::new(),
+            },
+            GuestRequest::DriveFile {
+                operation: DriveFileOperation::Read {
+                    path: "/w/f".into(),
+                    offset: None,
+                    length: 1,
+                    follow_symlinks: true,
+                },
+            },
+            GuestRequest::RunExtension {
+                dispatch: ExtensionDispatch {
+                    extension_id: extension_id.clone(),
+                    pack_digest: [1; 32],
+                    contract_digest: [2; 32],
+                    request_id: id("request"),
+                    session_id: id("session"),
+                    campaign_id: id("campaign"),
+                    trial_id: id("trial"),
+                    plan_id: id("plan"),
+                    idempotency_key: id("idempotency"),
+                    grant_digest: grant_digest.clone(),
+                    nonce: id("nonce"),
+                    input: Vec::new(),
+                },
+            },
+            GuestRequest::CancelExtension {
+                cancellation: ExtensionCancellation {
+                    extension_id,
+                    pack_digest: [1; 32],
+                    contract_digest: [2; 32],
+                    request_id: id("request"),
+                    session_id: id("session"),
+                    campaign_id: id("campaign"),
+                    trial_id: id("trial"),
+                    plan_id: id("plan"),
+                    idempotency_key: id("idempotency"),
+                    grant_digest,
+                    nonce: id("nonce"),
+                },
+            },
             GuestRequest::ProtocolHello {
                 host_protocol_version: 1,
                 min_supported_version: 1,
@@ -461,8 +526,13 @@ mod tests {
             "CheckpointIntegrations",
             "ProbeStatus",
             "PrimedStatus",
+            "ActivateEnvironment",
             "RunEntrypoint",
             "AgentPrompt",
+            "DriveOpen",
+            "DriveFile",
+            "RunExtension",
+            "CancelExtension",
             "StreamInput",
             "CloseStreamInput",
             "DisplayInput",
@@ -539,61 +609,29 @@ mod tests {
     }
 
     #[test]
-    fn test_sealed_prod_rejects_dev_only_verbs() {
-        let dev_only_samples = [
-            GuestRequest::Exec {
-                command: "x".into(),
-                stdin: None,
-                timeout_secs: None,
-            },
-            GuestRequest::ConsoleOpen {
-                cols: 80,
-                rows: 24,
-                env: Vec::new(),
-                argv: Vec::new(),
-                detach_timeout_secs: None,
-            },
-            // Reattach, detach and listing are gated exactly like the open:
-            // a sealed VM refuses every one of them.
-            GuestRequest::ConsoleAttach {
-                session_id: 1,
-                cols: 80,
-                rows: 24,
-                take_over: true,
-            },
-            GuestRequest::ConsoleDetach { session_id: 1 },
-            GuestRequest::ConsoleList,
-            GuestRequest::ProcStart {
-                argv: vec!["/x".into()],
-                env: Default::default(),
-                cwd: None,
-                stdin: vec![],
-                timeout_secs: None,
-            },
-            GuestRequest::RunCode {
-                code: "print(1)".into(),
-                timeout_secs: Some(1),
-            },
-            GuestRequest::FsWrite {
-                path: "/x".into(),
-                content: vec![],
-                mode: 0,
-                create_parents: false,
-                follow_symlinks: false,
-                offset: None,
-                truncate: true,
-            },
-            GuestRequest::FsRead {
-                path: "/x".into(),
-                offset: None,
-                length: 1,
-                follow_symlinks: true,
-            },
-            // The flush a live diff needs is gated with the diff.
-            GuestRequest::SyncFilesystems,
-        ];
+    fn the_fixture_has_one_request_per_verb() {
+        let mut fixture: Vec<&str> = every_guest_request_variant()
+            .iter()
+            .map(|request| request.verb().name())
+            .collect();
+        let mut verbs: Vec<&str> = Verb::ALL.iter().map(|verb| verb.name()).collect();
+        fixture.sort_unstable();
+        verbs.sort_unstable();
+        assert_eq!(fixture, verbs);
+    }
 
-        for req in &dev_only_samples {
+    /// Derived from the fixture, so a new DevOnly verb is refusal-tested
+    /// without being listed here. A verb moved to `ProdSafe` leaves this
+    /// table, and the allowlist tests above are what catch that.
+    #[test]
+    fn test_sealed_prod_rejects_dev_only_verbs() {
+        let dev_only: Vec<GuestRequest> = every_guest_request_variant()
+            .into_iter()
+            .filter(|request| request.class() == RequestClass::DevOnly)
+            .collect();
+        assert!(!dev_only.is_empty());
+
+        for req in &dev_only {
             assert!(
                 !req.allowed_in(AgentProfile::SealedProd),
                 "{} should be rejected in SealedProd",

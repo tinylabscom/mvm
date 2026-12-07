@@ -47,6 +47,8 @@ mvm-client = { workspace = true, features = ["test-support"] }
 mvm-core = { workspace = true, features = ["client", "test-support"] }
 tempfile.workspace = true
 secrecy.workspace = true
+# The sealed-machine tests stand up the guest end of the authenticated session.
+ed25519-dalek.workspace = true
 
 [features]
 # Derives JsonSchema on the ABI request/reply types so the emitters can write

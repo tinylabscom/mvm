@@ -24,6 +24,8 @@ mod rootfs;
 mod rootfs_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod seal_gate_tests;
+#[cfg(all(test, feature = "test-support"))]
+mod spec_refusal_tests;
 mod state;
 
 pub use rootfs::materialize_image_rootfs;

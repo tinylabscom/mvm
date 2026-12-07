@@ -754,7 +754,13 @@ mod tests {
         }
         fn stat(&self, id: &str, path: &str, follow: bool) -> Result<FsStat> {
             self.note(format!("stat {id} {path} {follow}"))?;
-            anyhow::bail!("no such path")
+            Ok(FsStat {
+                canonical_path: path.into(),
+                kind: mvm_agentd::vsock::FsEntryKind::File,
+                size: 5,
+                mode: 0o100644,
+                mtime: None,
+            })
         }
         fn make_dir(&self, id: &str, path: &str, mode: u32, parents: bool) -> Result<()> {
             self.note(format!("mkdir {id} {path} {mode:o} {parents}"))
@@ -982,6 +988,76 @@ mod tests {
     }
 
     #[test]
+    fn list_stat_and_signal_pass_their_arguments_through_and_shape_their_replies() {
+        let ops = Recording::default();
+        assert_eq!(
+            call(
+                &ops,
+                FS_LIST,
+                serde_json::json!({"id": "web", "path": "/d"})
+            ),
+            (
+                MVM_HOSTLIB_OK,
+                serde_json::json!({"entries": [], "truncated": false})
+            )
+        );
+        let (status, body) = call(
+            &ops,
+            FS_STAT,
+            serde_json::json!({"id": "web", "path": "/f"}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_OK);
+        assert_eq!(body["canonical_path"], "/f");
+        assert_eq!(body["size"], 5);
+        let (status, _) = call(
+            &ops,
+            FS_STAT,
+            serde_json::json!({"id": "web", "path": "/f", "follow_symlinks": false}),
+        );
+        assert_eq!(status, MVM_HOSTLIB_OK);
+        assert_eq!(
+            call(
+                &ops,
+                PROC_SIGNAL,
+                serde_json::json!({"id": "web", "token": "t", "signum": 15})
+            ),
+            (MVM_HOSTLIB_OK, serde_json::json!({}))
+        );
+        assert_eq!(
+            ops.calls.lock().unwrap().as_slice(),
+            [
+                "ls web /d",
+                "stat web /f true",
+                "stat web /f false",
+                "signal web t 15"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_stat_and_signal_refuse_a_malformed_request_before_any_call() {
+        let ops = Recording::default();
+        for (method, request) in [
+            (
+                FS_LIST,
+                serde_json::json!({"id": "web", "path": "/d", "recursive": true}),
+            ),
+            (FS_STAT, serde_json::json!({"id": "web"})),
+            (
+                PROC_SIGNAL,
+                serde_json::json!({"id": "web", "token": "t", "signum": "KILL"}),
+            ),
+        ] {
+            assert_eq!(
+                call(&ops, method, request).0,
+                MVM_HOSTLIB_INVALID_INPUT,
+                "{method}"
+            );
+        }
+        assert!(ops.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn cp_host_to_guest_reads_the_host_file_and_writes_the_guest() {
         let dir = std::env::temp_dir().join(format!("mvm-hostlib-cp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -1082,3 +1158,7 @@ mod tests {
         assert_eq!(outcome.status, MVM_HOSTLIB_BACKEND);
     }
 }
+
+#[cfg(test)]
+#[path = "guest/sealed_machine_tests.rs"]
+mod sealed_machine_tests;
