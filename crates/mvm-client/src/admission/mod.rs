@@ -658,6 +658,13 @@ fn admit_with_runtime_evidence(
         p.rootfs_path,
     )?;
     local_build::refuse_other_origins(&p.assets, p.bundle_pin.is_some())?;
+    let reversible_replacement = mvm_core::policy::ReversibleReplacementPolicy::default();
+    mvm_hostd::plan_admission::refuse_name_rules_under_unrestricted_egress(
+        &p.network_policy,
+        &p.secrets,
+        &p.redaction,
+        &reversible_replacement,
+    )?;
 
     // Refuse before any hashing, bundle reads, or signing: a rejection here
     // must not have already spent the boot work it exists to avoid. Gated on
@@ -1003,7 +1010,7 @@ fn admit_with_runtime_evidence(
             assets
         },
         redaction: p.redaction.clone(),
-        reversible_replacement: mvm_core::policy::ReversibleReplacementPolicy::default(),
+        reversible_replacement,
         caller_commitment: p.caller_commitment.clone(),
         audit_labels: bundle_audit_labels,
         agent_verbs: crate::admission::agent_verbs::parse_agent_verb_override(
@@ -1412,6 +1419,71 @@ pub(crate) mod admit_plan_tests {
         let mut f = std::fs::File::create(&path).expect("create rootfs");
         f.write_all(bytes).expect("write rootfs");
         path
+    }
+
+    /// A rule written for a name cannot hold when every other name is open
+    /// too, so such a launch is refused and the same rules under an allow-list
+    /// are not.
+    #[test]
+    fn unrestricted_egress_with_name_rules_is_refused() {
+        use mvm_contract::policy::routes::{EgressRoute, RouteOutcome};
+        use mvm_core::network_policy::{HostPort, NetworkPolicy};
+
+        let (_env, home) = isolated_home();
+        let rootfs = write_rootfs(home.path(), b"rootfs");
+        let route = EgressRoute {
+            id: "api".into(),
+            host: "93.184.216.34".into(),
+            port: 443,
+            rules: Vec::new(),
+            otherwise: RouteOutcome::Deny,
+            intercept: false,
+        };
+        let secret = mvm_core::plan::SecretBinding {
+            name: "TOKEN".into(),
+            source: mvm_core::plan::SecretSource::Keystore {
+                address: "token".into(),
+            },
+            destinations: Vec::new(),
+            approval_required: false,
+        };
+        let redaction = mvm_core::policy::RedactionPolicy {
+            profiles: vec![mvm_core::policy::RedactionProfile {
+                host: "logs.example.com".into(),
+                action: mvm_core::policy::RedactionAction::audit_only(),
+            }],
+            ..Default::default()
+        };
+        let allow_list = NetworkPolicy::allow_list(vec![HostPort::new("93.184.216.34", 443)]);
+
+        for (what, routes, secrets, redaction) in [
+            (
+                "endpoint route rules",
+                vec![route],
+                vec![],
+                Default::default(),
+            ),
+            ("secret bindings", vec![], vec![secret], Default::default()),
+            ("redaction profiles", vec![], vec![], redaction),
+        ] {
+            let admit = |policy: NetworkPolicy| {
+                let ledger = InMemoryNonceLedger::new();
+                let mut params = pinning_params(&rootfs, &ledger);
+                params.network_policy = policy.with_routes(routes.clone());
+                params.secrets = secrets.clone();
+                params.redaction = redaction.clone();
+                admit_plan_for_boot(params).map(|_| ())
+            };
+            let error = admit(NetworkPolicy::unrestricted()).expect_err(what);
+            let message = format!("{error:#}");
+            assert!(message.contains(what), "{message}");
+            assert!(message.contains("allow-list"), "{message}");
+            // No keystore here, so a secret launch still stops later, for that.
+            if let Err(error) = admit(allow_list.clone()) {
+                let message = format!("{error:#}");
+                assert!(message.contains("missing from the keystore"), "{message}");
+            }
+        }
     }
 
     #[test]

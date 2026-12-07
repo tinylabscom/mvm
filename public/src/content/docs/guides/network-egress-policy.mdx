@@ -131,7 +131,12 @@ resolved to it. A bound secret counts on every port, so the address is refused
 even on a port you meant for something else, and there connecting by name is
 refused too for traffic the host cannot read as HTTP.
 
-The check has three limits:
+Unrestricted egress accepts no such rule. A launch that combines it with endpoint
+rules, a secret binding, or a replacement or redaction profile is refused at
+admission, because the workload could reach the same address under any other
+name. Use an allow-list that names the hosts.
+
+The check has two limits:
 
 - **A shared address can carry another name's traffic.** A connection by a name
   with no rules, to an address it shares with a ruled name, is relayed without
@@ -142,8 +147,6 @@ The check has three limits:
 - **Addresses resolved after launch are not pinned.** If a ruled name later
   resolves to a different address and another grant admits that address, a
   connection to it is not matched to the name.
-- **An unrestricted policy pins nothing.** On it, a rule written for a name does
-  not apply to a connection made to that name's address.
 
 A path the host cannot read unambiguously is refused, not matched: a `.` or
 `..` segment, an empty segment, a backslash, or a percent-encoded `/`, `\` or

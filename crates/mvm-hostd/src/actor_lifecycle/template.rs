@@ -70,6 +70,12 @@ impl ColdLaunch {
     /// Build the same bounded cold profile for a root or a derived child.
     pub fn config(&self, plan: &ExecutionPlan) -> Result<VmStartConfig> {
         let millicores = require_cpu_share(plan)?;
+        crate::plan_admission::refuse_name_rules_under_unrestricted_egress(
+            &self.network_policy,
+            &plan.secrets,
+            &plan.redaction,
+            &plan.reversible_replacement,
+        )?;
         let sdk_attachment = self.sdk_attachment(plan)?;
         ensure!(
             plan.image.entrypoint_present,
@@ -443,6 +449,23 @@ mod tests {
         assert!(ActorTemplate::new(id.clone(), input.clone()).is_err());
         input.charge.cpu_millicores = 2500;
         assert!(ActorTemplate::new(id, input).is_ok());
+    }
+
+    #[test]
+    fn actor_refuses_name_rules_under_unrestricted_egress() {
+        let mut input = definition();
+        input.launch.network_policy = NetworkPolicy::unrestricted().with_routes(vec![
+            mvm_contract::policy::routes::EgressRoute {
+                id: "api".into(),
+                host: "api.example.com".into(),
+                port: 443,
+                rules: Vec::new(),
+                otherwise: Default::default(),
+                intercept: false,
+            },
+        ]);
+        let error = input.launch.config(&input.plan).unwrap_err();
+        assert!(error.to_string().contains("allow-list"), "{error}");
     }
 
     #[test]
