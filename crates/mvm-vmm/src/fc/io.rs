@@ -24,8 +24,8 @@ pub struct FirecrackerIO {
     verified_stop_required: std::cell::Cell<bool>,
     /// Who the *fresh* VMM a snapshot load starts is scoped as, and the CPU
     /// share it is born under. `None` on a handle that only talks to an
-    /// already-running Firecracker, and on a same-identity restore, which
-    /// scopes the VMM by its directory instead.
+    /// already-running Firecracker, and on a sealed resume, which scopes the
+    /// VMM by its directory instead.
     restore_bound: Option<RestoreBound>,
     /// A forked child's own devices, which its snapshot load is pointed at in
     /// place of the parent's. `None` on every handle but a fork's.
@@ -165,6 +165,9 @@ impl FirecrackerIO {
         stop: impl FnOnce() -> Result<()>,
     ) -> Result<String> {
         stop().context("stopping paused Firecracker before snapshot restore")?;
+        // The old writer is confirmed gone and nothing replaces it yet, so a
+        // teardown from here has no process it must account for.
+        self.verified_stop_required.set(false);
         // Preflight did not reserve the mechanism or authorize a new record.
         self.restore_scope_prefix(vm_dir, memory_mib)
     }
@@ -318,8 +321,18 @@ impl FirecrackerIO {
                     .context("reading the old writer's live drive configuration")?,
             )
         } else {
+            let marker = vm_dir.join("fc.pid");
+            // A marker naming a process that is confirmed gone is a leftover.
+            // Anything else, an unreadable one included, proves nothing.
+            let leftover = std::fs::read_to_string(&marker)
+                .is_ok_and(|text| text.trim().parse::<u32>().is_ok())
+                && !crate::host::process_liveness::pid_file_has_live_process(&marker);
+            if leftover {
+                std::fs::remove_file(&marker)
+                    .context("removing a dead Firecracker's pid marker")?;
+            }
             anyhow::ensure!(
-                !vm_dir.join("fc.pid").exists(),
+                !marker.exists(),
                 "Firecracker pid marker exists without a live API; refusing to infer quiescence"
             );
             None
@@ -347,6 +360,7 @@ impl FirecrackerIO {
             let config: RestoreConfig = serde_json::from_str(&restored)?;
             if paused_capture_needs_relock(handoff.is_some(), &config) {
                 self.stop_own_vmm_after_live_config(vm_dir)?;
+                self.verified_stop_required.set(false);
                 let handoff = self.prepare_restore_handoff(&restored, None)?;
                 self.load_paused_with_handoff(dir, fork, &scope, handoff.as_ref())?;
             }
@@ -366,6 +380,8 @@ impl FirecrackerIO {
             .parent()
             .context("Firecracker socket path has no parent directory")?;
         let socket_str = self.socket_path.to_string_lossy();
+        // Nothing is launched once cancellation was requested.
+        mvm_core::util::cancel::check()?;
         self.verified_stop_required.set(true);
         super::start_vm_firecracker_scoped_with_handoff(
             &vm_dir.to_string_lossy(),
@@ -755,6 +771,67 @@ mod tests {
         io.verified_stop_required.set(true);
         assert!(io.teardown_paused().is_err());
         assert!(socket.exists());
+    }
+
+    /// A cancellation that lands while the old writer is being stopped starts
+    /// no replacement, and the teardown after it has nothing left to confirm.
+    #[test]
+    fn a_cancelled_restore_launches_nothing_after_the_old_stop() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        mvm_core::spawn_scope::pretend_mechanism_present(&mut env, scratch.path()).unwrap();
+        let io = FirecrackerIO::new(scratch.path().join("fc.socket")).bounded_by(RestoreBound {
+            machine_id: "restored-vm".into(),
+            cpu_grant: None,
+        });
+        let _handler = crate::host::shell::mock::install_handler(|_| {
+            panic!("nothing may launch after a cancellation");
+        });
+        let _owner = mvm_core::util::cancel::own();
+        io.verified_stop_required.set(true);
+        let scope = io
+            .scope_after_stop(scratch.path(), 512, || {
+                mvm_core::util::cancel::requester()(2);
+                Ok(())
+            })
+            .unwrap();
+        let error = io
+            .load_paused_with_handoff(scratch.path(), None, &scope, None)
+            .unwrap_err();
+        assert!(error.is::<mvm_core::util::cancel::Cancelled>(), "{error:#}");
+        io.teardown_paused().expect("nothing is left running");
+    }
+
+    /// A marker left by a restore that died is cleared once its process is
+    /// confirmed gone; one naming a live process, or none readable, still refuses.
+    #[test]
+    fn a_dead_leftover_pid_marker_does_not_block_a_restore() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        mvm_core::spawn_scope::pretend_mechanism_present(&mut env, scratch.path()).unwrap();
+        let vm = scratch.path().join("vm");
+        std::fs::create_dir(&vm).unwrap();
+        let snapshot = scratch.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join(MEM_FILENAME), b"x").unwrap();
+        let io = FirecrackerIO::new(vm.join("fc.socket"));
+        let _guard = crate::host::shell::mock::install_handler(|_| {
+            crate::host::shell::mock::MockResponse::empty()
+        });
+        for (marker, refused) in [
+            (i32::MAX.to_string(), false),
+            (std::process::id().to_string(), true),
+            ("not-a-pid".to_string(), true),
+        ] {
+            std::fs::write(vm.join("fc.pid"), &marker).unwrap();
+            let error = format!("{:#}", io.load_snapshot_inner(&snapshot, None).unwrap_err());
+            assert_eq!(
+                error.contains("refusing to infer quiescence"),
+                refused,
+                "{marker}: {error}"
+            );
+            assert_eq!(vm.join("fc.pid").exists(), refused, "{marker}");
+        }
     }
 
     #[test]

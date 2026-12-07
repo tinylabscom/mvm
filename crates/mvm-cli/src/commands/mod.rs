@@ -64,6 +64,7 @@ mod tests;
 use anyhow::Result;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use mvm_core::util::cancel;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -353,6 +354,14 @@ pub fn run() -> Result<()> {
     // Emitted after the command settles so the profile covers teardown as well.
     // A no-op unless MVM_SPAN_TIMINGS is set.
     mvm_core::observability::span_timing::emit_report();
+    // A command that observed a signal and settled its work still exits as
+    // interrupted.
+    if let Some(signal) = cancel::delivered() {
+        if let Err(error) = &result {
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+        }
+        crate::observability::exit_after_interrupt(128 + signal);
+    }
     result
 }
 
@@ -900,7 +909,7 @@ fn configure_runtime_logging(cli: &Cli) -> logging::ObservabilityGuard {
 }
 
 fn install_signal_handler() {
-    let handler = termination_handler(Arc::clone(&CHILD_PIDS), |code| {
+    let handler = termination_handler(Arc::clone(&CHILD_PIDS), defer_to_owner, |code| {
         crate::observability::exit_after_interrupt(code)
     });
     if let Err(e) = crate::signal::set_ctrlc_handler(handler) {
@@ -908,16 +917,47 @@ fn install_signal_handler() {
     }
 }
 
+/// How long work that owns its cancellation has to finish or undo itself
+/// before the process ends anyway. Nothing is recorded as stopped or admitted
+/// on that path; marks stay for reconcile.
+const OWNED_TEARDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the main thread has, once its owned work is done, to report and
+/// exit by itself.
+const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ask any thread that owns its cancellation (a resume, a full-VM fork) to
+/// finish or undo its work, and wait for it. Returns at once when none does.
+/// A second signal ends the process without waiting.
+fn defer_to_owner(signal: libc::c_int) {
+    if !cancel::request(signal) {
+        return;
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "Finishing or undoing the operation in progress; interrupt again to exit now."
+    );
+    if cancel::wait_released(OWNED_TEARDOWN_BOUND) {
+        std::thread::sleep(REPORT_GRACE);
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Still not finished; exiting. `mvmctl reconcile` settles what is left."
+        );
+    }
+}
+
 /// The closure the signal servicer runs on SIGINT, SIGTERM or SIGHUP: report
-/// the interrupt, run every registered interrupt cleanup (a resume's refusal of
-/// its unadmitted guest, a restore's decrypted staging), signal tracked child
-/// processes, and exit through `exit` with `128 + signal`.
+/// the interrupt, let `defer` wait for work that tears itself down, run every
+/// registered interrupt cleanup (a transient VM, decrypted staging), signal
+/// tracked child processes, and exit through `exit` with `128 + signal`.
 ///
 /// The exit runs no destructors, so the cleanups must run here or not at all.
 /// Output is written without `eprintln!`: after SIGHUP from a closed terminal
 /// stderr can fail with EIO, and a panic here would skip every cleanup.
 fn termination_handler(
     pids: Arc<std::sync::Mutex<Vec<u32>>>,
+    defer: impl Fn(libc::c_int) + Send + 'static,
     exit: impl Fn(i32) + Send + 'static,
 ) -> impl FnMut(libc::c_int) + Send + 'static {
     move |signal| {
@@ -933,6 +973,7 @@ fn termination_handler(
             "\n{}",
             interrupt_cleanup_message(stage0_active)
         );
+        defer(signal);
         let ran = mvm_client::interrupt_cleanup::run_all();
         if !ran.is_empty() {
             // A cleanup that could not settle its work (an unkillable VMM, a
@@ -1119,10 +1160,22 @@ mod termination_handler_tests {
             });
             let exit_code = Arc::new(AtomicI32::new(0));
             let exited = Arc::clone(&exit_code);
-            let mut handler = termination_handler(Arc::new(Mutex::new(Vec::new())), move |code| {
-                exited.store(code, Ordering::SeqCst);
-            });
+            // Owned work finishes before any cleanup or exit.
+            let deferred = Arc::new(AtomicI32::new(0));
+            let settled = Arc::clone(&deferred);
+            let before_cleanup = Arc::clone(&cleaned);
+            let mut handler = termination_handler(
+                Arc::new(Mutex::new(Vec::new())),
+                move |signal| {
+                    assert_eq!(before_cleanup.load(Ordering::SeqCst), 0);
+                    settled.store(signal, Ordering::SeqCst);
+                },
+                move |code| {
+                    exited.store(code, Ordering::SeqCst);
+                },
+            );
             handler(signal);
+            assert_eq!(deferred.load(Ordering::SeqCst), signal);
             assert_eq!(cleaned.load(Ordering::SeqCst), 1, "signal {signal}");
             assert_eq!(exit_code.load(Ordering::SeqCst), 128 + signal);
         }

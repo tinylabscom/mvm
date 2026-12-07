@@ -235,22 +235,6 @@ fn refusal(err: &anyhow::Error) -> &LivenessRefusal {
 }
 
 #[test]
-fn a_same_identity_resume_is_refused_only_for_a_unit_with_a_period() {
-    let host = Host::admitted();
-    let err = refuse_unwatched_resume(&tenant(), &id("controller"), None).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains(&format!("{PERIOD_MS} ms liveness period")),
-        "{err:#}"
-    );
-    refuse_unwatched_resume(&tenant(), &id("reader"), None).expect("no period, nothing to hold");
-    refuse_unwatched_resume(&tenant(), &id("not-a-unit"), None).expect("not in the topology");
-    refuse_unwatched_resume(&TenantId("other".into()), &id("controller"), None)
-        .expect("a tenant with no topology");
-    drop(host);
-}
-
-#[test]
 fn an_initial_deadline_survives_rearming_and_fences_without_a_signal() {
     let host = Host::admitted();
     admit_standby(&host);

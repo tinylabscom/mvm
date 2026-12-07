@@ -41,18 +41,6 @@ use mvm_core::checkpoint::{
 
 use crate::driver::hvf_process::{PID_FILE_NAME, resolve_supervisor_path_verified};
 
-/// The identity and plan binding an HVF restore must boot under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HvfRestoreMode<'a> {
-    /// Resume the captured VM under the same identity and authority.
-    SameIdentity,
-    /// Fork into a fresh identity admitted under this new child plan.
-    FreshChild {
-        /// The child's admitted, signed plan.
-        plan_json: &'a str,
-    },
-}
-
 /// A materialized HVF checkpoint about to be restored.
 ///
 /// `state_dir` must already hold the checkpoint's cloned content — the saved
@@ -72,9 +60,9 @@ pub struct HvfRestoreRequest<'a> {
     /// bytes the supervisor loads, which is why the checkpoint layer does not
     /// hash those two blobs itself.
     pub content: &'a [ContentBlob],
-    /// Whether this restore preserves the captured identity and binding or
-    /// replaces both with a newly admitted child identity and plan.
-    pub mode: HvfRestoreMode<'a>,
+    /// The newly admitted plan of the child this restore boots. Nothing of the
+    /// captured machine's identity or authority carries over.
+    pub plan_json: &'a str,
 }
 
 /// The blobs [`restore_hvf_vm`] verifies itself, on the bytes it loads.
@@ -203,8 +191,7 @@ fn remap_disk(disk: &HvfDisk, anchors: &DeviceAnchors, state_dir: &Path) -> Resu
     } else if anchors.identity.as_deref() == Some(disk.path.as_path()) {
         // The FlowMux identity drive travels in the checkpoint content, so the
         // restore boots from the copy in its own state dir rather than the
-        // parent's path — which a same-identity restore has already reaped, and
-        // which a fork must never share.
+        // parent's path, which a fork must never share.
         state_dir.join(crate::host::flowmux_identity::IDENTITY_DRIVE_FILE)
     } else {
         disk.path.clone()
@@ -258,37 +245,8 @@ pub fn hvf_child_restore_config(
         .map(|disk| remap_disk(disk, anchors, req.state_dir))
         .collect::<Result<Vec<_>>>()?;
 
-    let binding = match req.mode {
-        HvfRestoreMode::SameIdentity => {
-            let mut missing = Vec::new();
-            if parent.plan.is_none() {
-                missing.push("plan");
-            }
-            if parent.audit_dir.is_none() {
-                missing.push("audit directory");
-            }
-            if parent.signing_key_path.is_none() {
-                missing.push("signing key path");
-            }
-            if !missing.is_empty() {
-                bail!(
-                    "same-identity HVF restore requires the captured parent plan binding; \
-                     checkpoint is missing {}",
-                    missing.join(", ")
-                );
-            }
-            crate::driver::spec::PlanBinding {
-                plan_json: parent.plan.clone().expect("checked above"),
-                caller_registration: None,
-                audit_dir: parent.audit_dir.clone().expect("checked above"),
-                signing_key_path: parent.signing_key_path.clone().expect("checked above"),
-            }
-        }
-        HvfRestoreMode::FreshChild { plan_json } => {
-            crate::host::spec_map::plan_binding_for(plan_json)
-                .ok_or_else(|| anyhow!("the restored child's plan is not valid JSON"))?
-        }
-    };
+    let binding = crate::host::spec_map::plan_binding_for(req.plan_json)
+        .ok_or_else(|| anyhow!("the restored child's plan is not valid JSON"))?;
 
     Ok(HvfSupervisorConfig {
         console_capture: parent.console_capture,
@@ -418,12 +376,10 @@ fn bounded_restore_command(
 /// reads it back through `supervisor_config_path`, so a restored child is
 /// itself checkpointable.
 ///
-/// The sidecar clear matters here for a reason the fork paths do not have: a
-/// same-identity restore lands back in the state directory the pre-checkpoint
-/// run wrote into, so that run's captured exit code and usage record are
-/// already sitting there. A restored run that is killed rather than reaching
-/// its own teardown writes neither, and the exit report would read the
-/// pre-checkpoint run's numbers and sign them as this run's measurement.
+/// The sidecar clear covers a state dir an earlier run wrote into: a restored
+/// run that is killed rather than reaching its own teardown writes neither an
+/// exit code nor a usage record, and the exit report would read the earlier
+/// run's numbers and sign them as this run's measurement.
 fn prepare_child_state_dir(req: &HvfRestoreRequest<'_>, cfg: &HvfSupervisorConfig) -> Result<()> {
     let config_path = req.state_dir.join("supervisor.json");
     std::fs::write(
@@ -527,6 +483,8 @@ fn restore_hvf_vm_with(
     cfg.restore_fds = Some(fds);
 
     let json = serde_json::to_string(&cfg).context("serializing HvfSupervisorConfig")?;
+    // Nothing is spawned once cancellation was requested.
+    mvm_core::util::cancel::check()?;
     let spawned_at = Instant::now();
     let mut child = spawner.spawn(req, &cfg, &[fds.ram, fds.frame])?;
     // The supervisor holds its own copies now; ours close here.
@@ -598,6 +556,10 @@ fn await_restored(
                 req,
                 &format!("exited before the restored machine was running ({status})")
             ));
+        }
+        if let Err(cancelled) = mvm_core::util::cancel::check() {
+            stop_failed_restore(child);
+            return Err(cancelled.into());
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -745,28 +707,8 @@ mod tests {
             state_dir: dir,
             cpu_grant: None,
             content: &[],
-            mode: HvfRestoreMode::FreshChild {
-                plan_json: r#"{"child":"plan"}"#,
-            },
+            plan_json: r#"{"child":"plan"}"#,
         }
-    }
-
-    #[test]
-    fn same_identity_restore_preserves_the_captured_parent_binding() {
-        let dir = tempfile::tempdir().unwrap();
-        let anchors = materialized(dir.path());
-        let mut parent = parent_config(dir.path(), vec![]);
-        parent.plan = Some(serde_json::json!({"parent": "plan"}));
-        parent.audit_dir = Some(PathBuf::from("/captured/audit"));
-        parent.signing_key_path = Some(PathBuf::from("/captured/keys/host-signer.ed25519"));
-        let mut req = request("parent", dir.path());
-        req.mode = HvfRestoreMode::SameIdentity;
-
-        let cfg = hvf_child_restore_config(&parent, &anchors, &req).unwrap();
-
-        assert_eq!(cfg.plan, parent.plan);
-        assert_eq!(cfg.audit_dir, parent.audit_dir);
-        assert_eq!(cfg.signing_key_path, parent.signing_key_path);
     }
 
     #[test]
@@ -779,41 +721,13 @@ mod tests {
         parent.signing_key_path = Some(PathBuf::from("/parent/keys/host-signer.ed25519"));
         let child_plan = r#"{"child":"plan"}"#;
         let mut req = request("child", dir.path());
-        req.mode = HvfRestoreMode::FreshChild {
-            plan_json: child_plan,
-        };
+        req.plan_json = child_plan;
 
         let cfg = hvf_child_restore_config(&parent, &anchors, &req).unwrap();
 
         assert_eq!(cfg.plan, Some(serde_json::json!({"child": "plan"})));
         assert_ne!(cfg.audit_dir, parent.audit_dir);
         assert_ne!(cfg.signing_key_path, parent.signing_key_path);
-    }
-
-    #[test]
-    fn same_identity_restore_refuses_an_incomplete_captured_binding_before_spawn() {
-        let dir = tempfile::tempdir().unwrap();
-        restorable(dir.path());
-        let content = matching_content();
-        let mut req = restore_request(dir.path(), &content);
-        req.mode = HvfRestoreMode::SameIdentity;
-        let spawner = ScriptedSupervisor::new("exit 99");
-
-        let error =
-            restore_hvf_vm_with(&req, &spawner, std::time::Duration::from_millis(50)).unwrap_err();
-
-        assert!(
-            error.to_string().contains(
-                "same-identity HVF restore requires the captured parent plan binding; \
-                 checkpoint is missing plan, audit directory, signing key path"
-            ),
-            "{error:#}"
-        );
-        assert_eq!(
-            spawner.spawned.get(),
-            0,
-            "an incomplete captured binding must be refused before supervisor spawn"
-        );
     }
 
     #[test]
@@ -869,10 +783,8 @@ mod tests {
 
     #[test]
     fn preparing_the_child_state_dir_drops_the_pre_checkpoint_runs_exit_and_usage() {
-        // A same-identity restore lands back in the directory the
-        // pre-checkpoint run wrote into, unlike a fork, which gets a child dir
-        // of its own. Leaving that run's usage record here would let a restored
-        // run that is killed before its own teardown sign the pre-checkpoint
+        // A state dir that already holds an earlier run's usage record would
+        // let a restored run that is killed before its own teardown sign that
         // run's CPU into its receipt as a measurement.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -1184,9 +1096,7 @@ mod tests {
                 state_dir: &state,
                 cpu_grant: Some(mvm_contract::grants::CpuGrant::Share { millicores: 1500 }),
                 content: &[],
-                mode: HvfRestoreMode::FreshChild {
-                    plan_json: r#"{"child":"plan"}"#,
-                },
+                plan_json: r#"{"child":"plan"}"#,
             },
             1024,
             &[],
@@ -1230,9 +1140,7 @@ mod tests {
                 state_dir: &state,
                 cpu_grant: Some(mvm_contract::grants::CpuGrant::Share { millicores: 1500 }),
                 content: &[],
-                mode: HvfRestoreMode::FreshChild {
-                    plan_json: r#"{"child":"plan"}"#,
-                },
+                plan_json: r#"{"child":"plan"}"#,
             },
             1024,
             &[],
@@ -1276,9 +1184,7 @@ mod tests {
                 state_dir: &state,
                 cpu_grant: None,
                 content: &[],
-                mode: HvfRestoreMode::FreshChild {
-                    plan_json: r#"{"child":"plan"}"#,
-                },
+                plan_json: r#"{"child":"plan"}"#,
             },
             1024,
             &[],
@@ -1310,9 +1216,7 @@ mod tests {
             state_dir: &state,
             cpu_grant: None,
             content: &[],
-            mode: HvfRestoreMode::FreshChild {
-                plan_json: r#"{"child":"plan"}"#,
-            },
+            plan_json: r#"{"child":"plan"}"#,
         };
         let supervisor = Path::new("/usr/bin/mvm-hvf-supervisor");
 
@@ -1438,9 +1342,7 @@ mod tests {
             state_dir: dir,
             cpu_grant: None,
             content,
-            mode: HvfRestoreMode::FreshChild {
-                plan_json: r#"{"child":"plan"}"#,
-            },
+            plan_json: r#"{"child":"plan"}"#,
         }
     }
 
@@ -1567,6 +1469,51 @@ mod tests {
         assert!(!rendered.contains("synthetic-sensitive-supervisor-marker"));
         assert!(!tmp.path().join("supervisor.stderr.log").exists());
         assert!(!tmp.path().join("console.log").exists());
+    }
+
+    #[test]
+    fn a_cancelled_restore_spawns_no_supervisor() {
+        let tmp = tempfile::tempdir().unwrap();
+        restorable(tmp.path());
+        let spawner = ScriptedSupervisor::new("exit 99");
+        let content = matching_content();
+        let _owner = mvm_core::util::cancel::own();
+        mvm_core::util::cancel::requester()(2);
+        let error = restore_hvf_vm_with(
+            &restore_request(tmp.path(), &content),
+            &spawner,
+            std::time::Duration::from_secs(5),
+        )
+        .expect_err("cancelled");
+        assert!(error.is::<mvm_core::util::cancel::Cancelled>(), "{error:#}");
+        assert_eq!(spawner.spawned.get(), 0);
+    }
+
+    #[test]
+    fn a_cancellation_while_waiting_for_readiness_kills_the_supervisor() {
+        let tmp = tempfile::tempdir().unwrap();
+        restorable(tmp.path());
+        let spawner = ScriptedSupervisor::new("cat >/dev/null; exec sleep 60");
+        let content = matching_content();
+        let _owner = mvm_core::util::cancel::own();
+        let interrupt = mvm_core::util::cancel::requester();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            interrupt(2);
+        });
+        let started = std::time::Instant::now();
+        let error = restore_hvf_vm_with(
+            &restore_request(tmp.path(), &content),
+            &spawner,
+            std::time::Duration::from_secs(20),
+        )
+        .expect_err("cancelled");
+        signal.join().unwrap();
+        assert!(error.is::<mvm_core::util::cancel::Cancelled>(), "{error:#}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let pid = libc::pid_t::try_from(spawner.child_pid.get().expect("spawned")).unwrap();
+        // SAFETY: signal 0 only probes whether the pid exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "killed and reaped");
     }
 
     /// A supervisor that never reports the machine running is killed at the

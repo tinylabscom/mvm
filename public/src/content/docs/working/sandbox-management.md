@@ -50,7 +50,7 @@ Full-VM memory checkpoints (vm-full class) need a backend at the `save-restore` 
 
 ```sh
 mvmctl machine checkpoint create agent-sandbox --class vm-full
-mvmctl machine checkpoint restore <checkpoint-id>
+mvmctl machine restore <checkpoint-id> --as agent-sandbox-restored
 ```
 
 Snapshots can contain memory, files, and runtime credentials. Apply retention and deletion policy.

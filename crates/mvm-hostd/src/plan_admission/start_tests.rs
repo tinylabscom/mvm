@@ -4303,10 +4303,11 @@ fn a_contained_fork_whose_stop_fails_audits_only_the_fixed_reason() {
             workload: admitted.plan().workload.0.clone(),
         })
         .expect("containment commit");
-    let error = super::containment_recheck::recheck_live_fork(&admitted, "fork-child", &|_| {
-        anyhow::bail!("stopping /secret/fork-child failed")
-    })
-    .expect_err("a contained fork must not survive");
+    let error =
+        super::containment_recheck::recheck_live_fork(&admitted, &|| Ok(()), "fork-child", &|_| {
+            anyhow::bail!("stopping /secret/fork-child failed")
+        })
+        .expect_err("a contained fork must not survive");
     assert!(
         error
             .downcast_ref::<mvm_runtime::checkpoint::ForkStopUncertain>()

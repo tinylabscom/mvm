@@ -40,34 +40,22 @@ pub use mvm_runtime::microvm::{
 };
 pub use mvm_runtime::vm::instance_snapshot::lock_resume;
 
-/// Refuses a same-identity restore of a unit whose topology declares a
-/// liveness period: the restored supervisor is handed no plan, so nothing
-/// would hold the deadline.
-pub use mvm_hostd::liveness::refuse_unwatched_resume;
+pub use mvm_runtime::checkpoint::remove_saved_machine_state;
+pub use mvm_runtime::vm::admission::mark_unstopped_fork;
+pub use mvm_runtime::vm::reconcile::abort_fork_child;
 pub use mvm_runtime::vm::snapshot_key::SNAPSHOT_TENANT_KEY_ENV;
 pub use mvm_runtime::vm::template::lifecycle::template_artifacts_for_slot_revision;
 
-/// Resume an authenticated vm_full checkpoint under its existing VM identity.
+/// Restore a vm_full checkpoint into the machine it was captured from.
 ///
-/// This is the sole client owner for same-identity checkpoint restore. The
-/// runtime transaction authenticates one metadata value, then derives its target
-/// and backend restorer before verifying content, retained runtime, and tenant.
-/// `expected_vm_name` binds that authenticated target to the caller's lifecycle
-/// lock; it does not select or rename the restore target.
-pub fn restore_vm_full_checkpoint(
-    store: &CheckpointStore,
-    checkpoint: CheckpointId,
-    expected_vm_name: &str,
-    tenant: String,
-    anchor: &dyn CheckpointChainAnchor,
-) -> Result<()> {
-    mvm_runtime::checkpoint::restore_same_identity_checkpoint(
-        store,
-        checkpoint,
-        expected_vm_name,
-        tenant,
-        anchor,
-    )
+/// This is the sole client owner of the operation, and it is currently refused
+/// before anything is read or written; fork the checkpoint instead.
+///
+/// # Errors
+///
+/// Always.
+pub fn restore_vm_full_checkpoint(checkpoint: &CheckpointId) -> Result<()> {
+    mvm_runtime::checkpoint::restore_same_identity_checkpoint(checkpoint)
 }
 
 /// Host-local checkpoint catalog, lineage verification, removal and workspace images.

@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use mvm_contract::protocol::mailbox::ExecutionEpoch;
+use mvm_core::host_interface::epoch_gate::CommandGate;
 use mvm_core::host_interface::workload::{WorkloadChange, WorkloadCommit, WorkloadLedger};
 use mvm_core::plan::ExecutionPlan;
 
@@ -97,6 +98,47 @@ fn emit_operator_event(
         caller_commitment: None,
         labels: extras.into_iter().collect(),
     })
+}
+
+/// May saved or paused state of machine `name`, last admitted under `plan`,
+/// run or be copied into a child?
+///
+/// The plan's workload is held to the plan's epoch, and a quarantine recorded
+/// under the machine's own name refuses as well. With no plan on record there
+/// is no later epoch to present, so a replaced machine is refused.
+///
+/// # Errors
+///
+/// The workload is quarantined or replaced, the plan carries no epoch, or the
+/// ledger cannot be read.
+pub fn authorize_continuation(name: &str, plan: Option<&ExecutionPlan>) -> Result<()> {
+    let gate = CommandGate::load_at(std::path::Path::new(&mvm_core::config::mvm_home()))?;
+    let (unit, epoch) = match plan {
+        Some(plan) => (
+            plan.workload.0.as_str(),
+            ExecutionEpoch::new(plan.execution_epoch)
+                .context("the plan carries a zero execution epoch")?,
+        ),
+        None => (name, ExecutionEpoch::FIRST),
+    };
+    gate.admit(unit, epoch)?;
+    if unit != name {
+        gate.admit(name, gate.current(name))?;
+    }
+    Ok(())
+}
+
+/// The plan machine `name` was admitted under. `None` when none is on record.
+///
+/// # Errors
+///
+/// A plan is on record and cannot be read.
+pub fn persisted_plan(name: &str) -> Result<Option<ExecutionPlan>> {
+    use crate::audit::plan_persist;
+    if !plan_persist::plan_path(name)?.try_exists()? {
+        return Ok(None);
+    }
+    plan_persist::read_plan(name).map(Some)
 }
 
 /// Longest operator reason recorded in the chain.

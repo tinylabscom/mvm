@@ -210,6 +210,8 @@ impl<D: VmmDriver, S: NetworkEndpointSpawner, B: BrokerRegistrar> WorkloadRunner
         // Selection precedes the gate; recheck under it before touching child state.
         verify_preloaded_child_name_is_available(ctx, &child.0)?;
         let child_dir = vm_state_dir(&child.0);
+        crate::vm::admission::retire_stale_fork_mark(&child_dir)
+            .map_err(|error| StandbyError::ClaimFailed(format!("{error:#}")))?;
         // Track it before creating or materializing anything so even a partial
         // claim is cleaned up.
         cleanup.track_child_dir(child_dir.clone());

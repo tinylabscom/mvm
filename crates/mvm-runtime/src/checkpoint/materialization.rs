@@ -10,6 +10,7 @@ pub(super) fn clone_or_materialize_blob(
     blob: &ContentBlob,
     destination: &Path,
 ) -> Result<()> {
+    mvm_core::util::cancel::check()?;
     let content_dir = store.content_dir(&meta.id);
     chunks::validate_blob_name(&blob.name)?;
     if chunks::is_chunked_blob(&content_dir, blob) {
@@ -36,6 +37,7 @@ pub fn materialized_source(
     name: &str,
     scratch: &Path,
 ) -> Result<PathBuf> {
+    mvm_core::util::cancel::check()?;
     let content_dir = store.content_dir(&meta.id);
     let blob = meta
         .content

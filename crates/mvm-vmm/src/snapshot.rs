@@ -104,6 +104,26 @@ pub fn assert_vsock_only_device_model(network_interface_count: usize) -> Result<
     Ok(())
 }
 
+/// A failed restore could not confirm that the VMM it started is gone.
+#[derive(Debug)]
+pub struct StopUnconfirmed(pub String);
+
+impl std::fmt::Display for StopUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopping the VMM afterwards also failed: {}", self.0)
+    }
+}
+
+/// Stop what a restore that failed with `error` started. A stop that cannot be
+/// confirmed travels with the error as [`StopUnconfirmed`], since nothing later
+/// that finds no process can tell it from one that never started.
+pub fn teardown_after<IO: SnapshotIO + ?Sized>(io: &IO, error: anyhow::Error) -> anyhow::Error {
+    match io.teardown_paused() {
+        Ok(()) => error,
+        Err(teardown) => error.context(StopUnconfirmed(format!("{teardown:#}"))),
+    }
+}
+
 pub fn guarded_load_resume<IO: SnapshotIO + ?Sized>(io: &IO, dir: &Path) -> Result<()> {
     guarded_load_resume_with(io, dir, || Ok(()))
 }
@@ -118,12 +138,12 @@ pub fn guarded_load_resume_with<IO: SnapshotIO + ?Sized>(
     if let Err(e) = io.load_snapshot_paused(dir) {
         // The VMM may be left paused after a failed load; do not let it sit
         // alive with an unaudited device model.
-        let _ = io.teardown_paused();
-        return Err(e).context(format!("load_snapshot_paused({})", dir.display()));
+        return Err(teardown_after(io, e))
+            .context(format!("load_snapshot_paused({})", dir.display()));
     }
     if let Err(error) = verify_paused() {
-        let _ = io.teardown_paused();
-        return Err(error).context("verifying the restored runtime while paused");
+        return Err(teardown_after(io, error))
+            .context("verifying the restored runtime while paused");
     }
     guard_and_resume(io)
 }
@@ -137,8 +157,8 @@ pub fn guarded_load_resume_with<IO: SnapshotIO + ?Sized>(
 pub fn guarded_fork_load_resume<IO: SnapshotIO + ?Sized>(io: &IO, dir: &Path) -> Result<()> {
     if let Err(e) = io.load_snapshot_for_fork_paused(dir) {
         // A failed fork load must not leave a paused child VMM behind.
-        let _ = io.teardown_paused();
-        return Err(e).context(format!("load_snapshot_for_fork_paused({})", dir.display()));
+        return Err(teardown_after(io, e))
+            .context(format!("load_snapshot_for_fork_paused({})", dir.display()));
     }
     guard_and_resume(io)
 }
@@ -150,12 +170,11 @@ pub fn guarded_fork_load_resume<IO: SnapshotIO + ?Sized>(io: &IO, dir: &Path) ->
 /// resumes the guarded VMM; no guest code runs before both steps complete.
 pub fn guarded_fork_load_paused<IO: SnapshotIO + ?Sized>(io: &IO, dir: &Path) -> Result<()> {
     if let Err(e) = io.load_snapshot_for_fork_paused(dir) {
-        let _ = io.teardown_paused();
-        return Err(e).context(format!("load_snapshot_for_fork_paused({})", dir.display()));
+        return Err(teardown_after(io, e))
+            .context(format!("load_snapshot_for_fork_paused({})", dir.display()));
     }
     if let Err(e) = guard_loaded_device_model(io) {
-        let _ = io.teardown_paused();
-        return Err(e).context("restore refused by device-model guard");
+        return Err(teardown_after(io, e)).context("restore refused by device-model guard");
     }
     Ok(())
 }
@@ -179,16 +198,13 @@ fn guard_and_resume<IO: SnapshotIO + ?Sized>(io: &IO) -> Result<()> {
 /// A failed request may have taken effect remotely, so always tear down before
 /// returning its original error (with any teardown failure attached).
 pub fn resume_verified_or_teardown<IO: SnapshotIO + ?Sized>(io: &IO) -> Result<()> {
-    if let Err(error) = io.resume() {
-        let error = error.context("resume after restore");
-        return Err(match io.teardown_paused() {
-            Ok(()) => error,
-            Err(teardown) => error.context(format!(
-                "stopping the VMM afterwards also failed: {teardown:#}"
-            )),
-        });
+    // Nothing runs a guest once cancellation was requested.
+    if let Err(cancelled) = mvm_core::util::cancel::check() {
+        let error = anyhow::Error::new(cancelled).context("before resuming the restored guest");
+        return Err(teardown_after(io, error));
     }
-    Ok(())
+    io.resume()
+        .map_err(|error| teardown_after(io, error.context("resume after restore")))
 }
 
 fn guard_loaded_device_model<IO: SnapshotIO + ?Sized>(io: &IO) -> Result<()> {
@@ -200,13 +216,11 @@ fn guard_loaded_device_model<IO: SnapshotIO + ?Sized>(io: &IO) -> Result<()> {
         Err(e) => {
             // The paused VMM has an unreadable device model; tear it down
             // before surfacing the error so it never resumes unchecked.
-            let _ = io.teardown_paused();
-            return Err(e);
+            return Err(teardown_after(io, e));
         }
     };
     if let Err(e) = assert_vsock_only_device_model(count) {
-        let _ = io.teardown_paused();
-        return Err(e).context("restore refused by device-model guard");
+        return Err(teardown_after(io, e)).context("restore refused by device-model guard");
     }
     Ok(())
 }

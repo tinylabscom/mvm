@@ -1447,6 +1447,98 @@ fn resume_emits_workload_wake_audit_entry() {
     );
 }
 
+/// A signal to a real `mvmctl machine resume` is deferred to the resume, which
+/// stops itself before loading anything and exits 128 plus the signal. The test holds
+/// the name registry so the signal lands inside the resume.
+#[test]
+#[cfg(all(unix, feature = "test-support"))]
+fn a_signalled_resume_settles_itself_and_exits_as_interrupted() {
+    use std::io::BufRead as _;
+
+    let sandbox = AuditSandbox::new();
+    bring_up_mock_vm(&sandbox, "cut-vm");
+    let registry_path = sandbox.mvm_root().join("share/vm-names.json");
+    let mut registry = mvm_runtime::vm::name_registry::VmNameRegistry::load(&registry_path)
+        .expect("load fixture registry");
+    if registry.lookup("cut-vm").is_none() {
+        registry
+            .register(mvm_runtime::vm::name_registry::RegisterParams::minimal(
+                "cut-vm", "", "none",
+            ))
+            .expect("register");
+        registry.save(&registry_path).expect("save");
+    }
+    let pause = sandbox
+        .mvmctl()
+        .env("MVM_SKIP_RECONCILE", "1")
+        .args(["machine", "pause", "cut-vm", "--hypervisor", "mock"])
+        .output()
+        .expect("spawn mvmctl pause");
+    assert!(pause.status.success(), "{pause:?}");
+
+    let held = mvm_runtime::vm::name_registry::acquire_registry_lock(&registry_path)
+        .expect("hold the registry");
+    #[allow(deprecated)]
+    let program = assert_cmd::cargo::cargo_bin("mvmctl");
+    let mut resume = std::process::Command::new(program)
+        .args(["machine", "resume", "cut-vm", "--hypervisor", "mock"])
+        .env("HOME", sandbox.home_path())
+        .env("MVM_HOME", sandbox.mvm_root())
+        .env("MVM_SECRET_STORE_BACKEND", "file")
+        .env("MVM_TENANT_KEY_LOCAL", SANDBOX_SNAPSHOT_KEY_HEX)
+        .env("MVM_SKIP_RECONCILE", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mvmctl resume");
+    let instance = sandbox.mvm_root().join("instances/cut-vm");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while mvm_runtime::vm::instance_snapshot::try_lock_resume_in(&instance)
+        .expect("probe the resume lock")
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the resume never started"
+        );
+        assert!(
+            resume.try_wait().expect("poll").is_none(),
+            "the resume ended early"
+        );
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    thread::sleep(std::time::Duration::from_secs(1));
+    let pid = resume.id().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    let mut stderr = std::io::BufReader::new(resume.stderr.take().expect("piped"));
+    let mut seen = String::new();
+    while !seen.contains("interrupt again to exit now") {
+        if stderr.read_line(&mut seen).expect("read stderr") == 0 {
+            panic!("the signal was not deferred to the resume: {seen}");
+        }
+    }
+    drop(held);
+    stderr.read_to_string(&mut seen).expect("read stderr");
+    let status = resume.wait().expect("wait");
+    assert_eq!(status.code(), Some(130), "{seen}");
+    assert!(seen.contains("interrupted by signal 2"), "{seen}");
+    let log = read_audit_log(&sandbox.audit_log_path());
+    assert_eq!(count_entries_with_kind(&log, "workload_wake"), 0, "{log}");
+    let registry = mvm_runtime::vm::name_registry::VmNameRegistry::load(&registry_path)
+        .expect("load registry");
+    assert!(
+        registry
+            .lookup("cut-vm")
+            .is_some_and(|record| record.paused)
+    );
+}
+
 #[test]
 fn machine_stop_all_emits_vm_stop_audit_entry() {
     // `mvmctl machine stop --all` (empty registry) calls `backend.stop_all`,

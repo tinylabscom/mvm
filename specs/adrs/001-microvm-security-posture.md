@@ -338,10 +338,8 @@ not paraphrase this row without them.
    wrapped supervisor `Command`
    (`fn:a_firecracker_restored_child_is_cpu_bounded_by_its_admitted_grant` and
    `fn:an_hvf_restored_child_is_cpu_bounded_by_its_admitted_grant`). A
-   same-identity `restore` binds nothing, deliberately rather than
-   as a gap: it admits no plan of its own, so there is no grant to bind, and
-   inventing one from the checkpoint record would be a bound nobody signed for
-   that run.
+   same-identity `restore`, which would admit no plan of its own, is refused
+   (`fn:same_identity_restore_is_refused_before_anything_is_touched`).
 
    A warm-claimed child is bounded at admission on every path, by the host's
    own `GrantCeiling`. The standby parent is deliberately spawned with no
@@ -418,9 +416,7 @@ not paraphrase this row without them.
    virtiofs-backed `~/.mvm` gives only what its server gives. Every launch
    path that starts a machine writes a fresh record after a fresh admission
    (`fn:a_charge_record_lost_to_a_host_crash_never_counts_more_than_one_that_survived`).
-   A same-identity checkpoint restore takes neither, so a restored machine is
-   counted only through whatever its earlier run left in place, which a host
-   crash may have lost (issue #6167).
+   A same-identity checkpoint restore, which would take neither, is refused.
 
    A charge too large to add saturates. It reads as the whole host, which the
    headroom check then refuses. An idle standby carries no record or plan, so
