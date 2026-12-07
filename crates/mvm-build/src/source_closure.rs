@@ -120,7 +120,7 @@ impl PackageInputs {
         Ok(Self {
             sources,
             locked: closure.locked,
-            build_settings: build_settings(&root_manifest, &direct)?,
+            build_settings: build_settings(&root_manifest, &direct, package)?,
         })
     }
 }
@@ -159,15 +159,26 @@ fn patched_paths(root_manifest: &toml::Table) -> BTreeMap<String, PathBuf> {
     paths
 }
 
-/// The root-manifest tables that change the compiled bytes: the release
-/// profile the flake builds under, the `[patch]` overrides, and the
-/// `[workspace.dependencies]` entries — which carry features — for the crates
-/// the closure declares. Entries for any other crate are left out, for the same
-/// reason the rest of the lockfile is.
-fn build_settings(root_manifest: &toml::Table, direct: &BTreeSet<&str>) -> Result<Vec<String>> {
+/// The root-manifest tables that change the compiled bytes: the inherited
+/// release profile and, for setpriv, its selected guest-executable profile,
+/// the `[patch]` overrides, and the `[workspace.dependencies]` entries —
+/// which carry features — for the crates the closure declares. Entries for
+/// other packages stay out of the key.
+fn build_settings(
+    root_manifest: &toml::Table,
+    direct: &BTreeSet<&str>,
+    package: &str,
+) -> Result<Vec<String>> {
     let mut settings = Vec::new();
     if let Some(release) = root_manifest.get("profile").and_then(|p| p.get("release")) {
         settings.push(render_table_entry("profile.release", release)?);
+    }
+    if package == SETPRIV_PACKAGE {
+        let profile = root_manifest
+            .get("profile")
+            .and_then(|p| p.get(crate::guest_agent_build::GUEST_EXECUTABLE_PROFILE))
+            .context("the Nix setpriv recipe selects a missing guest_executable profile")?;
+        settings.push(render_table_entry("profile.guest_executable", profile)?);
     }
     if let Some(patch) = root_manifest.get("patch") {
         settings.push(render_table_entry("patch", patch)?);
@@ -444,7 +455,7 @@ arrayref = { path = "third_party/arrayref" }
         .expect("manifest");
         let direct = BTreeSet::from(["libc", "serde"]);
 
-        let settings = build_settings(&manifest, &direct).expect("settings");
+        let settings = build_settings(&manifest, &direct, "mvm-builder-guest").expect("settings");
         let joined = settings.join("\n");
 
         assert!(joined.contains("libc"), "{joined}");
@@ -459,6 +470,60 @@ arrayref = { path = "third_party/arrayref" }
         assert_eq!(
             patched_paths(&manifest).get("arrayref"),
             Some(&PathBuf::from("third_party/arrayref"))
+        );
+    }
+
+    #[test]
+    fn setpriv_source_key_tracks_its_selected_profile_and_inherited_release() {
+        let manifest: toml::Table = r#"
+[profile.release]
+overflow-checks = true
+
+[profile.guest_executable]
+inherits = "release"
+opt-level = "z"
+"#
+        .parse()
+        .expect("manifest");
+        let direct = BTreeSet::new();
+        let digest = |manifest: &toml::Table, package: &str| {
+            let mut hasher = Sha256::new();
+            for setting in build_settings(manifest, &direct, package).expect("build settings") {
+                fold_entry(&mut hasher, "package-manifest", &setting);
+            }
+            hasher.finalize()
+        };
+        let baseline = digest(&manifest, SETPRIV_PACKAGE);
+
+        let mut selected_changed = manifest.clone();
+        selected_changed["profile"]["guest_executable"]["opt-level"] = "s".into();
+        assert_ne!(
+            baseline,
+            digest(&selected_changed, SETPRIV_PACKAGE),
+            "changing only the selected size profile must invalidate the pre-ABI-2 setpriv key"
+        );
+        assert_eq!(
+            digest(&manifest, "mvm-builder-guest"),
+            digest(&selected_changed, "mvm-builder-guest"),
+            "the host-binary key does not compile under the guest size profile"
+        );
+
+        let mut inherited_changed = manifest.clone();
+        inherited_changed["profile"]["release"]["overflow-checks"] = false.into();
+        assert_ne!(
+            baseline,
+            digest(&inherited_changed, SETPRIV_PACKAGE),
+            "setpriv inherits release settings, which also affect its bytes"
+        );
+
+        let mut missing = manifest;
+        missing["profile"]
+            .as_table_mut()
+            .expect("profile table")
+            .remove("guest_executable");
+        assert!(
+            build_settings(&missing, &direct, SETPRIV_PACKAGE).is_err(),
+            "a missing selected profile must not fall back to a narrower cache key"
         );
     }
 

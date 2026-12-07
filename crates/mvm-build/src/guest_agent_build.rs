@@ -73,7 +73,10 @@ pub struct GuestRuntimeBinaryPaths<'a> {
 
 /// Bump when a previously populated source-keyed guest cache may contain
 /// outputs produced through an incompatible build-cache contract.
-const GUEST_SOURCE_CACHE_EPOCH: u32 = 4;
+const GUEST_SOURCE_CACHE_EPOCH: u32 = 5;
+
+/// Output directory and profile for static-musl guest executables only.
+pub(crate) const GUEST_EXECUTABLE_PROFILE: &str = "guest_executable";
 
 impl GuestAgentLayout {
     /// `cache_key` names the cache generation: an mvmctl `version` for a
@@ -283,7 +286,8 @@ impl GuestAgentBuildSpec {
         vec![
             cargo,
             "build".to_string(),
-            "--release".to_string(),
+            "--profile".to_string(),
+            GUEST_EXECUTABLE_PROFILE.to_string(),
             "--target".to_string(),
             self.target_triple().to_string(),
             "-p".to_string(),
@@ -321,7 +325,9 @@ impl GuestAgentBuildSpec {
     /// ambient `CARGO_TARGET_DIR` — [`build_guest_binaries`] pins the env to
     /// `target_dir`.
     pub fn output_dir(&self) -> PathBuf {
-        self.target_dir.join(self.target_triple()).join("release")
+        self.target_dir
+            .join(self.target_triple())
+            .join(GUEST_EXECUTABLE_PROFILE)
     }
 }
 
@@ -843,10 +849,11 @@ pub(crate) fn package_bin_args(package: &str, bins: &[&str]) -> Vec<String> {
 /// would compile the agent with `addons` too, pulling tokio into the sealed
 /// agent's closure. The image recipes build the same way.
 fn runtime_overlay_build_args(triple: &str) -> [Vec<String>; 2] {
-    let release = |selection: Vec<String>| {
+    let static_build = |selection: Vec<String>| {
         let mut args = vec![
             "build".to_string(),
-            "--release".to_string(),
+            "--profile".to_string(),
+            GUEST_EXECUTABLE_PROFILE.to_string(),
             "--target".to_string(),
             triple.to_string(),
         ];
@@ -857,8 +864,8 @@ fn runtime_overlay_build_args(triple: &str) -> [Vec<String>; 2] {
     addons.push("--features".to_string());
     addons.push(MVM_AGENTD_ADDONS_FEATURE.to_string());
     [
-        release(package_bin_args("mvm-agentd", &RUNTIME_OVERLAY_SEALED_BINS)),
-        release(addons),
+        static_build(package_bin_args("mvm-agentd", &RUNTIME_OVERLAY_SEALED_BINS)),
+        static_build(addons),
     ]
 }
 
@@ -1558,6 +1565,16 @@ mod tests {
         let argv = spec.argv();
         assert_eq!(argv[0], "cargo");
         assert_eq!(argv[1], "build");
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--profile", GUEST_EXECUTABLE_PROFILE])
+        );
+        assert_eq!(
+            spec.output_dir(),
+            spec.target_dir
+                .join(spec.target_triple())
+                .join(GUEST_EXECUTABLE_PROFILE)
+        );
         assert!(argv.contains(&"aarch64-unknown-linux-musl".to_string()));
         let binaries: Vec<&str> = argv
             .windows(2)
@@ -1645,15 +1662,46 @@ mod tests {
         assert_eq!(features_of(&addons), ["mvm-agentd/addons"]);
         for args in [&sealed, &addons] {
             assert_eq!(
-                &args[..4],
+                &args[..5],
                 [
                     "build",
-                    "--release",
+                    "--profile",
+                    GUEST_EXECUTABLE_PROFILE,
                     "--target",
                     "x86_64-unknown-linux-musl"
                 ]
             );
         }
+    }
+
+    #[test]
+    fn shipped_guest_executable_profile_traps_overflow_and_unwinds() {
+        let manifest: toml::Value = include_str!("../../../Cargo.toml").parse().unwrap();
+        let profile = &manifest["profile"][GUEST_EXECUTABLE_PROFILE];
+        assert_eq!(profile["inherits"].as_str(), Some("release"));
+        assert_eq!(profile["opt-level"].as_str(), Some("z"));
+        assert_eq!(profile["lto"].as_str(), Some("fat"));
+        assert_eq!(profile["codegen-units"].as_integer(), Some(1));
+        assert_eq!(profile["overflow-checks"].as_bool(), Some(true));
+        assert_eq!(profile["panic"].as_str(), Some("unwind"));
+        assert_eq!(
+            manifest["profile"]["release"]["overflow-checks"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            manifest["profile"]["release-min"]["panic"].as_str(),
+            Some("abort")
+        );
+        let setpriv_recipe = include_str!("../../../nix/packages/mvm-setpriv.nix");
+        assert!(
+            setpriv_recipe.contains(&format!("buildType = \"{GUEST_EXECUTABLE_PROFILE}\";")),
+            "Nix setpriv must select the same static executable profile"
+        );
+        let initramfs_recipe = include_str!("../../../nix/packages/mvm-guest-agent-static.nix");
+        assert!(
+            initramfs_recipe.contains("CARGO_PROFILE_RELEASE_PANIC = \"abort\";"),
+            "PID 1 must retain its deliberate abort policy"
+        );
     }
 
     #[test]
@@ -1680,7 +1728,9 @@ mod tests {
         );
         assert_eq!(
             spec.output_dir(),
-            PathBuf::from("/cache/guest-agent-build/target/aarch64-unknown-linux-musl/release")
+            PathBuf::from(
+                "/cache/guest-agent-build/target/aarch64-unknown-linux-musl/guest_executable"
+            )
         );
         assert!(!spec.output_dir().starts_with("/ws/target"));
     }

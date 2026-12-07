@@ -608,6 +608,16 @@ lto = false
 codegen-units = 16
 strip = false
 
+# Static-musl guest executables only. Shared objects and the host CLI keep
+# their existing release profiles; the ordinary guest agent must unwind.
+[profile.guest_executable]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+overflow-checks = true
+panic = "unwind"
+
 # Minimum-size shipping profile for end-user `mvmctl` binaries. Aggressively
 # optimizes for binary size over runtime speed, while keeping the security
 # invariant that integer overflow traps rather than wrapping. Build with:
