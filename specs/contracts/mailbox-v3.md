@@ -940,10 +940,16 @@ recovery writes a gap entry. The alternative, a durable aggregate update before
 every refusal, costs a write per refusal and is a denial-of-service lever.
 The maintainer accepted this recorded loss, with the gap entry, on 2026-12-05.
 
-Every field is length-bounded. The 2,048 byte figure is a candidate for the
-complete signed line, including envelope, signature, chain hash and worst-case
-escaping; earlier journal lines reached about 16.5 KiB, so it is not accepted
-until measured. The audit work measured test-only lines for an earlier layout
+Every field is length-bounded. The 2,048 byte candidate for the complete signed
+line, including envelope, signature, chain hash and worst-case escaping, is
+rejected: the audit work's first measurement through its real signer and
+serialization, with V3 labels and spellings still assumed, gave 2,262 to 3,732
+bytes per event (permit issued the largest at 3,732), every one over 2,048, and
+a second base64 copy of the entry is more than half of each line. The budget
+below is therefore redone at 3,732 as a placeholder, which is not a typed
+maximum and is not to be frozen; the choice between budgeting at a proven typed
+maximum and a separately versioned compact encoding for the primary audit chain
+belongs to the audit work. Earlier, the audit work measured test-only lines for an earlier layout
 at 16,479 bytes (ordinary), 16,481 and 16,477 (actor), and a 64-slot checkpoint
 candidate at 23,726; those are not V3 maxima, and neither 2,048 nor 64 KiB is to
 be assumed for V3. The bound needs the typed entry layout, the longest escaped
@@ -955,13 +961,9 @@ manifest.
 ### Minimum budget
 
 Acceptance reserves, per message: the stored envelope twice (journal and
-compaction), room for 8 added locks of 1,536 bytes twice, plus 52 audit entries and their records at 2,048 bytes each in the
+compaction), room for 8 added locks of 1,536 bytes twice, plus 52 audit entries and their records at the 3,732-byte placeholder each in the
 journal and in the audit chain (the per-message rows above sum to at most 52).
-For a body padded to 64 KiB with two readers this is about 369 KiB; for 1 KiB,
-about 243 KiB. A message to devices adds four entries per device reader, about
-256 KiB more for sixteen devices. All of these rest on the unproven 2,048-byte
-entry; at the measured 16.5 KiB of earlier layouts they are about eight times
-larger, so none of them is a figure to quote. A manifest reserves for all its parts at once. A plan whose
+For a body padded to 64 KiB with two readers this is about 540 KiB; for 1 KiB, about 414 KiB. A message to devices adds four entries per device reader, about 467 KiB more for sixteen devices. All of these rest on the placeholder, which is a measurement of an earlier spelling and not a typed maximum, so none of them is a figure to quote. A manifest reserves for all its parts at once. A plan whose
 declared storage cannot hold its outstanding calls, holders and one handover,
 plus fixed state, is refused before the mailbox is ready, with the missing
 amount named.
