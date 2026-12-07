@@ -603,7 +603,6 @@ mod tests {
             profile: manifest.profile.clone(),
             vcpus: manifest.cpus,
             mem_mib: manifest.mem_mib().unwrap(),
-            data_disk_mib: manifest.data_disk_mib().unwrap(),
             snapshot: None,
             build_mode: None,
         };

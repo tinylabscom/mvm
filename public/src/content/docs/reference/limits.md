@@ -12,7 +12,6 @@ it; the selected backend still has to support the shape.
 ```toml
 cpus = 2
 mem = "1024M"
-data_disk = "0"
 ```
 
 Use CLI overrides for local experimentation:

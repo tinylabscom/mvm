@@ -155,6 +155,7 @@ pub fn resolve_manifest_arg(arg: &str) -> Result<ManifestArgRef> {
     // free to drift from the one that ran.
     let manifest = mvm_core::domain::manifest::Manifest::read_file(&canonical)
         .with_context(|| format!("Reading manifest {} for wasm source", canonical.display()))?;
+    manifest.refuse_declared_volumes(&canonical)?;
     if let Some(wasm) = manifest.wasm.as_deref() {
         return Ok(ManifestArgRef::WasmModule {
             manifest_path: canonical,
@@ -196,7 +197,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: None,
             backend: "mock".to_string(),
             provenance: Provenance::current(),
@@ -340,7 +340,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 512,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: None,
             backend: "mock".to_string(),
             provenance: Provenance::current(),
@@ -535,5 +534,22 @@ mod tests {
                 "an existing path must not be rejected as a missing one: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_manifest_with_declared_volumes_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("mvm.toml"),
+            "flake = \".\"\nvolumes = [\"work:/work:1G\"]\n",
+        )
+        .expect("manifest");
+        let error = resolve_manifest_arg(&dir.path().to_string_lossy())
+            .expect_err("declared volumes are refused");
+        assert!(
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
+            "{error:#}"
+        );
     }
 }

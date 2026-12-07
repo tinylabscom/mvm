@@ -69,9 +69,10 @@ pub(in crate::commands) fn read_project_manifest(
         _ => None,
     };
     path.map(|path| {
-        mvm_core::manifest::Manifest::read_file(&path)
-            .with_context(|| format!("reading {}", path.display()))
-            .map(|manifest| (path, manifest))
+        let manifest = mvm_core::manifest::Manifest::read_file(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        manifest.refuse_declared_volumes(&path)?;
+        Ok((path, manifest))
     })
     .transpose()
 }
@@ -100,6 +101,38 @@ mod tests {
             routes.with_allow_host(&["api.github.com:443".into()]),
             ["api.github.com:443", "example.com:443"]
         );
+    }
+
+    #[test]
+    fn a_run_refuses_a_manifest_with_declared_volumes() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().display().to_string();
+        for source in ["flake = \".\"", "image = \"alpine:3.20\""] {
+            std::fs::write(
+                project.path().join("mvm.toml"),
+                format!("{source}\nvolumes = [\"work:/work:1G\"]\n"),
+            )
+            .unwrap();
+            for args in [
+                RunArgs {
+                    flake: Some(dir.clone()),
+                    ..RunArgs::default()
+                },
+                RunArgs {
+                    manifest: Some(dir.clone()),
+                    ..RunArgs::default()
+                },
+            ] {
+                let message = launch_routes(&args)
+                    .expect_err("declared volumes are refused")
+                    .to_string();
+                assert!(
+                    message
+                        .contains("declared volumes are attached only by `mvmctl machine create`"),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn prepare_project(world: &mut CliWorld) {
         project.path().join("mvm.toml"),
         format!(
             "flake = {:?}\nprofile = \"default\"\ncpus = 1\nmem = \"256M\"\n\
-             data_disk = \"0\"\nnet = false\n[policy]\nprofile = {:?}\n",
+             net = false\n[policy]\nprofile = {:?}\n",
             flake.display().to_string(),
             profile.display().to_string()
         ),

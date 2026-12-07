@@ -100,7 +100,7 @@ impl std::fmt::Display for WorkspaceId {
 /// Allowed characters: lowercase alphanumeric, hyphens, underscores.
 /// Must not start with `.`, `_`, or `-`. Reserved names (registry, tmp,
 /// snapshots) are rejected so the on-disk layout stays unambiguous.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VolumeName(String);
 

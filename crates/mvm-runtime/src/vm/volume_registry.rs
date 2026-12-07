@@ -105,6 +105,8 @@ pub enum LocalVolumeState {
     Locking,
     Publishing,
     Restoring,
+    /// Explicit deletion is under way; recovery finishes it.
+    Deleting,
 }
 
 impl LocalVolumeCatalog {

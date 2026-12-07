@@ -119,6 +119,7 @@ fn supported_project_policy(
     manifest_path: &Path,
     manifest: &mvm_core::manifest::Manifest,
 ) -> Result<ProjectPolicy> {
+    manifest.refuse_declared_volumes(manifest_path)?;
     ensure!(
         manifest.wasm.is_none(),
         "committed Firecracker policy does not support a Wasm project source"
@@ -347,7 +348,6 @@ impl ProjectPolicyCandidate {
                 && built.vcpus == manifest.cpus
                 && built.mem_mib == manifest.mem_mib()?
                 && built.mem_initial_mib == manifest.mem_initial_mib()?
-                && built.data_disk_mib == manifest.data_disk_mib()?
                 && built.name == manifest.name,
             "built slot does not match the committed manifest; a staged rebuild cannot replace it"
         );
@@ -405,6 +405,21 @@ impl ProjectPolicyCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_committed_project_refuses_declared_volumes() {
+        let manifest = mvm_core::manifest::Manifest::from_toml_str(
+            "flake = \".\"\nvolumes = [\"work:/work:1G\"]\n",
+        )
+        .expect("manifest");
+        let error = supported_project_policy(Path::new("/project/mvm.toml"), &manifest)
+            .expect_err("declared volumes are refused");
+        assert!(
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn candidate_replays_captured_project_and_profiles_after_staged_edits() {

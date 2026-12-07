@@ -265,6 +265,7 @@ pub(crate) fn persisted_spec_from_request(
         mem_initial: None,
         profile: request.profile.clone(),
         volumes: vec![],
+        declared_volumes: Vec::new(),
         init: vec![],
         agent_verb: vec![],
         // The daemon launch surface does not carry the GPU flag yet; the

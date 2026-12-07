@@ -41,10 +41,10 @@ profile = "default"           # flake package selector; machine profile is CLI-s
 cpus = 2
 mem = "1024M"                 # memory cap
 mem_initial = "512M"          # optional initial host commitment
-data_disk = "0"               # flake/build flow only today
 net = false                   # default-deny unless true or allow_hosts narrows it
 gpu = false                   # opt in to the CUDA/NVML remoting plane
 # gpu_device = 1              # optional host ordinal; implies gpu = true
+volumes = ["state:/data/state:1G"]   # persistent; NAME:/GUEST:SIZE
 
 [network]
 allow_hosts = ["api.example.com:443"]   # "http://HOST[:PORT]" also admits plain HTTP under production
@@ -55,19 +55,63 @@ include = ["./policy/extra.toml"]   # extra groups
 
 [dev]
 init = []                     # dev-only; machine start fails closed today
-volumes = ["./state.img:/data/state:1G:rw"]
 
 name = "openclaw"             # optional; display + S3 channel hint
 ```
 
 Unknown keys are rejected. `image` and `flake` are mutually exclusive; setting
-both is an error. Volumes default read-only; use `:rw` explicitly for a writable
-mount. `[dev].volumes` feeds a persistent machine, which cannot attach a live
-host directory, so its entries are disk images (`HOST.img:/GUEST:SIZE[:rw]`);
-`machine create` refuses a directory entry and names `mvmctl machine volume
-mount` for snapshotting one in. Relative volume host paths in an image-backed
-manifest are resolved relative to the manifest file when persisted by
-`machine create`.
+both is an error.
+
+Each `volumes` entry declares a persistent volume as `NAME:/GUEST:SIZE`. It
+takes no host path and no mode. The guest path must pass the guest mount
+allow-list (for example `/work` or `/data`), the size must be at least 1 MiB,
+names and guest paths must be unique, and one guest path cannot sit inside
+another.
+
+`machine create` (and `machine start --manifest`) creates each declared volume
+on the host as the encrypted managed volume `<machine>_<name>`, for example `web_data`, and attaches it read-write at
+its guest path. The profile must grant writable disk images, so `restrictive`
+refuses. Creating the existing machine again (`machine create --force`)
+reattaches the same volume; a changed size
+is refused. Dropping a declaration detaches the volume and keeps it, and
+`machine rm` detaches the machine's declared volumes and keeps them too, so
+nothing here deletes data: `mvmctl machine volume` manages the volumes themselves.
+A volume is sealed again after it is attached. `machine start` unlocks the
+machine's declared volumes just in time and seals them again when the machine
+stops or the start fails; a volume you attached by hand still has to be
+unlocked with `mvmctl machine volume unlock` first. If a declared volume has
+been detached, `machine start` refuses until `machine start --manifest`
+reattaches it. Every other command that builds
+or launches from a manifest (`machine build`, `machine run`, `run` and the
+rest), and the SDK launch paths, refuse a manifest that declares volumes.
+`machine create` needs an explicit machine name when the manifest declares
+volumes; it does not generate one, because the volumes are named after it.
+
+A declared volume costs time and disk in proportion to its declared size, not
+to what the guest has written: `machine create` formats and encrypts the whole
+image, `machine start` decrypts all of it and `machine stop` re-encrypts all of
+it. While the machine runs the host holds about twice the declared size (the
+sealed archive and the plaintext), briefly about three times while
+`machine stop` writes the new archive.
+
+Projects scaffolded by an older `mvmctl init` contain `data_disk = "0"`, and
+some carry a `[dev]` table with `volumes`. Neither key exists any more, so such
+a manifest no longer parses: delete those lines and declare volumes in the
+top-level `volumes` list.
+
+:::caution[Flush before machine stop]
+On HVF, `machine stop` does not ask the guest to flush before the VM is
+stopped. From reading the code (not observed), libkrun, QEMU and
+apple-container behave the same way. Recent writes to any writable managed
+volume, declared or attached by hand, can be lost or left corrupted across a
+stop. A plain `sync` does not help: the workload seccomp profile denies it and
+it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
+inside the guest before `machine stop`, for example
+`mvmctl machine exec web -- sync /data/state.db`. Ad-hoc `machine exec` is not
+granted under the `standard` profile, so a machine created with `--profile
+standard` relies on its workload to `fsync` what it writes before the stop.
+This flow has not been verified on Firecracker either.
+:::
 
 Each field's owner:
 
@@ -78,12 +122,11 @@ Each field's owner:
 | `cpus` | mvmctl — host-side sizing | **Yes** |
 | `mem` | mvmctl — host-side sizing | **Yes** |
 | `mem_initial` | mvmctl — optional balloon initial commitment | Optional |
-| `data_disk` | mvmctl — host-side block device sizing | **Yes** |
 | `net`, `[network].allow_hosts` | mvmctl — effective egress policy | Optional |
 | `gpu` | mvmctl — enable the remoted CUDA/NVML plane | Optional |
 | `gpu_device` | mvmctl — pin the VM to one host GPU ordinal | Optional; implies `gpu = true` |
 | `[dev].init` | mvmctl — future dev-only init hook | Parsed, start fails closed today |
-| `[dev].volumes` | mvmctl — persistent disk images | Optional |
+| `volumes` | mvmctl — declared persistent volumes | Optional; only `machine create` and `machine start --manifest` accept them |
 | `[policy]` | mvmctl — the authored policy profile and groups a run of this project resolves; `--policy` replaces it. See [Policy and profiles](/guides/policy-and-profiles/) | Optional |
 | `name` | mvmctl — display in `ls`, optional S3 channel key | Optional |
 
@@ -106,7 +149,7 @@ mvmctl machine build               # discover manifest, run nix build, persist a
 mvmctl machine run --manifest .                  # boot the built microVM
 ```
 
-Repeated edits are just edits. The next `mvmctl machine build` re-reads `mvm.toml` and re-runs the build. Resource changes (`cpus`, `mem`, `data_disk`) update silently; identity changes (`flake`, `profile`) trip a drift refusal that asks you to `--force` or rename — see [Drift detection](#drift-detection) below.
+Repeated edits are just edits. The next `mvmctl machine build` re-reads `mvm.toml` and re-runs the build. Resource changes (`cpus`, `mem`) update silently; identity changes (`flake`, `profile`) trip a drift refusal that asks you to `--force` or rename — see [Drift detection](#drift-detection) below.
 
 For an image-backed durable machine:
 
@@ -115,9 +158,7 @@ image = "alpine:3.20"
 cpus = 2
 mem = "512M"
 net = false
-
-[dev]
-volumes = ["./workspace.img:/work:2G:rw"]
+volumes = ["workspace:/work:2G"]
 ```
 
 ```bash
@@ -270,7 +311,7 @@ The slot's `manifest.json` records the manifest's identity-shaping fields (`flak
 
 > Manifest at `<path>` declares `flake=X, profile=Y`. The slot at `<sha256>` was last built with `flake=X', profile=Y'`. Pass `--force` to overwrite, or pick a different manifest directory.
 
-This catches typos, "I'm in the wrong cwd" mistakes, and accidental flake-ref churn. Resource changes (`cpus`, `mem`, `data_disk`) update silently; only the build-identity fields trip the gate.
+This catches typos, "I'm in the wrong cwd" mistakes, and accidental flake-ref churn. Resource changes (`cpus`, `mem`) update silently; only the build-identity fields trip the gate.
 
 ## Schema versioning
 

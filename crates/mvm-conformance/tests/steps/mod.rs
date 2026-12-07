@@ -13,6 +13,7 @@ mod claim;
 pub(crate) mod cli;
 mod cold_launch;
 pub(crate) mod cve_containment;
+mod declared_volumes;
 mod doc_examples;
 mod gpu_e2e;
 mod host_cell;

@@ -105,6 +105,17 @@ pub(in crate::commands) enum VolumeCmd {
         #[arg(long)]
         remote: bool,
     },
+    /// Delete a managed local volume and its data for good.
+    ///
+    /// Refused while any machine attaches, leases, or declares the volume,
+    /// while it has snapshots, and for host-backed volumes, whose host data
+    /// mvm does not own.
+    Rm {
+        volume: String,
+        /// Delete without asking. Required when stdin is not a terminal.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Delete a detached remote volume.
     Delete {
         volume: String,
@@ -221,9 +232,20 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
         }
         VolumeCmd::Delete { volume, remote } => {
             if !remote {
-                bail!("local volume deletion is not implicit; use --remote for tenant volumes");
+                bail!(
+                    "delete is for tenant volumes with --remote; use `volume rm` for a local one"
+                );
             }
             remote::delete(&volume)
+        }
+        VolumeCmd::Rm { volume, yes } => {
+            use std::io::IsTerminal as _;
+            rm(
+                &volume,
+                yes,
+                std::io::stdin().is_terminal(),
+                crate::ui::confirm,
+            )
         }
         VolumeCmd::Mount {
             name,
@@ -264,12 +286,12 @@ pub(in crate::commands) fn run(_cli: &Cli, args: Args, _cfg: &MvmConfig) -> Resu
 /// doctor` reports from: managed volume plaintext and a directory snapshotted
 /// by `--host` are both checked before anything is written or read.
 #[cfg(not(test))]
-fn service() -> LocalVolumeService {
+pub(in crate::commands) fn service() -> LocalVolumeService {
     LocalVolumeService::with_system_host_encryption_probe()
 }
 
 #[cfg(test)]
-fn service() -> LocalVolumeService {
+pub(in crate::commands) fn service() -> LocalVolumeService {
     LocalVolumeService::with_host_encryption_probe(mvm_client::volume::probe_from_fn(|_| Ok(())))
 }
 
@@ -299,6 +321,29 @@ fn unlock(volume_name: &str) -> Result<()> {
 fn lock(volume_name: &str) -> Result<()> {
     service().lock_volume(volume_name)?;
     println!("locked volume {volume_name:?}");
+    Ok(())
+}
+
+/// Delete a managed volume, asking first unless `--yes`; with neither a
+/// terminal nor `--yes` it refuses.
+fn rm(
+    volume_name: &str,
+    yes: bool,
+    stdin_is_terminal: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<()> {
+    if !yes {
+        if !stdin_is_terminal {
+            bail!("refusing to delete volume {volume_name:?} without confirmation; pass --yes");
+        }
+        if !confirm(&format!(
+            "Delete volume {volume_name:?}? Its data cannot be recovered."
+        )) {
+            bail!("volume deletion aborted");
+        }
+    }
+    service().delete_volume(volume_name)?;
+    println!("deleted volume {volume_name:?}");
     Ok(())
 }
 
@@ -516,12 +561,16 @@ pub(crate) fn list_registered_attachments(
     service().list_attachments(vm_name)
 }
 
+/// `declared` names the machine's own declared volumes: those unlock just in
+/// time and seal again after the final release. Any other locked volume keeps
+/// failing closed (the operator unlocks it explicitly before launch).
 pub(in crate::commands) fn merge_registered_volumes_for_launch(
     vm_name: &str,
     explicit: &[mvm_client::volume::RuntimeVolume],
     profile: AdmittedProfile,
+    declared: std::collections::BTreeSet<mvm_core::volume::VolumeName>,
 ) -> Result<PreparedLaunchVolumes> {
-    merge_registered_volumes_with_service(&service(), vm_name, explicit, profile)
+    merge_registered_volumes_with_service(&service(), vm_name, explicit, profile, declared)
 }
 
 fn merge_registered_volumes_with_service(
@@ -529,14 +578,14 @@ fn merge_registered_volumes_with_service(
     vm_name: &str,
     explicit: &[mvm_client::volume::RuntimeVolume],
     profile: AdmittedProfile,
+    declared: std::collections::BTreeSet<mvm_core::volume::VolumeName>,
 ) -> Result<PreparedLaunchVolumes> {
     refresh_registered_host_snapshots_with_service(volume_service, vm_name)?;
-    // Leased under the machine's own profile; locked managed volumes keep
-    // failing closed (the operator unlocks explicitly before launch).
     let request = LaunchLeaseRequest::builder(vm_name)
         .with_context(|| format!("Invalid VM name: {vm_name:?}"))?
         .explicit_volumes(explicit.to_vec())
         .profile(profile)
+        .unlock_just_in_time(declared)
         .build();
     volume_service
         .acquire_launch_lease(&request)
@@ -754,6 +803,26 @@ mod tests {
     }
 
     #[test]
+    fn cli_rm_without_yes_and_no_terminal_refuses() {
+        let guard = DataDirGuard::new();
+        let root = guard.path().join("vol-root");
+        create("work", Some(root.to_str().unwrap()), VOLUME_SIZE).unwrap();
+
+        let error = rm("work", false, false, |_| panic!("no terminal, no prompt")).unwrap_err();
+        assert!(format!("{error:#}").contains("--yes"), "{error:#}");
+        let error = rm("work", false, true, |prompt| {
+            assert!(prompt.contains("cannot be recovered"), "{prompt}");
+            false
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("aborted"), "{error:#}");
+        assert!(LocalVolumeCatalog::load().unwrap().get("work").is_some());
+
+        rm("work", true, false, |_| panic!("--yes never prompts")).unwrap();
+        assert!(LocalVolumeCatalog::load().unwrap().get("work").is_none());
+    }
+
+    #[test]
     fn image_size_refuses_a_missing_snapshot() {
         let guard = DataDirGuard::new();
         let missing = guard.path().join("missing.ext4");
@@ -772,7 +841,8 @@ mod tests {
         unlock("work").unwrap();
         mount("vm-1", "work", None, "/data/work", true).unwrap();
 
-        let prepared = merge_registered_volumes_for_launch("vm-1", &[], dev()).unwrap();
+        let prepared =
+            merge_registered_volumes_for_launch("vm-1", &[], dev(), Default::default()).unwrap();
         assert_eq!(prepared.volumes.len(), 1);
         assert_eq!(prepared.volumes[0].guest, "/data/work");
         assert!(!prepared.volumes[0].read_only);
@@ -792,11 +862,15 @@ mod tests {
         mount("vm-1", "work", None, "/data/work", true).unwrap();
         mount("vm-2", "work", None, "/data/work", true).unwrap();
 
-        let prepared = merge_registered_volumes_for_launch("vm-1", &[], dev()).unwrap();
+        let prepared =
+            merge_registered_volumes_for_launch("vm-1", &[], dev(), Default::default()).unwrap();
         drop(prepared);
-        assert!(merge_registered_volumes_for_launch("vm-2", &[], dev()).is_ok());
+        assert!(
+            merge_registered_volumes_for_launch("vm-2", &[], dev(), Default::default()).is_ok()
+        );
 
-        let mut prepared = merge_registered_volumes_for_launch("vm-1", &[], dev()).unwrap();
+        let mut prepared =
+            merge_registered_volumes_for_launch("vm-1", &[], dev(), Default::default()).unwrap();
         prepared.commit();
         drop(prepared);
         let lock_error = lock("work").unwrap_err();
@@ -804,17 +878,20 @@ mod tests {
             format!("{lock_error:#}").contains("attached to VM \"vm-1\""),
             "got: {lock_error:#}"
         );
-        let error = match merge_registered_volumes_for_launch("vm-2", &[], dev()) {
-            Ok(_) => panic!("second VM must not acquire an active block lease"),
-            Err(error) => error,
-        };
+        let error =
+            match merge_registered_volumes_for_launch("vm-2", &[], dev(), Default::default()) {
+                Ok(_) => panic!("second VM must not acquire an active block lease"),
+                Err(error) => error,
+            };
         assert!(
             format!("{error:#}").contains("already attached to VM \"vm-1\""),
             "got: {error:#}"
         );
 
         service().release_owner_leases("vm-1").unwrap();
-        assert!(merge_registered_volumes_for_launch("vm-2", &[], dev()).is_ok());
+        assert!(
+            merge_registered_volumes_for_launch("vm-2", &[], dev(), Default::default()).is_ok()
+        );
     }
 
     #[test]
@@ -826,7 +903,8 @@ mod tests {
         mount("vm-1", "work", None, "/data/work", false).unwrap();
         lock("work").unwrap();
 
-        let err = merge_registered_volumes_for_launch("vm-1", &[], dev()).unwrap_err();
+        let err = merge_registered_volumes_for_launch("vm-1", &[], dev(), Default::default())
+            .unwrap_err();
         assert!(format!("{err:#}").contains("locked"), "got: {err:#}");
     }
 
@@ -847,7 +925,9 @@ mod tests {
             encrypted: false,
         };
 
-        let err = merge_registered_volumes_for_launch("vm-1", &[explicit], dev()).unwrap_err();
+        let err =
+            merge_registered_volumes_for_launch("vm-1", &[explicit], dev(), Default::default())
+                .unwrap_err();
         assert!(
             format!("{err:#}").contains("duplicate guest mount path"),
             "got: {err:#}"
@@ -983,8 +1063,13 @@ mod tests {
         let registered = volume_service.list_attachments("vm-1").unwrap().remove(0);
         fs::remove_dir_all(&source).unwrap();
 
-        let error = match merge_registered_volumes_with_service(&volume_service, "vm-1", &[], dev())
-        {
+        let error = match merge_registered_volumes_with_service(
+            &volume_service,
+            "vm-1",
+            &[],
+            dev(),
+            Default::default(),
+        ) {
             Ok(_) => panic!("a missing source must refuse before a launch lease is acquired"),
             Err(error) => error,
         };

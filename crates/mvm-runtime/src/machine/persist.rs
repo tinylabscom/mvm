@@ -110,6 +110,10 @@ machine_spec_fields! {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
+    /// Host names (`{name}_{declared}`) of the volumes the machine's manifest
+    /// declares; they are the attachments a later reconcile may detach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_volumes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init: Vec<String>,
     /// Explicit agent verb allowlist from `--agent-verb`. Empty ⇒ use the
@@ -340,6 +344,7 @@ pub fn machine_config_matches(a: &MachineSpec, b: &MachineSpec) -> bool {
         && a.mem_initial == b.mem_initial
         && a.profile == b.profile
         && a.volumes == b.volumes
+        && a.declared_volumes == b.declared_volumes
         && a.init == b.init
         && a.agent_verb == b.agent_verb
         && a.grants == b.grants
@@ -393,7 +398,7 @@ pub fn machine_config_diff(current: &MachineSpec, desired: &MachineSpec) -> Stri
     if current.profile != desired.profile {
         changed.push("profile");
     }
-    if current.volumes != desired.volumes {
+    if current.volumes != desired.volumes || current.declared_volumes != desired.declared_volumes {
         changed.push("volumes");
     }
     if current.init != desired.init {
@@ -598,6 +603,7 @@ mod tests {
             mem_initial: None,
             profile: "standard".to_string(),
             volumes: vec![],
+            declared_volumes: Vec::new(),
             init: vec![],
             agent_verb: vec![],
             caller_commitment: None,
@@ -995,6 +1001,7 @@ mod tests {
             mem_initial: None,
             profile: "standard".into(),
             volumes: vec!["/data:/data:ro".into()],
+            declared_volumes: Vec::new(),
             init: vec![],
             agent_verb: vec![],
             caller_commitment: None,

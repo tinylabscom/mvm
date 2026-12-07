@@ -89,7 +89,7 @@
     neededForBoot = true;
   };
 
-  # Data drive is optional — only present when pool spec has data_disk_mib > 0.
+  # Data drive is optional.
   # Use a short timeout so boot isn't blocked when the drive doesn't exist.
   fileSystems."/mnt/data" = {
     device = "/dev/vdd";

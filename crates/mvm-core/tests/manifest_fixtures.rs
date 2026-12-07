@@ -42,7 +42,10 @@ fn image_backed_manifest_parses() {
     assert_eq!(m.cpus, 2);
     assert!(m.net);
     assert_eq!(m.network.allow_hosts, vec!["api.example.com:443"]);
-    assert_eq!(m.dev.volumes, vec!["./src:/work/src:ro"]);
+    assert_eq!(
+        m.volumes,
+        vec!["work:/work/src:1G".parse().expect("volume")]
+    );
     assert_eq!(m.dev.init, vec!["echo ready"]);
 }
 
@@ -74,12 +77,12 @@ fn invalid_unknown_key_rejected() {
 }
 
 #[test]
-fn invalid_bad_volume_mode_rejected() {
-    let err = parse(&fixture("invalid", "bad-volume-mode.toml"))
-        .expect_err("bad volume mode should fail");
+fn invalid_volume_host_path_rejected() {
+    let err = parse(&fixture("invalid", "volume-host-path.toml"))
+        .expect_err("a volume naming a host path should fail");
     assert!(
-        err.contains("volume mode") || err.contains("ro"),
-        "error should mention volume mode: {err}"
+        err.contains("volume name"),
+        "error should mention the volume name: {err}"
     );
 }
 
@@ -141,11 +144,11 @@ fn all_fixtures_are_accounted_for() {
     assert_eq!(
         invalid,
         vec![
-            "bad-volume-mode.toml",
             "both-sources.toml",
             "empty-image.toml",
             "schema-too-new.toml",
             "unknown-key.toml",
+            "volume-host-path.toml",
             "zero-cpus.toml",
         ]
     );

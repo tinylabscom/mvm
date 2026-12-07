@@ -30,6 +30,8 @@
 //! No DTO, log line, error message, or audit field produced by this module
 //! carries key material or plaintext volume bytes.
 
+#[cfg(test)]
+mod delete_tests;
 pub mod dto;
 mod lease;
 mod lifecycle;
@@ -51,6 +53,7 @@ pub use mvm_runtime::machine::persist::load_machine_spec;
 pub use service::{
     DenyAllHostEncryptionProbe, HostEncryptionProbe, LaunchPreparation, LocalVolumeService,
     SessionRelease, VolumeService, default_block_volume_root, probe_from_fn,
+    remove_empty_attachment_registry,
 };
 
 #[cfg(test)]
@@ -964,6 +967,97 @@ mod tests {
         assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
     }
 
+    /// Register `name` at `guest` on `vm-1` while unlocked, then seal it.
+    fn attach_sealed(name: &str, guest: &str, access: AccessMode) {
+        service().unlock_volume(name).unwrap();
+        service()
+            .prepare_attachment(&attach("vm-1", name, guest, access))
+            .unwrap();
+        service().lock_volume(name).unwrap();
+    }
+
+    fn listed_launch(names: &[&str]) -> LaunchLeaseRequestBuilder {
+        let listed = names
+            .iter()
+            .map(|name| mvm_core::domain::volume::VolumeName::new(*name).unwrap())
+            .collect();
+        LaunchLeaseRequest::builder("vm-1")
+            .unwrap()
+            .unlock_just_in_time(listed)
+    }
+
+    #[test]
+    fn listed_locked_volume_unlocks_and_reseals_after_release() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+
+        let mut prepared = service()
+            .acquire_launch_lease(
+                &listed_launch(&["web_data"])
+                    .profile(RunProfile::Dev)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Unlocked);
+        assert_eq!(prepared.volumes.len(), 1);
+        prepared.commit();
+        drop(prepared);
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Unlocked);
+
+        let outcome = service().release_owner_leases("vm-1").unwrap();
+        assert_eq!(outcome.relocked, vec!["web_data".to_string()]);
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Locked);
+        assert!(!host_path("web_data").exists(), "plaintext artifact leaked");
+    }
+
+    #[test]
+    fn unlisted_locked_volume_still_refuses() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        home.create_block("manual", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+        attach_sealed("manual", "/work/manual", AccessMode::ReadOnly);
+
+        let err = service()
+            .acquire_launch_lease(
+                &listed_launch(&["web_data"])
+                    .profile(RunProfile::Dev)
+                    .build(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("(\"manual\") is locked"),
+            "got: {err:#}"
+        );
+        assert_eq!(managed_state("manual"), LocalVolumeState::Locked);
+        assert_eq!(
+            managed_state("web_data"),
+            LocalVolumeState::Locked,
+            "the refusal re-seals the listed volume it unlocked"
+        );
+        assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn later_refusal_reseals_listed_volumes() {
+        let home = TestVolumeHome::new();
+        home.create_block("web_data", TEST_VOLUME_MIB);
+        attach_sealed("web_data", "/data/web", AccessMode::ReadWrite);
+
+        // No profile: the writable attachment is refused after the unlock.
+        let err = service()
+            .acquire_launch_lease(&listed_launch(&["web_data"]).build())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not permit writable"),
+            "got: {err:#}"
+        );
+        assert_eq!(managed_state("web_data"), LocalVolumeState::Locked);
+        assert!(!host_path("web_data").exists(), "plaintext artifact leaked");
+        assert!(AttachmentLeaseCatalog::load().unwrap().leases.is_empty());
+    }
+
     #[test]
     fn detach_removes_the_registration_and_reports_it() {
         let home = TestVolumeHome::new();
@@ -1562,37 +1656,14 @@ mod tests {
         );
     }
 
+    /// The catalog takes the same names the request builders do.
     #[test]
-    fn ad_hoc_image_attachment_refuses_invalid_volume_names() {
-        let home = TestVolumeHome::new();
-        let source_dir = home.path().join("adhoc-source");
-        fs::create_dir(&source_dir).unwrap();
-        let image = home.path().join("adhoc.ext4");
-        create_ext4_image(&image, TEST_VOLUME_MIB);
-        let svc = service();
-
-        // Accepted by the general name type but too loose for the conservative
-        // local-volume identity rule.
-        for name in ["input_data", &"a".repeat(33)] {
-            let request = AttachmentRequest::builder("vm-1", name)
-                .unwrap()
-                .guest_path("/work/input")
-                .profile(RunProfile::Dev)
-                .build()
-                .unwrap();
-            let err = svc
-                .prepare_ad_hoc_snapshot_attachment(
-                    &request,
-                    &source_dir,
-                    &image,
-                    "0000000000000000000000000000000000000000000000000000000000000000",
-                    TEST_VOLUME_MIB,
-                )
-                .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("volume name"),
-                "expected a volume-name refusal for {name:?}, got: {err:#}"
-            );
+    fn catalog_volume_names_follow_the_volume_name_rule() {
+        let validate = super::lifecycle::validate_volume_name;
+        validate("input_data").expect("an underscore is allowed");
+        validate(&"a".repeat(63)).expect("63 characters fit");
+        for name in [&"a".repeat(64), "Input", "-input", ""] {
+            assert!(validate(name).is_err(), "{name:?} must be refused");
         }
     }
 

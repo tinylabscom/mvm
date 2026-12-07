@@ -78,15 +78,21 @@ pub(super) fn run_restart(cmd: MachineStartCmd) -> Result<()> {
     Ok(())
 }
 
+/// The volumes a `machine start` source declares: `None` when no source was
+/// given, so the machine's attachments are left as they are.
+pub(super) type StartDeclaredVolumes = Option<Vec<mvm_core::manifest::DeclaredVolume>>;
+
 /// Resolve the spec for `machine start`. If the machine does not exist and a
 /// source is provided (`--image` or `--manifest`), the spec is created on
 /// demand. If it exists and flags are provided, the configs are reconciled.
-pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec, SpecReconcile)> {
+pub(super) fn resolve_start_spec(
+    args: &MachineStartArgs,
+) -> Result<(MachineSpec, SpecReconcile, StartDeclaredVolumes)> {
     let existing = load_machine_spec(&args.name).ok();
     let has_source = args.create_flags.image.is_some() || args.create_flags.manifest.is_some();
     if !has_source {
         return match existing {
-            Some(spec) => Ok((spec, SpecReconcile::Reuse)),
+            Some(spec) => Ok((spec, SpecReconcile::Reuse, None)),
             None => anyhow::bail!(
                 "machine {name:?} does not exist.
                  Run `mvmctl machine ps` to list machines,
@@ -105,16 +111,10 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
     let init = workflow
         .map(|workflow| workflow.init.clone())
         .unwrap_or_default();
-    let volumes = match manifest_source.as_ref() {
-        Some(source) => source
-            .workflow
-            .volumes
-            .iter()
-            .map(|spec| absolutize_manifest_volume_spec(spec, &source.base_dir))
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
-    };
-    let desired = build_machine_spec(MachineSpecInputs {
+    let declared = workflow
+        .map(|workflow| workflow.volumes.clone())
+        .unwrap_or_default();
+    let mut desired = build_machine_spec(MachineSpecInputs {
         name: &args.name,
         image: args.create_flags.image.as_deref(),
         net: args.create_flags.net,
@@ -135,11 +135,12 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
         mem_initial: args.create_flags.mem_initial.as_deref(),
         profile: args.create_flags.profile,
         workflow,
-        volumes: &volumes,
+        volumes: &[],
         init: &init,
         policy: &args.create_flags.policy,
         project: manifest_source.as_ref().map(|source| &source.project),
     })?;
+    desired.declared_volumes = super::declared_volumes::host_names(&args.name, &declared)?;
     let action = reconcile_machine_spec(existing.as_ref(), &desired, args.create_flags.force)?;
     let spec = match action {
         SpecReconcile::Reuse => {
@@ -147,7 +148,7 @@ pub(super) fn resolve_start_spec(args: &MachineStartArgs) -> Result<(MachineSpec
         }
         SpecReconcile::Create | SpecReconcile::Recreate { .. } => desired,
     };
-    Ok((spec, action))
+    Ok((spec, action, Some(declared)))
 }
 
 pub(super) fn start_machine(args: MachineStartArgs) -> Result<()> {
@@ -264,11 +265,35 @@ fn init_then_reacquire(
     Ok(lifecycle)
 }
 
+/// Save the spec `machine start` resolved and, when the start named a source,
+/// attach the volumes it declares (reattaching any detached by hand).
+pub(super) fn save_start_spec(
+    spec: &MachineSpec,
+    action: &SpecReconcile,
+    declared: Option<&[mvm_core::manifest::DeclaredVolume]>,
+) -> Result<()> {
+    let previous = load_machine_spec(&spec.name).ok();
+    match action {
+        SpecReconcile::Create => save_machine_spec(spec, false)?,
+        SpecReconcile::Recreate { .. } => overwrite_machine_spec(spec)?,
+        SpecReconcile::Reuse => {}
+    }
+    if let Some(declared) = declared {
+        super::declared_volumes::attach_or_restore(
+            &crate::commands::vm::volume::service(),
+            spec,
+            previous.as_ref(),
+            declared,
+        )?;
+    }
+    Ok(())
+}
+
 fn start_machine_inner(
     args: MachineStartArgs,
     lifecycle: Option<&MachineLifecycleLock>,
 ) -> Result<Option<PendingMachineStart>> {
-    let (spec, action) = resolve_start_spec(&args)?;
+    let (spec, action, declared) = resolve_start_spec(&args)?;
     let barrier = mvm_core::host_interface::activation_barrier::ActivationBarrier::shared()?;
     mvm_client::policy_profiles::coordinator::validate_machine_spec_generation(&spec, &barrier)?;
     if args.dry_run {
@@ -305,11 +330,7 @@ fn start_machine_inner(
             }
         }
     }
-    match action {
-        SpecReconcile::Create => save_machine_spec(&spec, false)?,
-        SpecReconcile::Recreate { .. } => overwrite_machine_spec(&spec)?,
-        SpecReconcile::Reuse => {}
-    }
+    save_start_spec(&spec, &action, declared.as_deref())?;
     enforce_dev_init_profile(&spec.profile, &spec.init)?;
     enforce_persisted_volume_profile(&spec.profile, &spec.volumes)?;
     let effective_hypervisor = super::runtime::effective_hypervisor(args.hypervisor.as_deref());
@@ -423,6 +444,9 @@ pub(super) struct CliStartHost {
     /// writable `--mount` disk image is; a name that is not a profile admits
     /// nothing writable.
     profile: mvm_client::volume::AdmittedProfile,
+    /// The on-host names of the spec's declared volumes, which unlock just
+    /// in time for the launch.
+    declared_volumes: Vec<String>,
 }
 
 impl CliStartHost {
@@ -433,6 +457,7 @@ impl CliStartHost {
         Self {
             kernel_pinned,
             profile,
+            declared_volumes: spec.declared_volumes.clone(),
         }
     }
 }
@@ -481,10 +506,19 @@ impl mvm_client::launch::machine_start::StartHost for CliStartHost {
         volume_specs: &[String],
     ) -> Result<mvm_client::volume::LaunchPreparation> {
         let (volume_cfg, images) = build_machine_volume_cfg(volume_specs)?;
+        let declared = self
+            .declared_volumes
+            .iter()
+            .map(|volume| {
+                mvm_core::volume::VolumeName::new(volume)
+                    .with_context(|| format!("machine {name:?} declares volume {volume:?}"))
+            })
+            .collect::<Result<_>>()?;
         let mut preparation = crate::commands::vm::volume::merge_registered_volumes_for_launch(
             name,
             &volume_cfg,
             self.profile,
+            declared,
         )?;
         preparation.writable_images = images;
         Ok(preparation)

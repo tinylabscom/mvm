@@ -33,7 +33,6 @@ flake = "."
 profile = "default"
 cpus = 2
 mem = "1024M"
-data_disk = "0"
 name = "my-worker"
 ```
 

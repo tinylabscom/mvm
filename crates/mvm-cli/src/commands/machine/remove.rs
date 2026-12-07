@@ -53,6 +53,9 @@ pub(super) fn remove_machine_spec_in_lifecycle(
         lifecycle.reap_unowned_state()?,
         "machine {name:?} still owns its runtime state"
     );
+    if let Ok(spec) = load_machine_spec(name) {
+        super::declared_volumes::detach_declared(&crate::commands::vm::volume::service(), &spec)?;
+    }
     lifecycle.remove_saved_state()?;
     lifecycle.drop_runtime_evidence();
     fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;

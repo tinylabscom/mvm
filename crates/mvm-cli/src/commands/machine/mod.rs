@@ -16,6 +16,7 @@
 
 mod checkpoint;
 mod create_policy;
+mod declared_volumes;
 pub(crate) mod lifecycle;
 mod list;
 mod mailbox;
@@ -41,7 +42,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mvm_contract::policy::routes::EgressRoute;
-use mvm_core::manifest::ManifestMachineWorkflow;
+use mvm_core::manifest::{DeclaredVolume, ManifestMachineWorkflow};
 use mvm_core::user_config::MvmConfig;
 use mvm_core::{config, naming};
 
@@ -64,7 +65,7 @@ use lifecycle::{
     shell_machine, stop_machine,
 };
 use mailbox::{MachineMailboxAction, recv_mailbox};
-use manifest_source::{absolutize_manifest_volume_spec, load_machine_manifest_source};
+use manifest_source::load_machine_manifest_source;
 #[cfg(test)]
 use mvm_client::host_keypair::PUBLIC_FILENAME;
 use mvm_client::host_keypair::{host_signer_id, load_or_init};
@@ -741,6 +742,7 @@ fn machine_run_spec(
         mem_initial: None,
         profile,
         volumes: machine_run_volume_specs(args)?,
+        declared_volumes: Vec::new(),
         init: Vec::new(),
         agent_verb: args.run.agent_verb.clone(),
         caller_commitment: args.run.caller_commitment.clone(),
@@ -1290,6 +1292,7 @@ fn build_machine_spec(inputs: MachineSpecInputs<'_>) -> Result<MachineSpec> {
         mem_initial,
         profile: profile_name,
         volumes: inputs.volumes.to_vec(),
+        declared_volumes: Vec::new(),
         init: inputs.init.to_vec(),
         agent_verb: Vec::new(),
         caller_commitment: None,
@@ -1304,16 +1307,11 @@ fn build_machine_spec(inputs: MachineSpecInputs<'_>) -> Result<MachineSpec> {
 }
 
 impl MachineCreateArgs {
-    fn into_spec(self) -> Result<MachineSpec> {
-        // Auto-generate a name when `NAME` is omitted, mirroring `machine run
-        // -d` (`create_machine` prints the chosen name).
-        let name = match self.name {
-            Some(name) => {
-                validate_machine_name(&name)?;
-                name
-            }
-            None => auto_machine_name(),
-        };
+    /// The spec to save, and the volumes its manifest declares.
+    fn into_spec(self) -> Result<(MachineSpec, Vec<DeclaredVolume>)> {
+        if let Some(name) = &self.name {
+            validate_machine_name(name)?;
+        }
         let manifest_source = match (self.image.is_none(), self.manifest.as_deref()) {
             (_, Some(arg)) => Some(load_machine_manifest_source(Path::new(arg))?),
             (true, None) => Some(load_machine_manifest_source(Path::new(".")).with_context(
@@ -1327,16 +1325,21 @@ impl MachineCreateArgs {
         let init = workflow
             .map(|workflow| workflow.init.clone())
             .unwrap_or_default();
-        let volumes = match manifest_source.as_ref() {
-            Some(source) => source
-                .workflow
-                .volumes
-                .iter()
-                .map(|spec| absolutize_manifest_volume_spec(spec, &source.base_dir))
-                .collect::<Result<Vec<_>>>()?,
-            None => Vec::new(),
+        let declared = workflow
+            .map(|workflow| workflow.volumes.clone())
+            .unwrap_or_default();
+        // Auto-generate a name when `NAME` is omitted, mirroring `machine run
+        // -d` (`create_machine` prints the chosen name). Declared volumes are
+        // named after the machine, so a generated name would strand them.
+        let name = match self.name {
+            Some(name) => name,
+            None if !declared.is_empty() => bail!(
+                "the manifest declares volumes, which are named after the machine; \
+                 give it a name: mvmctl machine create <name> --manifest <path>"
+            ),
+            None => auto_machine_name(),
         };
-        build_machine_spec(MachineSpecInputs {
+        let mut spec = build_machine_spec(MachineSpecInputs {
             name: &name,
             image: self.image.as_deref(),
             net: self.net,
@@ -1357,11 +1360,13 @@ impl MachineCreateArgs {
             mem_initial: self.mem_initial.as_deref(),
             profile: self.profile,
             workflow,
-            volumes: &volumes,
+            volumes: &[],
             init: &init,
             policy: &self.policy,
             project: manifest_source.as_ref().map(|source| &source.project),
-        })
+        })?;
+        spec.declared_volumes = declared_volumes::host_names(&name, &declared)?;
+        Ok((spec, declared))
     }
 }
 

@@ -433,6 +433,7 @@ const VOLUME_SUB: &[(&str, AuditPosture)] = &[
     ("lock", AuditPosture::Emits("VolumeLock")),
     ("snapshot", AuditPosture::Emits("VolumeSnapshot")),
     ("restore", AuditPosture::Emits("VolumeRestore")),
+    ("rm", AuditPosture::Emits("VolumeDelete")),
     // Remote-only control-plane mutation. The authenticated gateway records
     // the signed deletion audit after enforcing tenant authority.
     ("delete", AuditPosture::InteractiveOrControl),
@@ -972,6 +973,7 @@ fn audit_posture_emits_entries_reference_known_audit_kinds() {
         "VolumeLock",
         "VolumeOpen",
         "VolumeRestore",
+        "VolumeDelete",
         "VolumeSnapshot",
         "VmFileCopy",
         "VmFsMutate",

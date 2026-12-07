@@ -210,7 +210,6 @@ fn build_manifest_slot(
         // role; this field is informational only.
         vcpus: persisted.vcpus,
         mem_mib: persisted.mem_mib,
-        data_disk_mib: persisted.data_disk_mib,
         snapshot: None,
         build_mode: Some(build_mode_label(mode).to_string()),
     };

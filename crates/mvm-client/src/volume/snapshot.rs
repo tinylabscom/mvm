@@ -227,7 +227,7 @@ fn validate_snapshot_inputs(volume_name: &str, snapshot_id: &str) -> Result<()> 
         .with_context(|| format!("invalid snapshot id {snapshot_id:?}"))
 }
 
-fn snapshot_volume_root(volume_name: &str) -> PathBuf {
+pub(crate) fn snapshot_volume_root(volume_name: &str) -> PathBuf {
     mvm_core::config::volumes_dir()
         .join("snapshots")
         .join(volume_name)

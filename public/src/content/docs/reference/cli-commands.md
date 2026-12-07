@@ -1562,7 +1562,7 @@ guest, on any tier.
 | `mvmctl machine start <name> --json`                                                           | Print a redacted JSON start summary instead of plain text                                                                                                                                                                                                                                                                            |
 | `mvmctl machine start <name> --receipt <path>`                                                 | Write a signed machine-start receipt with effective policy plus the resolved digest and start timestamp                                                                                                                                                                                                                              |
 | `mvmctl machine start <name> --image <ref>`                                                    | Start a persisted machine, creating its spec on demand if it does not exist. Combines `machine create <name> --image <ref>` and `machine start <name>` into one command                                                                                                                                                              |
-| `mvmctl machine start <name> --manifest <path>`                                                | When auto-creating, source defaults (image, sizing, network, volumes, dev-init) from an image-backed `mvm.toml` / `Mvmfile.toml`                                                                                                                                                                                                     |
+| `mvmctl machine start <name> --manifest <path>`                                                | When auto-creating, source defaults (image, sizing, network, volumes, dev-init) from an image-backed `mvm.toml` / `Mvmfile.toml`                                                                                                                                                                                             |
 | `mvmctl machine start <name> --image <ref> --cpus N --memory SIZE`                             | Size the machine when auto-creating it (same defaults as `machine create`)                                                                                                                                                                                                                                                           |
 | `mvmctl machine start <name> --image <ref> --net --allow-host <host[:port]>`                   | Set egress policy when auto-creating the machine                                                                                                                                                                                                                                                                                     |
 | `mvmctl machine start <name> --image <ref> --force`                                            | If the machine exists with a different config, stop the old instance, overwrite the spec, and start. Without `--force` a config mismatch errors                                                                                                                                                                                      |
@@ -1953,9 +1953,11 @@ guarantee: it holds whether the backend attaches a drained/sinked virtio-net
 device with no upstream route or presents no NIC device at all. When the named spec came from an image-backed
 manifest, `machine create --manifest`
 persists the manifest's `net`, `[network].allow_hosts`, `cpus`, `mem`,
-`mem_initial`, `[dev].volumes`, and `[dev].init` fields into the durable
-machine spec; relative manifest volume paths are resolved against the manifest
-directory when persisted. `dev.init` currently requires
+`mem_initial`, and `[dev].init` fields into the durable
+machine spec. Each declared `volumes` entry `NAME:/GUEST:SIZE` becomes the
+managed volume `<machine>_<name>`, created if missing and attached read-write at
+`GUEST`; a size change is refused, and a dropped declaration is detached, not
+deleted. `machine rm` detaches declared volumes and keeps them. `dev.init` currently requires
 `--profile dev` or `--profile permissive`; standard/prod-like profiles refuse
 it. Initialization uses the original guest connection without holding the
 machine's lifecycle lock, so operator stop is not blocked by a hung init
@@ -2673,6 +2675,8 @@ checks. See the [Sandboxed Exec](/guides/exec/) guide for the full background.
 | `mvmctl machine volume unlock <name>`                                                                 | Decrypt a managed volume into its plaintext mount directory                              |
 | `mvmctl machine volume lock <name>`                                                                   | Seal a managed volume back into its encrypted archive and remove plaintext               |
 | `mvmctl machine volume catalog`                                                                       | List managed local volumes                                                               |
+| `mvmctl machine volume rm <name>`                                                                     | Delete a managed local volume and its data; asks on a terminal, refuses without one      |
+| `mvmctl machine volume rm <name> --yes`                                                               | Delete without asking                                                                    |
 | `mvmctl machine volume catalog --json`                                                                | List managed local volumes as JSON                                                       |
 | `mvmctl machine volume mount <vm> --volume <name> --guest <absolute-path>`                            | Register an unlocked managed local virtio-fs volume mount for a VM. Read-only by default |
 | `mvmctl machine volume mount <vm> --volume <name> --host <absolute-dir> --guest <absolute-path>`      | Register an ad-hoc encrypted host directory as a virtio-fs volume mount                  |
@@ -2694,6 +2698,20 @@ in `~/.mvm/volumes/registry.json`; it does not leave a plaintext directory
 behind. `volume unlock` decrypts that archive into a private plaintext mount
 directory, `volume mount` refuses the volume while it is locked, and
 `volume lock` reseals the directory and removes plaintext after use.
+
+`volume rm` is the only command that destroys a local volume's data. It
+removes the plaintext image if the volume is unlocked, the encrypted archive,
+and the catalog entry holding the wrapped data key, and records a
+`volume_delete` audit event. It refuses while any machine's attachment
+registry references the volume, while a launch lease holds it, while a
+machine spec declares it (also after a hand `volume unmount`), while it has
+snapshots, and whenever one of those records cannot be read. It deletes only
+the volume's own files under its managed root, never through a symlink, and
+refuses host-backed volumes: their host data is not mvm's to delete. An
+interrupted deletion is finished, and its `volume_delete` event recorded, by
+the next volume operation; if its files still cannot be removed, the volume
+stays refused for every other command until `volume rm` is rerun and reports
+why. A rerun that finishes the deletion succeeds.
 
 Ad-hoc `--host` mounts and `--host-backed` managed volumes keep the previous
 host-backed model: the exact host directory must live on encrypted backing

@@ -29,7 +29,6 @@ pub struct TemplateSpec {
     /// deserialises to `None` for templates that predate the schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_initial_mib: Option<u32>,
-    pub data_disk_mib: u32,
     pub created_at: String,
     pub updated_at: String,
     /// Default network policy for boots of this template that don't name
@@ -220,7 +219,6 @@ pub struct TemplateRevision {
     pub profile: String,
     pub vcpus: u8,
     pub mem_mib: u32,
-    pub data_disk_mib: u32,
     #[serde(default)]
     pub snapshot: Option<SnapshotInfo>,
     /// Build mode the revision was produced with. `"dev"` =
@@ -278,7 +276,6 @@ mod tests {
             profile: profile.to_string(),
             vcpus: 2,
             mem_mib: 1024,
-            data_disk_mib: 0,
             snapshot: None,
             build_mode: None,
         }
@@ -463,8 +460,7 @@ mod tests {
             "profile": "minimal",
             "role": "worker",
             "vcpus": 2,
-            "mem_mib": 1024,
-            "data_disk_mib": 0
+            "mem_mib": 1024
         }"#;
         let rev: TemplateRevision = serde_json::from_str(json).unwrap();
         assert!(rev.snapshot.is_none());
@@ -533,7 +529,6 @@ mod tests {
             "role": "worker",
             "vcpus": 2,
             "mem_mib": 1024,
-            "data_disk_mib": 0,
             "created_at": "2025-01-01T00:00:00Z",
             "updated_at": "2025-01-01T00:00:00Z"
         }"#;
@@ -557,7 +552,6 @@ mod tests {
             vcpus: 2,
             mem_mib: 1024,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             created_at: "2025-01-01T00:00:00Z".to_string(),
             updated_at: "2025-01-01T00:00:00Z".to_string(),
             default_network_policy: Some(NetworkPolicy::preset(NetworkPreset::Agent)),

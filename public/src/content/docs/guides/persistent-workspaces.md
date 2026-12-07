@@ -42,6 +42,92 @@ explicit before the sandbox starts.
 Do not use a snapshot when a narrow output file is enough. Do not use a writable
 host share when a managed volume is enough.
 
+## Volumes declared in mvm.toml
+
+An image-backed `mvm.toml` can declare the machine's persistent volumes, so the
+state a project needs is part of its definition rather than a series of
+`volume` commands:
+
+```toml
+image = "alpine:3.20"
+cpus = 1
+mem = "512M"
+volumes = ["data:/data:1G"]   # NAME:/GUEST:SIZE
+```
+
+```sh
+mvmctl machine create web --manifest mvm.toml
+mvmctl machine start web
+```
+
+Each entry is `NAME:/GUEST:SIZE`, with no host path and no mode. `machine
+create` (or `machine start --manifest` when it creates the machine) makes each
+declared volume the encrypted managed volume `<machine>_<name>`, here
+`web_data`, and attaches it read-write at its guest path. The machine's profile
+must grant writable disk images, so `restrictive` refuses. Only `machine
+create` and `machine start --manifest` accept `volumes`; `machine build`,
+`machine run`, `run` and the SDK launch paths refuse a manifest that declares
+them. A machine that declares volumes needs an explicit name: `machine create
+--manifest mvm.toml` without one is refused, because a generated name would
+leave the volumes under a name nobody knows.
+
+Cost scales with the declared size, not with what the guest has written. A
+declared volume is one encrypted image of its full size: `machine create`
+formats and encrypts it, `machine start` decrypts all of it and `machine stop`
+encrypts all of it again. Those commands take longer as the declared size
+grows, and the host needs free space of about twice the declared size while
+the machine runs (the sealed archive and the plaintext image), and about
+three times briefly while `machine stop` writes the new archive. Declare what
+the workload needs, not a generous round number.
+
+The volume's lifetime is not the machine's:
+
+- **Start and stop.** `machine start` unlocks the declared volumes just in
+  time and seals them again when the machine stops or the start fails (see
+  [Lifetimes](#lifetimes-unlock-attach-release-relock)). If a declared volume
+  has been detached by hand, `machine start` refuses until `machine start
+  --manifest` reattaches it.
+- **Edits.** Creating the existing machine again from the manifest
+  (`machine create web --manifest mvm.toml --force`) reattaches the same
+  volume. A changed size is refused: a declared volume cannot grow or shrink.
+  Dropping a declaration detaches the volume and keeps it.
+- **Removal.** `machine rm` detaches the machine's declared volumes and keeps
+  them, so `machine create web --manifest mvm.toml` later gets the same data
+  back.
+- **Deletion.** Only `machine volume rm` deletes a volume and its data. It
+  asks on a terminal and refuses without one unless `--yes` is given:
+
+```sh
+mvmctl machine rm web --yes
+mvmctl machine volume rm web_data --yes
+```
+
+`volume rm` refuses while any machine declares the volume (also after a hand
+`volume unmount`), while it is attached or leased, while it has snapshots, and
+for host-backed volumes. See the
+[CLI reference](/reference/cli-commands/) for the full rules.
+
+:::caution[Flush before machine stop]
+On HVF, `machine stop` does not ask the guest to flush before the VM is
+stopped. From reading the code (not observed), libkrun, QEMU and
+apple-container behave the same way. Recent writes to any writable managed
+volume, declared or attached by hand, can be lost or left corrupted across a
+stop. A plain `sync` does not help: the workload seccomp profile denies it and
+it still exits 0. Flush each file you need with `sync <file>` (an `fsync`)
+inside the guest before `machine stop`, for example
+`mvmctl machine exec web -- sync /data/state.db`. That needs ad-hoc
+`machine exec`, which the `standard` profile does not grant: a machine created
+with `--profile standard` cannot be flushed from outside, so its workload
+itself must `fsync` what it writes before the machine is stopped. This flow has not been verified on Firecracker either.
+:::
+
+:::note[Projects scaffolded before volumes moved into mvm.toml]
+Older `mvmctl init` scaffolds wrote `data_disk = "0"`, and some projects carry
+a `[dev]` table with `volumes`. Both keys are gone and the manifest no longer
+parses with them: delete those lines, and declare any volume the project needs
+in the top-level `volumes` list instead.
+:::
+
 ## Managed encrypted volume
 
 Create a managed local volume:
@@ -87,9 +173,12 @@ that follows it. Which lock that is depends on who unlocked it:
   stays unlocked across any number of machine starts and stops until you run
   `mvmctl machine volume lock`; stopping a machine does not re-seal it.
 - **Just-in-time unlock** happens when a library or SDK start (`LocalBackend`,
-  the host library) finds a registered volume locked. The start unlocks it,
-  holds the attachment lease for the life of the machine, and re-seals it when
-  that lease is released at stop. It re-seals only what it unlocked itself.
+  the host library) finds a registered volume locked, and when `mvmctl machine
+  start` (or `restart`) finds one of the machine's declared `volumes` locked.
+  The start unlocks it, holds the attachment lease for the life of the machine,
+  and re-seals it when that lease is released at stop. It re-seals only what it
+  unlocked itself. `machine start` still refuses any other locked volume, and
+  refuses to boot when a declared volume is no longer attached.
 - **A refused or failed start** re-seals every volume it unlocked just in time
   before it returns, including the ones unlocked before the refusal, and
   releases its leases. A volume you unlocked explicitly is left unlocked.
@@ -373,6 +462,8 @@ Before marking a stateful sandbox done:
 - stop compute with `mvmctl machine stop` when it no longer needs to run;
 - lock every managed volume;
 - remove mounts that are no longer needed;
+- delete volumes whose data is no longer needed with `mvmctl machine volume rm`
+  (`machine rm` keeps declared volumes);
 - delete snapshots that no longer have a recovery purpose;
 - rotate credentials if generated code had access to them;
 - store receipt/audit identifiers with the job record;

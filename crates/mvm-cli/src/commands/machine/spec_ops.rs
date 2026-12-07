@@ -29,9 +29,20 @@ pub(super) fn persistent_workload_dir_for_run(args: &MachineRunArgs) -> Result<O
 pub(super) fn create_machine(args: MachineCreateArgs) -> Result<()> {
     let json = args.json;
     let force = args.force;
-    let spec = args.into_spec()?;
+    let (spec, declared) = args.into_spec()?;
     let _lifecycle = MachineLifecycleLock::acquire(&spec.name)?;
+    let previous = if force {
+        load_machine_spec(&spec.name).ok()
+    } else {
+        None
+    };
     save_machine_spec(&spec, force)?;
+    declared_volumes::attach_or_restore(
+        &crate::commands::vm::volume::service(),
+        &spec,
+        previous.as_ref(),
+        &declared,
+    )?;
     mvm_core::audit_emit!(
         ConfigChange,
         vm: &spec.name,

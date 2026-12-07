@@ -159,6 +159,11 @@ pub trait VolumeService: Send + Sync {
     /// Release every lease `owner` holds and re-seal any just-in-time
     /// unlocked volume. Idempotent and safe after a crash.
     fn release_owner_leases(&self, owner: &str) -> Result<ReleaseOutcome>;
+
+    /// Destroy a managed volume: plaintext, ciphertext, wrapped key, and
+    /// catalog entry. Refused while any machine attaches, leases, or declares
+    /// it, while it has snapshots, or when any of that cannot be read.
+    fn delete_volume(&self, name: &str) -> Result<()>;
 }
 
 /// Local implementation composing the volume catalog, encryption lifecycle,
@@ -425,6 +430,103 @@ impl VolumeService for LocalVolumeService {
         let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
         lease::release_keys_for_owner(owner, None)
     }
+
+    fn delete_volume(&self, name: &str) -> Result<()> {
+        lifecycle::validate_volume_name(name)
+            .with_context(|| format!("invalid volume name: {name:?}"))?;
+        let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
+        let was_deleting = matches!(
+            mvm_runtime::vm::volume_registry::LocalVolumeCatalog::load()?
+                .get(name)
+                .map(|entry| &entry.encryption),
+            Some(LocalVolumeEncryption::MvmManaged(enc)) if enc.state == LocalVolumeState::Deleting
+        );
+        let mut catalog = lifecycle::recover_local_volume_catalog()?;
+        // Recovery finished (and audited) the deletion this call asked for.
+        if was_deleting && catalog.get(name).is_none() {
+            return Ok(());
+        }
+        let entry = catalog
+            .get(name)
+            .with_context(|| format!("no managed local volume named {name:?}"))?
+            .clone();
+        // Before anything else reads the recorded paths.
+        lifecycle::managed_artifacts(&entry)?;
+        refuse_volume_in_use(&entry)?;
+        lifecycle::delete_volume_locked(&mut catalog, name)
+    }
+}
+
+/// Refuse to delete a volume anything still references: a lease, any owner's
+/// attachment registry, a machine spec's declared volumes, or a snapshot.
+/// Anything that cannot be read counts as a reference.
+fn refuse_volume_in_use(entry: &LocalVolumeEntry) -> Result<()> {
+    let name = entry.volume_name.as_str();
+    let refused = || format!("refusing to delete volume {name:?}");
+    lease::ensure_volume_not_attached(entry, "delete").with_context(refused)?;
+    if let Some(lease) = AttachmentLeaseCatalog::load()
+        .with_context(refused)?
+        .leases
+        .values()
+        .find(|lease| lease.relock_volume.as_deref() == Some(name))
+    {
+        bail!(
+            "cannot delete volume {name:?}: VM {:?} holds a launch lease on it",
+            lease.vm_name
+        );
+    }
+    for spec in mvm_runtime::machine::persist::list_machine_specs().with_context(refused)? {
+        if spec
+            .declared_volumes
+            .iter()
+            .any(|declared| declared == name)
+        {
+            bail!(
+                "cannot delete volume {name:?}: machine {:?} declares it; remove the machine \
+                 or the declaration first",
+                spec.name
+            );
+        }
+    }
+    let instances = mvm_core::config::instances_root();
+    let owners = match std::fs::read_dir(&instances) {
+        Ok(owners) => owners.collect::<std::io::Result<Vec<_>>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+    .with_context(|| format!("listing {}", instances.display()))
+    .with_context(refused)?;
+    for owner in owners {
+        let owner = owner
+            .file_name()
+            .into_string()
+            .map_err(|raw| anyhow::anyhow!("instance directory {raw:?} is not UTF-8"))
+            .with_context(refused)?;
+        let registry = VolumeMountRegistry::load(&owner)
+            .with_context(|| format!("reading the volume attachments of {owner:?}"))
+            .with_context(refused)?;
+        if let Some((guest, _)) = registry
+            .iter()
+            .find(|(_, mount)| mount.volume_name == name || mount.host_path == entry.host_path)
+        {
+            bail!("cannot delete volume {name:?}: machine {owner:?} attaches it at {guest:?}");
+        }
+    }
+    let snapshots = super::snapshot::snapshot_volume_root(name);
+    match std::fs::read_dir(&snapshots).map(|mut found| found.next().is_some()) {
+        Ok(true) => bail!(
+            "cannot delete volume {name:?}: it has snapshots under {}, which would keep its \
+             data recoverable",
+            snapshots.display()
+        ),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error)
+                .with_context(|| format!("listing {}", snapshots.display()))
+                .with_context(refused);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl LocalVolumeService {
@@ -509,16 +611,26 @@ impl LocalVolumeService {
 
         let mut catalog = lifecycle::recover_local_volume_catalog()?;
 
-        // Just-in-time unlock: decrypt locked managed volumes this launch
-        // references, remembering them so the final lease release re-seals
-        // them. Any later refusal in this resolution re-seals immediately.
+        // Just-in-time unlock: decrypt the locked managed volumes this launch
+        // references (all of them, or only the listed ones), remembering them
+        // so the final lease release re-seals them. Any later refusal in this
+        // resolution re-seals immediately.
         //
         // The unlocks run inside the resolution, so a refusal on the second
         // volume (its storage, its key) also re-seals the first.
         let mut jit_unlocked: Vec<String> = Vec::new();
         let resolution = (|| -> Result<LaunchPreparation> {
-            if request.unlock == UnlockPolicy::JustInTime {
+            let unlock_all = request.unlock == UnlockPolicy::JustInTime;
+            if unlock_all || !request.unlock_listed.is_empty() {
                 for (_, mount) in registry.iter() {
+                    if !unlock_all
+                        && !request
+                            .unlock_listed
+                            .iter()
+                            .any(|listed| listed.as_str() == mount.volume_name)
+                    {
+                        continue;
+                    }
                     let Some(entry) = catalog.get(&mount.volume_name) else {
                         continue;
                     };
@@ -721,6 +833,25 @@ fn detach_locked(owner: &str, guest_path: &str, lock: &FileLock) -> Result<Attac
         dropped.volume_name, dropped.guest_path
     );
     Ok(attachment_record(owner, &dropped))
+}
+
+/// Remove `owner`'s attachment registry file when it holds no attachment, so
+/// a machine whose creation was rolled back leaves no registry behind. A
+/// registry with entries (registrations made before the machine existed) is
+/// kept.
+pub fn remove_empty_attachment_registry(owner: &str) -> Result<()> {
+    validate_vm_name(owner).with_context(|| format!("invalid VM name: {owner:?}"))?;
+    let _lock = lifecycle::acquire_volume_lifecycle_lock()?;
+    if !VolumeMountRegistry::load(owner)?.is_empty() {
+        return Ok(());
+    }
+    let path = VolumeMountRegistry::path_for(owner);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// What settling a transient attempt's receipt did.
@@ -970,7 +1101,8 @@ fn managed_encryption_state(state: LocalVolumeState) -> EncryptionState {
         LocalVolumeState::Unlocking
         | LocalVolumeState::Locking
         | LocalVolumeState::Publishing
-        | LocalVolumeState::Restoring => EncryptionState::Recovering,
+        | LocalVolumeState::Restoring
+        | LocalVolumeState::Deleting => EncryptionState::Recovering,
     }
 }
 

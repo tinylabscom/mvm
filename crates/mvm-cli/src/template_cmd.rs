@@ -119,7 +119,6 @@ flake = "."
 profile = "default"
 cpus = {cpus}
 mem = "{mem_mib}M"
-data_disk = "0"
 net = false
 {policy_table}"#
     )

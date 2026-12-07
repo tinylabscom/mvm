@@ -177,6 +177,7 @@ fn build_manifest(
         );
     }
     let manifest = Manifest::read_file(manifest_path)?;
+    manifest.refuse_declared_volumes(manifest_path)?;
     let canonical = std::fs::canonicalize(manifest_path).with_context(|| {
         format!(
             "Failed to canonicalize manifest path {}",
@@ -928,6 +929,23 @@ fn volume_lockfile_sha256(volume_dir: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_refuses_a_manifest_with_declared_volumes() {
+        let home = tempfile::tempdir().expect("home");
+        let mut env = mvm_core::util::test_env::TestEnv::new();
+        env.set("MVM_HOME", home.path());
+        let project = tempfile::tempdir().expect("project");
+        let manifest = project.path().join("mvm.toml");
+        std::fs::write(&manifest, "flake = \".\"\nvolumes = [\"work:/work:1G\"]\n")
+            .expect("manifest");
+        let error = build_manifest_to_slot(&manifest).expect_err("declared volumes are refused");
+        assert!(
+            format!("{error:#}")
+                .contains("declared volumes are attached only by `mvmctl machine create`"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn non_native_private_slots_keep_identity_and_refuse_retargeting() {

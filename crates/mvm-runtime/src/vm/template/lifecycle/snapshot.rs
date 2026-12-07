@@ -42,7 +42,6 @@ fn persisted_to_synthetic_spec(p: &PersistedManifest) -> TemplateSpec {
         vcpus: p.vcpus,
         mem_mib: p.mem_mib,
         mem_initial_mib: p.mem_initial_mib,
-        data_disk_mib: p.data_disk_mib,
         created_at: p.created_at.clone(),
         updated_at: p.updated_at.clone(),
         default_network_policy: None,
@@ -318,7 +317,6 @@ mod tests {
             vcpus: 1,
             mem_mib: 256,
             mem_initial_mib: None,
-            data_disk_mib: 0,
             name: Some("valid-template".to_string()),
             backend: "test".to_string(),
             provenance: Provenance {
