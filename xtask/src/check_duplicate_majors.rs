@@ -21,7 +21,10 @@ use std::path::Path;
 use std::process::Command;
 
 /// Crates known to resolve at more than one major today. Baseline recaptured
-/// 2026-08-10 from `cargo metadata --locked` (ratcheted 44 → 11 entries).
+/// 2026-12-07 from `cargo metadata --locked` (ratcheted 44 → 13 entries;
+/// previous 16-entry list had 3 stale entries: itertools resolved to a single
+/// minor after cucumber and derive-more were removed; nom 8 from the fuzz
+/// tooling is gone; windows-core is now a single version).
 /// Remove an entry freely once the duplication is gone (the gate flags stale
 /// entries); adding one must be justified in the PR that does — it admits a
 /// new duplicate major into the build.
@@ -39,21 +42,11 @@ const ALLOWLIST: &[&str] = &[
     // bitflags ^1.0 with no feature selecting 2.x. See deny.toml's matching
     // entry for the full audit.
     "bitflags",
-    // `criterion` (the mvm-fs benchmark harness) pulls itertools 0.10, while
-    // cucumber / derive-more / indexmap / zerotrie already resolve itertools
-    // 0.14. Both majors are dev-only/test paths; criterion has no 0.14-compatible
-    // release.
-    "itertools",
     // ring 0.17 uses getrandom 0.2, rand_core 0.9 uses 0.3, the workspace 0.4.
     "getrandom",
     // wasmparser 0.244, object and aya-obj use hashbrown 0.15, gimli 0.16 and
     // indexmap 0.17; their requirements have no feature-only unification.
     "hashbrown",
-    // nom 8 is pulled only by the cargo-fuzz tooling in the fuzz member crates.
-    // nom 7 used to enter behind rcgen's `x509-parser` feature; dropping that
-    // feature took the whole ASN.1 stack with it, so the shipped closure now
-    // carries no nom at all and this entry covers the fuzz tooling alone.
-    "nom",
     // sigstore-verify 0.15 aligned on RustCrypto 0.11, so most of the old
     // 0.10-vs-0.11 duplicates are gone. block-buffer/const-oid/cpufeatures/
     // crypto-common/digest still appear because `sha1-checked` (Git object
@@ -64,9 +57,8 @@ const ALLOWLIST: &[&str] = &[
     "crypto-common",
     "digest",
     "ryu-js",
-    // sysinfo remains on an older Windows API family than Tokio and the
-    // current Windows support crates. These are host-only.
-    "windows-core",
+    // sysinfo still depends on windows-sys 0.52, while Tokio and the current
+    // Windows support crates use 0.61.
     "windows-sys",
     // sigstore-crypto 0.15 uses der 0.7 / spki 0.7 / pem-rfc7468 0.6, while
     // p256 0.14 (the CryptoProvider backend) pulls der 0.8 / spki 0.8 /

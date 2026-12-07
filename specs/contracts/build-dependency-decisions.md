@@ -730,18 +730,17 @@ the older version. `hashbrown`, `memchr`, `serde`, `serde_core`, `serde_json` an
 | Name | Older version, pinned by | Newer version, used by | Compatible bump? |
 |---|---|---|---|
 | `bitflags` | 1.3.2: `vmm-sys-util` 0.15.0, from `virtio-queue` 0.18.0 (`mvm-vmm`) | 2.13.0: everything else | Not offline-verifiable; needs a rust-vmm release of `vmm-sys-util` on `bitflags` 2 |
-| `digest`, `block-buffer`, `crypto-common`, `cpufeatures` | 0.10.7, 0.10.4, 0.1.7, 0.2.17: `sha1` 0.10.6 (workspace pin `=0.10.6`, used by `mvm-build`, `mvm-macho-sign`, `gix`, `x509-cert`), `sha1-checked` (`gix`), `sha2` 0.10.9 and `sigstore-crypto` | 0.11.3, 0.12.1, 0.2.2, 0.3.0: `sha2` 0.11, `hmac` 0.13, `curve25519-dalek` 5, `ed25519-dalek` 3 | No. Dropping the generation needs `gix`, `x509-cert` and `sigstore-crypto` to move together; the workspace's own crates are already on the new one |
-| `sha2` | 0.10.9: `sigstore-crypto` only | 0.11.0: 14 workspace crates | No (signature-verification dependency) |
-| `signature` | 2.2.0: `sigstore-crypto`, `x509-cert` 0.2.5 | 3.0.0: `ed25519` 3, `ed25519-dalek` 3 | No |
-| `const-oid` | 0.9.6: `der` 0.7.10, `x509-cert`, `cms`, `sigstore-*` | 0.10.2: `digest` 0.11 | No (same RustCrypto formats generation) |
-| `rand`, `rand_core`, `getrandom` | `rand` 0.9.4 and `rand_core` 0.9.5: `sigstore-tsa`; `rand_core` 0.6.4: `signature` 2.2.0; `getrandom` 0.2.17: `ring` 0.17.14; 0.3.4: `rand_core` 0.9.5 | `rand` 0.10.2, `rand_core` 0.10.1, `getrandom` 0.4.1: workspace, `tempfile`, `uuid`, `gix-utils` | No; see the #4561 decision |
-| `ryu-js` | 0.2.2: `serde_jcs` 0.1.0 (direct: `mvm-build`, `mvm-client`, `mvm-core`, `mvm-hostd`) | 1.0.2: `serde_json_canonicalizer` 0.3.2 (`sigstore-verify`) | Only by swapping the canonicalizer; ranked 3 above |
-| `untrusted` | 0.7.1: `aws-lc-rs` 1.18.1 | 0.9.0: `ring` 0.17.14, `rustls-webpki` | No (native crypto crates) |
+| `digest`, `block-buffer`, `crypto-common`, `cpufeatures` | 0.10.7, 0.10.4, 0.1.7, 0.2.17: `sha1` 0.10.6 (workspace pin `=0.10.6`, used by `mvm-macho-sign`) and `sha1-checked` 0.10.0 (Git object IDs in `mvm-build`) | 0.11.3, 0.12.1, 0.2.2, 0.3.0: `sha2` 0.11, `hmac` 0.13, `curve25519-dalek` 5, `ed25519-dalek` 3 | No; the 0.10 side is held by `sha1` and `sha1-checked` only; `sigstore-crypto` 0.15 moved to 0.11 |
+| `const-oid` | 0.9.6: `der` 0.7.10, `x509-cert` 0.2.5, `sigstore-*` | 0.10.2: `digest` 0.11 | No (same RustCrypto formats generation; `x509-cert` 0.2.5 is the pinning constraint) |
+| `getrandom` | 0.2.17: `ring` 0.17.14 | 0.4.1: workspace | No (`ring` 0.17 constraint) |
+| `ryu-js` | 0.2.2: `serde_jcs` 0.1.0 (direct: `mvm-build`, `mvm-client`, `mvm-core`, `mvm-hostd`) | 1.0.2: `serde_json_canonicalizer` 0.4.1 (`sigstore-verify`) | Only by swapping the canonicalizer; ranked 3 above |
 
-Only two pins are first-party choices: `serde_jcs` (`ryu-js`) and the `sha1 =0.10.6`
-workspace pin, and the latter shares its generation with `gix` and `x509-cert`, so
-moving it alone removes nothing. The rest are held by `sigstore-*`, `x509-cert`,
-`gix`, `ring`/`aws-lc-rs` or `vmm-sys-util`.
+Resolved since the last table snapshot: `sha2` (sigstore-crypto 0.15 moved to 0.11.0, single-version),
+`signature` (all users on 3.0.0), `rand`/`rand_core` (sigstore-tsa aligned on 0.10), `untrusted`
+(aws-lc-rs removed from the non-FIPS dep graph via #5951). Only two pins are first-party choices:
+`serde_jcs` (`ryu-js`) and the `sha1 =0.10.6` workspace pin; the latter shares its generation with
+`x509-cert` 0.2.5, so moving it alone removes nothing. The rest are held by `sigstore-*`, `x509-cert`,
+`ring`, or `vmm-sys-util`.
 
 ## Dependency evidence matrix (#4839 section 3)
 
@@ -873,7 +872,7 @@ Advisory result for every row in the lock: none in either database run; the 10 r
 | `serde_jcs` | A | CLDSAG | 0.1.0 | MIT/Apache | 0.2.0 on 2026-03-25, 1 | 15 / 4 | 1/2 |
 | `serde_json` | C | CLDSAG | 1.0.151 | MIT/Apache | 1.0.154 on 2026-10-11, 9 | 940 / 25 | 6/13 |
 | `sha1` | A | CLDSA | 0.10.6 | MIT/Apache | 0.11.0 on 2026-07-10, 5 | 5 / 2 | 1/1 |
-| `sha2` | A | CLDSAG | 0.10.9/0.11.0 | MIT/Apache | 0.11.1 on 2026-10-12, 5 | 193 / 16 | 3/11 |
+| `sha2` | A | CLDSAG | 0.11.0 | MIT/Apache | 0.11.1 on 2026-10-12, 5 | 193 / 16 | 3/11 |
 | `sigstore-trust-root` | A | CL | 0.11.0 | Apache | 0.15.1 on 2026-10-23, 23 | 1 / 1 | 1/1 |
 | `sigstore-types` | A | CL | 0.11.0 | Apache | 0.15.1 on 2026-10-23, 23 | 1 / 1 | 1/1 |
 | `sigstore-verify` | A | CL | 0.11.0 | Apache | 0.15.1 on 2026-10-23, 22 | 1 / 1 | 1/17 |
