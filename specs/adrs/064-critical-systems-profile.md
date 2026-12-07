@@ -561,8 +561,8 @@ is written. After the expiry is audited, the HVF supervisor requests its
 normal teardown via its own run loop; libkrun leaves the fenced guest
 running. If another supervisor finished the report, HVF requires a matching
 signed record in the live audit segment. Missing evidence does not request
-shutdown. A shutdown request is not proof that the original process or its
-helpers exited. No standby is promoted and no successor is started: failover
+shutdown. A shutdown request does not establish exit of the original process
+or its helpers. No standby is promoted and no successor is started: failover
 does not exist yet.
 
 An older binary cannot read a ledger that records a standby or a fenced unit:

@@ -203,12 +203,18 @@ impl LivenessWatch {
         );
         let key = self.emitter.verifying_key();
         let walk = crate::audit::audit_file::verify_chain_bytes(&bytes, &key)?;
-        let epoch = self.epoch.get().to_string();
         Ok(walk.entries.iter().any(|entry| {
-            entry.event == LIVENESS_EPOCH_REPLACED_EVENT
+            matches!(entry.event.as_str(), LIVENESS_EPOCH_REPLACED_EVENT)
                 && entry.tenant == self.tenant
                 && entry.labels.get("unit") == Some(&self.unit.0)
-                && entry.labels.get("fenced_epoch") == Some(&epoch)
+                && entry
+                    .labels
+                    .get("fenced_epoch")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .and_then(|value| ExecutionEpoch::new(value).ok())
+                    .is_some_and(|recorded| {
+                        mvm_core::host_interface::epoch_gate::admit_at(self.epoch, recorded).is_ok()
+                    })
         }))
     }
 }
