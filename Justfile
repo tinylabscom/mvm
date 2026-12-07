@@ -189,12 +189,16 @@ check WHAT="" TARGET="":
 #   bdd              the hermetic cucumber suite: builds mvmctl and the
 #       TypeScript SDK, checks generated SDK artifacts, then runs every Gherkin
 #       scenario under features/suites/. `@wip` scenarios are filtered out.
+#   bdd-verbs        report only: for every leaf mvmctl verb (hidden ones
+#       flagged), whether a scenario asserts it succeeds and whether one
+#       asserts it fails, split standard/@live/@wip, plus every step the
+#       report could not tie to a verb. Gates nothing.
 #   sdk [python|typescript|kotlin]  the language SDKs' own unit suites, which
 #       are not cargo targets and so are not covered by anything above.
 #   fuzz TARGET [SECONDS]  a cargo-fuzz target of mvm-agentd
 #       (fuzz_guest_request, fuzz_authenticated_frame); 300 s by default.
 
-# Run all tests with nextest [FILTER], or: scoped, doc, ci, bdd, sdk, fuzz
+# Run all tests with nextest [FILTER], or: scoped, doc, ci, bdd, bdd-verbs, sdk, fuzz
 test *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -246,6 +250,7 @@ test *ARGS:
         e2e_phase conformance-compile-and-run
         CARGO_BIN_EXE_mvmctl="${CARGO_TARGET_DIR:-target}/debug/mvmctl" ./scripts/cargo.sh test -p mvm-conformance --test conformance --features bdd
         ;;
+      bdd-verbs) ./scripts/cargo.sh run -q -p mvm-conformance --example verb_scenarios ;;
       sdk)
         lang="${2:-all}"
         case "$lang" in
