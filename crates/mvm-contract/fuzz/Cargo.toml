@@ -68,3 +68,10 @@ path = "fuzz_targets/fuzz_mailbox_v3_body.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_mailbox_v3_verify"
+path = "fuzz_targets/fuzz_mailbox_v3_verify.rs"
+test = false
+doc = false
+bench = false

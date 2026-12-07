@@ -409,3 +409,14 @@ fn a_rotation_request_counter_is_at_least_one() {
     r.counter = 1;
     round_trip(r);
 }
+
+#[test]
+fn a_directory_names_at_most_eighteen_principal_and_role_pairs() {
+    let d = |n: u8| Directory {
+        mailbox: id(1),
+        version: 2,
+        entries: (1..=n).map(|n| entry(n, Role::Active)).collect(),
+    };
+    round_trip(d(18));
+    assert_eq!(enc(&d(19)).err(), Some(WireError::BadCount));
+}

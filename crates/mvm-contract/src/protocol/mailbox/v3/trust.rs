@@ -14,6 +14,8 @@ const MAX_ATTESTATION: usize = 16_384;
 const MAX_SUITES: usize = 8;
 /// Most directory entries: two keys, current and retiring, for each of 18 readers.
 pub const MAX_DIRECTORY: usize = 36;
+/// Most (principal, role) pairs in a directory.
+const MAX_PAIRS: usize = 18;
 
 /// The long-term authority key's certificate for a working key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,7 +417,7 @@ pub struct Directory {
     pub version: u64,
     /// One to 36, strictly ascending by (principal, role, reader key
     /// identifier), at most two per (principal, role): its current key and one
-    /// retiring key. The reader key identifier is the SHA-256 of the
+    /// retiring key, and at most 18 such pairs. The reader key identifier is the SHA-256 of the
     /// key-agreement key.
     pub entries: Vec<DirectoryEntry>,
 }
@@ -431,6 +433,7 @@ impl Directory {
                 .map(|e| (e.principal, e.role, key_id(&e.key_agreement_key))),
         )?;
         let mut run = 0;
+        let mut pairs = 1;
         for pair in self.entries.windows(2) {
             if (pair[0].principal, pair[0].role) == (pair[1].principal, pair[1].role) {
                 run += 1;
@@ -442,7 +445,11 @@ impl Directory {
                 }
             } else {
                 run = 0;
+                pairs += 1;
             }
+        }
+        if pairs > MAX_PAIRS {
+            return Err(WireError::BadCount);
         }
         Ok(())
     }
