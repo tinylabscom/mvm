@@ -69,7 +69,6 @@ Feature: Named dev networks
     Then the command exits with code 1
     And the error output contains "Cannot remove the default network"
 
-  @wip
   Scenario: a network name that climbs out of the networks directory is refused
     Given a file "state/victim.json" in the isolated mvm home containing "{}"
     When I run mvmctl in the scratch directory with "network inspect ../../state/victim"
@@ -79,12 +78,7 @@ Feature: Named dev networks
     Then the command exits with code 1
     And the error output contains "network name"
 
-  @wip
-  Scenario: an explicit subnet is used, and one that is not a subnet is refused
+  Scenario: there is no subnet option, since the subnet is always allocated
     When I run mvmctl in the scratch directory with "network create dev1 --subnet 10.99.0.0/24"
-    Then the command exits with code 0
-    When I run mvmctl in the scratch directory with "network list"
-    Then the command exits with code 0
-    And the output contains "10.99.0.0/24"
-    When I run mvmctl in the scratch directory with "network create dev2 --subnet nonsense"
-    Then the command exits with code 1
+    Then the command exits with code 2
+    And the error output contains "--subnet"

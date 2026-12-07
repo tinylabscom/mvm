@@ -245,6 +245,7 @@ test *ARGS:
         ./scripts/cargo.sh build -p mvm-sdk --features schema --bin emit_workload_schema --bin emit_runtime_schema
         ./scripts/cargo.sh build -p mvm-agentd --features schema --bin emit_protocol_schema
         ./scripts/cargo.sh build -p mvm-core --features schema --bin emit_broker_schema
+        ./scripts/cargo.sh build -p mvm-hostlib --features schema --bin emit_host_abi_schema
         ./scripts/cargo.sh build -p mvm-sdk --bin emit_sdk_env --bin emit_sdk_errors --bin emit_sdk_ctors
         e2e_phase typescript-preparation
         just setup typescript
