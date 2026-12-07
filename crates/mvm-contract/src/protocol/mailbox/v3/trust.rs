@@ -230,6 +230,18 @@ pub struct Challenge {
     pub sealed_secret: [u8; 48],
 }
 
+impl Challenge {
+    /// The context the challenge secret is sealed under.
+    #[must_use]
+    pub fn seal_context(&self) -> Vec<u8> {
+        let mut m = b"mvm.mailbox.v3.hpke.challenge\0".to_vec();
+        m.extend_from_slice(&self.mailbox);
+        m.extend_from_slice(&self.principal);
+        m.extend_from_slice(&self.boot);
+        m
+    }
+}
+
 impl Record for Challenge {
     const TYPE: RecordType = RecordType::Challenge;
     const NAME: &'static str = "challenge";

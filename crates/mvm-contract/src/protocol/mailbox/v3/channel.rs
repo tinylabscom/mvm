@@ -87,8 +87,8 @@ pub enum Frame {
 /// The message a device signs in a session challenge request.
 #[must_use]
 pub fn session_request_message(mailbox: &Id, principal: &Id, boot: &Id) -> Vec<u8> {
-    let mut m = Vec::with_capacity(b"mvm.mailbox.v3.session".len() + 96);
-    m.extend_from_slice(b"mvm.mailbox.v3.session");
+    let mut m = Vec::with_capacity(b"mvm.mailbox.v3.session\0".len() + 96);
+    m.extend_from_slice(b"mvm.mailbox.v3.session\0");
     m.extend_from_slice(mailbox);
     m.extend_from_slice(principal);
     m.extend_from_slice(boot);

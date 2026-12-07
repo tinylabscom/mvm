@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mvm_contract::protocol::mailbox::v3::approval::{TypedRequest, operation_id};
-use mvm_contract::protocol::mailbox::v3::channel::Frame;
+use mvm_contract::protocol::mailbox::v3::channel::{Frame, session_request_message};
 use mvm_contract::protocol::mailbox::v3::core::{
     BodyPlaintext, Class, Core, CoreFlags, Kind, Priority, ReaderSlot, ResultPart, ResultPartError,
     Role,
@@ -19,7 +19,7 @@ use mvm_contract::protocol::mailbox::v3::delivery::{
     ReceiptOutcome, ReceiveRequest, Tier,
 };
 use mvm_contract::protocol::mailbox::v3::envelope::{
-    Encapsulation, Envelope, EnvelopeError, LockSigner, ReaderLock,
+    Encapsulation, Envelope, EnvelopeError, LockError, LockSigner, ReaderLock, key_commitment,
 };
 use mvm_contract::protocol::mailbox::v3::frame::{
     Record, Signed, decode_unsigned, digest, encode_unsigned, key_id, transcript,
@@ -462,6 +462,7 @@ fn envelope_spec() -> Spec {
     let commitment: [u8; 32] = Sha256::new()
         .chain_update(nonce)
         .chain_update(&ciphertext)
+        .chain_update([7u8; 32])
         .finalize()
         .into();
     let mut c = core_with(&[(1, Role::Active), (2, Role::Active)]);
@@ -475,6 +476,7 @@ fn envelope_spec() -> Spec {
         core,
         nonce,
         ciphertext,
+        key_commitment: [7; 32],
     };
     let fields = json!({
         "core": hx(e.core.bytes()),
@@ -509,7 +511,7 @@ fn envelope_spec() -> Spec {
         ),
         inv(
             "ciphertext length beyond its bound",
-            set(&b, b.len() - 1040 - 4, &[0xFF, 0xFF, 0xFF, 0xFF]),
+            set(&b, b.len() - 32 - 1040 - 4, &[0xFF, 0xFF, 0xFF, 0xFF]),
             WireError::TooLong,
         ),
     ];
@@ -1951,6 +1953,14 @@ fn expected_files() -> Vec<(String, String)> {
         serde_json::to_string_pretty(&part_envelope_json()).unwrap() + "\n",
     ));
     files.push((
+        "lock-acceptance.json".into(),
+        serde_json::to_string_pretty(&lock_acceptance_json()).unwrap() + "\n",
+    ));
+    files.push((
+        "contexts.json".into(),
+        serde_json::to_string_pretty(&contexts_json()).unwrap() + "\n",
+    ));
+    files.push((
         "channel-frames.json".into(),
         serde_json::to_string_pretty(&channel_frames_json()).unwrap() + "\n",
     ));
@@ -2400,6 +2410,7 @@ fn part_envelope_with(number: u16, locks: u8) -> Envelope {
     let commitment: [u8; 32] = Sha256::new()
         .chain_update(nonce)
         .chain_update(&ciphertext)
+        .chain_update([7u8; 32])
         .finalize()
         .into();
     let mut c = core_with(&[(0xA1, Role::Active)]);
@@ -2427,6 +2438,7 @@ fn part_envelope_with(number: u16, locks: u8) -> Envelope {
         core,
         nonce,
         ciphertext,
+        key_commitment: [7; 32],
     }
 }
 
@@ -2462,14 +2474,17 @@ fn part_envelope_json() -> Value {
 #[test]
 fn part_envelope_vectors_match_the_consistency_check() {
     for (why, e, reason) in part_envelope_cases() {
-        let got = e.check_consistency().err().map(|e| format!("{e:?}"));
+        let got = e
+            .check_consistency(&[], false)
+            .err()
+            .map(|e| format!("{e:?}"));
         assert_eq!(got.as_deref(), reason.map(|_| "LocksOnAPart"), "{why}");
     }
     let file = load("result-part-envelope");
     for case in file["invalid"].as_array().unwrap() {
         let e = decode_unsigned::<Envelope>(&unhex(case["bytes_hex"].as_str().unwrap())).unwrap();
         assert_eq!(
-            e.check_consistency(),
+            e.check_consistency(&[], false),
             Err(EnvelopeError::LocksOnAPart),
             "{}",
             case["why"]
@@ -2477,7 +2492,7 @@ fn part_envelope_vectors_match_the_consistency_check() {
     }
     for case in file["valid"].as_array().unwrap() {
         let e = decode_unsigned::<Envelope>(&unhex(case["bytes_hex"].as_str().unwrap())).unwrap();
-        e.check_consistency().unwrap();
+        e.check_consistency(&[], false).unwrap();
     }
 }
 
@@ -2883,4 +2898,593 @@ fn typed_request_vectors_match_the_helpers() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- lock acceptance and byte contexts ------------------------------------
+
+/// An envelope for readers A1 and, when `extra` is set, a lock for A2 that
+/// the core does not list.
+fn listed_envelope(reply: bool, extra: bool) -> Envelope {
+    let mut e = part_envelope_with(0, 1);
+    let mut c = e.core.record().clone();
+    if reply {
+        c.kind = Kind::Reply;
+        c.in_reply_to = Some(id(60));
+    }
+    e.core = plain_sign(c);
+    let d = e.core.digest();
+    e.locks = [0xA1, 0xA2]
+        .iter()
+        .take(if extra { 2 } else { 1 })
+        .map(|n| {
+            let mut l = lock(d, *n);
+            l.principal = id(*n);
+            Signed::assemble(l, [1; 32], [2; 64]).unwrap()
+        })
+        .collect();
+    e
+}
+
+type EnvelopeCase = (
+    &'static str,
+    Envelope,
+    Vec<ReaderSlot>,
+    // Whether no standby was enrolled at acceptance.
+    bool,
+    Option<&'static str>,
+);
+
+/// `listed_envelope` with a core naming `A1` under `role`, and one lock per
+/// `(principal, role)` given, in order.
+fn roles_envelope(reply: bool, core_role: Role, locks: &[(u8, Role)]) -> Envelope {
+    let mut e = listed_envelope(reply, false);
+    let mut c = e.core.record().clone();
+    c.readers[0].role = core_role;
+    e.core = plain_sign(c);
+    let d = e.core.digest();
+    e.locks = locks
+        .iter()
+        .map(|(n, role)| {
+            let mut l = lock(d, *n);
+            l.principal = id(*n);
+            l.role = *role;
+            if matches!(role, Role::Keeper | Role::Investigator) {
+                l.boot = None;
+            }
+            Signed::assemble(l, [1; 32], [2; 64]).unwrap()
+        })
+        .collect();
+    e
+}
+
+/// A lock for `n`, naming this core or another one.
+fn lock_for(core_digest: [u8; 32], n: u8, this_core: bool) -> Signed<ReaderLock> {
+    let mut l = lock(if this_core { core_digest } else { id(7) }, n);
+    l.principal = id(n);
+    Signed::assemble(l, [1; 32], [2; 64]).unwrap()
+}
+
+/// A result part (number 1) that wrongly carries these locks.
+fn part_carrying(locks: &[(u8, bool)]) -> Envelope {
+    let mut e = part_envelope_with(1, 1);
+    let d = e.core.digest();
+    e.locks = locks
+        .iter()
+        .map(|(n, this)| lock_for(d, *n, *this))
+        .collect();
+    e
+}
+
+/// The first lock names an unlisted principal; the second, a listed one,
+/// names another core.
+fn two_locks_unlisted_then_other_core() -> Envelope {
+    let mut e = listed_envelope(false, false);
+    let d = e.core.digest();
+    e.locks = vec![lock_for(d, 0xA0, true), lock_for(d, 0xA1, false)];
+    e
+}
+
+fn envelope_cases() -> Vec<EnvelopeCase> {
+    use Role::{Active, Investigator, Standby};
+    let caller = |role| {
+        vec![ReaderSlot {
+            principal: id(0xA2),
+            role,
+        }]
+    };
+    let ok = || listed_envelope(false, false);
+    let altered = |mut e: Envelope| {
+        e.key_commitment[0] ^= 1;
+        e
+    };
+    let short = |mut e: Envelope| {
+        e.ciphertext.pop();
+        e
+    };
+    let mut other_core = ok();
+    let mut l = lock(id(7), 0xA1);
+    l.principal = id(0xA1);
+    other_core.locks = vec![Signed::assemble(l, [1; 32], [2; 64]).unwrap()];
+    let mut no_lock = ok();
+    no_lock.locks.clear();
+    let case = |why, e, callers: Vec<ReaderSlot>, absent, reason| (why, e, callers, absent, reason);
+    vec![
+        case(
+            "every lock names a listed reader",
+            ok(),
+            vec![],
+            false,
+            None,
+        ),
+        case(
+            "a reply's lock for a reader the call's permit named",
+            listed_envelope(true, true),
+            caller(Active),
+            false,
+            None,
+        ),
+        case(
+            "a lock for a principal the core does not list",
+            listed_envelope(false, true),
+            vec![],
+            false,
+            Some("lock-for-unlisted-reader"),
+        ),
+        case(
+            "permit callers do not count when the core is not a reply",
+            listed_envelope(false, true),
+            caller(Active),
+            false,
+            Some("lock-for-unlisted-reader"),
+        ),
+        case(
+            "a reply's lock for a reader nothing names",
+            listed_envelope(true, true),
+            vec![],
+            false,
+            Some("lock-for-unlisted-reader"),
+        ),
+        case(
+            "a permit caller under another role",
+            listed_envelope(true, true),
+            caller(Standby),
+            false,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "a standby lock for a listed active principal, none enrolled",
+            roles_envelope(false, Active, &[(0xA1, Active), (0xA1, Standby)]),
+            vec![],
+            true,
+            None,
+        ),
+        case(
+            "the same lock when a standby was enrolled",
+            roles_envelope(false, Active, &[(0xA1, Active), (0xA1, Standby)]),
+            vec![],
+            false,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "the standby exception covers only the standby role",
+            roles_envelope(false, Active, &[(0xA1, Active), (0xA1, Investigator)]),
+            vec![],
+            true,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "the standby exception needs a listed active principal",
+            roles_envelope(
+                false,
+                Investigator,
+                &[(0xA1, Standby), (0xA1, Investigator)],
+            ),
+            vec![],
+            true,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "listed means listed by the core: no standby exception for a permit caller",
+            {
+                let mut e = roles_envelope(true, Active, &[(0xA1, Active)]);
+                let d = e.core.digest();
+                let mut l = lock(d, 0xA2);
+                l.principal = id(0xA2);
+                l.role = Standby;
+                e.locks.push(Signed::assemble(l, [1; 32], [2; 64]).unwrap());
+                e
+            },
+            caller(Active),
+            true,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "two faults: an unlisted reader is reported before the commitment",
+            altered(listed_envelope(false, true)),
+            vec![],
+            false,
+            Some("lock-for-unlisted-reader"),
+        ),
+        case(
+            "two faults: an unlisted role is reported before the commitment",
+            altered(roles_envelope(
+                false,
+                Active,
+                &[(0xA1, Active), (0xA1, Standby)],
+            )),
+            vec![],
+            false,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "two faults: an unlisted role is reported before a missing reader lock",
+            roles_envelope(false, Active, &[(0xA1, Standby)]),
+            vec![],
+            false,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "a result part carries no locks",
+            part_carrying(&[(0xA1, true)]),
+            vec![],
+            false,
+            Some("locks-on-a-part"),
+        ),
+        case(
+            "two faults: a lock on a part is reported before its digest and listing",
+            part_carrying(&[(0xA0, false)]),
+            vec![],
+            false,
+            Some("locks-on-a-part"),
+        ),
+        case(
+            "two faults: short ciphertext is reported before a lock on a part",
+            short(part_carrying(&[(0xA1, true)])),
+            vec![],
+            false,
+            Some("ciphertext-length"),
+        ),
+        case(
+            "two locks: every core digest is checked before any listing",
+            two_locks_unlisted_then_other_core(),
+            vec![],
+            false,
+            Some("lock-for-other-core"),
+        ),
+        case(
+            "two locks: the first lock's role is checked before the next lock's principal",
+            roles_envelope(false, Active, &[(0xA1, Standby), (0xA2, Active)]),
+            vec![],
+            false,
+            Some("lock-for-unlisted-role"),
+        ),
+        case(
+            "the key commitment was altered",
+            altered(ok()),
+            vec![],
+            false,
+            Some("commitment-mismatch"),
+        ),
+        case(
+            "two faults: short ciphertext is reported before the commitment",
+            short(ok()),
+            vec![],
+            false,
+            Some("ciphertext-length"),
+        ),
+        case(
+            "two faults: short ciphertext is reported before an unlisted reader",
+            short(listed_envelope(false, true)),
+            vec![],
+            false,
+            Some("ciphertext-length"),
+        ),
+        case(
+            "two faults: another core's lock is reported before the commitment",
+            altered(other_core),
+            vec![],
+            false,
+            Some("lock-for-other-core"),
+        ),
+        case(
+            "two faults: a missing reader lock is reported before the commitment",
+            altered(no_lock),
+            vec![],
+            false,
+            Some("missing-reader-lock"),
+        ),
+    ]
+}
+
+type ReaderCase = (
+    &'static str,
+    ReaderLock,
+    Option<[u8; 32]>,
+    [u8; 32],
+    Option<[u8; 32]>,
+    Option<&'static str>,
+);
+
+fn reader_cases() -> Vec<ReaderCase> {
+    let l = lock(id(5), 1);
+    let mut keeper = l.clone();
+    keeper.role = Role::Keeper;
+    keeper.boot = None;
+    let (boot, key) = (Some(id(40)), id(51));
+    vec![
+        ("current key", l.clone(), boot, key, None, None),
+        ("retiring key", l.clone(), boot, id(90), Some(key), None),
+        (
+            "a keeper has no boot",
+            keeper.clone(),
+            None,
+            key,
+            None,
+            None,
+        ),
+        (
+            "a keeper lock offered to a guest with a boot",
+            keeper,
+            boot,
+            key,
+            None,
+            Some("other-boot"),
+        ),
+        (
+            "another boot",
+            l.clone(),
+            Some(id(41)),
+            key,
+            None,
+            Some("other-boot"),
+        ),
+        (
+            "a boot for a reader that has none",
+            l.clone(),
+            None,
+            key,
+            None,
+            Some("other-boot"),
+        ),
+        (
+            "another boot and another key",
+            l.clone(),
+            Some(id(41)),
+            id(90),
+            None,
+            Some("other-boot"),
+        ),
+        (
+            "neither current nor retiring",
+            l,
+            boot,
+            id(90),
+            Some(id(91)),
+            Some("other-key"),
+        ),
+    ]
+}
+
+type NewLockCase = (
+    &'static str,
+    ReaderLock,
+    Directory,
+    Vec<(ReaderSlot, [u8; 32])>,
+    Option<&'static str>,
+);
+
+fn new_lock_cases() -> Vec<NewLockCase> {
+    let entries = key_pair(0xC1, Role::Active);
+    let id_of = |e: &DirectoryEntry| -> [u8; 32] { Sha256::digest(e.key_agreement_key).into() };
+    let (current, retiring) = (id_of(&entries[0]), id_of(&entries[1]));
+    let directory = Directory {
+        mailbox: id(1),
+        version: 2,
+        entries,
+    };
+    let to = |n: u8, role: Role, key: [u8; 32], signer| {
+        let mut l = lock(id(5), 1);
+        l.principal = id(n);
+        l.role = role;
+        if matches!(role, Role::Keeper | Role::Investigator) {
+            l.boot = None;
+        }
+        l.key_id = key;
+        l.signer = signer;
+        l
+    };
+    let plan = |n: u8, role| {
+        (
+            ReaderSlot {
+                principal: id(n),
+                role,
+            },
+            id(0x77),
+        )
+    };
+    let planned = || vec![plan(0xD1, Role::Keeper), plan(0xD2, Role::Investigator)];
+    use LockSigner::{Keeper, Sender};
+    use Role::{Active, Investigator, Standby};
+    let case = |why, l, reason| (why, l, directory.clone(), planned(), reason);
+    // One key listed under both roles of a principal, retiring under one.
+    let shared = |why, active: KeyState, standby: KeyState| {
+        let entry = |role, key_state| DirectoryEntry {
+            role,
+            key_state,
+            ..directory.entries[0].clone()
+        };
+        let mut d = directory.clone();
+        d.entries = vec![entry(Active, active), entry(Standby, standby)];
+        let l = to(0xC1, Active, current, Sender);
+        (why, l, d, planned(), Some("retiring-key"))
+    };
+    use KeyState::{Current, Retiring};
+    vec![
+        shared(
+            "current first, retiring under the other role",
+            Current,
+            Retiring,
+        ),
+        shared(
+            "retiring first, current under the other role",
+            Retiring,
+            Current,
+        ),
+        case(
+            "a planned reader with another key",
+            to(0xD1, Role::Keeper, id(0x78), Keeper),
+            Some("unlisted-key"),
+        ),
+        case(
+            "current key, sender",
+            to(0xC1, Active, current, Sender),
+            None,
+        ),
+        case(
+            "current key, keeper",
+            to(0xC1, Active, current, Keeper),
+            None,
+        ),
+        case(
+            "the directory role may differ from the role the core named",
+            to(0xC1, Standby, current, Sender),
+            None,
+        ),
+        case(
+            "retiring key, sender",
+            to(0xC1, Active, retiring, Sender),
+            Some("retiring-key"),
+        ),
+        case(
+            "retiring key, keeper",
+            to(0xC1, Active, retiring, Keeper),
+            Some("retiring-key"),
+        ),
+        case(
+            "a key the directory does not list",
+            to(0xC1, Active, id(51), Sender),
+            Some("unlisted-key"),
+        ),
+        case(
+            "another principal's key",
+            to(0xC2, Active, current, Sender),
+            Some("unlisted-key"),
+        ),
+        case(
+            "the plan's keeper key",
+            to(0xD1, Role::Keeper, id(0x77), Keeper),
+            None,
+        ),
+        case(
+            "the plan's investigator key",
+            to(0xD2, Investigator, id(0x77), Sender),
+            None,
+        ),
+        case(
+            "a keeper reader gets no key from the directory",
+            to(0xC1, Role::Keeper, current, Sender),
+            Some("unlisted-key"),
+        ),
+        case(
+            "the plan names the reader under the other role",
+            to(0xD1, Investigator, id(0x77), Sender),
+            Some("unlisted-key"),
+        ),
+    ]
+}
+
+fn envelope_reason(r: Result<(), EnvelopeError>) -> Option<&'static str> {
+    r.err().map(|e| match e {
+        EnvelopeError::LockForUnlistedReader => "lock-for-unlisted-reader",
+        EnvelopeError::LockForUnlistedRole => "lock-for-unlisted-role",
+        EnvelopeError::CiphertextLength => "ciphertext-length",
+        EnvelopeError::LockForOtherCore => "lock-for-other-core",
+        EnvelopeError::LocksOnAPart => "locks-on-a-part",
+        EnvelopeError::MissingReaderLock => "missing-reader-lock",
+        EnvelopeError::CommitmentMismatch => "commitment-mismatch",
+        _ => "other",
+    })
+}
+
+fn lock_reason(r: Result<(), LockError>) -> Option<&'static str> {
+    r.err().map(|e| match e {
+        LockError::OtherBoot => "other-boot",
+        LockError::OtherKey => "other-key",
+        LockError::UnlistedReader => "unlisted-reader",
+        LockError::UnlistedRole => "unlisted-role",
+        LockError::RetiringKey => "retiring-key",
+        LockError::UnlistedKey => "unlisted-key",
+    })
+}
+
+fn lock_acceptance_json() -> Value {
+    let signed = |l: ReaderLock| hx(Signed::assemble(l, [1; 32], [2; 64]).unwrap().bytes());
+    json!({
+        "name": "lock-acceptance",
+        "envelope": envelope_cases().iter().map(|(why, e, callers, absent, reason)| json!({
+            "why": why,
+            "bytes_hex": hx(&encode_unsigned(e).unwrap()),
+            "permit_callers": callers.iter().map(|s| json!({"principal": hx(&s.principal), "role": s.role.to_wire()})).collect::<Vec<_>>(),
+            "no_standby_at_acceptance": absent,
+            "reason": reason,
+        })).collect::<Vec<_>>(),
+        "reader": reader_cases().into_iter().map(|(why, l, boot, current, retiring, reason)| json!({
+            "why": why,
+            "lock_hex": signed(l),
+            "boot": boot.map(|b| hx(&b)),
+            "current_key_id": hx(&current),
+            "retiring_key_id": retiring.map(|k| hx(&k)),
+            "reason": reason,
+        })).collect::<Vec<_>>(),
+        "new_lock": new_lock_cases().into_iter().map(|(why, l, d, plan, reason)| json!({
+            "why": why,
+            "lock_hex": signed(l),
+            "directory_hex": hx(Signed::assemble(d, [1; 32], [2; 64]).unwrap().bytes()),
+            "plan_keys": plan.iter().map(|(s, k)| json!({"principal": hx(&s.principal), "role": s.role.to_wire(), "key_id": hx(k)})).collect::<Vec<_>>(),
+            "reason": reason,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn contexts_json() -> Value {
+    let l = lock(id(5), 1);
+    let c = Challenge {
+        mailbox: id(1),
+        principal: id(2),
+        boot: id(3),
+        host_time: 4,
+        encapsulation: Encapsulation::Hybrid,
+        encapsulated_key: vec![6; 1120],
+        sealed_secret: [7; 48],
+    };
+    let (key, nonce) = ([8u8; 32], [9u8; 12]);
+    json!({
+        "name": "contexts",
+        "key_commitment": {"key": hx(&key), "nonce": hx(&nonce), "digest_hex": hx(&key_commitment(&key, &nonce))},
+        "lock_seal": {"lock_hex": hx(Signed::assemble(l.clone(), [1; 32], [2; 64]).unwrap().bytes()), "context_hex": hx(&l.seal_context())},
+        "challenge_seal": {"mailbox": hx(&c.mailbox), "principal": hx(&c.principal), "boot": hx(&c.boot), "context_hex": hx(&c.seal_context())},
+        "session_request": {"mailbox": hx(&id(1)), "principal": hx(&id(2)), "boot": hx(&id(3)), "message_hex": hx(&session_request_message(&id(1), &id(2), &id(3)))},
+    })
+}
+
+#[test]
+fn lock_acceptance_vectors_get_their_verdicts() {
+    for (why, e, callers, absent, reason) in envelope_cases() {
+        assert_eq!(
+            envelope_reason(e.check_consistency(&callers, absent)),
+            reason,
+            "{why}"
+        );
+    }
+    for (why, l, boot, current, retiring, reason) in reader_cases() {
+        let got = l.check_reader(boot.as_ref(), &current, retiring.as_ref());
+        assert_eq!(lock_reason(got), reason, "{why}");
+    }
+    for (why, l, d, plan, reason) in new_lock_cases() {
+        assert_eq!(
+            lock_reason(l.check_new_lock_key(&d, &plan)),
+            reason,
+            "{why}"
+        );
+    }
 }

@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use super::Id;
-use super::core::{Core, MAX_PADDED, ReaderSlot, Role};
+use super::core::{Core, Kind, MAX_PADDED, ReaderSlot, Role};
 use super::frame::{Record, RecordType, Signed};
+use super::trust::{Directory, KeyState};
 use super::wire::{Reader, WireError, Writer, strictly_ascending};
 
 wire_enum!(
@@ -24,6 +25,37 @@ pub const ENCAPSULATED_KEY_LEN: usize = 1120;
 pub const MAX_LOCKS: usize = 18;
 /// AES-GCM tag size.
 pub const TAG_LEN: usize = 16;
+
+/// The commitment to the message key that travels with a body: a reader
+/// recomputes it from its key and refuses a mismatch before decrypting.
+#[must_use]
+pub fn key_commitment(key: &[u8; 32], nonce: &[u8; 12]) -> Id {
+    Sha256::new()
+        .chain_update(b"mvm.mailbox.v3.keycommit\0")
+        .chain_update(key)
+        .chain_update(nonce)
+        .finalize()
+        .into()
+}
+
+/// Why a lock that decoded is still refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockError {
+    /// The lock names a boot that is not the reader's.
+    OtherBoot,
+    /// The key identifier is neither the reader's current nor retiring key.
+    OtherKey,
+    /// The core (or, for a reply, the call's permit) does not name the
+    /// principal.
+    UnlistedReader,
+    /// The principal is named, but not under the lock's role.
+    UnlistedRole,
+    /// A new lock for the reader's retiring key.
+    RetiringKey,
+    /// A new lock for a key that neither the directory nor the plan gives
+    /// the reader.
+    UnlistedKey,
+}
 
 /// The message key sealed to one reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +85,114 @@ impl ReaderLock {
         }
         if self.encapsulated_key.len() != ENCAPSULATED_KEY_LEN {
             return Err(WireError::UnknownValue);
+        }
+        Ok(())
+    }
+
+    /// The context the message key is sealed under; the associated data is
+    /// the core digest.
+    #[must_use]
+    pub fn seal_context(&self) -> Vec<u8> {
+        let mut m = b"mvm.mailbox.v3.hpke.lock\0".to_vec();
+        m.extend_from_slice(&self.core_digest);
+        m.extend_from_slice(&self.principal);
+        m.push(self.role.to_wire());
+        m.extend_from_slice(&self.key_id);
+        m
+    }
+
+    /// What a reader checks before opening a lock: its own boot (none for a
+    /// keeper or investigator) and one of its own keys.
+    ///
+    /// # Errors
+    /// `OtherBoot`, then `OtherKey`.
+    pub fn check_reader(
+        &self,
+        boot: Option<&Id>,
+        current: &Id,
+        retiring: Option<&Id>,
+    ) -> Result<(), LockError> {
+        if self.boot.as_ref() != boot {
+            return Err(LockError::OtherBoot);
+        }
+        if self.key_id != *current && Some(&self.key_id) != retiring {
+            return Err(LockError::OtherKey);
+        }
+        Ok(())
+    }
+
+    /// The lock must name a principal and role the core lists, or for a reply
+    /// one the call's permit named. A listed active principal may also hold a
+    /// standby lock when no standby was enrolled at acceptance.
+    ///
+    /// # Errors
+    /// `UnlistedReader` or `UnlistedRole`.
+    pub fn check_listed(
+        &self,
+        core: &Core,
+        permit_callers: &[ReaderSlot],
+        no_standby_at_acceptance: bool,
+    ) -> Result<(), LockError> {
+        let callers = if core.kind == Kind::Reply {
+            permit_callers
+        } else {
+            &[]
+        };
+        let named = || {
+            core.readers
+                .iter()
+                .chain(callers)
+                .filter(|s| s.principal == self.principal)
+        };
+        if named().next().is_none() {
+            return Err(LockError::UnlistedReader);
+        }
+        let standby_for_active = no_standby_at_acceptance
+            && self.role == Role::Standby
+            && core
+                .readers
+                .iter()
+                .any(|s| s.principal == self.principal && s.role == Role::Active);
+        if !standby_for_active && !named().any(|s| s.role == self.role) {
+            return Err(LockError::UnlistedRole);
+        }
+        Ok(())
+    }
+
+    /// A lock added after acceptance, whoever signed it, goes only to the
+    /// reader's current directory key, or for a keeper or investigator reader
+    /// to the key the plan gives it. `plan_keys` lists those, each as the
+    /// reader and its key identifier. The directory's role is the reader's
+    /// current one and need not be the role the core named.
+    ///
+    /// # Errors
+    /// `RetiringKey` or `UnlistedKey`.
+    pub fn check_new_lock_key(
+        &self,
+        directory: &Directory,
+        plan_keys: &[(ReaderSlot, Id)],
+    ) -> Result<(), LockError> {
+        if matches!(self.role, Role::Keeper | Role::Investigator) {
+            let planned = plan_keys.iter().any(|(s, key)| {
+                s.principal == self.principal && s.role == self.role && *key == self.key_id
+            });
+            return planned.then_some(()).ok_or(LockError::UnlistedKey);
+        }
+        let mut states = directory
+            .entries
+            .iter()
+            .filter(|e| {
+                e.principal == self.principal
+                    && Sha256::digest(e.key_agreement_key).as_slice() == self.key_id
+            })
+            .map(|e| e.key_state)
+            .peekable();
+        if states.peek().is_none() {
+            return Err(LockError::UnlistedKey);
+        }
+        // A key retiring under any role takes no new lock, whatever the order.
+        if states.any(|s| s == KeyState::Retiring) {
+            return Err(LockError::RetiringKey);
         }
         Ok(())
     }
@@ -112,11 +252,16 @@ pub enum EnvelopeError {
     LocksUnordered,
     /// More than 18 locks.
     TooManyLocks,
+    /// A lock names a principal the core does not list.
+    LockForUnlistedReader,
+    /// A lock names a listed principal under a role not listed for it.
+    LockForUnlistedRole,
     /// A required reader has no lock under its (principal, role).
     MissingReaderLock,
     /// Ciphertext is not the padded size plus the tag.
     CiphertextLength,
-    /// The body commitment is not the digest of nonce and ciphertext.
+    /// The body commitment is not the digest of nonce, ciphertext and key
+    /// commitment.
     CommitmentMismatch,
 }
 
@@ -128,12 +273,28 @@ pub struct Envelope {
     pub nonce: [u8; 12],
     /// Ciphertext with its tag.
     pub ciphertext: Vec<u8>,
+    /// See [`key_commitment`].
+    pub key_commitment: Id,
 }
 
 impl Envelope {
-    /// The structural rules that need the core and the locks together. Checks
-    /// no signature and opens nothing.
-    pub fn check_consistency(&self) -> Result<(), EnvelopeError> {
+    /// The rules that need the core, the locks and the body together, in
+    /// order: ciphertext length, the locks and their core digest, the readers,
+    /// then the body commitment. Checks no signature and opens nothing.
+    /// `permit_callers` are the readers the call's permit named; they count
+    /// only when the core is a reply.
+    pub fn check_consistency(
+        &self,
+        permit_callers: &[ReaderSlot],
+        no_standby_at_acceptance: bool,
+    ) -> Result<(), EnvelopeError> {
+        let core = self.core.record();
+        let want = usize::try_from(core.padded_size)
+            .map_err(|_| EnvelopeError::CiphertextLength)?
+            + TAG_LEN;
+        if self.ciphertext.len() != want {
+            return Err(EnvelopeError::CiphertextLength);
+        }
         if self.locks.len() > MAX_LOCKS {
             return Err(EnvelopeError::TooManyLocks);
         }
@@ -147,7 +308,14 @@ impl Envelope {
         }
         strictly_ascending(self.locks.iter().map(|l| l.record().sort_key()))
             .map_err(|_| EnvelopeError::LocksUnordered)?;
-        let core = self.core.record();
+        for l in &self.locks {
+            l.record()
+                .check_listed(core, permit_callers, no_standby_at_acceptance)
+                .map_err(|e| match e {
+                    LockError::UnlistedRole => EnvelopeError::LockForUnlistedRole,
+                    _ => EnvelopeError::LockForUnlistedReader,
+                })?;
+        }
         let covered = |s: &ReaderSlot| {
             self.locks
                 .iter()
@@ -156,15 +324,10 @@ impl Envelope {
         if !is_part && !core.readers.iter().all(covered) {
             return Err(EnvelopeError::MissingReaderLock);
         }
-        let want = usize::try_from(core.padded_size)
-            .map_err(|_| EnvelopeError::CiphertextLength)?
-            + TAG_LEN;
-        if self.ciphertext.len() != want {
-            return Err(EnvelopeError::CiphertextLength);
-        }
         let commitment: Id = Sha256::new()
             .chain_update(self.nonce)
             .chain_update(&self.ciphertext)
+            .chain_update(self.key_commitment)
             .finalize()
             .into();
         if commitment != core.body_commitment {
@@ -186,7 +349,9 @@ impl Record for Envelope {
             w.var16(l.bytes(), ReaderLock::MAX_BYTES)
         })?;
         w.bytes(&self.nonce);
-        w.var32(&self.ciphertext, MAX_PADDED as usize + TAG_LEN)
+        w.var32(&self.ciphertext, MAX_PADDED as usize + TAG_LEN)?;
+        w.bytes(&self.key_commitment);
+        Ok(())
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -200,6 +365,7 @@ impl Record for Envelope {
             locks,
             nonce: r.array()?,
             ciphertext: r.var32(MAX_PADDED as usize + TAG_LEN)?.to_vec(),
+            key_commitment: r.array()?,
         })
     }
 }

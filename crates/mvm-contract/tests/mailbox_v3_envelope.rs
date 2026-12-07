@@ -79,6 +79,7 @@ fn envelope(readers: u8, padded: u32) -> Envelope {
     let commitment: [u8; 32] = Sha256::new()
         .chain_update(nonce)
         .chain_update(&ciphertext)
+        .chain_update([7u8; 32])
         .finalize()
         .into();
     let core = sign(core(readers, padded, commitment));
@@ -88,13 +89,14 @@ fn envelope(readers: u8, padded: u32) -> Envelope {
         core,
         nonce,
         ciphertext,
+        key_commitment: [7; 32],
     }
 }
 
 #[test]
 fn lock_and_envelope_round_trip() {
     let e = envelope(2, 1024);
-    e.check_consistency().unwrap();
+    e.check_consistency(&[], false).unwrap();
     let b = encode_unsigned(&e).unwrap();
     assert_eq!(decode_unsigned::<Envelope>(&b).unwrap(), e);
     let l = lock([5; 32], 1);
@@ -108,7 +110,7 @@ fn lock_and_envelope_round_trip() {
 #[test]
 fn eighteen_locks_and_two_mib_body_fit() {
     let e = envelope(18, 2_097_152);
-    e.check_consistency().unwrap();
+    e.check_consistency(&[], false).unwrap();
     let b = encode_unsigned(&e).unwrap();
     assert!(b.len() <= <Envelope as Record>::MAX_BYTES, "{}", b.len());
     assert_eq!(decode_unsigned::<Envelope>(&b).unwrap().locks.len(), 18);
@@ -118,20 +120,34 @@ fn eighteen_locks_and_two_mib_body_fit() {
 fn lock_for_another_core_is_refused() {
     let mut e = envelope(2, 1024);
     e.locks[1] = sign(lock(id(99), 2));
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::LockForOtherCore));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::LockForOtherCore)
+    );
 }
 
 #[test]
 fn missing_reader_lock_is_refused() {
     let mut e = envelope(2, 1024);
     e.locks.pop();
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::MissingReaderLock));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::MissingReaderLock)
+    );
     // A lock under another role does not cover the required (principal, role).
     let mut e = envelope(1, 1024);
     let mut l = lock(e.core.digest(), 1);
     l.role = Role::Standby;
     e.locks = vec![sign(l)];
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::MissingReaderLock));
+    assert_eq!(
+        e.check_consistency(&[], true),
+        Err(EnvelopeError::MissingReaderLock)
+    );
+    // With a standby enrolled the role itself is not listed.
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::LockForUnlistedRole)
+    );
 }
 
 #[test]
@@ -139,7 +155,10 @@ fn nineteen_locks_are_refused() {
     let mut e = envelope(18, 1024);
     let d = e.core.digest();
     e.locks.push(sign(lock(d, 19)));
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::TooManyLocks));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::TooManyLocks)
+    );
     assert_eq!(encode_unsigned(&e).err(), Some(WireError::BadCount));
 }
 
@@ -147,7 +166,10 @@ fn nineteen_locks_are_refused() {
 fn locks_must_ascend_by_principal_role_key() {
     let mut e = envelope(2, 1024);
     e.locks.swap(0, 1);
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::LocksUnordered));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::LocksUnordered)
+    );
     assert_eq!(encode_unsigned(&e).err(), Some(WireError::Unordered));
     // Same principal and role: ordered by key identifier.
     let mut e = envelope(1, 1024);
@@ -157,16 +179,22 @@ fn locks_must_ascend_by_principal_role_key() {
     let mut lo = lock(d, 1);
     lo.key_id = id(100);
     e.locks = vec![sign(hi.clone()), sign(lo.clone())];
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::LocksUnordered));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::LocksUnordered)
+    );
     e.locks = vec![sign(lo), sign(hi)];
-    e.check_consistency().unwrap();
+    e.check_consistency(&[], false).unwrap();
 }
 
 #[test]
 fn ciphertext_length_must_be_padded_plus_tag() {
     let mut e = envelope(1, 1024);
     e.ciphertext.pop();
-    assert_eq!(e.check_consistency(), Err(EnvelopeError::CiphertextLength));
+    assert_eq!(
+        e.check_consistency(&[], false),
+        Err(EnvelopeError::CiphertextLength)
+    );
 }
 
 #[test]
@@ -174,13 +202,13 @@ fn flipped_ciphertext_byte_fails_commitment() {
     let mut e = envelope(1, 1024);
     e.ciphertext[0] ^= 1;
     assert_eq!(
-        e.check_consistency(),
+        e.check_consistency(&[], false),
         Err(EnvelopeError::CommitmentMismatch)
     );
     let mut e = envelope(1, 1024);
     e.nonce[0] ^= 1;
     assert_eq!(
-        e.check_consistency(),
+        e.check_consistency(&[], false),
         Err(EnvelopeError::CommitmentMismatch)
     );
 }
@@ -233,6 +261,7 @@ fn part_envelope(locks: u8) -> Envelope {
     let commitment: [u8; 32] = Sha256::new()
         .chain_update(nonce)
         .chain_update(&ciphertext)
+        .chain_update([7u8; 32])
         .finalize()
         .into();
     let mut c = core(1, 1024, commitment);
@@ -251,14 +280,15 @@ fn part_envelope(locks: u8) -> Envelope {
         core,
         nonce,
         ciphertext,
+        key_commitment: [7; 32],
     }
 }
 
 #[test]
 fn a_result_part_carries_no_locks() {
-    part_envelope(0).check_consistency().unwrap();
+    part_envelope(0).check_consistency(&[], false).unwrap();
     assert_eq!(
-        part_envelope(1).check_consistency(),
+        part_envelope(1).check_consistency(&[], false),
         Err(EnvelopeError::LocksOnAPart)
     );
 }

@@ -24,7 +24,7 @@ fuzz_target!(|data: &[u8]| {
             data,
             "envelope re-encodes differently"
         );
-        let _ = env.check_consistency();
+        let _ = env.check_consistency(&[], false);
     }
     if let Ok(frame) = Frame::decode(data) {
         assert_eq!(

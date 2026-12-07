@@ -363,8 +363,8 @@ rec(23, 'approval answer', 512, True, [
 
 
 # ----------------------------------------------------------- record decoding
-def decode(b, ty=None):
-    """Return dict(type, fields, raw-derived pieces). Raises Err."""
+def decode(b, ty=None, admit=None):
+    """Return dict(type, fields, raw-derived pieces). Raises Err. admit: see decode_envelope."""
     if len(b) < 9:
         raise Err("short")
     if b[:4] != b'MVM3':
@@ -385,7 +385,7 @@ def decode(b, ty=None):
     r.i = 9
     out = dict(type=t, name=d['name'])
     if t == 3:
-        out['fields'] = decode_envelope(r)
+        out['fields'] = decode_envelope(r, admit)
     else:
         out['fields'] = parse(r, ('st', d['fields']))
     out['signed_end'] = r.i
@@ -422,7 +422,9 @@ def transcript(b, rc):
 
 
 # ------------------------------------------------------------------ envelope
-def decode_envelope(r):
+def decode_envelope(r, admit=None):
+    """admit: (permit_callers as (principal, role) pairs, no_standby_at_acceptance) for a destination
+    accepting the envelope. A plain decode lacks that context and skips the listed-reader rule."""
     clen = int.from_bytes(r.take(2), 'big')
     core_b = r.take(clen)
     core = decode(core_b, 1)
@@ -438,22 +440,32 @@ def decode_envelope(r):
     if cl > 2 * MIB + 16:
         raise Err("ciphertext over bound")
     ct = r.take(cl)
+    kc = r.take(32)  # key commitment: last field; checking it against the key needs the key
     cf = core['fields']
-    need(cl == cf['padded'] + 16, "ciphertext length != padded + tag")
-    need(sha(nonce + ct) == cf['commitment'], "body commitment mismatch")
-    cd = digest(core_b, core)
-    ks = []
-    for lb, lk in locks:
-        f = lk['fields']
-        need(f['core_digest'] == cd, "lock core digest mismatch")
-        ks.append((f['principal'], f['role'], f['key_id']))
+    # lock list order belongs to "full decode", so it precedes the length and digest checks.
+    ks = [(f['principal'], f['role'], f['key_id']) for f in (lk['fields'] for _, lk in locks)]
     order(ks, lambda e: e)
+    need(cl == cf['padded'] + 16, "ciphertext-length")
+    part = cf['result'] is not None and cf['result']['number'] > 0
+    need(not (part and locks), "locks-on-a-part")
+    cd = digest(core_b, core)
+    need(all(lk['fields']['core_digest'] == cd for _, lk in locks), "lock-for-other-core")
+    if admit is not None:
+        check_listed(cf, [lk['fields'] for _, lk in locks], *admit)
     have = {(k[0], k[1]) for k in ks}
-    if cf['result'] is not None and cf['result']['number'] > 0:
-        need(not locks, "a result part carries no locks")
-    else:
-        need(all((x['principal'], x['role']) in have for x in cf['readers']), "required reader without lock")
-    return dict(core=core_b, locks=[lb for lb, _ in locks], nonce=nonce, ct=ct)
+    if not part:
+        need(all((x['principal'], x['role']) in have for x in cf['readers']), "missing-reader-lock")
+    need(sha(nonce + ct + kc) == cf['commitment'], "commitment-mismatch")
+    return dict(core=core_b, locks=[lb for lb, _ in locks], nonce=nonce, ct=ct, kc=kc)
+
+
+def check_listed(core, locks, permit_callers, no_standby):
+    listed = {(x['principal'], x['role']) for x in core['readers']}
+    named = listed | set(permit_callers) if core['kind'] == 3 else listed  # permit callers: replies only
+    for lk in locks:
+        need(lk['principal'] in {p for p, _ in named}, "lock-for-unlisted-reader")
+        standby = no_standby and lk['role'] == 2 and (lk['principal'], 1) in listed
+        need((lk['principal'], lk['role']) in named or standby, "lock-for-unlisted-role")
 
 
 def encode_envelope(f):
@@ -462,7 +474,104 @@ def encode_envelope(f):
     for lb in f['locks']:
         e = encode(decode(lb, 2))
         o += len(e).to_bytes(2, 'big') + e
-    return o + f['nonce'] + len(f['ct']).to_bytes(4, 'big') + f['ct']
+    return o + f['nonce'] + len(f['ct']).to_bytes(4, 'big') + f['ct'] + f['kc']
+
+
+# ---------------------------------------------------------------- contexts and lock acceptance
+def key_commitment(key, nonce):
+    return sha(b"mvm.mailbox.v3.keycommit\0" + key + nonce)
+
+
+def lock_seal_context(f, core_digest):
+    return b"mvm.mailbox.v3.hpke.lock\0" + core_digest + f['principal'] + bytes([f['role']]) + f['key_id']
+
+
+def challenge_seal_context(mailbox, principal, boot):
+    return b"mvm.mailbox.v3.hpke.challenge\0" + mailbox + principal + boot
+
+
+def session_request_message(mailbox, principal, boot):
+    return b"mvm.mailbox.v3.session\0" + mailbox + principal + boot
+
+
+def envelope_lock_reason(b, permit_callers, no_standby):
+    """None to accept, else the first failing check in the stated order."""
+    try:
+        decode(b, 3, (permit_callers, no_standby))
+    except Err as e:
+        return str(e)
+    return None
+
+
+def reader_lock_reason(lock, boot, current, retiring):
+    if lock['boot'] != boot:
+        return "other-boot"
+    if lock['key_id'] not in (current, retiring):
+        return "other-key"
+    return None
+
+
+def new_lock_reason(lock, directory, plan_keys):
+    """plan_keys: (principal, role, key identifier) triples the plan names."""
+    if lock['role'] in (3, 4):
+        ok = (lock['principal'], lock['role'], lock['key_id']) in plan_keys
+        return None if ok else "unlisted-key"
+    # The directory states the current role, which may differ from the lock's, so role is not matched.
+    states = {e['key_state'] for e in directory['entries']
+              if e['principal'] == lock['principal'] and sha(e['agreement_key']) == lock['key_id']}
+    if not states:
+        return "unlisted-key"
+    return "retiring-key" if 2 in states else None
+
+
+def check_contexts(doc, miss):
+    h = bytes.fromhex
+    v = doc['key_commitment']
+    if key_commitment(h(v['key']), h(v['nonce'])).hex() != v['digest_hex']:
+        miss("contexts key_commitment differs")
+    v = doc['lock_seal']
+    lock = decode(h(v['lock_hex']), 2)['fields']
+    if lock_seal_context(lock, lock['core_digest']).hex() != v['context_hex']:
+        miss("contexts lock_seal differs")
+    for name, fn, out in (('challenge_seal', challenge_seal_context, 'context_hex'),
+                          ('session_request', session_request_message, 'message_hex')):
+        v = doc[name]
+        if fn(h(v['mailbox']), h(v['principal']), h(v['boot'])).hex() != v[out]:
+            miss("contexts %s differs" % name)
+
+
+def check_lock_acceptance(doc, miss):
+    """Returns the number of cases checked per group."""
+    def h(x):
+        return None if x is None else bytes.fromhex(x)
+
+    def fields(x, ty):
+        return decode(h(x), ty)['fields']
+
+    groups = {
+        'envelope': lambda v: envelope_lock_reason(h(v['bytes_hex']),
+                                                   [(h(c['principal']), c['role']) for c in v['permit_callers']],
+                                                   v['no_standby_at_acceptance']),
+        'reader': lambda v: reader_lock_reason(fields(v['lock_hex'], 2), h(v['boot']), h(v['current_key_id']),
+                                               h(v['retiring_key_id'])),
+        'new_lock': lambda v: new_lock_reason(
+            fields(v['lock_hex'], 2), fields(v['directory_hex'], 14),
+            {(h(k['principal']), k['role'], h(k['key_id'])) for k in v['plan_keys']}),
+    }
+    counts = {}
+    for g, run in groups.items():
+        cases = doc.get(g, [])
+        counts[g] = len(cases)
+        if not cases:
+            miss("lock-acceptance group %s is empty" % g)
+        for i, v in enumerate(cases):
+            try:
+                got = run(v)
+            except Err as e:
+                got = "record refused: %s" % e
+            if got != v['reason']:  # None means accept, so this compares verdict and reason
+                miss("lock-acceptance %s[%d] (%s): got %s, fixture %s" % (g, i, v['why'], got, v['reason']))
+    return counts
 
 
 # ------------------------------------------------------------------ body
@@ -874,6 +983,14 @@ def main():
                 pass
     else:
         miss("channel-frames.json missing")
+    for name, check in (('contexts.json', check_contexts), ('lock-acceptance.json', check_lock_acceptance)):
+        path = os.path.join(d, name)
+        if not os.path.exists(path):
+            miss(name + " missing")
+            continue
+        counts = check(json.load(open(path)), miss)
+        if verbose and counts:
+            print(name, "cases:", counts)
     st = self_test()
     for k, ok in st.items():
         if not ok:

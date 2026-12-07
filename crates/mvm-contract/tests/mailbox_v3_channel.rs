@@ -67,6 +67,7 @@ fn envelope(locks: u8, padded: u32) -> Envelope {
     let commitment: [u8; 32] = Sha256::new()
         .chain_update(nonce)
         .chain_update(&ciphertext)
+        .chain_update([7u8; 32])
         .finalize()
         .into();
     let core = sign(Core {
@@ -125,6 +126,7 @@ fn envelope(locks: u8, padded: u32) -> Envelope {
         core,
         nonce,
         ciphertext,
+        key_commitment: [7; 32],
     }
 }
 
@@ -483,8 +485,8 @@ fn a_session_challenge_request_is_96_bytes_or_160_with_a_device_signature() {
 fn the_session_request_message_is_the_domain_and_the_96_bytes() {
     use mvm_contract::protocol::mailbox::v3::channel::session_request_message;
     let m = session_request_message(&id(1), &id(2), &id(3));
-    assert!(m.starts_with(b"mvm.mailbox.v3.session"));
-    assert_eq!(m.len(), "mvm.mailbox.v3.session".len() + 96);
+    assert!(m.starts_with(b"mvm.mailbox.v3.session\0"));
+    assert_eq!(m.len(), "mvm.mailbox.v3.session\0".len() + 96);
     assert_eq!(&m[m.len() - 32..], &id(3));
 }
 
