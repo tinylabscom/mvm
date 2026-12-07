@@ -311,7 +311,7 @@ fn native_standby_inventory() -> Result<()> {
     let initramfs = mvm_fs::initramfs::InitramfsResolver::new(cache.join("initramfs"), version)
         .resolve(&arch.to_string())?;
     let (verity_path, roothash) =
-        crate::microvm::probe_verity_sidecar(&rootfs.display().to_string());
+        crate::microvm::probe_verity_sidecar(&rootfs.display().to_string())?;
     ensure!(
         verity_path.is_some() && roothash.is_some(),
         "sealed workload rootfs sidecars required"

@@ -583,22 +583,11 @@ fn populate_fork_rootfs_verity(
     start_config: &mut mvm_core::vm_backend::VmStartConfig,
     rootfs: &Path,
 ) -> Result<()> {
-    let rootfs_dir = rootfs.parent().unwrap_or(Path::new("."));
-    let verity = rootfs_dir.join("rootfs.verity");
-    let roothash = rootfs_dir.join("rootfs.roothash");
-    if verity.exists() && roothash.exists() {
-        start_config.verity_path = Some(
-            verity
-                .to_str()
-                .context("non-UTF8 fork verity path")?
-                .to_string(),
-        );
-        start_config.roothash = Some(
-            std::fs::read_to_string(&roothash)
-                .with_context(|| format!("reading fork roothash {}", roothash.display()))?
-                .trim()
-                .to_string(),
-        );
+    if let (Some(verity), Some(roothash)) =
+        mvm_runtime::microvm::probe_verity_sidecar(&rootfs.to_string_lossy())?
+    {
+        start_config.verity_path = Some(verity);
+        start_config.roothash = Some(roothash);
     }
     Ok(())
 }

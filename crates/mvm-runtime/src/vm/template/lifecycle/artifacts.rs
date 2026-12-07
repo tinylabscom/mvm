@@ -8,6 +8,7 @@ use mvm_core::manifest::{PersistedManifest, slot_current_symlink, slot_revision_
 use mvm_core::template::{
     TemplateRevision, TemplateSpec, template_current_symlink, template_revision_dir,
 };
+use mvm_core::util::atomic_io::{submit_file_data, sync_dir, sync_file};
 use tracing::instrument;
 
 use super::slots::template_load_slot;
@@ -145,7 +146,32 @@ pub(super) fn install_revision_artifacts(
     std::fs::write(rev_dst.join("fc-base.json"), &sources.fc_base_json)
         .with_context(|| format!("writing {}/fc-base.json", rev_dst.display()))?;
 
-    relink_current(current_symlink, revision_hash)
+    // The revision must be on disk before `current` can name it.
+    sync_revision(rev_dst)?;
+    relink_current(current_symlink, revision_hash)?;
+    sync_dir(
+        current_symlink
+            .parent()
+            .with_context(|| format!("{} has no directory", current_symlink.display()))?,
+    )
+}
+
+/// Make a revision's files and names survive a power loss: each file is
+/// submitted, then the directory flushes cover them. `rev_dst` is
+/// `<slot>/artifacts/revisions/<rev>`, so its two ancestors hold the new names.
+fn sync_revision(rev_dst: &std::path::Path) -> Result<()> {
+    for entry in
+        std::fs::read_dir(rev_dst).with_context(|| format!("reading {}", rev_dst.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let file = std::fs::File::open(entry.path())
+                .with_context(|| format!("opening {}", entry.path().display()))?;
+            submit_file_data(&file)
+                .with_context(|| format!("syncing {}", entry.path().display()))?;
+        }
+    }
+    rev_dst.ancestors().take(3).try_for_each(sync_dir)
 }
 
 /// Whether a build is sealed: its sidecar declares it, or it carries either
@@ -168,8 +194,9 @@ const PAIR: [&str; 2] = ["rootfs.verity", "rootfs.roothash"];
 /// pair, a crash between renames leaves the old rootfs under a newer tree or
 /// pair: it still probes sealed, and a read of a block the pair does not
 /// describe fails with EIO in the guest. A brand-new revision can be left with
-/// a tree and no root hash, which probes unsealed, but `current` does not name
-/// it yet: the install relinks it last.
+/// a tree and no root hash, which the probe refuses; `current` does not name
+/// it yet anyway: the install relinks it last. Each rename is flushed before
+/// the next, so a power loss cannot reorder them.
 const SEALED_PLACEMENT: [&str; 3] = ["rootfs.verity", "rootfs.roothash", "rootfs.ext4"];
 
 /// A build's rootfs and its dm-verity pair, checked before the revision is
@@ -231,7 +258,8 @@ fn stage_rootfs(built_rootfs: &std::path::Path, rev_dst: &std::path::Path) -> Re
     if !build_is_sealed(built_dir)? {
         return Ok(StagedRootfs::Unsealed);
     }
-    let (_, Some(built)) = crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
+    let Ok((_, Some(built))) =
+        crate::microvm::probe_verity_sidecar(&built_rootfs.to_string_lossy())
     else {
         anyhow::bail!(
             "build {} is sealed but its dm-verity pair is missing, incomplete or malformed; \
@@ -292,6 +320,10 @@ impl StagedRootfs {
                 // Rootfs first: a failure before the pair goes leaves the old
                 // pair, which refuses the new bytes, never old bytes unsealed.
                 copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4"))?;
+                // On disk before the pair goes, so a power loss cannot undo
+                // the new rootfs and keep the removals.
+                sync_file(&rev_dst.join("rootfs.ext4"))?;
+                sync_dir(rev_dst)?;
                 for path in PAIR.map(|name| rev_dst.join(name)) {
                     match std::fs::remove_file(&path) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -305,8 +337,10 @@ impl StagedRootfs {
             Self::KeptPair => copy_artifact(built_rootfs, &rev_dst.join("rootfs.ext4")),
             Self::Sealed(scratch) => {
                 for name in SEALED_PLACEMENT {
+                    sync_file(&scratch.join(name))?;
                     std::fs::rename(scratch.join(name), rev_dst.join(name))
                         .with_context(|| format!("installing {name} into {}", rev_dst.display()))?;
+                    sync_dir(rev_dst)?;
                 }
                 std::fs::remove_dir_all(&scratch)
                     .with_context(|| format!("removing {}", scratch.display()))
@@ -1114,7 +1148,8 @@ mod tests {
 
         let (verity, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
         assert_eq!(
             std::fs::read(verity.expect("tree beside the revision rootfs")).unwrap(),
@@ -1183,6 +1218,7 @@ mod tests {
                 crate::microvm::probe_verity_sidecar(
                     &rev_dst.join("rootfs.ext4").display().to_string()
                 )
+                .unwrap()
                 .1
                 .is_some(),
                 "{what}: the live revision stays sealed"
@@ -1243,7 +1279,8 @@ mod tests {
         assert_eq!(revision_snapshot(tmp.path()), before);
         let (_, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
     }
 
@@ -1269,7 +1306,8 @@ mod tests {
 
             let (_, probed) = crate::microvm::probe_verity_sidecar(
                 &rev_dst.join("rootfs.ext4").display().to_string(),
-            );
+            )
+            .unwrap();
             let probed = probed.expect("still sealed");
             let new_rootfs = std::fs::read(rev_dst.join("rootfs.ext4")).unwrap()
                 == std::fs::read(build.join("rootfs.ext4")).unwrap();
@@ -1299,7 +1337,8 @@ mod tests {
         assert!(error.contains("creating"), "{error}");
         let (verity, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
         assert_eq!(
             std::fs::read(verity.expect("previous tree kept")).unwrap(),
@@ -1355,7 +1394,8 @@ mod tests {
         assert!(!stale.exists(), "the stale link is released");
         let (_, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
     }
 
@@ -1427,7 +1467,8 @@ mod tests {
 
         let (_, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             probed.as_deref(),
             Some(next.as_str()),
@@ -1527,7 +1568,8 @@ mod tests {
         result.expect_err("the build rootfs cannot be read");
         let (_, probed) = crate::microvm::probe_verity_sidecar(
             &rev_dst.join("rootfs.ext4").display().to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(probed.as_deref(), Some(roothash.as_str()));
     }
 
@@ -1544,7 +1586,8 @@ mod tests {
         assert_eq!(
             crate::microvm::probe_verity_sidecar(
                 &rev_dst.join("rootfs.ext4").display().to_string()
-            ),
+            )
+            .unwrap(),
             (None, None)
         );
     }

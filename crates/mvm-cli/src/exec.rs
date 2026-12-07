@@ -921,7 +921,7 @@ fn resolve_boot_strategy(
     let (verity_path, roothash) = if backend.name() == "wasm" {
         (None, None)
     } else {
-        mvm_runtime::microvm::probe_verity_sidecar(&resolved.rootfs)
+        mvm_runtime::microvm::probe_verity_sidecar(&resolved.rootfs)?
     };
     sub.finish(SubPhase::ArtifactVerify);
 
