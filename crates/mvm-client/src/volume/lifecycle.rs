@@ -10,17 +10,20 @@
 //! back to a terminal state by [`recover_local_volume_catalog`] before any
 //! new lifecycle operation proceeds.
 
-use std::fs::{self, File};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use mvm_core::crypto::key_rotation;
 use mvm_core::crypto::rotation_policy;
 use mvm_core::domain::volume::{MasterKeyState, OrgId, WrapAlgorithm, WrappedKey};
+#[cfg(test)]
+pub(crate) use mvm_runtime::vm::volume_registry::unlock_staging_path;
 use mvm_runtime::vm::volume_registry::{
     LocalVolumeCatalog, LocalVolumeEncryption, LocalVolumeEntry, LocalVolumeKind, LocalVolumeState,
-    MvmManagedVolumeEncryption,
+    MvmManagedVolumeEncryption, VolumeUnlockStage,
 };
 use rand::Rng;
 use secrecy::ExposeSecret;
@@ -94,8 +97,8 @@ pub(crate) fn local_master_key_dir() -> PathBuf {
 /// Exclusive host-wide lifecycle lock. Every mutating volume operation and
 /// every launch-time lease acquisition serializes on this flock.
 ///
-/// Holders keep it for milliseconds, so a contended caller waits briefly for its
-/// turn instead of failing; only a holder that outlasts the wait is an error.
+/// Whole-image operations can hold it longer than the wait budget. Contended
+/// callers that time out can retry after the holder finishes.
 pub(crate) fn acquire_volume_lifecycle_lock() -> Result<mvm_core::util::atomic_io::FileLock> {
     #[cfg(not(test))]
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -113,10 +116,6 @@ pub(crate) fn acquire_volume_lifecycle_lock() -> Result<mvm_core::util::atomic_i
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-pub(crate) fn unlock_staging_path(host_path: &Path) -> PathBuf {
-    host_path.with_extension("unlocking")
 }
 
 pub(crate) fn lock_staging_path(ciphertext_path: &Path) -> PathBuf {
@@ -174,11 +173,28 @@ fn validate_materialized_volume(entry: &LocalVolumeEntry) -> Result<()> {
 
 fn remove_materialized_volume(entry: &LocalVolumeEntry) -> Result<()> {
     let host_path = Path::new(&entry.host_path);
-    if !host_path.exists() {
-        return Ok(());
-    }
-    fs::remove_file(host_path)
+    remove_file_if_present(host_path)
         .with_context(|| format!("removing block volume {}", host_path.display()))
+}
+
+fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn managed_encryption_mut<'a>(
+    catalog: &'a mut LocalVolumeCatalog,
+    volume_name: &str,
+) -> Result<&'a mut MvmManagedVolumeEncryption> {
+    let entry = catalog.get_mut(volume_name).with_context(|| {
+        format!("local volume {volume_name:?} disappeared during lifecycle transition")
+    })?;
+    let LocalVolumeEncryption::MvmManaged(encryption) = &mut entry.encryption else {
+        bail!("local volume {volume_name:?} changed encryption mode during lifecycle transition");
+    };
+    Ok(encryption)
 }
 
 pub(crate) fn set_local_volume_state(
@@ -186,13 +202,11 @@ pub(crate) fn set_local_volume_state(
     volume_name: &str,
     state: LocalVolumeState,
 ) -> Result<()> {
-    let entry = catalog
-        .get_mut(volume_name)
-        .with_context(|| format!("local volume {volume_name:?} disappeared during recovery"))?;
-    let LocalVolumeEncryption::MvmManaged(encryption) = &mut entry.encryption else {
-        bail!("local volume {volume_name:?} changed encryption mode during recovery");
-    };
+    let encryption = managed_encryption_mut(catalog, volume_name)?;
     encryption.state = state;
+    if matches!(state, LocalVolumeState::Locked | LocalVolumeState::Unlocked) {
+        encryption.unlock_stage = None;
+    }
     Ok(())
 }
 
@@ -214,32 +228,14 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
         match encryption.state {
             LocalVolumeState::Locked | LocalVolumeState::Unlocked => {}
             LocalVolumeState::Unlocking => {
-                let staging = unlock_staging_path(Path::new(&entry.host_path));
-                let archive_staging =
-                    Path::new(&entry.host_path).with_extension("unlocking-archive");
-                if validate_materialized_volume(&entry).is_ok() {
-                    set_local_volume_state(&mut catalog, &name, LocalVolumeState::Unlocked)?;
-                } else {
-                    remove_materialized_volume(&entry)?;
-                    if staging.is_dir() {
-                        fs::remove_dir_all(&staging).with_context(|| {
-                            format!("removing interrupted unlock dir {}", staging.display())
-                        })?;
-                    } else if staging.exists() {
-                        fs::remove_file(&staging).with_context(|| {
-                            format!("removing interrupted unlock file {}", staging.display())
-                        })?;
-                    }
-                    if archive_staging.exists() {
-                        fs::remove_file(&archive_staging).with_context(|| {
-                            format!(
-                                "removing interrupted unlock archive {}",
-                                archive_staging.display()
-                            )
-                        })?;
-                    }
-                    set_local_volume_state(&mut catalog, &name, LocalVolumeState::Locked)?;
-                }
+                let identity = encryption.unlock_stage.as_ref().with_context(|| {
+                    format!("recovering interrupted unlock for volume {name:?} refused: no recorded unlock stage identity")
+                })?;
+                let state = VolumeUnlockStage::recover(Path::new(&entry.host_path), identity)
+                    .with_context(|| {
+                        format!("recovering interrupted unlock for volume {name:?}")
+                    })?;
+                set_local_volume_state(&mut catalog, &name, state)?;
                 changed = true;
             }
             LocalVolumeState::Locking => {
@@ -272,8 +268,7 @@ pub(crate) fn recover_local_volume_catalog() -> Result<LocalVolumeCatalog> {
                         "recovering volume {name:?} refused: published ciphertext binding mismatch"
                     );
                 }
-                set_local_volume_state(&mut catalog, &name, LocalVolumeState::Locked)?;
-                remove_materialized_volume(&entry)?;
+                finish_publishing(&mut catalog, &entry)?;
                 changed = true;
             }
             LocalVolumeState::Restoring => {
@@ -361,9 +356,10 @@ pub(crate) fn create_mvm_managed(
         .as_file()
         .sync_all()
         .context("syncing empty block-volume image")?;
-    write_encrypted_volume_file(scratch.path(), &ciphertext_path, dek.expose_secret())?;
+    let content_hash =
+        write_encrypted_volume_file(scratch.path(), &ciphertext_path, dek.expose_secret())?;
     // Bind the DEK to the ciphertext archive it now protects.
-    wrapped_key.rebind_content(ciphertext_content_hash(&ciphertext_path)?);
+    wrapped_key.rebind_content(content_hash);
 
     let mut catalog = LocalVolumeCatalog::load()?;
     let entry = LocalVolumeEntry {
@@ -375,6 +371,7 @@ pub(crate) fn create_mvm_managed(
         },
         encryption: LocalVolumeEncryption::MvmManaged(MvmManagedVolumeEncryption {
             state: LocalVolumeState::Locked,
+            unlock_stage: None,
             ciphertext_path: ciphertext_path.to_string_lossy().into_owned(),
             wrapped_key,
         }),
@@ -545,7 +542,7 @@ pub(crate) fn unwrap_volume_key(entry: &LocalVolumeEntry) -> Result<secrecy::Sec
 /// Prefix of the private directories a seal stages its ciphertext in.
 const SEAL_STAGING_PREFIX: &str = ".seal-";
 
-/// Seal `src_file` into `ciphertext_path`.
+/// Seal `src_file` into `ciphertext_path` and return the archive's SHA-256 hex digest.
 ///
 /// Only ciphertext is written: it is streamed from the plaintext into a
 /// private staging directory beside the destination and renamed into place, so
@@ -555,7 +552,7 @@ pub(crate) fn write_encrypted_volume_file(
     src_file: &Path,
     ciphertext_path: &Path,
     dek: &[u8],
-) -> Result<()> {
+) -> Result<String> {
     let parent = ciphertext_path
         .parent()
         .with_context(|| format!("ciphertext has no parent: {}", ciphertext_path.display()))?;
@@ -564,7 +561,7 @@ pub(crate) fn write_encrypted_volume_file(
     let staging = mvm_runtime::private_staging::create(parent, SEAL_STAGING_PREFIX)
         .context("creating private seal staging")?;
     let staged = staging.path().join("sealed.mvve");
-    mvm_core::crypto::snapshot_encryption::encrypt_file(src_file, &staged, dek)
+    let hash = mvm_core::crypto::snapshot_encryption::encrypt_file(src_file, &staged, dek)
         .with_context(|| format!("encrypting block volume {}", src_file.display()))?;
     fs::rename(&staged, ciphertext_path).with_context(|| {
         format!(
@@ -573,65 +570,26 @@ pub(crate) fn write_encrypted_volume_file(
             ciphertext_path.display()
         )
     })?;
-    Ok(())
+    Ok(hash)
 }
 
-fn decrypt_volume_file(ciphertext_path: &Path, dest_file: &Path, dek: &[u8]) -> Result<()> {
-    if dest_file.exists() {
-        bail!(
-            "plaintext block volume {} already exists",
-            dest_file.display()
-        );
-    }
-    let parent = dest_file
-        .parent()
-        .with_context(|| format!("block volume path has no parent: {}", dest_file.display()))?;
-    ensure_private_dir(parent)?;
-    let tmp = unlock_staging_path(dest_file);
-    // Owner-only from creation: the file becomes plaintext in place below.
-    let mut staged = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating private unlock staging {}", tmp.display()))?;
-    let result = (|| -> Result<()> {
-        let mut ciphertext = File::open(ciphertext_path)
-            .with_context(|| format!("opening {}", ciphertext_path.display()))?;
-        std::io::copy(&mut ciphertext, &mut staged).with_context(|| {
-            format!(
-                "copying encrypted block volume {} -> {}",
-                ciphertext_path.display(),
-                tmp.display()
-            )
-        })?;
-        drop(staged);
-        mvm_core::crypto::snapshot_encryption::decrypt_file_in_place(&tmp, dek)
-            .context("decrypting block volume")?;
-        ext4_view::Ext4::load_from_path(&tmp)
-            .with_context(|| format!("decrypted block volume {} is not ext4", tmp.display()))?;
-        File::open(&tmp)
-            .with_context(|| format!("opening {} for sync", tmp.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        fs::rename(&tmp, dest_file).with_context(|| {
-            format!(
-                "publishing decrypted block volume {} -> {}",
-                tmp.display(),
-                dest_file.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+fn decrypt_volume_file(
+    ciphertext_path: &Path,
+    mut stage: VolumeUnlockStage,
+    dek: &[u8],
+) -> Result<()> {
+    mvm_core::crypto::snapshot_encryption::decrypt_file_into(
+        ciphertext_path,
+        stage.file_mut(),
+        dek,
+    )
+    .with_context(|| format!("decrypting block volume {}", ciphertext_path.display()))?;
+    stage.publish()
 }
 
 /// Decrypt a managed volume into its private plaintext attachment artifact.
-/// The caller holds the lifecycle lock and passes a recovered catalog; the
-/// intermediate `Unlocking` state is persisted before ciphertext is touched.
+/// The caller holds the lifecycle lock and passes a recovered catalog. The
+/// owned empty stage is recorded as Unlocking before any plaintext is written.
 pub(crate) fn unlock_volume_locked(
     catalog: &mut LocalVolumeCatalog,
     volume_name: &str,
@@ -653,19 +611,16 @@ pub(crate) fn unlock_volume_locked(
             bail!("volume {volume_name:?} is host-backed and does not need unlock")
         }
     };
-    let plaintext_dir = Path::new(&entry.host_path)
-        .parent()
-        .with_context(|| format!("managed volume {volume_name:?} has no plaintext directory"))?;
-    ensure_private_dir(plaintext_dir)?;
-    admit_materialization_storage(plaintext_dir, probe)
-        .with_context(|| format!("unlocking volume {volume_name:?}"))?;
-    set_local_volume_state(catalog, volume_name, LocalVolumeState::Unlocking)?;
+    let host_path = Path::new(&entry.host_path);
+    let stage = VolumeUnlockStage::create(host_path, |parent| {
+        admit_materialization_storage(parent, probe)
+    })
+    .with_context(|| format!("unlocking volume {volume_name:?}"))?;
+    let encryption = managed_encryption_mut(catalog, volume_name)?;
+    encryption.unlock_stage = Some(stage.identity()?);
+    encryption.state = LocalVolumeState::Unlocking;
     catalog.save()?;
-    decrypt_volume_file(
-        &ciphertext_path,
-        Path::new(&entry.host_path),
-        dek.expose_secret(),
-    )?;
+    decrypt_volume_file(&ciphertext_path, stage, dek.expose_secret())?;
     set_local_volume_state(catalog, volume_name, LocalVolumeState::Unlocked)?;
     catalog.save()?;
     mvm_core::audit_emit!(VolumeOpen, "volume={volume_name} state=unlocked");
@@ -714,8 +669,7 @@ pub(crate) fn lock_volume_locked(
     set_local_volume_state(catalog, volume_name, LocalVolumeState::Locking)?;
     catalog.save()?;
     let tmp_ciphertext = lock_staging_path(&ciphertext_path);
-    write_encrypted_volume_file(&host_path, &tmp_ciphertext, dek.expose_secret())?;
-    let new_hash = ciphertext_content_hash(&tmp_ciphertext)?;
+    let new_hash = write_encrypted_volume_file(&host_path, &tmp_ciphertext, dek.expose_secret())?;
     let catalog_entry = catalog
         .get_mut(volume_name)
         .with_context(|| format!("volume {volume_name:?} disappeared while sealing"))?;
@@ -732,11 +686,17 @@ pub(crate) fn lock_volume_locked(
             ciphertext_path.display()
         )
     })?;
-    set_local_volume_state(catalog, volume_name, LocalVolumeState::Locked)?;
+    finish_publishing(catalog, &entry)?;
     catalog.save()?;
-    remove_materialized_volume(&entry)?;
     mvm_core::audit_emit!(VolumeLock, "volume={volume_name} state=locked");
     Ok(())
+}
+
+/// The replacement archive is in place. Retire plaintext before allowing a
+/// caller to persist Locked; a removal failure leaves Publishing recoverable.
+fn finish_publishing(catalog: &mut LocalVolumeCatalog, entry: &LocalVolumeEntry) -> Result<()> {
+    remove_materialized_volume(entry)?;
+    set_local_volume_state(catalog, &entry.volume_name, LocalVolumeState::Locked)
 }
 
 /// Tolerant re-seal used by lease release: seals the volume when (and only
@@ -756,5 +716,62 @@ pub(crate) fn relock_if_unlocked(
             Ok(true)
         }
         _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mvm_core::crypto::snapshot_encryption::{
+        DEFAULT_CHUNK_SIZE, KEY_SIZE, encrypt_file_in_place_using_chunk_size,
+    };
+
+    #[test]
+    fn failed_decryption_preserves_archive_and_never_publishes_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_private_dir(dir.path()).unwrap();
+        let archive = dir.path().join("work.mvve");
+        let image = dir.path().join("work.ext4");
+        let key = [0x45; KEY_SIZE];
+        let wrong_key = [0x3a; KEY_SIZE];
+        fs::write(&archive, [0x42; 96]).unwrap();
+        encrypt_file_in_place_using_chunk_size(&archive, &key, 64).unwrap();
+        let authentic = fs::read(&archive).unwrap();
+        let mut corrupt = authentic.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let truncated = &authentic[..authentic.len() - 1];
+        let mut oversized_frame = authentic.clone();
+        oversized_frame[8..12].copy_from_slice(&(DEFAULT_CHUNK_SIZE as u32 + 1).to_le_bytes());
+
+        for (bytes, dek, reason) in [
+            (authentic.as_slice(), &wrong_key, "authentication failure"),
+            (corrupt.as_slice(), &key, "authentication failure"),
+            (truncated, &key, "authentication failure"),
+            (oversized_frame.as_slice(), &key, "chunk size exceeds"),
+            (authentic.as_slice(), &key, "not ext4"),
+        ] {
+            fs::write(&archive, bytes).unwrap();
+            let stage = VolumeUnlockStage::create(&image, |_| Ok(())).unwrap();
+            let error = decrypt_volume_file(&archive, stage, dek).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert_eq!(fs::read(&archive).unwrap(), bytes);
+            assert!(!image.exists());
+            assert!(!unlock_staging_path(&image).exists());
+            assert!(!image.with_extension("dec.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn unlock_create_new_does_not_remove_an_existing_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_private_dir(dir.path()).unwrap();
+        let image = dir.path().join("work.ext4");
+        let stage = unlock_staging_path(&image);
+        fs::write(&stage, b"existing bytes").unwrap();
+
+        let error = VolumeUnlockStage::create(&image, |_| Ok(())).err().unwrap();
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        assert_eq!(fs::read(&stage).unwrap(), b"existing bytes");
+        assert!(!image.exists());
     }
 }

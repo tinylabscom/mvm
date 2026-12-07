@@ -56,6 +56,7 @@ use std::path::Path;
 
 use crate::crypto::aead;
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 
 /// Default plaintext chunk size: 1 MiB. Each on-disk encrypted
 /// chunk is `chunk_size + 28` bytes (12 nonce + 16 tag).
@@ -102,8 +103,8 @@ pub fn encrypt_file_in_place_using_chunk_size(
     }
 
     let tmp_path = path.with_extension("enc.tmp");
-    let encrypted = create_ciphertext_file(&tmp_path)
-        .and_then(|out| encrypt_into(path, out, &tmp_path, &key, chunk_size));
+    let out = create_private_file(&tmp_path)?;
+    let encrypted = encrypt_into(path, out, &tmp_path, &key, chunk_size, None);
     match encrypted {
         Ok(()) => {
             fs::rename(&tmp_path, path).with_context(|| {
@@ -118,25 +119,26 @@ pub fn encrypt_file_in_place_using_chunk_size(
     }
 }
 
-/// Encrypt `src` under `key` into a new file at `dst`, leaving `src` alone.
+/// Encrypt `src` under `key` into a new file at `dst`, returning the SHA-256
+/// hex digest of the ciphertext after the output is synced. Leaves `src` alone.
 ///
 /// Only ciphertext is written: `dst` is created (mode 0600, refused if it
 /// exists) and receives the header and sealed chunks as `src` is read, so no
-/// plaintext copy is made beside it. On an error `dst` is removed.
-pub fn encrypt_file(src: &Path, dst: &Path, key: &[u8]) -> Result<()> {
+/// plaintext copy is made beside it. On error, any output created by this
+/// call is removed on a best-effort basis.
+pub fn encrypt_file(src: &Path, dst: &Path, key: &[u8]) -> Result<String> {
     let key = aead::Key::from_slice(key).map_err(|e| anyhow::anyhow!("snapshot encryption {e}"))?;
-    // Created before anything else, so a refusal here never touches a file
-    // this call did not make.
-    let out = create_ciphertext_file(dst)?;
-    let result = encrypt_into(src, out, dst, &key, DEFAULT_CHUNK_SIZE);
-    if result.is_err() {
+    let out = create_private_file(dst)?;
+    let mut hasher = Sha256::new();
+    if let Err(error) = encrypt_into(src, out, dst, &key, DEFAULT_CHUNK_SIZE, Some(&mut hasher)) {
         let _ = fs::remove_file(dst);
+        return Err(error);
     }
-    result
+    Ok(hex::encode(hasher.finalize()))
 }
 
-/// Create a new, owner-only ciphertext file; refuses an existing path.
-fn create_ciphertext_file(dst: &Path) -> Result<File> {
+/// Create a new, owner-only file; refuses an existing path.
+fn create_private_file(dst: &Path) -> Result<File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -151,6 +153,7 @@ fn encrypt_into(
     dst: &Path,
     key: &aead::Key,
     chunk_size: usize,
+    mut hasher: Option<&mut Sha256>,
 ) -> Result<()> {
     let plaintext_meta =
         fs::metadata(src).with_context(|| format!("stat plaintext {}", src.display()))?;
@@ -160,6 +163,13 @@ fn encrypt_into(
         File::open(src).with_context(|| format!("opening plaintext {}", src.display()))?;
     let mut reader = BufReader::new(plaintext_file);
     let mut writer = BufWriter::new(out);
+    let mut write_ciphertext = |bytes: &[u8]| -> std::io::Result<()> {
+        writer.write_all(bytes)?;
+        if let Some(hasher) = hasher.as_deref_mut() {
+            hasher.update(bytes);
+        }
+        Ok(())
+    };
 
     // Header.
     let mut header = [0u8; HEADER_SIZE];
@@ -169,9 +179,7 @@ fn encrypt_into(
     header[8..12].copy_from_slice(&(chunk_size as u32).to_le_bytes());
     header[12..20].copy_from_slice(&pt_size.to_le_bytes());
     // bytes 20..24 reserved 0
-    writer
-        .write_all(&header)
-        .with_context(|| format!("writing header to {}", dst.display()))?;
+    write_ciphertext(&header).with_context(|| format!("writing header to {}", dst.display()))?;
 
     // Chunks.
     let mut buf = vec![0u8; chunk_size];
@@ -184,8 +192,7 @@ fn encrypt_into(
         // `seal` prepends a fresh nonce, so a sealed chunk is exactly
         // the `nonce ‖ ct ‖ tag` the decoder reads back below.
         let chunk = aead::seal(key, &buf[..n], &[]);
-        writer
-            .write_all(&chunk)
+        write_ciphertext(&chunk)
             .with_context(|| format!("writing encrypted chunk to {}", dst.display()))?;
         written_pt += n as u64;
         if n < chunk_size {
@@ -202,10 +209,13 @@ fn encrypt_into(
         );
     }
 
-    writer.flush().ok();
-    let f = writer.into_inner().context("flush BufWriter")?;
-    f.sync_all().ok();
-    Ok(())
+    writer
+        .flush()
+        .with_context(|| format!("flushing {}", dst.display()))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .with_context(|| format!("syncing {}", dst.display()))
 }
 
 /// Read up to `buf.len()` bytes from `reader` into `buf`. Returns
@@ -232,67 +242,13 @@ fn read_exact_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
 /// Validates the magic, schema version, and stitched plaintext
 /// size against the header.
 pub fn decrypt_file_in_place(path: &Path, key: &[u8]) -> Result<()> {
-    let key = aead::Key::from_slice(key).map_err(|e| anyhow::anyhow!("snapshot encryption {e}"))?;
-    let header = read_header(path)?;
     let tmp_path = path.with_extension("dec.tmp");
-
-    let result: Result<()> = (|| {
-        let ct_file =
-            File::open(path).with_context(|| format!("opening ciphertext {}", path.display()))?;
-        let mut reader = BufReader::new(ct_file);
-        // Skip the header — we've already parsed it.
-        let mut hdr_skip = [0u8; HEADER_SIZE];
-        reader
-            .read_exact(&mut hdr_skip)
-            .context("skipping header on decrypt")?;
-
-        let tmp_file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open_with_mode(0o600, &tmp_path)
-            .with_context(|| format!("creating tmp {}", tmp_path.display()))?;
-        let mut writer = BufWriter::new(tmp_file);
-
-        // Each on-disk chunk is `nonce ‖ ct ‖ tag`; read the whole frame
-        // and hand it to `aead::open`.
-        let framed_chunk_size = NONCE_SIZE + header.chunk_size as usize + TAG_SIZE;
-        let mut framed = vec![0u8; framed_chunk_size];
-        let mut written_pt: u64 = 0;
-        loop {
-            let n = read_exact_up_to(&mut reader, &mut framed)?;
-            if n == 0 {
-                break; // clean EOF on a chunk boundary
-            }
-            if n < NONCE_SIZE + TAG_SIZE {
-                anyhow::bail!(
-                    "ciphertext chunk truncated: got {n} bytes \
-                     (minimum {} for nonce+tag)",
-                    NONCE_SIZE + TAG_SIZE
-                );
-            }
-            let pt = aead::open(&key, &framed[..n], &[]).map_err(|_| {
-                anyhow::anyhow!(
-                    "AES-256-GCM authentication failure — wrong key or tampered ciphertext"
-                )
-            })?;
-            writer
-                .write_all(&pt)
-                .with_context(|| format!("writing plaintext chunk to {}", tmp_path.display()))?;
-            written_pt += pt.len() as u64;
-        }
-
-        if written_pt != header.pt_size {
-            anyhow::bail!(
-                "decrypted size {} != declared plaintext size {} (truncated or corrupted)",
-                written_pt,
-                header.pt_size
-            );
-        }
-        writer.flush().ok();
-        let f = writer.into_inner().context("flush BufWriter")?;
-        f.sync_all().ok();
-        Ok(())
-    })();
+    let mut out = create_private_file(&tmp_path)?;
+    let result = decrypt_into(path, &mut out, key, u32::MAX).and_then(|()| {
+        out.sync_all()
+            .with_context(|| format!("syncing {}", tmp_path.display()))
+    });
+    drop(out);
 
     match result {
         Ok(()) => {
@@ -306,6 +262,72 @@ pub fn decrypt_file_in_place(path: &Path, key: &[u8]) -> Result<()> {
             Err(e)
         }
     }
+}
+
+/// Decode `src` into a caller-owned staging file without modifying `src`.
+/// Accepts frames up to the chunk size used by [`encrypt_file`]. The caller
+/// must create the stage privately, clean it up on error (it may contain
+/// partial plaintext), and sync it before publication.
+pub fn decrypt_file_into(src: &Path, dst: &mut File, key: &[u8]) -> Result<()> {
+    decrypt_into(src, dst, key, DEFAULT_CHUNK_SIZE as u32)
+}
+
+fn decrypt_into(src: &Path, dst: &mut File, key: &[u8], max_chunk_size: u32) -> Result<()> {
+    let key = aead::Key::from_slice(key).map_err(|e| anyhow::anyhow!("snapshot encryption {e}"))?;
+    let ct_file =
+        File::open(src).with_context(|| format!("opening ciphertext {}", src.display()))?;
+    let mut reader = BufReader::new(ct_file);
+    let header = read_header(&mut reader, src)?;
+    if header.chunk_size > max_chunk_size {
+        anyhow::bail!(
+            "{} declared chunk size exceeds {max_chunk_size} bytes",
+            src.display()
+        );
+    }
+    let mut writer = BufWriter::new(dst);
+
+    // Each on-disk chunk is `nonce ‖ ct ‖ tag`; read the whole frame
+    // and hand it to `aead::open`.
+    let framed_chunk_size = (header.chunk_size as usize)
+        .checked_add(NONCE_SIZE + TAG_SIZE)
+        .context("ciphertext frame is too large for this platform")?;
+    let mut framed = vec![0u8; framed_chunk_size];
+    let mut written_pt: u64 = 0;
+    loop {
+        let n = read_exact_up_to(&mut reader, &mut framed)?;
+        if n == 0 {
+            break; // clean EOF on a chunk boundary
+        }
+        if n < NONCE_SIZE + TAG_SIZE {
+            anyhow::bail!(
+                "ciphertext chunk truncated: got {n} bytes \
+                 (minimum {} for nonce+tag)",
+                NONCE_SIZE + TAG_SIZE
+            );
+        }
+        let pt = aead::open(&key, &framed[..n], &[]).map_err(|_| {
+            anyhow::anyhow!("AES-256-GCM authentication failure — wrong key or tampered ciphertext")
+        })?;
+        written_pt = written_pt
+            .checked_add(pt.len() as u64)
+            .context("decrypted size overflow")?;
+        if written_pt > header.pt_size {
+            anyhow::bail!(
+                "decrypted frame exceeds declared plaintext size {}",
+                header.pt_size
+            );
+        }
+        writer.write_all(&pt).context("writing plaintext chunk")?;
+    }
+
+    if written_pt != header.pt_size {
+        anyhow::bail!(
+            "decrypted size {} != declared plaintext size {} (truncated or corrupted)",
+            written_pt,
+            header.pt_size
+        );
+    }
+    writer.flush().context("flushing decrypt staging")
 }
 
 /// Snapshot encryption header — what `read_header` returns.
@@ -332,23 +354,31 @@ pub fn probe(path: &Path) -> Result<Option<EncryptionHeader>> {
         File::open(path).with_context(|| format!("opening {} for probe", path.display()))?;
     f.read_exact(&mut buf)
         .with_context(|| format!("reading header from {}", path.display()))?;
+    Ok(parse_header(&buf))
+}
+
+fn parse_header(buf: &[u8; HEADER_SIZE]) -> Option<EncryptionHeader> {
     if &buf[0..4] != MAGIC {
-        return Ok(None);
+        return None;
     }
     let version = buf[4];
-    let chunk_size = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-    let pt_size = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-    Ok(Some(EncryptionHeader {
+    let chunk_size = u32::from_le_bytes(buf[8..12].try_into().expect("four chunk-size bytes"));
+    let pt_size = u64::from_le_bytes(buf[12..20].try_into().expect("eight plaintext-size bytes"));
+    Some(EncryptionHeader {
         version,
         chunk_size,
         pt_size,
-    }))
+    })
 }
 
 /// Read + validate the header, returning the parsed fields. Errors
 /// when the magic / version don't match expectations.
-fn read_header(path: &Path) -> Result<EncryptionHeader> {
-    let header = probe(path)?.ok_or_else(|| {
+fn read_header(reader: &mut impl Read, path: &Path) -> Result<EncryptionHeader> {
+    let mut buf = [0u8; HEADER_SIZE];
+    reader
+        .read_exact(&mut buf)
+        .with_context(|| format!("reading header from {}", path.display()))?;
+    let header = parse_header(&buf).ok_or_else(|| {
         anyhow::anyhow!(
             "{} is not a snapshot-encrypted file (missing MVSE magic)",
             path.display()
@@ -446,6 +476,24 @@ mod tests {
     }
 
     #[test]
+    fn encrypt_file_returns_digest_of_the_persisted_header_and_frames() {
+        use sha2::{Digest as _, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("volume.ext4");
+        let dst = tmp.path().join("volume.mvve");
+        write_file(&src, &vec![0x43; DEFAULT_CHUNK_SIZE + 7]);
+
+        let digest = encrypt_file(&src, &dst, &test_key()).unwrap();
+        let ciphertext = read_file(&dst);
+        assert_eq!(
+            ciphertext.len(),
+            HEADER_SIZE + DEFAULT_CHUNK_SIZE + 7 + 2 * (NONCE_SIZE + TAG_SIZE)
+        );
+        assert_eq!(digest, hex::encode(Sha256::digest(ciphertext)));
+    }
+
+    #[test]
     fn round_trip_multi_chunk_uses_distinct_nonces() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("artifact.bin");
@@ -503,6 +551,48 @@ mod tests {
         let ct = read_file(&path);
         // Header + 2 full chunks = 24 + 2*(64+28) = 208.
         assert_eq!(ct.len(), HEADER_SIZE + 2 * (64 + 28));
+        decrypt_file_in_place(&path, &test_key()).unwrap();
+        assert_eq!(read_file(&path), plaintext);
+    }
+
+    #[test]
+    fn in_place_decrypt_does_not_remove_an_existing_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("artifact.bin");
+        let stage = path.with_extension("dec.tmp");
+        write_file(&path, b"snapshot bytes");
+        encrypt_file_in_place(&path, &test_key()).unwrap();
+        let ciphertext = read_file(&path);
+        write_file(&stage, b"existing stage");
+
+        assert!(decrypt_file_in_place(&path, &test_key()).is_err());
+        assert_eq!(read_file(&path), ciphertext);
+        assert_eq!(read_file(&stage), b"existing stage");
+    }
+
+    #[test]
+    fn decoder_does_not_write_a_frame_past_declared_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("artifact.bin");
+        let dst = tmp.path().join("stage");
+        write_file(&path, &[0x42; 96]);
+        encrypt_file_in_place_using_chunk_size(&path, &test_key(), 64).unwrap();
+        let mut bytes = read_file(&path);
+        bytes[12..20].copy_from_slice(&64u64.to_le_bytes());
+        write_file(&path, &bytes);
+        let mut out = create_private_file(&dst).unwrap();
+
+        assert!(decrypt_file_into(&path, &mut out, &test_key()).is_err());
+        assert_eq!(read_file(&dst), [0x42; 64]);
+    }
+
+    #[test]
+    fn in_place_decrypt_accepts_historical_snapshot_chunk_sizes_above_managed_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("artifact.bin");
+        let plaintext = b"snapshot bytes";
+        write_file(&path, plaintext);
+        encrypt_file_in_place_using_chunk_size(&path, &test_key(), DEFAULT_CHUNK_SIZE + 1).unwrap();
         decrypt_file_in_place(&path, &test_key()).unwrap();
         assert_eq!(read_file(&path), plaintext);
     }
@@ -601,10 +691,8 @@ mod tests {
         let blocker = path.with_extension("enc.tmp");
         write_file(&blocker, b"blocking");
 
-        let err = encrypt_file_in_place(&path, &test_key()).unwrap_err();
-        let _ = err; // any error is acceptable
+        assert!(encrypt_file_in_place(&path, &test_key()).is_err());
         assert_eq!(read_file(&path), b"important plaintext");
-        // Cleanup the blocker so the test's tmp drop is clean.
-        let _ = fs::remove_file(&blocker);
+        assert_eq!(read_file(&blocker), b"blocking");
     }
 }

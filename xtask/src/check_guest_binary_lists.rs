@@ -3,8 +3,8 @@
 //! CI lint — the guest runtime binaries baked into an OCI `run --image` rootfs
 //! are named in two hand-maintained lists that must stay in lockstep:
 //!
-//! - `crates/mvm-build/src/guest_agent_build.rs` — the `cargo zigbuild --bin`
-//!   invocation that actually builds them (the authoritative list).
+//! - `crates/mvm-build/src/guest_agent_build.rs` — the sealed and addons
+//!   `cargo build --bin` invocations that actually build them.
 //! - `crates/mvm-build/src/oci_runtime_inject.rs` — the `MvmRuntimeBinaries`
 //!   struct whose field docs name each bin.
 //!
@@ -114,7 +114,7 @@ pub(crate) fn run(workspace: &Path) -> Result<()> {
 }
 
 /// The read-only runtime overlay's binary set is maintained in three places:
-/// the overlay `cargo zigbuild` bin list plus its `install_one` pairs and the
+/// the overlay `cargo build` bin list plus its `install_one` pairs and the
 /// archive member names (`guest_agent_build.rs`), and the table that stages
 /// those archive members into the overlay root (`runtime_overlay.rs`). Lists
 /// like these drifted once — an image
@@ -276,7 +276,7 @@ const INITRAMFS_AGENT_FN: &str = "fn initramfs_agent_build(";
 const SEALED_BINS_CONST: &str = "RUNTIME_OVERLAY_SEALED_BINS";
 const ADDON_BINS_CONST: &str = "RUNTIME_OVERLAY_ADDON_BINS";
 const ADDONS_FEATURE_CONST: &str = "MVM_AGENTD_ADDONS_FEATURE";
-const OVERLAY_ARGS_FN: &str = "fn runtime_overlay_zigbuild_args";
+const OVERLAY_ARGS_FN: &str = "fn runtime_overlay_build_args";
 
 /// The initramfs agent is PID 1 of every rootfs boot and has to be the sealed,
 /// tokio-free build: its `[[bin]]` must be one of the sealed overlay bins, and
@@ -447,7 +447,7 @@ fn parse_bin_names(manifest: &str) -> BTreeSet<String> {
     out
 }
 
-/// Names passed as `--bin <name>` in a `cargo zigbuild` argv. Handles both the
+/// Names passed as `--bin <name>` in a guest Cargo argv. Handles both the
 /// plain `"--bin", "name"` (build.rs) and the `"--bin".to_string(),
 /// "name".to_string()` (guest_agent_build.rs) forms. Only `mvm-*` literals count
 /// — a `--bin <variable>` (host-bin loops) carries no literal and is skipped.
@@ -456,19 +456,40 @@ fn extract_bin_flags(src: &str) -> BTreeSet<String> {
     re.captures_iter(src).map(|c| c[1].to_string()).collect()
 }
 
-/// The authoritative OCI guest-runtime list in `GuestAgentBuildSpec::argv()`.
-/// `guest_agent_build.rs` also contains overlay-only runtime lists for the
-/// shared readonly artifact, so this lint must isolate the OCI injection list.
+/// The OCI guest-runtime list across separate sealed and addons invocations.
+/// The shared overlay has other binaries, so inspect only these two builders.
 fn extract_guest_agent_build_argv(workspace: &Path, rel: &str) -> Result<BTreeSet<String>> {
     let src = read(workspace, rel)?;
-    let start = src
-        .find("pub fn argv(&self) -> Vec<String> {")
-        .with_context(|| format!("GuestAgentBuildSpec::argv not found in {rel}"))?;
-    let rest = &src[start..];
-    let end = rest
-        .find("\n    }\n")
-        .with_context(|| format!("GuestAgentBuildSpec::argv has no closing brace in {rel}"))?;
-    Ok(extract_bin_flags(&rest[..end]))
+    let sealed = slice_between(
+        &src,
+        "pub fn argv(&self) -> Vec<String> {",
+        "\n    }\n",
+        rel,
+    )?;
+    let addons = slice_between(
+        &src,
+        "fn addons_argv(&self) -> Vec<String> {",
+        "\n    }\n",
+        rel,
+    )?;
+    if sealed.contains(ADDONS_FEATURE_CONST) || !addons.contains(ADDONS_FEATURE_CONST) {
+        bail!("OCI sealed/addons invocation feature boundary drifted in {rel}");
+    }
+    let sealed_bins = extract_bin_flags(sealed);
+    let addon_bins = extract_bin_flags(addons);
+    if let Some(duplicate) = sealed_bins.intersection(&addon_bins).next() {
+        bail!("OCI binary {duplicate} is built in both sealed and addons invocations");
+    }
+    let combined: BTreeSet<String> = sealed_bins.union(&addon_bins).cloned().collect();
+    let requires_addons = addon_bin_universe(workspace)?;
+    let expected_addons: BTreeSet<String> =
+        combined.intersection(&requires_addons).cloned().collect();
+    if addon_bins != expected_addons {
+        bail!(
+            "OCI addon bins {addon_bins:?} do not match required-feature bins {expected_addons:?}"
+        );
+    }
+    Ok(combined)
 }
 
 fn extract_bin_flags_from_file(workspace: &Path, rel: &str) -> Result<BTreeSet<String>> {
@@ -583,6 +604,47 @@ name = "mvm-oci-entrypoint"
         );
     }
 
+    #[test]
+    fn oci_extractor_checks_both_builds_and_the_addons_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (rel, text) in [
+            ("crates/mvm-agentd/Cargo.toml", FIXTURE_MANIFEST),
+            (
+                GUEST_AGENT_BUILD,
+                "pub fn argv(&self) -> Vec<String> {\n\
+                 vec![\"--bin\", \"mvm-guest-agent\"]\n    }\n\
+                 fn addons_argv(&self) -> Vec<String> {\n\
+                 let feature = MVM_AGENTD_ADDONS_FEATURE;\n\
+                 vec![\"--bin\", \"mvm-egress-client\", feature]\n    }\n",
+            ),
+        ] {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        assert_eq!(
+            extract_guest_agent_build_argv(tmp.path(), GUEST_AGENT_BUILD).unwrap(),
+            BTreeSet::from([
+                "mvm-guest-agent".to_string(),
+                "mvm-egress-client".to_string(),
+            ])
+        );
+        let path = tmp.path().join(GUEST_AGENT_BUILD);
+        let src = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            src.replace(
+                "let feature = MVM_AGENTD_ADDONS_FEATURE;",
+                "let feature = \"no addons\";",
+            ),
+        )
+        .unwrap();
+        assert!(
+            extract_guest_agent_build_argv(tmp.path(), GUEST_AGENT_BUILD).is_err(),
+            "addon invocation without its feature must fail"
+        );
+    }
+
     const FIXTURE_MANIFEST: &str = r#"
 [package]
 name = "mvm-agentd"
@@ -598,7 +660,7 @@ name = "mvm-egress-client"
 required-features = ["addons"]
 "#;
 
-    const FIXTURE_ARGS_FN: &str = "fn runtime_overlay_zigbuild_args(triple: &str) -> [Vec<String>; 2] {\n\
+    const FIXTURE_ARGS_FN: &str = "fn runtime_overlay_build_args(triple: &str) -> [Vec<String>; 2] {\n\
          let mut addons = package_bin_args(\"mvm-agentd\", &RUNTIME_OVERLAY_ADDON_BINS);\n\
          addons.push(MVM_AGENTD_ADDONS_FEATURE.to_string());\n\
          [release(package_bin_args(\"mvm-agentd\", &RUNTIME_OVERLAY_SEALED_BINS)), release(addons)]\n\
@@ -664,8 +726,8 @@ required-features = ["addons"]
                      pub const RUNTIME_OVERLAY_ADDON_BINS: [&str; 1] = [{addons}];\n\
                      {args_fn}\
                      fn build_runtime_overlay_guest_binaries_into_cache() {{\n\
-                     for args in runtime_overlay_zigbuild_args(spec.target_triple()) {{\n\
-                     run_zigbuild(&lock, &spec, &args, &[])?;\n}}\n\
+                     for args in runtime_overlay_build_args(spec.target_triple()) {{\n\
+                     run_guest_cargo(&lock, &spec, &args, &[])?;\n}}\n\
                      {installs}}}\n",
                     artifacts = self.artifacts,
                     sealed = self.sealed,
@@ -787,7 +849,7 @@ required-features = ["addons"]
     #[test]
     fn building_both_lists_in_one_invocation_fails() {
         let fixture = OverlayFixture {
-            args_fn: "fn runtime_overlay_zigbuild_args(triple: &str) -> [Vec<String>; 1] {\n\
+            args_fn: "fn runtime_overlay_build_args(triple: &str) -> [Vec<String>; 1] {\n\
              let mut all = package_bin_args(\"mvm-agentd\", &RUNTIME_OVERLAY_SEALED_BINS);\n\
              all.push(MVM_AGENTD_ADDONS_FEATURE.to_string());\n\
              [release(all)]\n\

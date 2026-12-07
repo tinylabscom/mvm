@@ -1,4 +1,5 @@
 #!/bin/busybox sh
+# shellcheck shell=dash
 # PID 1 for the test-only Firecracker heartbeat initramfs.
 set -eu
 /bin/busybox mount -t devtmpfs devtmpfs /dev

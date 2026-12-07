@@ -213,6 +213,7 @@ fn the_digest_and_the_deadline_share_one_wait() {
     let timer = UnitTimer {
         liveness: Some(
             crate::supervisor::lifecycle::liveness_expiry::LivenessWatch {
+                home: host.home.path().to_path_buf(),
                 tenant: tenant(),
                 unit: id("controller"),
                 epoch: epoch(1),

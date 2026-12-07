@@ -55,8 +55,8 @@ pub use service::{
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::fs;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
 
     use mvm_runtime::vm::volume_registry::{
@@ -490,26 +490,15 @@ mod tests {
         assert_eq!(unlocked.encryption, EncryptionState::Unlocked);
         let artifact = PathBuf::from(unlocked.host_artifact.clone().unwrap());
         assert!(artifact.is_file());
-
-        let mut image = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&artifact)
-            .unwrap();
-        image.seek(SeekFrom::End(-1)).unwrap();
-        image.write_all(&[0x7a]).unwrap();
-        image.sync_all().unwrap();
+        let plaintext = append_byte(&artifact, 0x7a);
 
         let locked = service().lock_volume("work").unwrap();
         assert_eq!(locked.encryption, EncryptionState::Locked);
         assert!(!artifact.exists());
 
         service().unlock_volume("work").unwrap();
-        let mut image = File::open(host_path("work")).unwrap();
-        image.seek(SeekFrom::End(-1)).unwrap();
-        let mut marker = [0u8; 1];
-        image.read_exact(&mut marker).unwrap();
-        assert_eq!(marker, [0x7a]);
+        assert_eq!(fs::read(&artifact).unwrap(), plaintext);
+        assert_eq!(files_in(artifact.parent().unwrap()), [artifact]);
     }
 
     #[test]
@@ -1051,6 +1040,371 @@ mod tests {
         );
         fresh.release_owner_leases("vm-1").unwrap();
         assert!(fresh.acquire_launch_lease(&dev_launch("vm-2")).is_ok());
+    }
+
+    fn persist_interrupted_unlock(stage: Option<&Path>) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _lock = super::lifecycle::acquire_volume_lifecycle_lock().unwrap();
+        let mut catalog = LocalVolumeCatalog::load().unwrap();
+        super::lifecycle::set_local_volume_state(&mut catalog, "work", LocalVolumeState::Unlocking)
+            .unwrap();
+        let mut registry = serde_json::to_value(catalog).unwrap();
+        if let Some(stage) = stage {
+            let identity = |path: &Path| {
+                let metadata = path.metadata().unwrap();
+                serde_json::json!({
+                    "device": metadata.dev(), "inode": metadata.ino(), "created": metadata.created().ok(),
+                })
+            };
+            registry["volumes"]["work"]["encryption"]["unlock_stage"] = serde_json::json!({
+                "parent": identity(stage.parent().unwrap()), "file": identity(stage),
+            });
+        }
+        mvm_core::util::atomic_io::atomic_write(
+            &LocalVolumeCatalog::path(),
+            &serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recovery_discards_only_the_recorded_partial_unlock_stage_and_retries() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let archive = ciphertext_path("work");
+        let ciphertext = fs::read(&archive).unwrap();
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        let unrelated = image.with_extension("dec.tmp");
+        fs::write(&unrelated, b"not recorded as a managed stage").unwrap();
+        fs::File::create_new(&stage).unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        fs::write(&stage, b"partially decrypted bytes").unwrap();
+
+        service().recover().unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Locked);
+        assert!(!stage.exists());
+        assert!(!image.exists());
+        assert_eq!(
+            fs::read(&unrelated).unwrap(),
+            b"not recorded as a managed stage"
+        );
+        let registry = fs::read_to_string(LocalVolumeCatalog::path()).unwrap();
+        assert!(!registry.contains("unlock_stage"));
+
+        service().unlock_volume("work").unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocked);
+        assert!(image.is_file());
+        assert!(!stage.exists());
+        assert_eq!(fs::read(&archive).unwrap(), ciphertext);
+    }
+
+    #[test]
+    fn recovery_refuses_an_old_in_flight_unlock_without_touching_paths() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        let legacy = image.with_extension("dec.tmp");
+        fs::write(&stage, b"old staging contents").unwrap();
+        fs::write(&legacy, b"unknown contents").unwrap();
+        persist_interrupted_unlock(None);
+
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no recorded unlock stage"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&stage).unwrap(), b"old staging contents");
+        assert_eq!(fs::read(&legacy).unwrap(), b"unknown contents");
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+    }
+
+    #[test]
+    fn recovery_refuses_a_substituted_stage_even_if_the_bytes_match() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let stage = super::lifecycle::unlock_staging_path(&host_path("work"));
+        fs::write(&stage, b"partly decoded").unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        let original = stage.with_extension("original");
+        fs::rename(&stage, &original).unwrap();
+        fs::copy(&original, &stage).unwrap();
+
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unlock stage identity"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&stage).unwrap(), b"partly decoded");
+        assert_eq!(fs::read(&original).unwrap(), b"partly decoded");
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+    }
+
+    #[test]
+    fn recovery_refuses_a_cloned_parent_even_with_the_identical_archive() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        let archive = ciphertext_path("work");
+        let root = image.parent().unwrap().parent().unwrap();
+        fs::write(&stage, b"partly decoded").unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        let original = home.path().join("original");
+        fs::rename(root, &original).unwrap();
+        for path in [&stage, &archive] {
+            mvm_core::private_fs::ensure_private_dir(path.parent().unwrap()).unwrap();
+            fs::copy(original.join(path.strip_prefix(root).unwrap()), path).unwrap();
+        }
+
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unlock parent identity"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&stage).unwrap(), b"partly decoded");
+        assert_eq!(
+            fs::read(original.join(stage.strip_prefix(root).unwrap())).unwrap(),
+            b"partly decoded"
+        );
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+    }
+
+    #[test]
+    fn recovery_finishes_a_valid_published_unlock_with_the_recorded_identity() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        create_ext4_image(&stage, TEST_VOLUME_MIB);
+        let plaintext = append_byte(&stage, 0x7a);
+        persist_interrupted_unlock(Some(&stage));
+        fs::rename(&stage, &image).unwrap();
+
+        service().recover().unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocked);
+        assert_eq!(fs::read(&image).unwrap(), plaintext);
+        assert!(!stage.exists());
+        let registry = fs::read_to_string(LocalVolumeCatalog::path()).unwrap();
+        assert!(!registry.contains("unlock_stage"));
+    }
+
+    #[test]
+    fn recovery_does_not_adopt_a_different_or_invalid_published_image() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        fs::write(&stage, b"not ext4").unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        fs::rename(&stage, &image).unwrap();
+        let error = service().recover().unwrap_err();
+        assert!(format!("{error:#}").contains("not ext4"), "{error:#}");
+        assert_eq!(fs::read(&image).unwrap(), b"not ext4");
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+
+        fs::rename(&image, &stage).unwrap();
+        let original = stage.with_extension("original");
+        fs::rename(&stage, &original).unwrap();
+        create_ext4_image(&image, TEST_VOLUME_MIB);
+        let plaintext = fs::read(&image).unwrap();
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unlock stage identity"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&image).unwrap(), plaintext);
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+    }
+
+    #[test]
+    fn absent_unlock_paths_require_a_complete_record_to_recover_locked() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        fs::File::create_new(&stage).unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        let catalog_path = LocalVolumeCatalog::path();
+        let complete = fs::read(&catalog_path).unwrap();
+        fs::remove_file(&stage).unwrap();
+
+        let mut incomplete: serde_json::Value = serde_json::from_slice(&complete).unwrap();
+        assert!(
+            incomplete["volumes"]["work"]["encryption"]["unlock_stage"]["file"]
+                .as_object_mut()
+                .unwrap()
+                .remove("created")
+                .is_some()
+        );
+        let incomplete = serde_json::to_vec(&incomplete).unwrap();
+        let write_catalog = |bytes| {
+            let _lock = super::lifecycle::acquire_volume_lifecycle_lock().unwrap();
+            mvm_core::util::atomic_io::atomic_write(&catalog_path, bytes).unwrap();
+        };
+        write_catalog(&incomplete);
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("missing field `created`"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&catalog_path).unwrap(), incomplete);
+        assert!(!stage.exists());
+        assert!(!image.exists());
+
+        write_catalog(&complete);
+        service().recover().unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Locked);
+        assert!(
+            !fs::read_to_string(catalog_path)
+                .unwrap()
+                .contains("unlock_stage")
+        );
+        assert!(!stage.exists());
+        assert!(!image.exists());
+    }
+
+    #[test]
+    fn unlock_refuses_nonprivate_parent_without_mutating_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let parent = image.parent().unwrap();
+        let archive = ciphertext_path("work");
+        let ciphertext = fs::read(&archive).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o770)).unwrap();
+
+        let error = service().unlock_volume("work").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unlock directory is not private"),
+            "{error:#}"
+        );
+        assert_eq!(mode(parent), 0o770);
+        assert!(files_in(parent).is_empty());
+        assert_eq!(managed_state("work"), LocalVolumeState::Locked);
+        assert_eq!(fs::read(&archive).unwrap(), ciphertext);
+    }
+
+    #[test]
+    fn recovery_refuses_nonprivate_parent_without_removing_its_stage() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let stage = super::lifecycle::unlock_staging_path(&host_path("work"));
+        let parent = stage.parent().unwrap();
+        fs::write(&stage, b"partly decoded").unwrap();
+        persist_interrupted_unlock(Some(&stage));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o770)).unwrap();
+
+        let error = service().recover().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unlock directory is not private"),
+            "{error:#}"
+        );
+        assert_eq!(mode(parent), 0o770);
+        assert_eq!(fs::read(&stage).unwrap(), b"partly decoded");
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocking);
+    }
+
+    #[test]
+    fn occupied_unlock_paths_are_refused_without_entering_recovery() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        let image = host_path("work");
+        let stage = super::lifecycle::unlock_staging_path(&image);
+        let archive = ciphertext_path("work");
+        let ciphertext = fs::read(&archive).unwrap();
+        for path in [stage, image] {
+            create_ext4_image(&path, TEST_VOLUME_MIB);
+            let original = append_byte(&path, 0x7a);
+
+            service().unlock_volume("work").unwrap_err();
+            let refused_state = managed_state("work");
+            service().recover().unwrap();
+            assert_eq!(managed_state("work"), LocalVolumeState::Locked);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&archive).unwrap(), ciphertext);
+            assert_eq!(refused_state, LocalVolumeState::Locked);
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_publishing_retries_plaintext_removal_before_locked() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        service().unlock_volume("work").unwrap();
+        let image = host_path("work");
+        let parent = image.parent().unwrap();
+        let plaintext = append_byte(&image, 0x7a);
+
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = parent.join("write-probe");
+        let write_probe = fs::File::create_new(&probe);
+        let result = service().lock_volume("work");
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        if write_probe.is_ok() {
+            // A privileged test process can bypass directory write permissions.
+            fs::remove_file(probe).unwrap();
+            return;
+        }
+        assert_eq!(
+            write_probe.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("removing block volume"),
+            "{error:#}"
+        );
+        assert_eq!(managed_state("work"), LocalVolumeState::Publishing);
+        assert_eq!(fs::read(&image).unwrap(), plaintext);
+
+        service().recover().unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Locked);
+        assert!(!image.exists());
+        service().unlock_volume("work").unwrap();
+        assert_eq!(fs::read(&image).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn failed_seal_staging_publishes_neither_archive_nor_binding() {
+        let home = TestVolumeHome::new();
+        home.create_block("work", TEST_VOLUME_MIB);
+        service().unlock_volume("work").unwrap();
+        let plaintext = append_byte(&host_path("work"), 0x7a);
+        let archive = ciphertext_path("work");
+        let ciphertext = fs::read(&archive).unwrap();
+        let blocked_stage = super::lifecycle::lock_staging_path(&archive);
+        fs::create_dir(&blocked_stage).unwrap();
+        let before = LocalVolumeCatalog::load().unwrap();
+        let LocalVolumeEncryption::MvmManaged(before) = &before.get("work").unwrap().encryption
+        else {
+            panic!("expected managed encryption");
+        };
+
+        let error = service().lock_volume("work").unwrap_err();
+        assert!(format!("{error:#}").contains("publishing encrypted block volume"));
+        let after = LocalVolumeCatalog::load().unwrap();
+        let LocalVolumeEncryption::MvmManaged(after) = &after.get("work").unwrap().encryption
+        else {
+            panic!("expected managed encryption");
+        };
+        assert_eq!(after.state, LocalVolumeState::Locking);
+        assert_eq!(after.wrapped_key.bound, before.wrapped_key.bound);
+        assert_eq!(fs::read(&archive).unwrap(), ciphertext);
+        assert_eq!(fs::read(host_path("work")).unwrap(), plaintext);
+        assert!(blocked_stage.is_dir());
+        fs::remove_dir(&blocked_stage).unwrap();
+        service().recover().unwrap();
+        assert_eq!(managed_state("work"), LocalVolumeState::Unlocked);
     }
 
     #[test]

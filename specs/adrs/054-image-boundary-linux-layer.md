@@ -93,7 +93,9 @@ The rules that follow from the table:
    signed checksum manifest and covered by the release's build provenance. A
    downloaded `mvmctl` fetches the archive that matches its own version
    through the CLI-train verifier; a source checkout builds the same pieces
-   with the pinned cargo-zigbuild toolchain. `mvmctl` assembles the runtime
+   with the pinned Rust toolchain: plain Cargo and bundled rust-lld for static
+   musl guest executables, cargo-zigbuild for glibc/musl shared objects.
+   `mvmctl` assembles the runtime
    overlay (pure-Rust ext4 plus in-process dm-verity), the initramfs (Rust
    newc cpio) and the SDK sidecar from it. The image-set roles
    `RuntimeOverlay`, `SdkSidecar` and `Initramfs` leave the image-set
@@ -519,9 +521,10 @@ builder image sets (#4107), and the workload-author guide is updated with it.
   The guest runtime is authenticated the way the CLI archive is, under the
   CLI release workflow, rather than under the image-set workflow.
 - Host Nix is never used (ADR-004). The guest runtime was never a
-  Nix build on the host and does not become one: it is cargo-zigbuild output
-  from the pinned toolchain, the same mechanism ADR-004 uses for the builder
-  binaries embedded in `mvmctl`.
+  Nix build on the host and does not become one: its static musl executables
+  use plain Cargo and bundled rust-lld from the pinned Rust toolchain, while
+  its glibc/musl shared objects still use cargo-zigbuild. Unrelated host
+  release binaries retain their existing build recipes.
 - The claim posture is unchanged in substance. The runtime overlay is still
   dm-verity sealed and its root hash still reaches the agent in
   `ActivateEnvironment`; what changes is where the overlay's bytes come from.

@@ -13,7 +13,9 @@ model are unchanged.
 - *"Every artifact `mvmctl` produces ... is built by running Nix inside a
   VM"* holds for images. mvm's guest runtime (the guest agent and helpers,
   the initramfs agent, `mvm-setpriv`, `libmvm_host_services.so`, the GPU
-  shims) is cargo-zigbuild output from the pinned toolchain, assembled into
+  shims) is host-side Cargo output from the pinned toolchain: static musl
+  guest executables use bundled rust-lld, while glibc/musl shared objects
+  continue to use cargo-zigbuild. Those bytes are assembled into
   the runtime overlay, initramfs and SDK sidecar on the host by the pure-Rust
   ext4 writer: the mechanism this ADR already uses for the builder binaries.
   In a source checkout `mvmctl` already compiles the overlay's guest binaries

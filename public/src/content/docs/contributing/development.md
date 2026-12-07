@@ -124,7 +124,7 @@ socket-custody fix in #4808. This entrypoint alone does not complete #4764.
 - **macOS 26+ Apple Silicon or Linux** — standard source-checkout development
   uses native HVF on macOS and native `/dev/kvm` on Linux. macOS 25 and older
   is not supported.
-- **`zig` + `cargo-zigbuild`** — source-checkout contributors only; needed to build the Linux host binaries a VM boot uses, which an `embed-host-bins` build embeds and an unembedded `mvmctl` builds on first use. `just setup toolchain` installs the pinned Zig package into `~/.local/share/mvm/toolchains/zig/<version>` rather than system Python, so it works with externally managed Python on Ubuntu and Debian; the build detects the pinned binary there. End-users running a downloaded `mvmctl` don't need them.
+- **`zig` + `cargo-zigbuild`** — source-checkout contributors only; still needed for guest shared objects and the Linux host binaries a VM boot uses, which an `embed-host-bins` build embeds and an unembedded `mvmctl` builds on first use. Static musl guest executables use plain Cargo with the pinned Rust toolchain's bundled rust-lld instead. `just setup toolchain` installs the pinned Zig package into `~/.local/share/mvm/toolchains/zig/<version>` rather than system Python, so it works with externally managed Python on Ubuntu and Debian; the build detects the pinned binary there. End-users running a downloaded `mvmctl` don't need them.
 - **Nix** — optional on the host, and only for the contributor dev shells below. `mvmctl` never uses a host Nix: its Nix evaluation and `nix build` run inside the builder VM.
 
 Direct Nix recipe sources must include `rust-toolchain.toml` and `nix/flake.lock`.
