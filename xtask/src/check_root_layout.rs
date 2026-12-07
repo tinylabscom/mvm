@@ -20,6 +20,7 @@ const ALLOWED: &[&str] = &[
     ".github",
     ".gitignore",
     ".kiro",
+    ".ohmyrust",
     ".trail",
     ".windsurf",
     "AGENTS.md",
