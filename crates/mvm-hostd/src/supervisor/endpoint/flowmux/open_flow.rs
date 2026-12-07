@@ -19,7 +19,9 @@ use super::socket::FlowSocket;
 use super::tcp_relay::connect_first_admitted;
 use super::wire::{lock_registry, parse_host_port};
 use super::{FlowMuxError, FlowMuxSession, registry};
-use crate::supervisor::endpoint::network_endpoint_proxy::TerminationMode;
+use crate::supervisor::endpoint::network_endpoint_proxy::{
+    PINNED_NAME_REQUIRED_REFUSAL, REASON_PINNED_NAME_REQUIRED, TerminationMode,
+};
 use crate::supervisor::endpoint::terminator;
 use mvm_contract::protocol::network_flow::open_tcp::{OpenTcpPayloadError, decode_open_tcp};
 
@@ -98,6 +100,17 @@ impl FlowMuxSession {
         let Some(flow) = self.admit_open_tcp(stream_id, payload_len)? else {
             return Ok(());
         };
+        // Before the flow's shape is chosen: terminating or relaying an
+        // address would both apply the address's rules, not its names'.
+        if self
+            .substitution
+            .as_ref()
+            .is_some_and(|service| service.pinned_name_has_rules(&flow.host, flow.port))
+        {
+            self.deny_flow(stream_id, &flow, REASON_PINNED_NAME_REQUIRED);
+            self.send_refused(stream_id, PINNED_NAME_REQUIRED_REFUSAL)?;
+            return Ok(());
+        }
         let termination = if flow.may_terminate() {
             self.substitution
                 .as_ref()
@@ -783,6 +796,25 @@ mod tests {
         Arc<crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService>,
         tempfile::TempDir,
     ) {
+        substitution_binding_over(
+            EgressGate::default_deny(),
+            bound_host,
+            with_intermediate,
+            routes,
+        )
+    }
+
+    /// [`substitution_binding_routed`] over `gate`, for a test that needs the
+    /// service to see the same pins the session's gate admits by.
+    fn substitution_binding_over(
+        gate: EgressGate,
+        bound_host: &str,
+        with_intermediate: bool,
+        routes: Vec<mvm_contract::policy::routes::EgressRoute>,
+    ) -> (
+        Arc<crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService>,
+        tempfile::TempDir,
+    ) {
         use crate::keyholder::substitution::SubstitutionRegistry;
         use crate::keyholder::{LocalResolver, SecretResolver};
         use crate::supervisor::endpoint::network_endpoint_proxy::{
@@ -831,14 +863,13 @@ mod tests {
             inject: Default::default(),
         });
         // Every flow in these tests is decided on the FlowMux connect path, by
-        // the session's own gate, before any request reaches the service. Its
-        // gate denies everything so a test that did reach it would fail rather
-        // than forward.
+        // the session's own gate, before any request reaches the service. The
+        // forwarder fails, so a test that did reach it would not forward.
         let mut service = SubstitutionService::new(
             Arc::new(registry),
             resolver,
             Arc::new(UnusedForwarder),
-            Arc::new(EgressGate::default_deny().with_routes(
+            Arc::new(gate.with_routes(
                 mvm_contract::policy::routes::RouteSet::new(routes).expect("test routes validate"),
             )),
         );
@@ -1565,6 +1596,159 @@ mod tests {
                 "{target}: {chain}"
             );
         }
+    }
+
+    /// Dialling the address a routed or secret-bound name is pinned to does
+    /// not shed that name's rules: the flow is refused, never spliced.
+    #[test]
+    fn a_pinned_address_of_a_routed_or_bound_name_is_refused() {
+        const NAME: &str = "api.ruled.test";
+        let ip = UNDIALED_TEST_IP.to_string();
+        let granted = mvm_contract::policy::routes::EgressRoute {
+            intercept: true,
+            ..ungranted_route(NAME)
+        };
+        for (bound, intermediate, routes) in [
+            ("other.test", true, vec![ungranted_route(NAME)]),
+            ("other.test", true, vec![granted]),
+            ("other.test", true, vec![ungranted_route("*.ruled.test")]),
+            (NAME, true, Vec::new()),
+            (NAME, false, Vec::new()),
+            // The address is itself bound, so it could be terminated, but
+            // under its own identity the name's route would not apply.
+            (ip.as_str(), true, vec![ungranted_route(NAME)]),
+        ] {
+            for target in [format!("{ip}:443"), format!("[::ffff:{ip}]:443")] {
+                let gate = gate_pinning_name(NAME, UNDIALED_TEST_IP, 443);
+                let (service, _dir) =
+                    substitution_binding_over(gate.clone(), bound, intermediate, routes.clone());
+                let (opcode, payload, chain) = open_tcp_through(gate, service, &target);
+                assert_eq!(opcode, Opcode::Refused, "{bound} {target}: {payload}");
+                assert!(
+                    chain.contains("\"reason\":\"pinned_name_required\""),
+                    "{bound} {target}: {chain}"
+                );
+                assert!(!chain.contains("host.flow.allowed"), "{chain}");
+            }
+        }
+    }
+
+    /// Open `ip:443` where `name` is pinned and `profile` has been applied to
+    /// a service that otherwise has no rule for it.
+    fn open_pinned_address_with(
+        name: &str,
+        profile: impl FnOnce(
+            crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+        )
+            -> crate::supervisor::endpoint::network_endpoint_proxy::SubstitutionService,
+    ) -> (Opcode, String, String) {
+        let gate = gate_pinning_name(name, UNDIALED_TEST_IP, 443);
+        let (service, _dir) =
+            substitution_binding_over(gate.clone(), "other.test", true, Vec::new());
+        let service = Arc::try_unwrap(service)
+            .ok()
+            .expect("the test holds the only service reference");
+        let target = format!("{UNDIALED_TEST_IP}:443");
+        open_tcp_through(gate, Arc::new(profile(service)), &target)
+    }
+
+    #[test]
+    fn a_pinned_address_of_a_name_with_a_redaction_profile_is_refused() {
+        use mvm_core::policy::{RedactionAction, RedactionPolicy, RedactionProfile};
+        let policy = RedactionPolicy {
+            profiles: vec![RedactionProfile {
+                host: "api.redacted.test".into(),
+                action: RedactionAction::audit_only(),
+            }],
+            ..Default::default()
+        };
+        let (opcode, payload, chain) = open_pinned_address_with("api.redacted.test", |service| {
+            service.with_redaction_policy(policy)
+        });
+        assert_eq!(opcode, Opcode::Refused, "{payload}");
+        assert!(
+            chain.contains("\"reason\":\"pinned_name_required\""),
+            "{chain}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_address_of_a_name_with_a_replacement_profile_is_refused() {
+        use mvm_core::policy::{
+            ReversibleReplacementAction, ReversibleReplacementPolicy, ReversibleReplacementProfile,
+        };
+        let policy = ReversibleReplacementPolicy {
+            profiles: vec![ReversibleReplacementProfile {
+                host: "api.replaced.test".into(),
+                action: ReversibleReplacementAction {
+                    enabled: true,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let (opcode, payload, chain) = open_pinned_address_with("api.replaced.test", |service| {
+            service.with_reversible_replacement_policy(policy)
+        });
+        assert_eq!(opcode, Opcode::Refused, "{payload}");
+        assert!(
+            chain.contains("\"reason\":\"pinned_name_required\""),
+            "{chain}"
+        );
+    }
+
+    /// One address pinned by several names is refused when any of them has
+    /// rules, whichever name sorts first.
+    #[test]
+    fn a_shared_address_is_refused_when_any_pinned_name_has_rules() {
+        for ruled in ["a.shared.test", "z.shared.test"] {
+            let gate = gate_pinning_names(&["a.shared.test", "z.shared.test"]);
+            let (service, _dir) = substitution_binding_over(
+                gate.clone(),
+                "other.test",
+                true,
+                vec![ungranted_route(ruled)],
+            );
+            let target = format!("{UNDIALED_TEST_IP}:443");
+            let (opcode, payload, _chain) = open_tcp_through(gate, service, &target);
+            assert_eq!(opcode, Opcode::Refused, "{ruled}: {payload}");
+        }
+    }
+
+    /// A pinned address whose names carry no rule on that port still opens.
+    #[test]
+    fn a_pinned_address_with_no_ruled_name_is_still_dialled() {
+        let gate = gate_pinning_names(&["plain.test"]);
+        let route = mvm_contract::policy::routes::EgressRoute {
+            port: 8443,
+            ..ungranted_route("plain.test")
+        };
+        let (service, _dir) =
+            substitution_binding_over(gate.clone(), "other.test", true, vec![route]);
+        let target = format!("{UNDIALED_TEST_IP}:443");
+        let (_opcode, payload, chain) = open_tcp_through(gate, service, &target);
+        assert!(chain.contains("host.flow.allowed"), "{payload}: {chain}");
+    }
+
+    /// A gate admitting each of `names` on 443, all pinned to one address.
+    fn gate_pinning_names(names: &[&str]) -> EgressGate {
+        use mvm_contract::policy::dns_pin::{DnsPin, DnsPinRegistry};
+        use mvm_contract::policy::network_policy::{HostPort, NetworkPolicy};
+        use mvm_core::util::time::{utc_now, utc_plus_duration};
+
+        let now = utc_now();
+        let later = utc_plus_duration(std::time::Duration::from_secs(3600));
+        let mut pins = DnsPinRegistry::new();
+        for name in names {
+            pins.add(DnsPin::at(
+                *name,
+                vec![UNDIALED_TEST_IP],
+                now.clone(),
+                later.clone(),
+            ));
+        }
+        let rules = names.iter().map(|name| HostPort::new(*name, 443)).collect();
+        EgressGate::from_network_policy(&NetworkPolicy::allow_list(rules), &pins, &now)
     }
 
     #[test]

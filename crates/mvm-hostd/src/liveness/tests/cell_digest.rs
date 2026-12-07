@@ -225,6 +225,7 @@ fn the_digest_and_the_deadline_share_one_wait() {
                 ),
                 clock: host.clock.clone(),
                 authority: Box::new(host.store()),
+                stop_on_retirement: None,
             },
         ),
         digest: Some(digest(&host, "controller")),

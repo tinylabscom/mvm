@@ -132,3 +132,51 @@ effect-holder closure, simultaneous owner/watchdog death, the final
 watcher-check-to-clone interval, or admission-inclusive cold/warm latency.
 #6234 and #5538 remain open pending those separate implementation and
 qualification gates.
+
+## Running-guest isolation witness
+
+`native_owner_death_stops_only_its_running_guest` uses the same owner, watcher,
+and leaf-isolation checks, but starts two Linux microVMs before killing A's
+owner. The test attaches one new scratch drive to each guest. The fixture's
+PID 1 writes an increasing counter to that guest's own drive, so success
+requires activity inside both guests before owner death, two separate writes
+from A **after** its owner dies but **before** the watchdog is released, and
+two separate writes from B **after** A's VMM has exited and its leaf is empty.
+Two advances rule out observing just a single write already in flight.
+B's original, still-live owner must then stop and reap B. A's original reap
+remains unknown after owner death.
+
+Use a trusted Firecracker-compatible x86_64 Linux `vmlinux` with built-in
+initramfs, devtmpfs, virtio-mmio and virtio-blk support. Build the small fixture
+with a trusted statically linked x86_64 BusyBox (`sh`, `mount`, `dd`, `sleep`):
+
+```sh
+fixture=$(mktemp -d)
+mkdir -p "$fixture/root/bin" "$fixture/root/dev"
+install -m 0755 /absolute/static-busybox "$fixture/root/bin/busybox"
+install -m 0755 crates/mvm-vmm/tests/fc-witness-guest-init.sh "$fixture/root/init"
+(cd "$fixture/root" && find . -print0 | cpio --null -o -H newc --quiet) |
+    gzip -n > "$fixture/heartbeat.cpio.gz"
+
+export MVM_FC_WITNESS_KERNEL=/absolute/vmlinux
+export MVM_FC_WITNESS_INITRAMFS="$fixture/heartbeat.cpio.gz"
+# Also export MVM_FIRECRACKER_BIN and MVM_FC_WITNESS_CGROUP_PARENT as above.
+cargo test --locked -p mvm-vmm --test fc_birth_process_witness -- \
+    --ignored --exact native_owner_death_stops_only_its_running_guest --nocapture
+```
+
+This is a kernel/mechanism test with no admitted workload, external guest
+effects, or production watchdog binary. It does not qualify simultaneous
+owner/watchdog loss or the final watcher-check-to-clone race.
+
+On 2026-12-07 the locked workspace command above passed on AMD KVM
+with Linux `6.1.0-54-amd64` and Firecracker `v1.17.0`. A Cargo target runner
+entered a dedicated test launcher cgroup under the existing delegation
+before dropping to `mvmbench` (UID 30033, KVM group). This set up the test host
+only; neither Firecracker process was moved after birth. Both guests reported
+heartbeat `1` before the fault. A advanced from `1` to `3` after its owner
+died and before the watcher was released. The watcher then emptied A's leaf,
+the original A API peer's observer pidfd reported exit, and B advanced from
+`4` to `6`. B's owner then stopped and reaped B.
+The API-process-only control test passed separately with the same runner.
+Post-run checks found neither witness Firecracker processes nor witness cgroups.

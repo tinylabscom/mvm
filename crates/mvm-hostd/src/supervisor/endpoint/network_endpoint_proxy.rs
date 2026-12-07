@@ -48,7 +48,9 @@ mod sign;
 pub mod vsock;
 
 pub use assembly::{FromPlanError, FromPlanInputs};
-pub(crate) use classify::TerminationMode;
+pub(crate) use classify::{
+    PINNED_NAME_REQUIRED_REFUSAL, REASON_PINNED_NAME_REQUIRED, TerminationMode,
+};
 #[cfg(test)]
 pub(crate) use forward::TestTransport;
 pub use forward::{

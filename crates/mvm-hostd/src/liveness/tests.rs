@@ -347,7 +347,10 @@ fn an_old_owner_cannot_expire_the_replacements_deadline() {
     );
     assert_eq!(
         host.deadlines().expire_unit(&stale, &store).unwrap(),
-        UnitPass::default()
+        UnitPass {
+            retired: true,
+            ..UnitPass::default()
+        }
     );
     assert_eq!(host.current("controller"), epoch(2));
     assert_eq!(load(&host.path()).unwrap(), before);
@@ -1022,6 +1025,27 @@ mod owner {
         }
     }
 
+    struct LedgerUnavailableAfterCommit {
+        inner: OwnedWorkloadStore,
+        ledger_path: PathBuf,
+    }
+
+    impl WorkloadAuthority for LedgerUnavailableAfterCommit {
+        fn ledger(&self) -> Result<WorkloadLedger> {
+            self.inner.ledger()
+        }
+
+        fn commit(
+            &self,
+            change: &WorkloadChange,
+        ) -> Result<mvm_core::host_interface::workload::WorkloadCommit> {
+            let commit = self.inner.commit(change)?;
+            std::fs::rename(&self.ledger_path, self.ledger_path.with_extension("saved"))?;
+            std::fs::create_dir(&self.ledger_path)?;
+            Ok(commit)
+        }
+    }
+
     fn watch(host: &Host, epoch_n: u64) -> LivenessWatch {
         watch_with(host, epoch_n, Box::new(host.store()))
     }
@@ -1045,6 +1069,7 @@ mod owner {
             ),
             clock: host.clock.clone(),
             authority,
+            stop_on_retirement: None,
         }
     }
 
@@ -1088,6 +1113,117 @@ mod owner {
         assert_eq!(host.current("controller"), epoch(2));
         assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
         assert_eq!(host.current("reader"), epoch(1));
+    }
+
+    #[test]
+    fn hvf_stop_waits_for_the_expiry_audit_even_if_the_fence_already_committed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let host = Host::admitted();
+        admit_standby(&host);
+        host.signal("controller", 1).unwrap();
+        let mut watch = watch_with(&host, 1, Box::new(LostFenceReply(host.store())));
+        watch.stop_on_retirement = Some(&STOP);
+        assert!(watch.pass().unwrap().is_some());
+        assert!(!STOP.load(Ordering::Acquire), "deadline still live");
+
+        host.clock.advance_ms(i64::from(PERIOD_MS));
+        let chain = host.emitter.audit_dir().join(format!("{TENANT}.jsonl"));
+        let saved = chain.with_extension("saved");
+        std::fs::rename(&chain, &saved).unwrap();
+        std::fs::create_dir(&chain).unwrap();
+        assert!(watch.pass().is_err(), "cannot append the expiry audit");
+        assert!(
+            entry(&host).fenced,
+            "the fence committed despite the lost reply"
+        );
+        assert!(!STOP.load(Ordering::Acquire), "audit not committed");
+
+        std::fs::remove_dir(&chain).unwrap();
+        std::fs::rename(&saved, &chain).unwrap();
+        assert_eq!(watch.pass().unwrap(), None);
+        assert!(STOP.load(Ordering::Acquire), "owner requests teardown");
+        assert_eq!(watch.pass().unwrap(), None);
+        let after = entry(&host);
+        assert!(after.fenced);
+        assert_eq!(after.epoch, epoch(1));
+        assert_eq!(after.standby.map(|s| s.epoch), Some(epoch(2)));
+        assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+    }
+
+    #[test]
+    fn hvf_stop_does_not_depend_on_a_ledger_read_after_the_expiry_commit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let host = Host::admitted();
+        host.signal("controller", 1).unwrap();
+        host.clock.advance_ms(i64::from(PERIOD_MS));
+        let mut original = watch_with(
+            &host,
+            1,
+            Box::new(LedgerUnavailableAfterCommit {
+                inner: host.store(),
+                ledger_path: canonical_dir_at(host.home.path()).join(LEDGER_FILE),
+            }),
+        );
+        original.stop_on_retirement = Some(&STOP);
+
+        assert_eq!(original.pass().unwrap(), None);
+        assert!(STOP.load(Ordering::Acquire));
+        assert_eq!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(), 1);
+    }
+
+    #[test]
+    fn hvf_stops_only_the_predecessor_of_an_audited_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static ORIGINAL_STOP: AtomicBool = AtomicBool::new(false);
+        static REPLACEMENT_STOP: AtomicBool = AtomicBool::new(false);
+        for recover_expiry in [false, true] {
+            let host = Host::admitted();
+            let store = Shared(Arc::new(host.store()));
+            host.signal("controller", 1).unwrap();
+            let mut original = watch_with(&host, 1, Box::new(store.clone()));
+            original.stop_on_retirement = Some(&ORIGINAL_STOP);
+            let mut replacement = watch_with(&host, 2, Box::new(store.clone()));
+            replacement.stop_on_retirement = Some(&REPLACEMENT_STOP);
+
+            // In the expiry case the old owner reached the fence, but the
+            // new owner has to finish the signed report before it arms.
+            if recover_expiry {
+                let mut records = load(&host.path()).unwrap();
+                records.get_mut("controller").unwrap().state = State::Fencing;
+                crate::liveness::store(&host.path(), &records).unwrap();
+            }
+            store
+                .commit(&WorkloadChange::ReplaceObserved {
+                    workload: "controller".into(),
+                    expected: entry(&host),
+                })
+                .unwrap();
+            host.deadlines()
+                .arm(
+                    &LivenessCaller {
+                        tenant: &replacement.tenant,
+                        unit: &replacement.unit,
+                        epoch: replacement.epoch,
+                    },
+                    &topology(1, PERIOD_MS),
+                    &store,
+                )
+                .unwrap();
+
+            assert!(replacement.pass().unwrap().is_some());
+            assert_eq!(original.pass().unwrap(), None);
+            assert_eq!(ORIGINAL_STOP.load(Ordering::Acquire), recover_expiry);
+            assert!(!REPLACEMENT_STOP.load(Ordering::Acquire));
+            assert_eq!(
+                host.events(LIVENESS_EPOCH_REPLACED_EVENT).len(),
+                usize::from(recover_expiry)
+            );
+        }
     }
 
     #[test]
@@ -1168,7 +1304,10 @@ mod owner {
     }
 
     #[test]
-    fn a_replaced_or_quarantined_epoch_is_not_watched() {
+    fn a_quarantined_epoch_is_not_watched_or_stopped_by_the_timer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static STOP: AtomicBool = AtomicBool::new(false);
         let host = Host::admitted();
         host.signal("controller", 1).unwrap();
         host.store()
@@ -1176,7 +1315,10 @@ mod owner {
                 workload: "controller".to_string(),
             })
             .unwrap();
-        assert_eq!(watch(&host, 1).pass().unwrap(), None);
+        let mut watch = watch(&host, 1);
+        watch.stop_on_retirement = Some(&STOP);
+        assert_eq!(watch.pass().unwrap(), None);
+        assert!(!STOP.load(Ordering::Acquire), "no audited expiry");
         assert!(host.events(LIVENESS_EPOCH_REPLACED_EVENT).is_empty());
     }
 

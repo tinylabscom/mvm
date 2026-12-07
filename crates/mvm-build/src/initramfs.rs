@@ -253,8 +253,8 @@ fn is_recoverable_resolve_miss(error: &InitramfsBuildError) -> bool {
 /// assembles it from its own release's guest runtime in `mvmctl bootstrap`;
 /// there is no published copy to fetch in its place.
 ///
-/// The build is not host-gated: the archive cross-compiles with
-/// `cargo zigbuild` and the agent is packed into a deterministic cpio on the
+/// The build is not host-gated: the static agent cross-compiles with pinned
+/// Cargo and rust-lld and is packed into a deterministic cpio on the
 /// host, so every host has the same one arm.
 pub fn resolve_or_build_local_initramfs(
     _env: &dyn ShellEnvironment,

@@ -71,6 +71,8 @@ pub enum DenialKind {
     AmbiguousPath,
     /// A destination with endpoint rules the host could not inspect.
     RulesUnenforceable,
+    /// An address dialled while a name pinned to it has rules of its own.
+    PinnedNameRequired,
     /// An `ask` rule nobody was able to answer.
     ApprovalUnavailable,
     /// Plain HTTP from a production workload to a destination not opted
@@ -130,6 +132,7 @@ impl DenialKind {
             },
             "ambiguous_path" => Self::AmbiguousPath,
             "endpoint_rules_unenforceable" => Self::RulesUnenforceable,
+            "pinned_name_required" => Self::PinnedNameRequired,
             "approval_unavailable" => Self::ApprovalUnavailable,
             "cleartext_denied" => Self::CleartextNotAllowed,
             "echo_refused" => Self::EchoRefused {
@@ -161,6 +164,7 @@ impl DenialKind {
             Self::RouteDenied { .. } => "refused by an endpoint route".into(),
             Self::AmbiguousPath => "ambiguous request path".into(),
             Self::RulesUnenforceable => "endpoint rules need interception".into(),
+            Self::PinnedNameRequired => "address of a name with its own rules".into(),
             Self::ApprovalUnavailable => "needs approval, no approver".into(),
             Self::CleartextNotAllowed => "plain HTTP from a production workload".into(),
             Self::EchoRefused { .. } => "echo not admitted".into(),
@@ -241,6 +245,9 @@ impl DenialKind {
             Self::RulesUnenforceable => {
                 "its endpoint route has method/path rules the host enforces only by \
                  intercepting; set intercept = true on that route"
+            }
+            Self::PinnedNameRequired => {
+                "rules for this address are written by host name; connect by that name"
             }
             Self::ApprovalUnavailable => {
                 "an `ask` rule matched and no approver is configured, so it was refused"
@@ -351,6 +358,7 @@ mod tests {
         "route_denied",
         "ambiguous_path",
         "endpoint_rules_unenforceable",
+        "pinned_name_required",
         "approval_unavailable",
         "echo_refused",
         "cleartext_denied",
@@ -495,6 +503,7 @@ mod tests {
             "placeholder_in_body",
             "unframeable_request",
             "endpoint_rules_unenforceable",
+            "pinned_name_required",
             "approval_unavailable",
             "ambiguous_path",
         ] {

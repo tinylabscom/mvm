@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-//! Opt-in process and native owner/watchdog feasibility witnesses; no guest boot or admission.
+//! Opt-in native owner/watchdog feasibility witnesses; no production admission.
 //!
 //! On a Linux/KVM host with a *writable, invoking-user delegated* cgroup-v2
 //! parent (pids controller enabled), run:
@@ -29,7 +29,7 @@ use std::io::Write;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -1196,14 +1196,32 @@ impl NativeOwnerRun {
     }
 
     fn api_roundtrip(&self, expected_pid: libc::pid_t) -> io::Result<()> {
+        self.api_request(expected_pid, "GET /machine-config", None, 200)
+    }
+
+    fn api_request(
+        &self,
+        expected_pid: libc::pid_t,
+        route: &str,
+        body: Option<serde_json::Value>,
+        expected_status: u16,
+    ) -> io::Result<()> {
         let mut stream = connect_api(&self.socket)?;
         original_peer(&stream, expected_pid)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let request =
-            b"GET /machine-config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        if stream.write(request)? != request.len() {
-            return Err(io::Error::other("partial sibling API request"));
+        let mut request = format!("{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+        if let Some(body) = body {
+            let body = body.to_string();
+            request.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+        } else {
+            request.push_str("\r\n");
+        }
+        if stream.write(request.as_bytes())? != request.len() {
+            return Err(io::Error::other("partial Firecracker API request"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut status = Vec::new();
@@ -1212,7 +1230,7 @@ impl NativeOwnerRun {
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "sibling API status deadline",
+                    "Firecracker API status deadline",
                 ));
             }
             stream.set_read_timeout(Some(remaining))?;
@@ -1220,7 +1238,7 @@ impl NativeOwnerRun {
             if stream.read(&mut one)? != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "sibling API status EOF",
+                    "Firecracker API status EOF",
                 ));
             }
             status.push(one[0]);
@@ -1228,12 +1246,12 @@ impl NativeOwnerRun {
                 break;
             }
             if status.len() >= 64 {
-                return Err(io::Error::other("sibling API status too long"));
+                return Err(io::Error::other("Firecracker API status too long"));
             }
         }
-        if !status.starts_with(b"HTTP/1.1 200 ") {
+        if !status.starts_with(format!("HTTP/1.1 {expected_status} ").as_bytes()) {
             return Err(io::Error::other(format!(
-                "sibling API did not return HTTP 200: {}",
+                "{route}: expected HTTP {expected_status}, received {}",
                 String::from_utf8_lossy(&status)
             )));
         }
@@ -1354,13 +1372,135 @@ fn native_prerequisites() -> Result<(PathBuf, PathBuf), Box<dyn std::error::Erro
     Ok((parent, binary))
 }
 
+struct GuestFixture {
+    kernel: PathBuf,
+    initramfs: PathBuf,
+}
+
+impl GuestFixture {
+    fn from_env() -> io::Result<Self> {
+        fn path(name: &str) -> io::Result<PathBuf> {
+            let path = PathBuf::from(
+                std::env::var_os(name)
+                    .ok_or_else(|| io::Error::other(format!("missing {name}")))?,
+            );
+            if !path.is_absolute() || !path.is_file() || path.to_str().is_none() {
+                return Err(io::Error::other(format!(
+                    "{name} must name an absolute UTF-8 path to a regular file"
+                )));
+            }
+            Ok(path)
+        }
+        Ok(Self {
+            kernel: path("MVM_FC_WITNESS_KERNEL")?,
+            initramfs: path("MVM_FC_WITNESS_INITRAMFS")?,
+        })
+    }
+
+    fn boot(&self, owner: &NativeOwnerRun, pid: libc::pid_t) -> io::Result<File> {
+        use serde_json::json;
+
+        let disk = owner.socket.with_extension("heartbeat");
+        let heartbeat = File::create_new(&disk)?;
+        heartbeat.set_len(4096)?;
+        owner.api_request(
+            pid,
+            "PUT /boot-source",
+            Some(json!({
+                "kernel_image_path": self.kernel,
+                "initrd_path": self.initramfs,
+                "boot_args": "quiet console=tty0 rdinit=/init reboot=k panic=1 pci=off",
+            })),
+            204,
+        )?;
+        owner.api_request(
+            pid,
+            "PUT /machine-config",
+            Some(json!({"vcpu_count": 1, "mem_size_mib": 128})),
+            204,
+        )?;
+        owner.api_request(
+            pid,
+            "PUT /drives/heartbeat",
+            Some(json!({
+                "drive_id": "heartbeat",
+                "path_on_host": disk,
+                "is_root_device": false,
+                "is_read_only": false,
+                "cache_type": "Writeback",
+            })),
+            204,
+        )?;
+        owner.api_request(
+            pid,
+            "PUT /actions",
+            Some(json!({"action_type": "InstanceStart"})),
+            204,
+        )?;
+        File::open(disk)
+    }
+}
+
+fn heartbeat(disk: &File) -> io::Result<u64> {
+    let mut sector = [0_u8; 512];
+    disk.read_exact_at(&mut sector, 0)?;
+    let Some(record) = sector.strip_prefix(b"mvm-heartbeat:") else {
+        return Ok(0);
+    };
+    let Some(digits) = record[..17].strip_suffix(b"\n") else {
+        return Ok(0);
+    };
+    Ok(std::str::from_utf8(digits)
+        .ok()
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0))
+}
+
+fn await_heartbeat(disk: &File, after: u64, deadline: Instant) -> io::Result<u64> {
+    loop {
+        let count = heartbeat(disk)?;
+        if count > after {
+            return Ok(count);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("guest heartbeat did not advance past {after}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn guest_progress(disk: &File) -> io::Result<(u64, u64)> {
+    let baseline = heartbeat(disk)?;
+    // One observed advance could be a write already in flight. PID 1
+    // completes each write before issuing the next. Use one deadline, shorter
+    // than the watchdog's release window, for both advances.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let first = await_heartbeat(disk, baseline, deadline)?;
+    let second = await_heartbeat(disk, first, deadline)?;
+    Ok((baseline, second))
+}
+
 #[test]
 #[ignore = "opt-in native owner-death/leaf isolation witness; Linux/KVM with delegated cgroup-v2"]
 fn native_owner_death_kills_only_its_generation() -> Result<(), Box<dyn std::error::Error>> {
+    owner_death_isolation(None)
+}
+
+#[test]
+#[ignore = "opt-in running guests; Linux/KVM with delegated cgroup-v2 and heartbeat initramfs"]
+fn native_owner_death_stops_only_its_running_guest() -> Result<(), Box<dyn std::error::Error>> {
+    owner_death_isolation(Some(&GuestFixture::from_env()?))
+}
+
+fn owner_death_isolation(fixture: Option<&GuestFixture>) -> Result<(), Box<dyn std::error::Error>> {
     let (parent, binary) = native_prerequisites()?;
     let generations = NativeGenerations::create(&parent)?;
     let temp = tempfile::Builder::new()
         .prefix("mvm-owner-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
     let mut a = NativeOwnerRun::start(
         generations.leaves[0].clone(),
@@ -1381,6 +1521,19 @@ fn native_owner_death_kills_only_its_generation() -> Result<(), Box<dyn std::err
         b.line("ready")?;
         let (a_pidfd, a_pid) = a.live_fc_pidfd()?;
         let (b_pidfd, b_pid) = b.live_fc_pidfd()?;
+        let guest_disks = if let Some(fixture) = fixture {
+            let a_disk = fixture.boot(&a, a_pid)?;
+            let b_disk = fixture.boot(&b, b_pid)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            println!(
+                "guest heartbeats before owner death: A={}, B={}",
+                await_heartbeat(&a_disk, 0, deadline)?,
+                await_heartbeat(&b_disk, 0, deadline)?
+            );
+            Some((a_disk, b_disk))
+        } else {
+            None
+        };
         if generations.cleanup().is_ok() {
             return Err(io::Error::other("cleanup succeeded with live FC in leaf"));
         }
@@ -1398,6 +1551,12 @@ fn native_owner_death_kills_only_its_generation() -> Result<(), Box<dyn std::err
                 "FC did not remain live in A leaf after owner SIGKILL",
             ));
         }
+        if let Some((a_disk, _)) = &guest_disks {
+            let (baseline, latest) = guest_progress(a_disk)?;
+            println!(
+                "A guest advanced after owner death, before watchdog kill: {baseline} -> {latest}"
+            );
+        }
         atomic_report(&a.report.with_extension("release"), "release\n")?;
         a.death_report()?;
         if !poll_fd(a_pidfd.as_raw_fd(), Duration::from_secs(5))?
@@ -1407,6 +1566,10 @@ fn native_owner_death_kills_only_its_generation() -> Result<(), Box<dyn std::err
             return Err(io::Error::other("FC exit or sibling isolation mismatch"));
         }
         b.api_roundtrip(b_pid)?;
+        if let Some((_, b_disk)) = &guest_disks {
+            let (baseline, latest) = guest_progress(b_disk)?;
+            println!("B guest advanced after A exited: {baseline} -> {latest}");
+        }
         b.stop()
     })();
     if let Err(error) = result {
