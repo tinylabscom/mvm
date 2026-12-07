@@ -1086,6 +1086,11 @@ production launch will refuse before native birth when the required delegated
 cgroup, birth-time placement, original handle or watchdog arming is unavailable;
 there is no PID-marker or detached-shell fallback on that path. This is
 conditional unsupported-host behavior, not a blanket refusal on healthy hosts.
+The supported Linux host provides a one-time administrator-delegated cgroup-v2
+subtree with the invoking launcher already inside a bounded leaf. Neither a
+writable target outside its placement ancestry nor per-launch `sudo` or
+`systemd-run` substitutes for that setup. Installation and provisioning are
+separate from each launch; this decision changes no host configuration itself.
 Today’s direct-drive production path remains unchanged and does not satisfy
 the stop guarantee. The watchdog's own failure, simultaneous loss, cold/warm
 latency and per-VM density cost still need a native witness and security review

@@ -78,6 +78,72 @@ closure reply permits a bound query, not another seal or quarantine release.
 Failed or interrupted retirement refuses reuse. Administrative reconciliation
 after owner loss is outside this API.
 
+### Audit-failure stop report (protocol review boundary)
+
+The admitted production endpoint's one shared `BoundRecorder` counts failed
+**journal appends** across sessions. While holding that streak's lock, the
+transition from two to three failures latches one stop intent for the
+registered operation and owner incarnation, even if native birth has not
+yet supplied a generation. A successful append resets the numerical streak
+but cannot clear an already latched stop; health-file persistence failure
+and suppressed UDP repeats do not themselves advance it. A failed health-file
+write cannot erase a latched intent or turn an uncertain stop into success.
+Development keeps its incomplete-evidence record without requesting this stop.
+
+The endpoint reports only its own latched audit health over an operation-bound
+channel inherited from the verified launch. It cannot select a VM by name,
+PID, socket pathname or caller-supplied generation. Its report carries the
+retained tenant, workload, signed plan ID, execution epoch, owner incarnation,
+its phase-appropriate native generation (absent before birth) and a monotonic
+report sequence. The owner compares every established field to its **already
+retained** launch binding and authenticates the connection to that endpoint
+instance; an equal payload from another connection is not authority.
+Wrong-owner/VM/epoch/generation reports refuse without affecting a sibling.
+Duplicate reports for the same latched intent are idempotent; stale or
+conflicting sequences refuse. The exact executable identity, channel handoff
+and authentication proof remain review gates, not a license to use a same-UID
+socket or plaintext bearer token. An endpoint armed before native birth may
+acquire the generation binding only once from the original owner. A pending
+stop prevents birth if observed first. Birth and release share an activation
+interlock with threshold transitions and loss of audit-health assurance: the
+owner takes it before its final latch/health check and holds it until the
+original child is released, with no required append allowed to cross that
+interval. A latch or loss ordered before release prevents guest dispatch;
+if no child was born, use child-free abort, otherwise stop and reap the
+unreleased original child. A latch or loss ordered after release initiates
+the same bounded stop of that child. Failure to acquire or retain the
+interlock refuses activation; it is not a reason to release and check again
+later. Missing or conflicting generation binding refuses activation, never
+discards the pending stop or guesses from VM state.
+
+Receipt of a report is not a stop acknowledgement. The owner must issue a
+bounded stop through its original child handle **if born**, confirm that
+child exited and was reaped, and close every operation-bound effect holder
+before asking the key-holder to record canonical closure. A child-free abort
+instead proves no native birth and the same cleanup/audit obligations.
+A later successful append cannot cancel the stop. A separate bounded,
+owner-initiated health exchange must observe a fresh latch and any required
+append still in flight **without** waiting for the recorder's streak lock,
+health-file I/O, or the report sender. An append publishes its in-flight
+state before it begins and publishes its outcome (including a third-failure
+latch) before clearing that state; a health snapshot cannot see neither.
+A fresh authenticated snapshot with a latch initiates stop even if its
+original report was lost. The owner enforces a reviewed **maximum age since
+the last authenticated healthy observation** with a monotonic deadline,
+including after frontend detach; a process-liveness response cannot refresh
+it. A stalled report channel, overdue append, expired observation or failed
+exchange initiates the same child-free abort or bounded original-child stop
+and effect closure, retaining unknown evidence rather than claiming the
+threshold was delivered. This exchange cannot be a second policy or signing
+authority. A production launch without a network endpoint still needs the
+same interlock and health exchange against its required bound journal sink;
+absence of an endpoint is not absence of required audit or stop ownership.
+If delivery or its response is lost, the endpoint dies, health persistence
+fails, the owner cannot confirm exit/reap, or closure is ambiguous, the
+outcome remains unknown with quarantine retained. A bound status query may
+recover an existing canonical result after a lost reply, never redispatch the
+original stop or invent terminal evidence.
+
 ## Authentication and key custody prerequisites
 
 Same UID, a private socket and knowledge of the generation are insufficient.
@@ -140,6 +206,15 @@ the existing signer-helper protocol is not a qualifying substitute.
 The owner, watchdog and FC must be bounded from birth under the invoking UID. No
 sudo, shell, setpriv, systemd-run, post-spawn cgroup move or privilege escalation
 qualifies. Missing delegated cgroup/controller/kernel support refuses before birth.
+The supported Linux host must have a cgroup-v2 subtree delegated once by an
+administrator to the invoking user, with the required controllers and a
+bounded launcher leaf **already inside** that subtree. A writable destination
+alone does not authorize `CLONE_INTO_CGROUP` from an unrelated parent cgroup.
+Provisioning is an installation/host-setup operation, never a per-launch
+elevation or permission repair. Preflight checks the actual ancestry,
+controllers, owner and placement rights before any birth; the native birth
+still has to succeed, since a preflight probe reserves nothing. No persistent
+host configuration is changed by this contract.
 
 Linux `clone3` with `CLONE_INTO_CGROUP` and `CLONE_PIDFD` is a candidate for
 review, not an existing factory. It would retain an original pidfd and reap
