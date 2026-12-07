@@ -1236,6 +1236,7 @@ mod tests {
             "cargo nextest run --features test-support --lib",
             "-p mvm-runtime -p mvm-client -p mvm-cli -p mvm-vmm",
             "cargo nextest run -p mvmctl --features test-support --test audit_emissions_live",
+            "cargo nextest run -p mvm-hostd --features test-support --test mission_demo",
         ] {
             assert!(
                 lint_features.contains(expected),
@@ -2296,6 +2297,9 @@ mod tests {
         );
         assert!(warm.contains("key: test-support"));
         assert!(warm.contains("Warm test-support feature tests"));
+        assert!(warm.contains(
+            "cargo test --no-run -p mvm-hostd --features test-support --test mission_demo"
+        ));
 
         let ci = main_workflow();
         let support = job_block(&ci, "lint-features-test-support");
@@ -2355,6 +2359,8 @@ mod tests {
                 "crates/mvm-hostd/src/seal_gate.rs",
                 "crates/mvm-hostd/src/topology_admission.rs",
                 "crates/mvm-hostd/src/mailbox_service.rs",
+                // The hostd mission-demo lane exercises this launch fixture.
+                "crates/mvm-hostd/src/mailbox_launch.rs",
                 "crates/mvm-hostd/src/plan_admission/cli_cold.rs",
                 // Enabled through mvm-client's dev-dependency so its retained
                 // fork containment tests exercise the private test restorer.
