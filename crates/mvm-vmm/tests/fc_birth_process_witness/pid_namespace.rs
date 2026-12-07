@@ -217,13 +217,10 @@ fn namespace_owner_subprocess() {
     {
         return;
     }
-    // SAFETY: scalar identity query. The role must be the PID namespace init,
-    // not a member process which can die without triggering namespace exit.
-    assert_eq!(
-        unsafe { libc::getpid() },
-        1,
-        "role must own namespace lifetime"
-    );
+    // SAFETY: getpid takes no arguments and returns the calling process ID.
+    let pid = unsafe { libc::getpid() };
+    // Only the namespace init's death triggers kernel namespace teardown.
+    assert_eq!(pid, 1, "role must own namespace lifetime");
     owner_role().expect("test-only namespace owner role failed");
 }
 
