@@ -294,6 +294,7 @@ def c_dir(v):
         c = cnt.setdefault(k, [0, 0])
         c[e['key_state'] - 1] += 1
         need(c[0] <= 1 and c[1] <= 1, "more than one current or one retiring entry for a (principal, role)")
+    need(len(cnt) <= 18, "more than 18 (principal, role) pairs")
 
 
 rec(14, 'directory', 49152, True, [
@@ -422,6 +423,9 @@ def transcript(b, rc):
 
 
 # ------------------------------------------------------------------ envelope
+PARSE_ONLY = object()  # full decode only; the caller runs the envelope checks in its own order
+
+
 def decode_envelope(r, admit=None):
     """admit: (permit_callers as (principal, role) pairs, no_standby_at_acceptance) for a destination
     accepting the envelope. A plain decode lacks that context and skips the listed-reader rule."""
@@ -445,6 +449,9 @@ def decode_envelope(r, admit=None):
     # lock list order belongs to "full decode", so it precedes the length and digest checks.
     ks = [(f['principal'], f['role'], f['key_id']) for f in (lk['fields'] for _, lk in locks)]
     order(ks, lambda e: e)
+    fields = dict(core=core_b, locks=[lb for lb, _ in locks], nonce=nonce, ct=ct, kc=kc)
+    if admit is PARSE_ONLY:
+        return fields
     need(cl == cf['padded'] + 16, "ciphertext-length")
     part = cf['result'] is not None and cf['result']['number'] > 0
     need(not (part and locks), "locks-on-a-part")
@@ -456,7 +463,7 @@ def decode_envelope(r, admit=None):
     if not part:
         need(all((x['principal'], x['role']) in have for x in cf['readers']), "missing-reader-lock")
     need(sha(nonce + ct + kc) == cf['commitment'], "commitment-mismatch")
-    return dict(core=core_b, locks=[lb for lb, _ in locks], nonce=nonce, ct=ct, kc=kc)
+    return fields
 
 
 def check_listed(core, locks, permit_callers, no_standby):
@@ -511,17 +518,23 @@ def reader_lock_reason(lock, boot, current, retiring):
     return None
 
 
-def new_lock_reason(lock, directory, plan_keys):
+def new_lock_reason(lock, directory, plan_keys, roster=None):
     """plan_keys: (principal, role, key identifier) triples the plan names."""
     if lock['role'] in (3, 4):
         ok = (lock['principal'], lock['role'], lock['key_id']) in plan_keys
         return None if ok else "unlisted-key"
+    if lock['role'] == 5:  # a device has no directory entry: the roster alone, and none means no key
+        ok = any(d['principal'] == lock['principal'] and sha(d['agreement_key']) == lock['key_id']
+                 for d in (roster['devices'] if roster else []))
+        return None if ok else "unlisted-key"
     # The directory states the current role, which may differ from the lock's, so role is not matched.
-    states = {e['key_state'] for e in directory['entries']
-              if e['principal'] == lock['principal'] and sha(e['agreement_key']) == lock['key_id']}
-    if not states:
+    mine = [e for e in directory['entries']
+            if e['principal'] == lock['principal'] and sha(e['agreement_key']) == lock['key_id']]
+    if not mine:
         return "unlisted-key"
-    return "retiring-key" if 2 in states else None
+    if any(e['key_state'] == 2 for e in mine):
+        return "retiring-key"
+    return "other-boot" if any(e['boot'] != lock['boot'] for e in mine) else None
 
 
 def check_contexts(doc, miss):
@@ -598,24 +611,22 @@ def encode_body(f):
 
 
 # ------------------------------------------------------------------ ed25519
-def _dec_point(b):
-    y = int.from_bytes(b, 'little')
-    sign = y >> 255
-    y &= (1 << 255) - 1
-    if y >= P:
-        return None
+def _any_point(b):
+    """(point, canonical) for any encoding of a curve point, or (None, False)."""
+    n = int.from_bytes(b, 'little')
+    sign, raw = n >> 255, n & ((1 << 255) - 1)
+    y = raw % P
     d = -121665 * pow(121666, -1, P) % P
     x2 = (y * y - 1) * pow(d * y * y + 1, -1, P) % P
     x = pow(x2, (P + 3) // 8, P)
     if (x * x - x2) % P:
         x = x * pow(2, (P - 1) // 4, P) % P
     if (x * x - x2) % P:
-        return None
-    if x == 0 and sign:
-        return None
+        return None, False
+    canonical = raw < P and not (x == 0 and sign)
     if x & 1 != sign:
-        x = P - x
-    return x, y
+        x = -x % P
+    return (x, y), canonical
 
 
 def _add(a, b):
@@ -625,10 +636,7 @@ def _add(a, b):
     return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, P) % P, (y1 * y2 + x1 * x2) * pow(1 - t, -1, P) % P)
 
 
-def small_order(b):
-    p = _dec_point(b)
-    if p is None:
-        return False
+def small_order(p):
     for _ in range(3):
         p = _add(p, p)
     return p == (0, 1)
@@ -645,22 +653,34 @@ def _mul(k, pt):
 
 
 _BY = 4 * pow(5, -1, P) % P
-_BASE = _dec_point(_BY.to_bytes(32, 'little'))  # base point has even x, so sign bit 0
+_BASE = _any_point(_BY.to_bytes(32, 'little'))[0]  # base point has even x, so sign bit 0
+
+
+def strict_reason(pub, sig, msg):
+    """None, or the first broken rule in the stated order (the key identifier rule is the caller's)."""
+    rb, sb = sig[:32], sig[32:]
+    points = []
+    for enc_pt, off, noncanon, small in ((pub, "KeyNotOnCurve", "NonCanonicalKey", "SmallOrderKey"),
+                                         (rb, "RNotOnCurve", "NonCanonicalR", "SmallOrderR")):
+        pt, canonical = _any_point(enc_pt)
+        if pt is None:
+            return off
+        if not canonical:
+            return noncanon
+        if small_order(pt):
+            return small
+        points.append(pt)
+    a, r = points
+    s = int.from_bytes(sb, 'little')
+    if s >= L:
+        return "NonCanonicalS"
+    k = int.from_bytes(hashlib.sha512(rb + pub + msg).digest(), 'little') % L
+    return None if _mul(s, _BASE) == _add(r, _mul(k, a)) else "Invalid"
 
 
 def strict_verify(pub, sig, msg):
     """RFC 8032 cofactorless check with canonical encodings, S < L, small-order A and R refused."""
-    if len(pub) != 32 or len(sig) != 64:
-        return False
-    rb, sb = sig[:32], sig[32:]
-    s = int.from_bytes(sb, 'little')
-    if s >= L:
-        return False
-    a, r = _dec_point(pub), _dec_point(rb)
-    if a is None or r is None or small_order(pub) or small_order(rb):
-        return False
-    k = int.from_bytes(hashlib.sha512(rb + pub + msg).digest(), 'little') % L
-    return _mul(s, _BASE) == _add(r, _mul(k, a))
+    return len(pub) == 32 and len(sig) == 64 and strict_reason(pub, sig, msg) is None
 
 
 # RFC 8032 test vector 1 (empty message)
@@ -838,6 +858,318 @@ def part_consistent(p0b, pb):
     return True
 
 
+# ------------------------------------------------------------ verification
+# A refusal is Err(label); labels nest as Outer(Inner). Where the contract states no order between two
+# checks the order here is a choice (`spec gap`).
+H = bytes.fromhex
+ACCEPTANCE_NOW = 150
+
+
+def wrap(label, fn, *args):
+    try:
+        return fn(*args)
+    except Err as e:
+        raise Err("%s(%s)" % (label, e))
+
+
+def check_sig(pub, b, rc):
+    need(sha(pub) == rc['signer'], "KeyIdMismatch")
+    why = strict_reason(pub, rc['sig'], transcript(b, rc))
+    need(why is None, "Strict(%s)" % why)
+
+
+def pinned_signer(trust, rc):
+    keys = [H(k) for k in trust['pinned_hex']]
+    need(1 <= len(keys) <= 4, "PinnedKeys")
+    for k in keys:
+        if sha(k) == rc['signer']:
+            return k
+    raise Err("UnpinnedSigner")
+
+
+def judge_certificate(b, trust, mailbox, now, first_seen):
+    rc = decode(b, 8)
+    wrap("CertificateSignature", check_sig, pinned_signer(trust, rc), b, rc)
+    f = rc['fields']
+    need(f['tenant'] == H(trust['tenant_hex']), "OtherTenant")
+    need(f['domain'] == H(trust['domain_hex']), "OtherDomain")
+    need(f['mailbox'] == mailbox, "OtherMailbox")
+    at = now if first_seen is None else first_seen
+    need(at >= f['not_before'], "NotYetValid")
+    need(at < f['expires'], "Expired")  # spec gap: the boundary instants
+    for g in trust['generations'] if first_seen is None else []:
+        # spec gap: a record already held is taken to predate both the retirement and the floor.
+        if (H(g['host_hex']), H(g['mailbox_hex'])) == (f['host'], f['mailbox']):
+            need(f['generation'] > g['retired_up_to'], "Retired")
+            need(f['generation'] >= g['floor'], "BelowFloor")
+    return f
+
+
+def judge_statement(b, trust, host, mailbox, nonce):
+    rc = decode(b, 19)
+    wrap("StatementSignature", check_sig, pinned_signer(trust, rc), b, rc)
+    f = rc['fields']
+    need(f['tenant'] == H(trust['tenant_hex']), "OtherTenant")
+    need(f['host'] == host, "OtherHost")
+    need(f['mailbox'] == mailbox, "OtherMailbox")
+    need(f['nonce'] == nonce, "OtherNonce")
+    return f
+
+
+def judge_chain(cert_b, b, ty, trust, mailbox, now, first_seen, core_b=None):
+    """mailbox is the one the verifier expects. A receipt, permit or disposition (types 4, 5, 7) is judged
+    against core_b, the core it names; a challenge or directory names its mailbox itself."""
+    delivery = ty in (4, 5, 7)
+    assert delivery or ty in (13, 14), ty  # nothing else can be bound to a mailbox
+    cert = judge_certificate(cert_b, trust, mailbox, now, first_seen)
+    rc = decode(b, ty)
+    f = rc['fields']
+    need(sha(cert['working_key']) == rc['signer'], "OtherWorkingKey")
+    wrap("RecordSignature", check_sig, cert['working_key'], b, rc)
+    if delivery:
+        core = decode(core_b, 1)
+        need(f['core_digest'] == digest(core_b, core), "OtherCore")
+        need(core['fields']['mailbox'] == mailbox, "OtherMailbox")
+        need(core['fields']['tenant'] == H(trust['tenant_hex']), "OtherTenant")
+        need(core['fields']['domain'] == H(trust['domain_hex']), "OtherDomain")
+        need(f['generation'] == cert['generation'], "GenerationMismatch")
+    else:
+        need(f['mailbox'] == cert['mailbox'], "OtherMailbox")
+    # Host time is what a challenge and a permit carry; a disposition's observed time is not.
+    host_time = f['host_time'] if ty == 13 else f['issued'] if ty == 5 else 0
+    need(host_time <= cert['expires'], "TimeBeyondCertificate")
+    return rc, cert
+
+
+def judge_directory(cert_b, b, trust, mailbox, now, held):
+    rc, cert = wrap("Chain", judge_chain, cert_b, b, 14, trust, mailbox, now, None)
+    f = rc['fields']
+    need(all(e['role'] in (1, 2) for e in f['entries']), "RoleNotListed")
+    if held:
+        new = (cert['generation'], f['version'])
+        old = (held['generation'], held['version'])
+        need(new >= old, "NotNewer")
+        need(new != old or digest(b, rc) == H(held['digest_hex']), "Conflicting")
+    return f
+
+
+def v_signature(c):
+    b = H(c['record_hex'])
+    check_sig(H(c['public_key_hex']), b, decode(b))
+
+
+def v_certificate(c):
+    b, mailbox = H(c['record_hex']), H(c['mailbox_hex'])
+    if c['kind'] == 'certificate':
+        judge_certificate(b, c['trust'], mailbox, c['now'], c['first_seen'])
+    elif c['kind'] == 'statement':
+        judge_statement(b, c['trust'], H(c['host_hex']), mailbox, H(c['nonce_hex']))
+    else:
+        raise AssertionError(c['kind'])
+
+
+def v_chain(c):
+    ty = next(t for t, d in REC.items() if d['name'].replace(' ', '-') == c['record'].replace(' ', '-'))
+    judge_chain(H(c['certificate_hex']), H(c['record_hex']), ty, c['trust'], H(c['mailbox_hex']),
+                c['now'], c['first_seen'], H(c['core_hex']))
+
+
+def v_directory(c):
+    judge_directory(H(c['certificate_hex']), H(c['directory_hex']), c['trust'], H(c['mailbox_hex']),
+                    c['now'], c['held'])
+
+
+def v_roster(c):
+    b = H(c['roster_hex'])
+    rc = decode(b, 10)
+    f = rc['fields']
+    if c['kind'] == 'approval':
+        ab = H(c['answer_hex'])
+        arc = decode(ab, 23)
+        dev = next((d for d in f['devices'] if d['principal'] == arc['fields']['device']), None)
+        need(dev is not None, "UnknownDevice")
+        wrap("Signature", check_sig, dev['signing_key'], ab, arc)
+        need(dev['rights'] & (1 << 4), "NoApproveRight")
+        return
+    assert c['kind'] == 'roster', c['kind']
+    st = None
+    if c['statement_hex']:
+        st = wrap("Statement", judge_statement, H(c['statement_hex']), c['trust'], H(c['host_hex']),
+                  H(c['mailbox_hex']), H(c['nonce_hex']))
+    held, v, plan = c['held'], f['version'], c['plan']
+    repeat = held is not None and (held['version'], H(held['digest_hex'])) == (v, digest(b, rc))
+    # the current owner signs; only the held roster is judged under the key recorded with it
+    wrap("OwnerSignature", check_sig, H(held['owner_hex'] if repeat else c['owner_hex']), b, rc)
+    need(f['box'] == H(c['box_hex']), "OtherBox")
+    assert c['role'] in ('authority', 'holder'), c['role']
+    authority = c['role'] == 'authority'
+    hv = held['version'] if held else None
+    again = hv == v
+    if again:  # the roster already held is taken again; another at its version never
+        need(H(held['digest_hex']) == digest(b, rc), "Conflicting")
+    if authority:  # only the next version, which is 1 when it holds none
+        ok = v == (hv or 0) + 1
+    else:
+        ok = (hv is not None and v == hv + 1) or (
+            st is not None and (hv is None or v > hv)
+            and (st['roster_version'], st['roster_digest']) == (v, digest(b, rc)))
+    need(again or ok, "VersionNotNext")
+    if authority:
+        need(f['supervisor'] == H(plan['supervisor_hex']), "OtherSupervisor")
+        need(f['host_keys'] == [H(k) for k in plan['authority_keys_hex']], "OtherAuthorityKeys")
+        need(f['waiting'] >= plan['recovery_wait_floor'], "RecoveryWaitBelowFloor")
+
+
+def acceptance_trust(d):
+    """The acceptance cases carry no trust block: they use the one pinned key, tenant and domain of the
+    directory cases, with no generation knowledge."""
+    path = os.path.join(d, 'verify-directory.json')
+    cases = json.load(open(path))['cases'] if os.path.exists(path) else []
+    found = {json.dumps(dict(c['trust'], generations=[]), sort_keys=True) for c in cases}
+    return json.loads(found.pop()) if len(found) == 1 else None
+
+
+def v_acceptance(c):
+    trust, keeper = c['trust'], c['keeper_key_hex']
+    submission = c['kind'] == 'submission'
+    assert submission or c['kind'] == 'added-lock', c['kind']
+    if submission:
+        eb = H(c['envelope_hex'])
+        env = wrap("Decode", decode, eb, 3, PARSE_ONLY)['fields']
+        core_b, lock_bs = env['core'], env['locks']
+    else:
+        core_b, lock_bs = H(c['core_hex']), [H(c['lock_hex'])]
+    crc = decode(core_b, 1)
+    core, cd = crc['fields'], digest(core_b, crc)
+    locks = [(b, decode(b, 2)) for b in lock_bs]
+
+    def directory(src):
+        """(directory fields, certificate fields), accepted under its own mailbox."""
+        cert_b, b = H(src['certificate_hex']), H(src['directory_hex'])
+        own = decode(b, 14)['fields']['mailbox']
+        f = judge_directory(cert_b, b, trust, own, ACCEPTANCE_NOW, None)
+        return f, decode(cert_b, 8)['fields']
+
+    readers, readers_cert = directory(c['readers'])
+    src = c['sender']
+
+    def destination():
+        need(readers['mailbox'] == core['mailbox'] and core['tenant'] == readers_cert['tenant']
+             and core['domain'] == readers_cert['domain'], "OtherDirectory")
+
+    def by_sender(b, rc, retiring_ok):
+        """Returns the device entry when the sender is a device."""
+        if src['from'] == 'supervisor':
+            need(core['sender'] == H(src['principal_hex']) and core['class'] == 2, "NotSupervision")
+            cert = judge_certificate(H(src['certificate_hex']), trust, core['mailbox'], ACCEPTANCE_NOW, None)
+            key, dev = cert['working_key'], None
+            need(sha(key) == rc['signer'], "UnknownKey")
+        else:
+            if src['from'] == 'directory':
+                f, cert = directory(src)
+                need(f['mailbox'] == H(src['home_hex']), "OtherHome")
+                need(src['supervisor_hex'] is None or core['sender'] != H(src['supervisor_hex']),
+                     "SupervisorKeyOnly")
+                entries, home_cert = f['entries'], cert
+            else:
+                assert src['from'] == 'roster', src['from']
+                held_roster = decode(H(src['roster_hex']), 10)['fields']
+                need(core['sender'] != held_roster['supervisor'], "SupervisorKeyOnly")
+                entries = held_roster['devices']
+            mine = [e for e in entries
+                    if e['principal'] == core['sender'] and sha(e['signing_key']) == rc['signer']]
+            need(mine, "UnknownKey")
+            need(retiring_ok or all(e.get('key_state') != 2 for e in mine), "RetiringKey")
+            key, dev = mine[0]['signing_key'], mine[0] if src['from'] == 'roster' else None
+        wrap("Signature", check_sig, key, b, rc)
+        if src['from'] == 'directory':
+            need(core['tenant'] == home_cert['tenant'], "OtherTenant")
+            need(core['domain'] == home_cert['domain'], "OtherDomain")
+        return dev
+
+    def sender_of_core():
+        dev = by_sender(core_b, crc, False)
+        if dev:  # send: command calls and casts; task: task casts; answer: replies to a question
+            right = {(3, 1): 0, (3, 2): 0, (4, 2): 1, (5, 3): 2}.get((core['class'], core['kind']))
+            need(right is not None and dev['rights'] & (1 << right), "NoRight")
+
+    part = core['result'] is not None and core['result']['number'] > 0
+    if submission:
+        wrap("Sender", sender_of_core)
+        assert c['admission'] in ('pass', 'refuse'), c['admission']
+        need(c['admission'] == 'pass', 'Admission("refused")')
+        destination()
+        need(len(env['ct']) == core['padded'] + 16, "Envelope(CiphertextLength)")
+    if not submission:
+        destination()
+    need(not (part and locks), "Envelope(LocksOnAPart)")
+
+    retiring_ok = not submission and c['retiring_signer_allowed']
+    for b, rc in locks:  # spec gap: signature then core digest, lock by lock
+        if rc['fields']['lock_signer'] == 1:
+            wrap("LockSender", by_sender, b, rc, retiring_ok)
+        else:
+            need(keeper is not None, "LockKeeper(None)")
+            try:
+                check_sig(H(keeper), b, rc)
+            except Err as e:
+                raise Err("LockKeeper(Some(%s))" % e)
+        need(rc['fields']['core_digest'] == cd, "Envelope(LockForOtherCore)")
+    fields = [rc['fields'] for _, rc in locks]
+    callers = [(H(x['principal_hex']), x['role']) for x in c['permit_callers']]
+    try:
+        check_listed(core, fields, callers, c['no_standby_at_acceptance'])
+    except Err as e:
+        raise Err("Envelope(%s)" % camel(e))
+    plan_keys = {(H(k['principal_hex']), k['role'], H(k['key_id_hex'])) for k in c['plan_keys']}
+    roster = decode(H(c['roster_hex']), 10)['fields'] if c['roster_hex'] else None
+    for lk in fields:
+        why = new_lock_reason(lk, readers, plan_keys, roster)
+        need(why is None, "LockKey(%s)" % camel(why))
+    if not submission:
+        return
+    have = {(lk['principal'], lk['role']) for lk in fields}
+    listed = {(x['principal'], x['role']) for x in core['readers']}
+    need(part or listed <= have, "Envelope(MissingReaderLock)")
+    # for a reply the permit's reader set, investigators included, replaces the derivation check
+    derived = callers if core['kind'] == 3 else [(H(x['principal_hex']), x['role']) for x in c['required_readers']]
+    need(listed == set(derived), "ReaderSet")
+    need(sha(env['nonce'] + env['ct'] + env['kc']) == core['commitment'], "Envelope(CommitmentMismatch)")
+
+
+def camel(s):
+    return ''.join(w.title() for w in str(s).split('-'))
+
+
+VERIFY = dict(signature=v_signature, certificate=v_certificate, chain=v_chain, directory=v_directory,
+              roster=v_roster, acceptance=v_acceptance)
+
+
+def check_verify(d, miss):
+    counts = {}
+    for name, run in VERIFY.items():
+        path = os.path.join(d, 'verify-%s.json' % name)
+        cases = json.load(open(path))['cases'] if os.path.exists(path) else []
+        counts[name] = len(cases)
+        if not cases:
+            miss("verify-%s.json missing or empty" % name)
+        if name == 'acceptance':
+            trust = acceptance_trust(d)
+            if trust is None:
+                miss("verify-acceptance: no single trust to judge under")
+                continue
+            cases = [dict(c, trust=trust) for c in cases]
+        for i, c in enumerate(cases):
+            try:
+                run(c)
+                got = "accept"
+            except Err as e:
+                got = str(e)
+            if got != c['verdict']:
+                miss("verify-%s[%d] (%s): got %s, fixture %s" % (name, i, c['why'], got, c['verdict']))
+    return counts
+
+
 # -------------------------------------------------------------------- main
 def main():
     verbose = '--verbose' in sys.argv
@@ -991,6 +1323,9 @@ def main():
         counts = check(json.load(open(path)), miss)
         if verbose and counts:
             print(name, "cases:", counts)
+    counts = check_verify(d, miss)
+    if verbose:
+        print("verify cases:", counts)
     st = self_test()
     for k, ok in st.items():
         if not ok:

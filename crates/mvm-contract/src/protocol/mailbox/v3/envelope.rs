@@ -164,10 +164,11 @@ impl ReaderLock {
     /// reader's current directory key, or for a keeper or investigator reader
     /// to the key the plan gives it. `plan_keys` lists those, each as the
     /// reader and its key identifier. The directory's role is the reader's
-    /// current one and need not be the role the core named.
+    /// current one and need not be the role the core named. A lock to a
+    /// directory key also names that entry's boot.
     ///
     /// # Errors
-    /// `RetiringKey` or `UnlistedKey`.
+    /// `UnlistedKey`, `RetiringKey` or `OtherBoot`.
     pub fn check_new_lock_key(
         &self,
         directory: &Directory,
@@ -179,20 +180,25 @@ impl ReaderLock {
             });
             return planned.then_some(()).ok_or(LockError::UnlistedKey);
         }
-        let mut states = directory
-            .entries
-            .iter()
-            .filter(|e| {
-                e.principal == self.principal && sha256(&e.key_agreement_key) == self.key_id
-            })
-            .map(|e| e.key_state)
-            .peekable();
-        if states.peek().is_none() {
+        let mut listed = false;
+        let mut retiring = false;
+        let mut other_boot = false;
+        for e in directory.entries.iter().filter(|e| {
+            e.principal == self.principal && sha256(&e.key_agreement_key) == self.key_id
+        }) {
+            listed = true;
+            // A key retiring under any role takes no new lock, whatever the order.
+            retiring |= e.key_state == KeyState::Retiring;
+            other_boot |= self.boot != Some(e.boot);
+        }
+        if !listed {
             return Err(LockError::UnlistedKey);
         }
-        // A key retiring under any role takes no new lock, whatever the order.
-        if states.any(|s| s == KeyState::Retiring) {
+        if retiring {
             return Err(LockError::RetiringKey);
+        }
+        if other_boot {
+            return Err(LockError::OtherBoot);
         }
         Ok(())
     }
@@ -288,23 +294,46 @@ impl Envelope {
         permit_callers: &[ReaderSlot],
         no_standby_at_acceptance: bool,
     ) -> Result<(), EnvelopeError> {
+        self.check_with(
+            permit_callers,
+            no_standby_at_acceptance,
+            |_| Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+        )
+    }
+
+    /// [`Self::check_consistency`] with acceptance's checks in their places:
+    /// `signature` for each lock before its core digest, `key` for each lock
+    /// after all are listed, and `readers` once every required reader has one.
+    pub(super) fn check_with<E: From<EnvelopeError>>(
+        &self,
+        permit_callers: &[ReaderSlot],
+        no_standby_at_acceptance: bool,
+        mut signature: impl FnMut(&Signed<ReaderLock>) -> Result<(), E>,
+        mut key: impl FnMut(&ReaderLock) -> Result<(), E>,
+        readers: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let core = self.core.record();
         let want = usize::try_from(core.padded_size)
             .map_err(|_| EnvelopeError::CiphertextLength)?
             + TAG_LEN;
         if self.ciphertext.len() != want {
-            return Err(EnvelopeError::CiphertextLength);
+            return Err(EnvelopeError::CiphertextLength.into());
         }
         if self.locks.len() > MAX_LOCKS {
-            return Err(EnvelopeError::TooManyLocks);
+            return Err(EnvelopeError::TooManyLocks.into());
         }
         let is_part = self.core.record().result_part.is_some_and(|p| p.number > 0);
         if is_part && !self.locks.is_empty() {
-            return Err(EnvelopeError::LocksOnAPart);
+            return Err(EnvelopeError::LocksOnAPart.into());
         }
         let digest = self.core.digest();
-        if self.locks.iter().any(|l| l.record().core_digest != digest) {
-            return Err(EnvelopeError::LockForOtherCore);
+        for l in &self.locks {
+            signature(l)?;
+            if l.record().core_digest != digest {
+                return Err(EnvelopeError::LockForOtherCore.into());
+            }
         }
         strictly_ascending(self.locks.iter().map(|l| l.record().sort_key()))
             .map_err(|_| EnvelopeError::LocksUnordered)?;
@@ -316,17 +345,21 @@ impl Envelope {
                     _ => EnvelopeError::LockForUnlistedReader,
                 })?;
         }
+        for l in &self.locks {
+            key(l.record())?;
+        }
         let covered = |s: &ReaderSlot| {
             self.locks
                 .iter()
                 .any(|l| l.record().principal == s.principal && l.record().role == s.role)
         };
         if !is_part && !core.readers.iter().all(covered) {
-            return Err(EnvelopeError::MissingReaderLock);
+            return Err(EnvelopeError::MissingReaderLock.into());
         }
+        readers()?;
         let commitment: Id = sha256_parts(&[&self.nonce, &self.ciphertext, &self.key_commitment]);
         if commitment != core.body_commitment {
-            return Err(EnvelopeError::CommitmentMismatch);
+            return Err(EnvelopeError::CommitmentMismatch.into());
         }
         Ok(())
     }

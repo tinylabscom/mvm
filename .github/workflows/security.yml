@@ -469,6 +469,15 @@ jobs:
         # Accept only the one padded form and re-encode it exactly.
         run: cargo fuzz run fuzz_mailbox_v3_body -- -max_total_time="$DURATION"
 
+      - name: Fuzz V3 mailbox verification (fuzz_mailbox_v3_verify)
+        working-directory: crates/mvm-contract
+        env:
+          DURATION: ${{ steps.duration.outputs.secs }}
+          RUSTUP_TOOLCHAIN: nightly-2026-06-11
+        # Signatures, certificate chains, directories and envelope acceptance
+        # over bytes an untrusted party chose.
+        run: cargo fuzz run fuzz_mailbox_v3_verify -- -max_total_time="$DURATION"
+
       - name: Fuzz FlowMux session state (fuzz_network_flow_state)
         working-directory: crates/mvm-contract
         env:

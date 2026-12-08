@@ -102,8 +102,9 @@ answered (disposition 9, no reply core digest). The authority returns the commit
 answer to the host component that requested the approval, which verifies the
 device's signature against the roster and the typed request digest against its
 own request and enforces the decision; the supervisor never re-signs a device's
-consent. A core whose sender is the supervisor principal is verified under the
-destination authority's working key and its certificate, not under the directory.
+consent. A supervision-class core whose sender is the supervisor principal is
+verified under the destination authority's working key and its certificate. No
+core from that principal is verified under the directory.
 
 Box-originated approvals are reserved for a later code whose enforcer is inside
 the guest but outside the agent, and no code uses them. The box would send a call
@@ -113,7 +114,10 @@ answer record would carry the call's digest; the authority would reply to the
 box's call with a reply core, signed as the supervisor, whose sealed body holds
 the approval answer; and the box would check the device's signature against the
 roster. If the authority stops between the two commits, recovery completes the
-reply from the committed answer.
+reply from the committed answer. That supervisor-signed reply needs a
+verification rule of its own before this is built: only a supervision-class core
+of the supervisor verifies under the working key, and no core of the supervisor
+verifies under a directory.
 
 An approval's permit deadline is the approval core's expiry, so the plan's approval
 expiry is the time a human has to answer. A hostile relay can drop permits, and
@@ -141,8 +145,13 @@ Versions: a working key's directory versions restart at 1 under each new
 certificate generation, so holders order directory records by (generation,
 version), and a leaked working key can exhaust only its own generation. The
 authority accepts a roster, revocation snapshot or generation only at the next
-version after the one it holds, so a stolen owner or domain key cannot exhaust a
-counter. A holder accepts a roster at one more than the version it holds. A
+version after the one it holds, or the one it holds again, so a stolen owner or
+domain key cannot exhaust a counter. A holder accepts a roster at one more than
+the version it holds. The authority and a holder accept again the roster they
+already hold, the same version and digest, under the owner key it was accepted
+under, and refuse another at that version. The authority still applies the
+current plan's checks to its held roster and fails closed when one no longer
+holds. A
 holder that missed versions, or has none, accepts a roster only when the current
 generation statement, which the authority signs for a nonce the holder chose,
 names that roster's version and digest. A new domain key starts its own snapshot sequence at

@@ -1215,7 +1215,26 @@ fn directory_spec() -> Spec {
         }
         bytes
     };
+    // Eighteen pairs, then a nineteenth appended to the bytes.
+    let nineteen = {
+        let d = Directory {
+            mailbox: id(1),
+            version: 2,
+            entries: (1..=18).map(|n| entry(n, Role::Active)).collect(),
+        };
+        let mut bytes = signed_v("nineteen", d, json!({}), 14).bytes;
+        let end = first + 18 * entry_len;
+        let mut last = bytes[end - entry_len..end].to_vec();
+        last[..32].copy_from_slice(&id(19));
+        bytes.splice(end..end, last);
+        set(&bytes, 49, &[19])
+    };
     let extra = vec![
+        inv(
+            "nineteen principal and role pairs",
+            nineteen,
+            WireError::BadCount,
+        ),
         inv("no entries", set(&b, 49, &[0]), WireError::BadCount),
         inv(
             "two keys for one principal and role, both current",
@@ -3289,6 +3308,9 @@ fn new_lock_cases() -> Vec<NewLockCase> {
         if matches!(role, Role::Keeper | Role::Investigator) {
             l.boot = None;
         }
+        if l.boot.is_some() {
+            l.boot = Some(id(5));
+        }
         l.key_id = key;
         l.signer = signer;
         l
@@ -3319,7 +3341,26 @@ fn new_lock_cases() -> Vec<NewLockCase> {
         (why, l, d, planned(), Some("retiring-key"))
     };
     use KeyState::{Current, Retiring};
+    // Another boot on the first of two entries for one key.
+    let two_boots = {
+        let entry = |role, boot| DirectoryEntry {
+            role,
+            boot,
+            ..directory.entries[0].clone()
+        };
+        let mut d = directory.clone();
+        d.entries = vec![entry(Active, id(40)), entry(Standby, id(5))];
+        let l = to(0xC1, Active, current, Sender);
+        (
+            "another boot under one of two roles",
+            l,
+            d,
+            planned(),
+            Some("other-boot"),
+        )
+    };
     vec![
+        two_boots,
         shared(
             "current first, retiring under the other role",
             Current,
@@ -3334,6 +3375,15 @@ fn new_lock_cases() -> Vec<NewLockCase> {
             "a planned reader with another key",
             to(0xD1, Role::Keeper, id(0x78), Keeper),
             Some("unlisted-key"),
+        ),
+        case(
+            "current key, another boot than the entry's",
+            {
+                let mut l = to(0xC1, Active, current, Sender);
+                l.boot = Some(id(40));
+                l
+            },
+            Some("other-boot"),
         ),
         case(
             "current key, sender",

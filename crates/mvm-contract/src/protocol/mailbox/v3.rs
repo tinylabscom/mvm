@@ -1,8 +1,8 @@
 //! The V3 mailbox record format: one bounded reader and writer, the common
 //! prefix and signature trailer, and every record the design defines.
 //!
-//! The module encodes and decodes bytes and nothing else. It encrypts nothing,
-//! signs nothing, reads no clock and enables no V3 launch, send or receive.
+//! The module encodes and decodes bytes and judges signatures and lock rules.
+//! It encrypts nothing, signs nothing, reads no clock and enables no V3 launch, send or receive.
 
 /// A closed set of wire values: any other value is refused.
 macro_rules! wire_enum {
@@ -29,22 +29,26 @@ macro_rules! wire_enum {
     };
 }
 
+pub mod acceptance;
 pub mod any;
 pub mod approval;
 pub mod authority;
+pub mod chain;
 pub mod channel;
 pub mod core;
 pub mod delivery;
 pub mod envelope;
 pub mod frame;
 pub mod policy;
+pub mod roster;
 pub mod sandbox;
 pub mod state;
 pub mod trust;
+pub mod verify;
 pub mod wire;
 
-/// Whether `next` is exactly one above `previous`. Roster, directory,
-/// revocation-snapshot versions advance this way; a decoder holds no earlier
+/// Whether `next` is exactly one above `previous`. The authority takes a
+/// roster or revocation snapshot only this way; a decoder holds no earlier
 /// record, so the caller that does applies this.
 #[must_use]
 pub fn is_next_version(previous: u64, next: u64) -> bool {

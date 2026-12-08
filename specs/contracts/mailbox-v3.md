@@ -152,7 +152,9 @@ challenge is single use, expires within the host's challenge lifetime, and only
 one is outstanding per slot. A guest never accepts a host time later than the expiry of the working-key certificate
 the time is signed under, so one signed far-future time cannot raise its floor. A guest refuses a working-key certificate below the
 generation in its statement, so a retired key cannot be introduced to a fresh
-boot.
+boot. The lowest generation a verifier accepts does not apply to a repeat of a
+record it already holds durably, except a directory. A working key is certified
+under one generation only.
 
 A supervision-class core from a sandbox supervisor is signed by the destination authority's
 working key, not by an enrolled sender key, and needs no directory entry; this is
@@ -272,8 +274,9 @@ attested enrollment is built and witnessed on real hardware.
   a decoder's.
 - The first version of a roster, directory or revocation snapshot is 1, and the
   first generation of a working key or generation statement is 1; 0 is refused.
-  Each later record advances by exactly one, checked by a caller holding the
-  previous record.
+  The authority accepting a roster, revocation snapshot or generation takes only
+  the next one after the one it holds, or the one it holds again. Holders order
+  directory records by (generation, version) and may skip.
 - A supported-suites list advertises: unknown values in it are kept. Refusing
   unknown suites applies only to the suite in the common prefix.
 - Cross-field rules: result part 0 carries no part-0 digest, and later parts
@@ -481,10 +484,11 @@ encapsulation algorithm (2); encapsulated key (variable); sealed message key
 the record does not change.
 
 A signed record from an authority is accepted only under a certificate that names
-the mailbox of the authority entitled to issue it, and the tenant of the plan. A
+the mailbox of the authority entitled to issue it, and the tenant and authorization domain of the plan. A
 record with a mailbox field (challenge, directory, generation statement) needs a
 certificate naming that mailbox. A receipt, permit or disposition names a core
-digest, and the verifier finds that core in its own journal: the certificate
+digest, and the verifier finds that core in its own journal (a guest, in the
+delivery bundle): the certificate
 names the core's destination mailbox, or for a disposition accompanying a
 forwarded reply, the mailbox of the call the reply answers. A recovery-effective
 record is signed by a working key and chains to a pinned long-term key. Any other certificate is
@@ -498,7 +502,7 @@ key in the directory (or, for a keeper or investigator reader, the plan's key
 for it), on an
 unfinished message. This holds whoever signed the lock, and for the sender's
 own locks at submission: a retiring key gets no new lock, including one the
-directory lists as retiring under any role of that principal. Principal and role must both match, for a permit's caller readers too. Locks are identified by
+directory lists as retiring under any role of that principal. Principal and role must both match, for a permit's caller readers too. A lock to a directory key names that entry's boot, which a promoted standby keeps. Keeper and investigator locks have no boot, and a device has no directory entry, so no acceptance rule compares a device lock's boot. Locks are identified by
 (principal, reader key identifier): a lock is never replaced while its key is in
 the directory, so a promoted standby keeps the lock it was given even though its
 directory role is now active and a new standby is added. Only locks for retired
@@ -515,7 +519,8 @@ retiring key is live. A sender gone for that purpose means no live enrolled key
 for it in the directory, and the message finishes unavailable at once if no keeper
 was named; otherwise it waits for a lock until its expiry. The guest never holds more than two keys per role. A retiring key may sign
 acknowledgements and locks for messages issued before the rotation, and nothing
-else: not cores, receive requests, enrollments or rotation requests. A mailbox names at most 18 (principal, role) pairs, which is what bounds the directory. A new boot ends any lease held by the old boot, so the message is held and the
+else: not cores, receive requests, enrollments or rotation requests. A signing key
+listed as retiring under any role counts as retiring. A mailbox names at most 18 (principal, role) pairs, which is what bounds the directory. A new boot ends any lease held by the old boot, so the message is held and the
 redelivery rules apply, and the new boot's enrollment
 removes any retiring entry of that principal from the old boot, whose keys are
 gone, and the authority removes entries of principals whose enrollment ended.
@@ -551,7 +556,8 @@ a core digest the guest asks for the next message.
 (32); new key-agreement public key (1,216). The counter, journaled by the authority, must exceed the last one seen for that boot,
 so a replayed request is refused; a new valid request replaces the outstanding
 challenge. It is signed by the current enrolled signing key for that boot, not by
-a retiring one, and answered by a challenge for the new keys.
+a retiring one, and answered by a challenge for the new keys. A rotation replaces
+both keys; a request that reuses either one is refused.
 
 **Generation statement:** host identity; tenant; mailbox; nonce; current
 generation (4); roster version (8; 0 when the mailbox has no roster); roster
@@ -559,8 +565,8 @@ digest (32; zero when none); host time (8).
 
 **Revocation snapshot:** authorization domain; version (8); issued (8); expires
 (8); list of revocation IDs (at most 64). It is complete, not a change set. An
-authority refuses a lower version, and permits nothing under a domain whose
-snapshot has expired: messages stay pending with their expiry still running. A domain needing more than 64 live revocations rotates its
+authority takes only the next version after the one it holds, or the one it holds
+again, and permits nothing under a domain whose snapshot has expired: messages stay pending with their expiry still running. A domain needing more than 64 live revocations rotates its
 key.
 
 **Recovery effective:** box identity; recovery digest; started (8); effective
@@ -627,7 +633,8 @@ The authority holding a call is the only place its reply is committed. The
 permit for a call lists the caller's reader slots, taken from the caller's
 directory record, and the reply core must list exactly those readers; a permit
 that allows a reply lists at least one. For a reply the permit's recorded reader
-set, plus the caller's investigator list, replaces the derivation check, and a
+set, which already includes the caller's investigators, replaces the derivation
+check, and a
 lock for a principal that permit named is accepted even when the reply core does
 not list it, so the replier adds locks for any later difference. The caller's authority accepts a
 reply whose readers are entries of its own current directory, or of the directory
