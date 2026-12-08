@@ -242,6 +242,22 @@ impl Commands {
         false
     }
 
+    /// Whether the entry pass may seal the sessions of dead machines, which
+    /// reads the audit chain. Only verbs that never boot are listed, so a verb
+    /// added later costs a launch nothing until it is.
+    pub(super) fn seals_dead_sessions(&self) -> bool {
+        matches!(
+            self,
+            Commands::Machine(a) if matches!(
+                a.action,
+                machine::MachineAction::Stop(_)
+                    | machine::MachineAction::Rm(_)
+                    | machine::MachineAction::Ls(_)
+                    | machine::MachineAction::Inspect(_)
+            )
+        )
+    }
+
     /// Canonical clap-subcommand name for this variant. Used as the
     /// `<verb>` slot in `cmd.<verb>.*` audit events. The values
     /// MUST match the names emitted by `clap::Command::get_name()`

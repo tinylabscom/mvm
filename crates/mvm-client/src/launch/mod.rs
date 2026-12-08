@@ -27,8 +27,8 @@ mod session;
 pub(crate) use request::persisted_spec_from_request;
 mod session_seal;
 pub(crate) use session_seal::{
-    ClosingRecords, TransientEnd, build_audit_emitter, record_session_stop_failure,
-    seal_stopped_session, seal_transient_end,
+    ClosingRecords, TransientEnd, build_audit_emitter, defer_exited_vmm_session,
+    record_session_stop_failure, seal_exited_vmm_session, seal_stopped_session, seal_transient_end,
 };
 pub use session_seal::{record_transient_exit, record_transient_stop_failure};
 pub mod runtime_overlay;
@@ -608,7 +608,7 @@ impl LocalBackend {
     }
 
     /// Refuse destructive follow-up when the existing instance cannot be stopped.
-    fn stop_for_recreate(
+    pub(crate) fn stop_for_recreate(
         &self,
         name: &str,
         lifecycle: &mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
@@ -622,6 +622,14 @@ impl LocalBackend {
             None => self.backend.stop(&id),
         };
         result.map_err(crate::local::backend_err)?;
+        // Sealed and unregistered as any stop is, so no later start takes this
+        // for a machine that exited on its own. The state dir stays.
+        if machine_spec_path(name).exists()
+            && let Ok(plan) = mvm_hostd::audit::plan_persist::read_plan(name)
+        {
+            seal_stopped_session(&plan, name);
+        }
+        crate::local::deregister_from_name_registry(name);
         self.release_stopped_leases(name)
             .map_err(crate::local::backend_err)
     }

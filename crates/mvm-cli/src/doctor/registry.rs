@@ -20,6 +20,7 @@ fn registry_drift_summary(report: &mvm_runtime::vm::reconcile::ConvergeReport) -
 pub(super) fn registry_drift_check() -> Check {
     let report = mvm_runtime::vm::reconcile::converge(&mvm_runtime::vm::reconcile::ConvergeOpts {
         dry_run: true,
+        ..Default::default()
     });
     Check {
         name: "registry drift",

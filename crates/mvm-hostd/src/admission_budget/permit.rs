@@ -880,6 +880,12 @@ fn may_be_live(directory: &Path, name: &str) -> bool {
     }
 }
 
+/// [`may_be_live`] for the machine `name` in this process's mvm home, for a
+/// caller that must not close a session whose guest could still be running.
+pub fn machine_may_be_live(name: &str) -> bool {
+    may_be_live(&mvm_core::config::vm_state_dir(name), name)
+}
+
 /// Remove a retiring hold's legacy record, but only one that is provably its.
 ///
 /// A record that differs or cannot be read may belong to a later machine of the

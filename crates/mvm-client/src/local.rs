@@ -1402,7 +1402,11 @@ impl MvmClient for LocalBackend {
         let vid = VmId(id.0.clone());
         let was_running = matches!(self.backend.status(&vid), Ok(VmStatus::Running));
         if was_running {
-            self.backend.stop(&vid).map_err(backend_err)?;
+            // Released before the start below, which takes it again.
+            {
+                let lifecycle = machine_lifecycle(&id.0).await?;
+                self.stop_for_recreate(&id.0, &lifecycle)?;
+            }
             // Relaunch the persisted definition through the persistent start
             // path — the same admitted boot every lifecycle verb uses.
             return self.start_persistent(&desired.name).await;
