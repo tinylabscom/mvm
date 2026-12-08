@@ -1121,3 +1121,52 @@ fn seal_on_chain(emitter: &AuditEmitter, p: &ExecutionPlan) -> SessionSeal {
         .unwrap()
         .expect("the session is sealed")
 }
+
+/// Seal `long` after `before_rotation` has left some of its entries in a sealed
+/// segment and another session's seal has landed in the live one.
+fn seal_across_a_rotation(
+    before_rotation: impl FnOnce(&AuditEmitter, &ExecutionPlan),
+    after_rotation: impl FnOnce(&AuditEmitter, &ExecutionPlan),
+) {
+    let dir = AuditDir::new();
+    let long = plan("sha256:long-running");
+    before_rotation(&rotating_emitter(dir.path(), 1), &long);
+
+    // Reopening with a one-byte limit rotates once, on the next append.
+    let first = plan("sha256:rotator");
+    rotating_emitter(dir.path(), 1)
+        .emit_admitted(&first, "host:test")
+        .unwrap();
+    let emitter = AuditEmitter::with_dir(key(7), dir.path()).unwrap();
+    after_rotation(&emitter, &long);
+    let other = plan("sha256:other");
+    emitter.emit_admitted(&other, "host:test").unwrap();
+    emitter.seal_session(&other, SealReason::Exited).unwrap();
+    emitter.publish_root(TENANT).unwrap();
+
+    let expected = whole_chain_seal(&emitter, &long);
+    assert_eq!(
+        emitter.seal_session(&long, SealReason::Exited).unwrap(),
+        expected
+    );
+    let report = verify_session(dir.path(), TENANT, &long.plan_id.0, &key(7).verifying_key());
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+}
+
+#[test]
+fn a_session_opened_in_a_sealed_segment_is_sealed_over_all_its_entries() {
+    seal_across_a_rotation(
+        |emitter, p| emitter.emit_admitted(p, "host:test").unwrap(),
+        |emitter, p| emitter.emit_exited(p, 0, "mock").unwrap(),
+    );
+}
+
+/// A session can have entries ahead of `plan.admitted`, so finding the opening
+/// in the live segment does not show that the whole session is there.
+#[test]
+fn an_entry_ahead_of_admission_in_a_sealed_segment_is_sealed_too() {
+    seal_across_a_rotation(
+        |emitter, p| emitter.emit_refused(p, "pre_admission", "test").unwrap(),
+        |emitter, p| emitter.emit_admitted(p, "host:test").unwrap(),
+    );
+}
