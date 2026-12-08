@@ -49,6 +49,21 @@ fn anchored_checkpoint(world: &mut CliWorld, id: String) {
         .expect("anchor the checkpoint in the audit chain");
 }
 
+/// What containment reads to tell a real machine from a typo: a launch the
+/// host-signed chain recorded under that name.
+#[given(expr = "a machine {string} this host has launched")]
+fn launched_machine(world: &mut CliWorld, name: String) {
+    let mut env = TestEnv::new();
+    env.isolate_mvm_home(home(world));
+    let signer = mvm_client::host_keypair::load_or_init().expect("host signing key");
+    let emitter = mvm_client::audit::chain::emitter::AuditEmitter::new(signer.signing)
+        .expect("open audit emitter");
+    let plan = PlanFixture::new().tenant("local").workload(&name).build();
+    emitter
+        .emit_launched(&plan, "hvf")
+        .expect("record the launch in the audit chain");
+}
+
 /// The record's own digest is recomputed to match its edited content, so only
 /// the digest the signed chain recorded at creation can expose the swap.
 #[given(expr = "the checkpoint {string} record is replaced by a self-consistent forgery")]

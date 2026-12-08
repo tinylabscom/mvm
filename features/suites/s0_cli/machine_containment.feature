@@ -14,6 +14,22 @@ Feature: Machine containment and checkpoint lineage
     Then the command exits with code 1
     And the error output contains 'no machine named "ghost" has been launched on this host'
 
+  Scenario: a launched machine is quarantined and later replaced
+    Given an isolated mvm home at its canonical path
+    And a machine "suspect" this host has launched
+    When I run mvmctl in the scratch directory with "machine quarantine suspect --reason suspected-compromise"
+    Then the command exits with code 0
+    And the output contains "quarantined suspect: it will not launch again until replaced"
+    When I run mvmctl in the scratch directory with "policy coordinator --json"
+    Then the command exits with code 0
+    And the output contains '"pid"'
+    When I run mvmctl in the scratch directory with "machine replace suspect"
+    Then the command exits with code 0
+    And the output contains "2"
+    When I run mvmctl in the scratch directory with "trust audit verify"
+    Then the command exits with code 0
+    And the output contains "VERIFIED chain"
+
   Scenario: a checkpoint anchored in the signed audit chain verifies
     Given a checkpoint "ckpt-bdd" anchored in the host audit chain
     When I run mvmctl in the scratch directory with "machine checkpoint verify ckpt-bdd"
