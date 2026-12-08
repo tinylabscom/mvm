@@ -1,6 +1,7 @@
 //! `VmBackend` and workload-role implementations for [`super::WorkloadRunner`].
 
 use super::*;
+use mvm_core::stream_client::ConsoleTail;
 use std::time::Instant;
 
 /// A VM state directory belongs to a booted VM when it holds its console log or
@@ -714,9 +715,8 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
         self.driver.attach(id)?.status()
     }
 
-    fn logs(&self, id: &VmId, _lines: u32, _hypervisor: bool) -> Result<String> {
-        let log = vm_state_dir(&id.0).join("console.log");
-        std::fs::read_to_string(&log).with_context(|| format!("read {}", log.display()))
+    fn logs(&self, id: &VmId, lines: u32, _hypervisor: bool) -> Result<String> {
+        console_tail(&vm_state_dir(&id.0).join("console.log"), lines)
     }
 
     fn list(&self) -> Result<Vec<VmInfo>> {
@@ -770,6 +770,19 @@ impl<D: VmmDriver + 'static, S: NetworkEndpointSpawner + 'static, B: BrokerRegis
     fn egress_substitution_transport(&self) -> EgressSubstitutionTransport {
         EgressSubstitutionTransport::VsockUdsChannel
     }
+}
+
+/// The last `lines` lines of a console capture, redacted the way `mvmctl logs`
+/// redacts it. Guest output need not be UTF-8, so bad bytes are replaced.
+fn console_tail(log: &std::path::Path, lines: u32) -> Result<String> {
+    let read = || format!("read {}", log.display());
+    let mut tail = ConsoleTail::open(log, false);
+    tail.seek_to_last_lines(lines as usize).with_context(read)?;
+    let mut bytes = Vec::new();
+    while let Some(record) = tail.next_record().with_context(read)? {
+        bytes.extend_from_slice(&record.payload);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -833,5 +846,26 @@ mod tests {
         std::fs::write(&not_ext4, b"rootfs").unwrap();
         refuse_rootfs_needing_journal_replay(&not_ext4.display().to_string())
             .expect("a non-ext4 image carries no journal to replay");
+    }
+}
+
+#[cfg(test)]
+mod console_tail_tests {
+    use super::console_tail;
+
+    #[test]
+    fn returns_only_the_requested_lines_redacted_even_when_not_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("console.log");
+        std::fs::write(&log, b"boot\nmail ada@example.com\n\xff done\n").expect("write");
+
+        let two = console_tail(&log, 2).expect("read");
+        assert!(!two.contains("boot"), "{two}");
+        assert!(!two.contains("ada@example.com"), "{two}");
+        assert!(two.starts_with("mail "), "{two}");
+        assert!(two.ends_with("\u{fffd} done\n"), "{two}");
+
+        assert_eq!(console_tail(&log, 0).expect("read"), "");
+        assert!(console_tail(&dir.path().join("absent"), 5).is_err());
     }
 }
