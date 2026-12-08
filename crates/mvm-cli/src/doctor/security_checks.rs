@@ -536,21 +536,6 @@ fn attended_display_check_from(attended: &[String]) -> Check {
     }
 }
 
-pub(super) fn security_default_network_check() -> Check {
-    let path = mvm_core::dev_network::network_path("default");
-    let exists = std::path::Path::new(&path).exists();
-    Check {
-        name: "default dev network",
-        category: "security",
-        ok: true,
-        info: if exists {
-            "configured".to_string()
-        } else {
-            "not configured — run `mvmctl network create default`".to_string()
-        },
-    }
-}
-
 /// Claim 10: *no untrusted workload reaches the network unless
 /// explicitly admitted by policy.* `NetworkPolicy::default()` is
 /// `deny_all()` rather than `unrestricted()`, so the safe posture is

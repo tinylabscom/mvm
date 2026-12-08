@@ -47,7 +47,11 @@ pub enum LocalAuditKind {
     UpdateInstall,
     Uninstall,
     // --- DX features ---
+    /// No `mvmctl` verb emits it; the kind stays so audit chains that carry
+    /// it keep parsing.
     NetworkCreate,
+    /// No `mvmctl` verb emits it; the kind stays so audit chains that carry
+    /// it keep parsing.
     NetworkRemove,
     ImageFetch,
     TemplateBuild,

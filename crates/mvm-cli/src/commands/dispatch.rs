@@ -67,7 +67,6 @@ impl TopLevelCommand for Commands {
             Commands::Storage(a) => storage::run(cli, a, cfg),
             Commands::ShellInit(a) => env::shell_init::run(cli, a, cfg),
             Commands::Ops(a) => ops::group::run(cli, a, cfg),
-            Commands::Network(a) => ops::network::run(cli, a, cfg),
             Commands::Catalog(a) => catalog::run(cli, a, cfg),
             Commands::Cache(a) => ops::cache::run(cli, a, cfg),
             Commands::Pool(a) => pool::run(cli, a, cfg),

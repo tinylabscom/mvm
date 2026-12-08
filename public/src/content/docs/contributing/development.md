@@ -845,11 +845,6 @@ cargo run -- catalog search http     # search by name/tag
 cargo run -- catalog info minimal    # show one entry
 # (`mvmctl image` is a different namespace: pull/ls/inspect/rm of cached OCI images.)
 
-# Named dev networks
-cargo run -- network create isolated # create a named network
-cargo run -- network list            # list all networks
-cargo run -- machine run --flake .  # attach VM to a network
-
 # Interactive console (PTY-over-vsock, no SSH) — `console` lives under `machine`
 cargo run -- machine console myvm            # interactive shell
 cargo run -- machine console myvm --command "uname -a"  # one-shot exec

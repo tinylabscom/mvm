@@ -84,7 +84,7 @@ of top-level daily-driver verbs plus noun groups; operations on a single
 running VM are flattened into `machine`, contributor build-time verbs under `dev`, observability
 under `ops`, install/environment lifecycle under `env`, and provenance &
 verification under `trust`. Domains that already own their own subcommands
-(`image`, `catalog`, `manifest`, `network`, `cache`, `pool`,
+(`image`, `catalog`, `manifest`, `cache`, `pool`,
 `secret`, `bundle`, `deps`, `artifact`, `capture`) stay top-level.
 
 | Group / top-level          | Commands                                                                                                                                                                |
@@ -95,7 +95,7 @@ verification under `trust`. Domains that already own their own subcommands
 | `ops <sub>`                | `metrics`, `config`, `mcp`                                                                                                                                              |
 | `env <sub>`                | `cleanup`, `uninstall`, `update`, `sign` |
 | `trust <sub>`              | `add`/`list`/`remove` (publishers), `instructions`, `attest`, `receipt`, `audit`                                                                                        |
-| Other top-level            | `image`, `catalog`, `manifest`, `network`, `cache`, `pool`, `secret`, `bundle`, `deps`, `artifact`, `capture`, `deploy`, `deployments`, `topology`, `policy`, `backend` |
+| Other top-level            | `image`, `catalog`, `manifest`, `cache`, `pool`, `secret`, `bundle`, `deps`, `artifact`, `capture`, `deploy`, `deployments`, `topology`, `policy`, `backend` |
 
 **Beginner vs. advanced surfaces.** [`mvmctl machine`](#machine-beginner-ux)
 (further down) is the beginner-facing front door — one small command group for
@@ -903,15 +903,6 @@ Account for this retained disk usage. Do not remove a generation merely because
 a PID file is absent or a VM name was reused: remove it only after independently
 establishing that no running, detached, restoring or forked VM can still read
 it. There is no automatic runtime-generation garbage collection.
-
-## Networks
-
-| Command                         | Description                                               |
-| ------------------------------- | --------------------------------------------------------- |
-| `mvmctl network create <name>`  | Create a named dev network with its own bridge and subnet |
-| `mvmctl network list`           | List all dev networks (alias: `ls`)                       |
-| `mvmctl network inspect <name>` | Show details of a named network (JSON)                    |
-| `mvmctl network remove <name>`  | Remove a named network (alias: `rm`)                      |
 
 ## Image Catalog
 

@@ -180,13 +180,6 @@ const DEV_SUB: &[(&str, AuditPosture)] = &[
     ("export-template", AuditPosture::ReadOnly),
 ];
 
-const NETWORK_SUB: &[(&str, AuditPosture)] = &[
-    ("create", AuditPosture::Emits("NetworkCreate")),
-    ("list", AuditPosture::ReadOnly),
-    ("inspect", AuditPosture::ReadOnly),
-    ("remove", AuditPosture::Emits("NetworkRemove")),
-];
-
 const CACHE_SUB: &[(&str, AuditPosture)] = &[
     ("info", AuditPosture::ReadOnly),
     ("status", AuditPosture::ReadOnly),
@@ -758,7 +751,6 @@ const AUDIT_POSTURE: &[(&str, AuditPosture)] = &[
     // Operational surfaces.
     // metrics/config grouped under `ops <sub>`.
     ("ops", AuditPosture::DelegatesToSub(OPS_SUB)),
-    ("network", AuditPosture::DelegatesToSub(NETWORK_SUB)),
     ("cache", AuditPosture::DelegatesToSub(CACHE_SUB)),
     ("pool", AuditPosture::DelegatesToSub(POOL_SUB)),
     // Reconcile-on-entry convergence. The non-dry-run
@@ -897,7 +889,7 @@ fn for_each_posture(
 fn audit_posture_table_has_no_duplicate_subcommand_names_at_any_level() {
     // No duplicate name within a single (sub)group. A duplicate
     // across different parents is fine (e.g. `manifest ls` and
-    // `network list` aren't the same).
+    // `catalog ls` aren't the same).
     fn check(group: &[(&'static str, AuditPosture)], parent_path: &[&str]) {
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (name, _) in group {
@@ -949,8 +941,6 @@ fn audit_posture_emits_entries_reference_known_audit_kinds() {
         "CheckpointCreated",
         "CheckpointForked",
         "CheckpointRestored",
-        "NetworkCreate",
-        "NetworkRemove",
         "PackBuild",
         "PackCacheChange",
         "PoolWarm",
