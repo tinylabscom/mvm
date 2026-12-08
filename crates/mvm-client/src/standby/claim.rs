@@ -770,6 +770,7 @@ mod tests {
         let kernel = fixture._home.path().join("vmlinux");
         std::fs::write(&kernel, b"kernel").expect("kernel");
         let base = mvm_core::vm_backend::VmStartConfig {
+            name: "transient-request".into(),
             warm_pool_size: 1,
             kernel_path: Some(kernel.display().to_string()),
             cpus: u32::from(fixture.handle.vcpus),
@@ -802,6 +803,35 @@ mod tests {
         };
         assert!(reserve(&base, true).is_none(), "host volumes");
         assert!(reserve(&disabled, false).is_none(), "standbys disabled");
+        for (why, gpu, gpu_device) in [
+            ("GPU opt-in", true, None),
+            ("ordinal without opt-in", false, Some(0)),
+            ("GPU and ordinal", true, Some(2)),
+        ] {
+            let mut config = base.clone();
+            config.gpu = gpu;
+            config.gpu_device = gpu_device;
+            let original_name = config.name.clone();
+            assert!(
+                crate::standby::reserve_preloaded_for_launch(&fixture.backend, &mut config, false)
+                    .expect("reserve")
+                    .is_none(),
+                "{why} must not reserve a paused child"
+            );
+            assert_eq!(
+                config.name, original_name,
+                "{why} must not rename the launch"
+            );
+            assert_eq!(
+                fixture
+                    .pool
+                    .load(&matching.id)
+                    .expect("standby record")
+                    .state,
+                matching.state,
+                "{why} must leave the standby available"
+            );
+        }
         assert!(
             crate::standby::preload_known_unservable(&base, Some(250)),
             "a host default CPU share"
@@ -815,6 +845,7 @@ mod tests {
             config.name, "selected-parent-child",
             "named after the child"
         );
+        assert_ne!(config.name, base.name, "reservation must rename the launch");
         drop(reserved);
         let _ = process.kill();
         let _ = process.wait();

@@ -1160,10 +1160,15 @@ fn resolve_launch_with_admit(
     );
     // Before admission, so the signed plan names the VM that will run.
     let host_volumes = !shape.dir_shares.is_empty() || !shape.disk_volumes.is_empty();
-    let preloaded = (admit.is_some() && shape.name.is_none())
-        .then(|| reserve_preloaded_for_launch(&backend, &mut start_config, host_volumes))
-        .transpose()?
-        .flatten();
+    let preloaded = (admit.is_some()
+        && crate::commands::pool::preload_claim_eligible(
+            &start_config,
+            shape.name.is_some(),
+            backend.late_volume_slots(),
+        ))
+    .then(|| reserve_preloaded_for_launch(&backend, &mut start_config, host_volumes))
+    .transpose()?
+    .flatten();
     vm_name.clone_from(&start_config.name);
     let mut template_acceleration = boot.template_acceleration;
     let mut host_budget = None;
