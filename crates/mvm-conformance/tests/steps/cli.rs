@@ -135,6 +135,16 @@ fn run_mvmctl_in_isolated_home(world: &mut CliWorld, args: String) {
     world.last_run = Some(output);
 }
 
+/// For scenarios that start the policy coordinator: `policy coordinator`
+/// derives its socket from the canonical home, and macOS temp dirs are not.
+#[given(expr = "an isolated mvm home at its canonical path")]
+fn canonical_mvm_home(world: &mut CliWorld) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir");
+    world.isolated_home = Some(tempfile::tempdir_in(root).expect("create isolated MVM_HOME"));
+}
+
 #[given(expr = "an isolated mvm home")]
 fn isolated_mvm_home(world: &mut CliWorld) {
     world.isolated_home = Some(tempfile::tempdir().expect("create isolated MVM_HOME"));

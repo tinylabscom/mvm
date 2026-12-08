@@ -659,7 +659,9 @@ impl CliWorld {
     /// started it; a scenario that fails before its own `machine stop` would
     /// otherwise leave it running after the home is deleted.
     pub fn reap_scenario_processes(&self) -> mvm_conformance::vmm_reaper::ReapReport {
-        mvm_conformance::vmm_reaper::reap_homes(&self.scenario_homes())
+        let homes = self.scenario_homes();
+        homes.iter().for_each(|home| stop_policy_coordinator(home));
+        mvm_conformance::vmm_reaper::reap_homes(&homes)
     }
 
     /// The `Output` of the most recent CLI invocation, or a failed
@@ -686,5 +688,19 @@ impl CliWorld {
         self.kernel_advisory
             .as_ref()
             .expect("no advisory recorded yet — a prior `When` step must assess freshness")
+    }
+}
+
+/// The coordinator takes its home on stdin, so the reaper's command-line match
+/// cannot see it. Ask its socket instead: the pid it answers with is checked
+/// against the kernel's peer identity.
+fn stop_policy_coordinator(home: &std::path::Path) {
+    let Ok(home) = home.canonicalize() else {
+        return;
+    };
+    if let Ok(observed) = mvm_hostd::policy_generation::managed::process_status(&home) {
+        let _ = mvm_core::env_hygiene::helper_command("kill")
+            .arg(observed.pid.to_string())
+            .status();
     }
 }

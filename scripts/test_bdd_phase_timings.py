@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 COMMANDS = [
     ["cargo", "build", "--bin", "mvmctl", "--features", "user"],
+    ["cargo.sh", "build", "-p", "mvm-hostd", "--bin", "mvm-policy-coordinator"],
     ["cargo.sh", "build", "-p", "xtask"],
     ["cargo.sh", "build", "-p", "mvm-sdk", "--features", "schema",
      "--bin", "emit_workload_schema", "--bin", "emit_runtime_schema"],
@@ -31,7 +32,7 @@ COMMANDS = [
 ]
 PHASES = ["mvmctl-build", "schema-emitters", "typescript-preparation",
           "conformance-compile-and-run"]
-COMMAND_PHASES = [PHASES[0]] + [PHASES[1]] * 6 + [PHASES[2]] * 2 + [PHASES[3]]
+COMMAND_PHASES = [PHASES[0]] * 2 + [PHASES[1]] * 6 + [PHASES[2]] * 2 + [PHASES[3]]
 
 
 class BddPhaseTimings(unittest.TestCase):

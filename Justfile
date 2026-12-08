@@ -236,6 +236,8 @@ test *ARGS:
         trap bdd_phase_summary EXIT
         e2e_phase mvmctl-build
         cargo build --bin mvmctl --features user
+        # Containment scenarios spawn it; unbuilt, `mvmctl` has nothing to start.
+        ./scripts/cargo.sh build -p mvm-hostd --bin mvm-policy-coordinator
         e2e_phase schema-emitters
         ./scripts/cargo.sh build -p xtask
         # The schema emitters `check-stubs` runs, built here rather than through
