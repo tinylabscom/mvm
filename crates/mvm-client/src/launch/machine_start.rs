@@ -243,6 +243,27 @@ pub fn start_machine_spec(
     start_machine_spec_in_lifecycle(spec, host, params, &lifecycle)
 }
 
+/// A start empties the state dir. One still registered with its admitted plan
+/// ran and was never stopped, so that plan is all its session can be sealed
+/// from.
+pub(super) fn refuse_over_unsealed_session(name: &str) -> Result<()> {
+    let plan = mvm_hostd::audit::plan_persist::plan_path(name)?;
+    let registry = mvm_runtime::vm::name_registry::VmNameRegistry::load(
+        &mvm_runtime::vm::name_registry::registry_path(),
+    )?;
+    anyhow::ensure!(
+        !plan.exists()
+            || registry.lookup(name).is_none_or(|record| record.paused)
+            || mvm_vmm::host::process_liveness::state_dir_has_live_process(
+                &mvm_core::config::vm_state_dir(name)
+            ),
+        "machine {name:?} exited without a stop and its session is not sealed yet; run \
+         `mvmctl reconcile` to seal it (or `mvmctl machine stop {name}` to clear it), then \
+         start it again"
+    );
+    Ok(())
+}
+
 /// Start under the same transition that checked and stopped a predecessor.
 pub fn start_machine_spec_in_lifecycle(
     spec: &mp::MachineSpec,
@@ -300,6 +321,7 @@ pub fn start_machine_spec_in_lifecycle(
             crate::image_cache::prepared::revalidate(selection, params.hypervisor, &spec.profile)
         })
         .transpose()?;
+    refuse_over_unsealed_session(&spec.name)?;
     anyhow::ensure!(
         lifecycle.reap_unowned_state()?,
         "machine {:?} still owns its runtime state",

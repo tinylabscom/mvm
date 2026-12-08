@@ -1187,6 +1187,42 @@ impl crate::audit::emitter::AuditEmitter {
         Ok(seal)
     }
 
+    /// The session's most recent seal, whether or not entries followed it.
+    ///
+    /// Reads only the live segment when that is conclusive: it holds a seal of
+    /// this session, or the chain never rotated. Otherwise every segment is
+    /// read from genesis: a session may have entries ahead of its admission,
+    /// so nothing in the live segment shows that no seal lies further back.
+    pub fn latest_seal(&self, plan: &ExecutionPlan) -> Result<Option<SessionSeal>> {
+        let (tenant, plan_id) = (&plan.tenant.0, &plan.plan_id.0);
+        let latest = |leaves: &[Leaf<'_>]| {
+            leaves
+                .iter()
+                .rev()
+                .filter(|leaf| is_seal(leaf))
+                .find_map(|leaf| SessionSeal::from_labels(&leaf.entry.labels).ok())
+        };
+        if let Some(chain) =
+            crate::audit::merkle::CachedChain::load(self.audit_dir(), tenant, &self.verifying_key())
+        {
+            let lines = chain.active_lines();
+            if let Some(first_seq) = chain.tree_size().checked_sub(lines.len() as u64) {
+                let leaves = leaves_for_plan(&ChainTail { lines, first_seq }, plan_id)?;
+                let seal = latest(&leaves);
+                if seal.is_some() || !chain.has_sealed_segments() {
+                    return Ok(seal);
+                }
+            }
+        }
+        let lines =
+            crate::audit::merkle::read_leaves(self.audit_dir(), tenant, &self.verifying_key())
+                .context("reading the verified chain to find the session's seal")?;
+        Ok(latest(&leaves_for_plan(
+            &ChainTail::whole(&lines),
+            plan_id,
+        )?))
+    }
+
     /// The seal over the verified chain, walked across every segment.
     fn decide_seal_from_genesis(
         &self,

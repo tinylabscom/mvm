@@ -1011,7 +1011,11 @@ fn maybe_converge_on_entry(command: &Commands) {
     if std::env::var("MVM_SKIP_RECONCILE").as_deref() == Ok("1") {
         return;
     }
-    let _ = mvm_client::reconcile::converge(false);
+    let _ = if command.seals_dead_sessions() {
+        mvm_client::reconcile::converge(false)
+    } else {
+        mvm_client::reconcile::converge_before_launch()
+    };
 }
 
 #[cfg(test)]

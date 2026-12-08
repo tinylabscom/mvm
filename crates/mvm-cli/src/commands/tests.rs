@@ -5874,6 +5874,32 @@ fn test_session_attach_resume_parses() {
 
 // -------- reconcile-on-entry gate --------
 
+#[test]
+fn only_verbs_that_never_boot_seal_dead_sessions_on_entry() {
+    let seals = |argv: &[&str]| {
+        Cli::try_parse_from(argv)
+            .unwrap()
+            .command
+            .seals_dead_sessions()
+    };
+    for argv in [
+        ["mvmctl", "machine", "stop", "web"].as_slice(),
+        ["mvmctl", "machine", "rm", "web"].as_slice(),
+        ["mvmctl", "machine", "ls"].as_slice(),
+        ["mvmctl", "machine", "inspect", "web"].as_slice(),
+    ] {
+        assert!(seals(argv), "{argv:?}");
+    }
+    for argv in [
+        ["mvmctl", "machine", "start", "web"].as_slice(),
+        ["mvmctl", "machine", "restart", "web"].as_slice(),
+        ["mvmctl", "machine", "run", "--name", "web", "alpine"].as_slice(),
+        ["mvmctl", "run", "-d", "alpine"].as_slice(),
+    ] {
+        assert!(!seals(argv), "{argv:?}");
+    }
+}
+
 fn touches(argv: &[&str]) -> bool {
     Cli::try_parse_from(argv)
         .unwrap()

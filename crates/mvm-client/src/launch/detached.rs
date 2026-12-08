@@ -182,6 +182,14 @@ pub struct DetachedBoot<'a> {
     pub secret_refs: Option<&'a [MachineSecretRef]>,
 }
 
+/// Whether the registry records `name` as paused.
+fn is_paused(name: &str) -> Result<bool> {
+    let registry = mvm_runtime::vm::name_registry::VmNameRegistry::load(
+        &mvm_runtime::vm::name_registry::registry_path(),
+    )?;
+    Ok(registry.lookup(name).is_some_and(|record| record.paused))
+}
+
 /// Persist `run.spec` as `run.action` says, record its secret references, and
 /// boot it with `boot` unless it is already running. Returns whether this call
 /// booted it.
@@ -205,7 +213,16 @@ pub fn persist_and_boot(
         SpecReconcile::Create => mp::save_machine_spec(spec, false)?,
         SpecReconcile::Recreate { changed } => {
             tracing::info!(machine = name, %changed, "recreating a machine whose config changed");
-            stop_running_machine_in_lifecycle(name, lifecycle)?;
+            // A stop seals the session. Only a machine confirmed gone is left
+            // alone, for the start to refuse over its state; a paused one is
+            // not dead. Asked of the process, not the default backend, which
+            // does not see another backend's machine.
+            if mvm_hostd::admission_budget::machine_may_be_live(name)
+                || machine_is_running(name)
+                || is_paused(name)?
+            {
+                stop_running_machine_in_lifecycle(name, lifecycle)?;
+            }
             mp::overwrite_machine_spec(spec)?;
         }
     }

@@ -215,6 +215,27 @@ reaped for idling, or ends after its one ephemeral call, the host stops its VM
 and seals the session with reason `stopped`, as `machine stop` does. The same
 rule applies: a VM that could not be stopped leaves the session `UNSEALED`.
 
+A persistent machine whose VMM exits with no stop is sealed by `mvmctl
+reconcile`, or by the next `mvmctl machine stop`, `rm`, `ls` (without `--all`)
+or `inspect`. If the workload had reported its exit code, the host records
+`plan.exited` and seals with reason `exited`. Otherwise it records
+`plan.failed` with `error_class` `vmm-exited-outside-stop` and seals with
+reason `failed`. A session already sealed keeps its reason.
+
+Commands that may boot a machine do not read or write the audit chain for a
+dead one, though admitting the new boot writes the chain as every boot does.
+Starting, restarting or recreating a dead machine under its own name, from the
+CLI or the library, is refused until its session is sealed.
+
+A library `stop` or `remove` of a dead machine that no sealing command has seen
+seals its session as `stopped`. Otherwise, until a sealing command runs, for
+example on a host driven only through an SDK or with `MVM_SKIP_RECONCILE=1`, the
+session stays `UNSEALED`. It also stays `UNSEALED`, with the machine's state
+kept for the next pass, when the process cannot be confirmed gone, the admitted
+plan is missing or unreadable, or the seal cannot be written. Reconcile does not
+seal a transient run, or a machine whose registry record or state directory is
+already gone.
+
 ### A session that ends without a seal
 
 For each session end the host observes, it writes a seal or records why the

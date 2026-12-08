@@ -27,7 +27,7 @@ use mvm_contract::grants::{CpuGrant, Grants};
 use mvm_vmm::host::process_liveness::state_dir_has_live_process;
 
 mod permit;
-pub use permit::{HostBudgetPermit, HostBudgetRelease};
+pub use permit::{HostBudgetPermit, HostBudgetRelease, machine_may_be_live};
 pub(crate) use permit::{acquire_lock, read_private};
 
 /// File name of the per-VM charge record, written into the VM's state dir at

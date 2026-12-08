@@ -243,6 +243,114 @@ pub(crate) fn seal_stopped_session(plan: &mvm_core::plan::ExecutionPlan, machine
     }
 }
 
+/// Beside a state that stays unsealed: the reason already on the record.
+const RECORDED_MARKER: &str = "unsealed-end";
+
+/// Close the session of a persistent machine whose VMM exited with no stop to
+/// seal it. Reconcile calls this before it removes the state dir that holds the
+/// admitted plan and the output capture, and removes it only on `true`.
+/// Transient runs are left to the paths that report their exit.
+pub(crate) fn seal_exited_vmm_session(machine: &str) -> bool {
+    if !mvm_core::config::machine_spec_path(machine).exists() {
+        return true;
+    }
+    let state_dir = vm_state_dir(machine);
+    // Once for each reason, so that a retry adds nothing to the record.
+    let unsealed =
+        |chain: Option<(&AuditEmitter, &ExecutionPlan)>, reason: UnsealedReason, error: String| {
+            let marker = state_dir.join(RECORDED_MARKER);
+            if !std::fs::read_to_string(&marker).is_ok_and(|seen| seen == reason.tag()) {
+                record_unsealed_end(chain, UnsealedEnd::new(machine, reason).error(error));
+                if let Err(e) = std::fs::write(&marker, reason.tag()) {
+                    tracing::warn!(error = %e, machine, "could not note the recorded unsealed end");
+                }
+            }
+            false
+        };
+    let plan = match mvm_hostd::audit::plan_persist::read_plan(machine) {
+        Ok(plan) => plan,
+        Err(e) => return unsealed(None, UnsealedReason::NoVerifiedPlan, format!("{e:#}")),
+    };
+    let Some(emitter) = build_audit_emitter() else {
+        return unsealed(
+            None,
+            UnsealedReason::SealFailed,
+            format!("no host audit emitter for plan {}", plan.plan_id.0),
+        );
+    };
+    let chain = Some((&emitter, &plan));
+    if mvm_hostd::admission_budget::machine_may_be_live(machine) {
+        return unsealed(
+            chain,
+            UnsealedReason::StopFailed,
+            "the VMM could not be confirmed gone".to_string(),
+        );
+    }
+    match close_exited_session(&emitter, &plan, machine) {
+        Ok(()) => true,
+        Err(e) => unsealed(chain, UnsealedReason::SealFailed, format!("{e:#}")),
+    }
+}
+
+/// The output transcript, then why the session ended, then the seal. A session
+/// already sealed keeps the reason it was sealed with.
+fn close_exited_session(
+    emitter: &AuditEmitter,
+    plan: &ExecutionPlan,
+    machine: &str,
+) -> anyhow::Result<()> {
+    use mvm_hostd::audit::session::SealReason;
+
+    let publish = || {
+        if let Err(e) = emitter.publish_root(&plan.tenant.0) {
+            tracing::warn!(error = %format!("{e:#}"), "could not publish an audit root after the seal");
+        }
+    };
+    // Looked up before the capture is released: releasing appends to the session.
+    let sealed = emitter.latest_seal(plan)?;
+    // Before the seal, so the seal covers the transcript's anchor.
+    mvm_hostd::stream::StreamPlane::new().release(machine);
+    if let Some(prior) = sealed {
+        emitter.seal_session(plan, prior.reason)?;
+        publish();
+        return Ok(());
+    }
+    let state_dir = vm_state_dir(machine);
+    // A workload that reported its exit did not fail.
+    let exit_code = mvm_core::exit_capture::read_captured(&state_dir);
+    emitter.batched(|| {
+        let reason = if exit_code.is_some() {
+            let mut usage = mvm_core::usage_capture::read_captured(&state_dir);
+            usage.host_state_bytes = mvm_core::usage_capture::host_state_bytes(&state_dir);
+            emitter.emit_exit_record(
+                plan,
+                ExitRecord {
+                    exit_code,
+                    backend: &plan.runtime_profile.0,
+                    usage,
+                },
+            )?;
+            SealReason::Exited
+        } else {
+            emitter.emit_failed(
+                plan,
+                "vmm-exited-outside-stop",
+                "the VMM exited outside a stop",
+            )?;
+            SealReason::Failed
+        };
+        emitter.seal_session(plan, reason)?;
+        publish();
+        Ok(())
+    })
+}
+
+/// [`seal_exited_vmm_session`] for a pass ahead of a launch, which never reads
+/// or writes the chain: a persistent machine's state waits for a later pass.
+pub(crate) fn defer_exited_vmm_session(machine: &str) -> bool {
+    !mvm_core::config::machine_spec_path(machine).exists()
+}
+
 /// Record that a session's VM could not be stopped, so it was not sealed:
 /// chain-signed under `plan` when there is one, locally otherwise.
 pub(crate) fn record_session_stop_failure(

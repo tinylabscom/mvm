@@ -38,6 +38,11 @@ pub struct ConvergeOpts {
     /// Classify and report drift but perform no teardown, reap, or
     /// deregister — the on-disk registry and state dirs are left untouched.
     pub dry_run: bool,
+    /// Called with a dead-process record's machine name while its runtime
+    /// state is still on disk and its lifecycle lock is held, so a caller
+    /// above this crate can close what the dead VMM left open. `false` keeps
+    /// the state and the record for a later pass.
+    pub on_vmm_gone: Option<fn(&str) -> bool>,
 }
 
 /// One unit of drift between the registry and on-disk runtime reality.
@@ -97,8 +102,11 @@ pub trait RuntimeView {
 
 /// The mutating side of convergence, injected so [`sweep`] stays testable.
 pub trait ReconcileActions {
-    /// Tear down a dead-process record's leftover runtime state.
-    fn tear_down(&self, name: &str, reg: &VmRegistration) -> Result<(), String>;
+    /// Tear down a dead-process record's leftover runtime state. An `Err`
+    /// keeps the record for a later pass. `Ok(false)`
+    /// when a lifecycle operation on the machine owns it, or its process came
+    /// up since it was classified.
+    fn tear_down(&self, name: &str, reg: &VmRegistration) -> Result<bool, String>;
     /// Reap an orphan state dir (basename) that has no record. `Ok(false)`
     /// when it turned out not to be an orphan: a lifecycle operation on the
     /// machine (a restore filling the directory before its supervisor is up)
@@ -235,10 +243,11 @@ pub fn sweep(
                 }
                 let reg = registry.vms[&name].clone();
                 match actions.tear_down(&name, &reg) {
-                    Ok(()) => {
+                    Ok(true) => {
                         to_deregister.push(name.clone());
                         report.dead_process_reaped.push(name);
                     }
+                    Ok(false) => report.live.push(name),
                     Err(e) => report.errors.push(format!("tear down {name}: {e}")),
                 }
             }
@@ -656,6 +665,7 @@ pub struct FsReconcileActions {
     /// The standby pool a preloaded child's marker is checked against. `None`
     /// keeps every live preloaded child.
     standby_pool: Option<PathBuf>,
+    on_vmm_gone: Option<fn(&str) -> bool>,
 }
 
 impl FsReconcileActions {
@@ -672,6 +682,7 @@ impl FsReconcileActions {
             stop_vmm: stop_firecracker_in,
             stop_fork: stop_fork_child_in,
             standby_pool: None,
+            on_vmm_gone: None,
         }
     }
 
@@ -712,8 +723,25 @@ impl FsReconcileActions {
 }
 
 impl ReconcileActions for FsReconcileActions {
-    fn tear_down(&self, _name: &str, reg: &VmRegistration) -> Result<(), String> {
-        remove_runtime_dirs(Path::new(&reg.vm_dir))
+    fn tear_down(&self, name: &str, reg: &VmRegistration) -> Result<bool, String> {
+        // A start or stop in progress owns the machine and records its own end.
+        let Some(_lifecycle) =
+            crate::vm::instance_snapshot::try_lock_resume_in(&self.instances_root.join(name))
+                .map_err(|e| format!("{e:#}"))?
+        else {
+            return Ok(false);
+        };
+        let state_dir = Path::new(&reg.vm_dir);
+        if state_dir_has_live_process(state_dir) {
+            return Ok(false);
+        }
+        if let Some(on_vmm_gone) = self.on_vmm_gone
+            && !served_by_an_unnamed_vmm(state_dir)
+            && !on_vmm_gone(name)
+        {
+            return Err("its session is not sealed; state kept for a later pass".to_string());
+        }
+        remove_runtime_dirs(state_dir).map(|()| true)
     }
     fn reap_orphan(&self, dir: &str) -> Result<bool, String> {
         let state_dir = self.vms_root.join(dir);
@@ -822,9 +850,10 @@ pub fn converge_at(
     };
 
     let view = FsRuntimeView::new(vms_root).with_standby_pool(pool_root);
-    let actions = FsReconcileActions::new(vms_root)
+    let mut actions = FsReconcileActions::new(vms_root)
         .with_registry(registry_path)
         .with_standby_pool(pool_root);
+    actions.on_vmm_gone = opts.on_vmm_gone;
     let mut report = sweep(&mut registry, &view, &actions, opts);
 
     let registry_changed =
@@ -1185,13 +1214,13 @@ mod tests {
     }
 
     impl ReconcileActions for FakeWorld {
-        fn tear_down(&self, _name: &str, reg: &VmRegistration) -> Result<(), String> {
+        fn tear_down(&self, _name: &str, reg: &VmRegistration) -> Result<bool, String> {
             if self.fail_teardown.contains(&reg.vm_dir) {
                 return Err("backend down".to_string());
             }
             self.present.borrow_mut().remove(&reg.vm_dir);
             self.torn_down.borrow_mut().push(reg.vm_dir.clone());
-            Ok(())
+            Ok(true)
         }
         fn reap_orphan(&self, dir: &str) -> Result<bool, String> {
             self.on_disk.borrow_mut().remove(dir);
@@ -1261,7 +1290,15 @@ mod tests {
             unadmitted: RefCell::new(["vm1".to_string()].into()),
             ..Default::default()
         };
-        let report = sweep(&mut reg, &world, &world, &ConvergeOpts { dry_run: true });
+        let report = sweep(
+            &mut reg,
+            &world,
+            &world,
+            &ConvergeOpts {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(report.unadmitted_resume_stopped, vec!["vm1".to_string()]);
         assert!(world.stopped.borrow().is_empty());
     }
@@ -1433,7 +1470,10 @@ mod tests {
             on_disk: RefCell::new(["orphan".to_string()].into()),
             ..Default::default()
         };
-        let opts = ConvergeOpts { dry_run: true };
+        let opts = ConvergeOpts {
+            dry_run: true,
+            ..Default::default()
+        };
         let report = sweep(&mut reg, &world, &world, &opts);
         assert_eq!(report.dead_process_reaped, vec!["dead".to_string()]);
         assert_eq!(report.stale_record_dropped, vec!["gone".to_string()]);
@@ -1637,7 +1677,7 @@ mod tests {
         let socket_left = socket_dir.exists();
         let _ = std::fs::remove_dir_all(&socket_dir);
 
-        assert_eq!(torn_down, Ok(()));
+        assert_eq!(torn_down, Ok(true));
         assert!(!Path::new(&dir).exists());
         assert!(!socket_left, "{} was left behind", socket_dir.display());
     }
@@ -2213,7 +2253,10 @@ mod tests {
         let again = instances.join("again");
         let staged = again.join(format!(".restore-{}-x", i32::MAX));
         std::fs::create_dir_all(&staged).unwrap();
-        converge(&ConvergeOpts { dry_run: true });
+        converge(&ConvergeOpts {
+            dry_run: true,
+            ..Default::default()
+        });
         assert!(staged.exists());
     }
 
@@ -2303,7 +2346,10 @@ mod tests {
             &registry_path,
             &vms_root,
             &tmp.path().join("pool"),
-            &ConvergeOpts { dry_run: true },
+            &ConvergeOpts {
+                dry_run: true,
+                ..Default::default()
+            },
         );
         assert_eq!(report.dead_process_reaped, vec!["dead".to_string()]);
         // Disk + registry untouched.

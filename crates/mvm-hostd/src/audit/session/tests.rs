@@ -874,6 +874,27 @@ fn sealing_twice_with_nothing_new_writes_one_seal() {
     assert_eq!(chain.verify(&p.plan_id.0).verdict, Verdict::Verified);
 }
 
+/// A session can have entries ahead of `plan.admitted`, so its opening being in
+/// the live segment does not show that no seal of it lies further back.
+#[test]
+fn the_latest_seal_is_found_behind_a_later_admission_in_a_sealed_segment() {
+    let dir = AuditDir::new();
+    let p = plan("sha256:admitted-late");
+    let emitter = rotating_emitter(dir.path(), 1);
+    emitter.emit_refused(&p, "pre_admission", "test").unwrap();
+    let seal = emitter.seal_session(&p, SealReason::Failed).unwrap();
+    drop(emitter);
+    // Reopening with a one-byte limit rotates once, on the next append.
+    rotating_emitter(dir.path(), 1)
+        .emit_admitted(&plan("sha256:rotator"), "host:test")
+        .unwrap();
+    let emitter = AuditEmitter::with_dir(key(7), dir.path()).unwrap();
+    emitter.emit_admitted(&p, "host:test").unwrap();
+    emitter.publish_root(TENANT).unwrap();
+
+    assert_eq!(emitter.latest_seal(&p).unwrap(), Some(seal));
+}
+
 /// An emitter whose chain rotates every `bytes`, so a test decides when the
 /// chain splits.
 fn rotating_emitter(dir: &std::path::Path, bytes: u64) -> AuditEmitter {

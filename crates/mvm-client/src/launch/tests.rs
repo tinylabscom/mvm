@@ -482,6 +482,444 @@ async fn a_transient_command_exit_is_sealed_from_its_admitted_plan() {
     );
 }
 
+/// A persistent machine whose VMM has died: its marker names no process.
+async fn persistent_with_dead_vmm(home: &Isolated, name: &str) -> String {
+    let outcome = mock_client()
+        .launch(
+            persistent_request(&home.rootfs(), name)
+                .build()
+                .expect("request"),
+        )
+        .await
+        .expect("launch");
+    let marker = vm_state_dir(name).join("fc.pid");
+    std::fs::write(marker, i32::MAX.to_string()).expect("write marker");
+    outcome.plan_id
+}
+
+#[tokio::test]
+async fn a_vmm_that_died_outside_a_stop_has_its_session_sealed_once_by_reconcile() {
+    use mvm_runtime::workload_runner::{ConsoleCapture, ConsoleStreamer as _};
+
+    let home = Isolated::new();
+    let plan_id = persistent_with_dead_vmm(&home, "p-died").await;
+    // Output captured by a process that is gone, so nothing has sealed it.
+    let console = vm_state_dir("p-died").join("console.log");
+    std::fs::write(&console, b"").expect("console");
+    let plane = mvm_hostd::stream::StreamPlane::new();
+    plane.start(&ConsoleCapture {
+        vm_name: "p-died",
+        supervisor_owned: false,
+        console_log: &console,
+        display_socket: None,
+        redaction: &Default::default(),
+        retention: mvm_core::plan::StreamRetention::Persist,
+    });
+    std::fs::write(&console, b"last words\n").expect("console output");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(plane);
+
+    let report = crate::reconcile::converge(false);
+    assert_eq!(report.dead_process_reaped, ["p-died"], "{report:?}");
+    assert!(crate::reconcile::converge(false).is_clean());
+    mock_client()
+        .stop_machine(&MachineId("p-died".to_string()))
+        .await
+        .expect("stop after the fact");
+
+    let audit = home.audit_text();
+    assert_eq!(audit.matches("session.sealed").count(), 1, "{audit}");
+    assert!(audit.contains("vmm-exited-outside-stop"), "{audit}");
+    let transcript = audit.find("gateway.transcript_sealed").expect("transcript");
+    assert!(
+        transcript < audit.find("session.sealed").expect("seal"),
+        "the seal covers the transcript: {audit}"
+    );
+    let signer = mvm_hostd::audit::host_keypair::load_or_init().expect("host signer");
+    let verified = mvm_hostd::audit::session::verify_session(
+        &mvm_core::config::mvm_audit_dir(),
+        "local",
+        &plan_id,
+        &signer.verifying,
+    );
+    assert_eq!(
+        verified.verdict,
+        mvm_hostd::audit::session::Verdict::Verified,
+        "{verified:?}"
+    );
+}
+
+/// Seal `machine`'s persisted session as a stop does, leaving its state behind.
+fn seal_as_stopped(machine: &str) {
+    let plan = mvm_hostd::audit::plan_persist::read_plan(machine).expect("plan");
+    crate::launch::seal_stopped_session(&plan, machine);
+}
+
+#[tokio::test]
+async fn reconcile_reseals_an_already_sealed_session_with_its_own_reason() {
+    use mvm_runtime::workload_runner::{ConsoleCapture, ConsoleStreamer as _};
+
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-sealed").await;
+    let console = vm_state_dir("p-sealed").join("console.log");
+    std::fs::write(&console, b"").expect("console");
+    let plane = mvm_hostd::stream::StreamPlane::new();
+    plane.start(&ConsoleCapture {
+        vm_name: "p-sealed",
+        supervisor_owned: false,
+        console_log: &console,
+        display_socket: None,
+        redaction: &Default::default(),
+        retention: mvm_core::plan::StreamRetention::Persist,
+    });
+    std::fs::write(&console, b"last words\n").expect("console output");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(plane);
+    seal_as_stopped("p-sealed");
+
+    crate::reconcile::converge(false);
+
+    let audit = home.audit_text();
+    assert!(audit.contains("gateway.transcript_sealed"), "{audit}");
+    assert!(!audit.contains("plan.failed"), "{audit}");
+    let seals: Vec<&str> = audit
+        .lines()
+        .filter(|line| line.contains(r#""event":"session.sealed""#))
+        .collect();
+    assert!(
+        seals
+            .iter()
+            .all(|line| line.contains(r#""seal.reason":"stopped""#)),
+        "{audit}"
+    );
+    assert!(
+        audit.find("gateway.transcript_sealed") < audit.rfind(r#""event":"session.sealed""#),
+        "the last seal covers the transcript: {audit}"
+    );
+}
+
+fn relaunch(home: &Isolated, name: &str) -> LaunchRequest {
+    persistent_request(&home.rootfs(), name)
+        .build()
+        .expect("request")
+}
+
+fn verdict(plan_id: &str) -> mvm_hostd::audit::session::Verdict {
+    let signer = mvm_hostd::audit::host_keypair::load_or_init().expect("host signer");
+    mvm_hostd::audit::session::verify_session(
+        &mvm_core::config::mvm_audit_dir(),
+        "local",
+        plan_id,
+        &signer.verifying,
+    )
+    .verdict
+}
+
+#[tokio::test]
+async fn retrying_a_session_that_cannot_be_sealed_records_why_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-noplan").await;
+    std::fs::set_permissions(
+        vm_state_dir("p-noplan").join("plan.json"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("loosen");
+    persistent_with_dead_vmm(&home, "p-maybe").await;
+    std::fs::write(vm_state_dir("p-maybe").join("fc.pid"), b"garbage").expect("marker");
+
+    for _ in 0..3 {
+        crate::reconcile::converge(false);
+    }
+
+    let local = home.local_audit_text();
+    assert_eq!(local.matches("no-verified-plan").count(), 1, "{local}");
+    let audit = home.audit_text();
+    assert_eq!(
+        audit.matches(r#""event":"plan.teardown_failed""#).count(),
+        1,
+        "{audit}"
+    );
+}
+
+#[tokio::test]
+async fn recreating_a_dead_machine_detached_seals_nothing_on_the_way() {
+    use crate::launch::detached::{DetachedBoot, persist_and_boot};
+
+    let home = Isolated::new();
+    let plan_id = persistent_with_dead_vmm(&home, "p-force").await;
+    let before = home.audit_text();
+    let mut spec = mp::load_machine_spec("p-force").expect("spec");
+    spec.cpus += 1;
+    let lifecycle =
+        mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire("p-force").expect("lock");
+
+    persist_and_boot(
+        DetachedBoot {
+            name: "p-force",
+            spec: &spec,
+            action: mp::SpecReconcile::Recreate {
+                changed: "cpus".to_string(),
+            },
+            secret_refs: None,
+        },
+        &lifecycle,
+        || Ok(()),
+    )
+    .expect("recreate");
+
+    assert_eq!(home.audit_text(), before, "nothing about {plan_id}");
+    assert!(vm_state_dir("p-force").join("plan.json").is_file());
+}
+
+#[tokio::test]
+async fn a_start_over_a_dead_machine_is_refused_before_it_touches_anything() {
+    use mvm_hostd::audit::session::Verdict;
+
+    let home = Isolated::new();
+    let own = persistent_with_dead_vmm(&home, "p-own").await;
+    let other = persistent_with_dead_vmm(&home, "p-other").await;
+    std::fs::write(vm_state_dir("p-own").join("old-evidence"), b"old").expect("old file");
+    let before = home.audit_text();
+
+    crate::reconcile::converge_before_launch();
+    let error = mock_client()
+        .launch(relaunch(&home, "p-own"))
+        .await
+        .expect_err("the name still holds an unsealed session");
+
+    let error = error.to_string();
+    assert!(error.contains("mvmctl reconcile"), "{error}");
+    assert!(error.contains("mvmctl machine stop p-own"), "{error}");
+    assert!(vm_state_dir("p-own").join("old-evidence").is_file());
+    assert_eq!(
+        home.audit_text().matches(&own).count(),
+        before.matches(&own).count()
+    );
+
+    crate::reconcile::converge(false);
+    assert_eq!(verdict(&own), Verdict::Verified);
+    assert_eq!(verdict(&other), Verdict::Verified);
+    mock_client()
+        .launch(relaunch(&home, "p-own"))
+        .await
+        .expect("start once sealed");
+}
+
+#[tokio::test]
+async fn reconcile_keeps_the_state_of_a_session_it_could_not_seal_and_retries() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-retry").await;
+    let plan = vm_state_dir("p-retry").join("plan.json");
+    std::fs::set_permissions(&plan, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+
+    let report = crate::reconcile::converge(false);
+
+    assert!(report.dead_process_reaped.is_empty(), "{report:?}");
+    assert!(!report.errors.is_empty(), "{report:?}");
+    assert!(plan.is_file(), "the plan is what a retry seals from");
+    assert!(!home.audit_text().contains("session.sealed"));
+
+    std::fs::set_permissions(&plan, std::fs::Permissions::from_mode(0o600)).expect("restore");
+    let report = crate::reconcile::converge(false);
+
+    assert_eq!(report.dead_process_reaped, ["p-retry"], "{report:?}");
+    assert!(home.audit_text().contains("session.sealed"));
+}
+
+#[tokio::test]
+async fn a_forced_detached_recreate_stops_a_paused_machine_and_seals_it_as_stopped() {
+    use crate::launch::detached::{DetachedBoot, persist_and_boot};
+
+    let home = Isolated::new();
+    let first = mock_client()
+        .launch(relaunch(&home, "p-paused"))
+        .await
+        .expect("launch");
+    let registry_path = mvm_runtime::vm::name_registry::registry_path();
+    let mut registry =
+        mvm_runtime::vm::name_registry::VmNameRegistry::load(&registry_path).expect("registry");
+    assert!(registry.set_paused("p-paused", true).expect("pause"));
+    registry.save(&registry_path).expect("save");
+    let mut spec = mp::load_machine_spec("p-paused").expect("spec");
+    spec.cpus += 1;
+    let lifecycle = mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire("p-paused")
+        .expect("lock");
+
+    persist_and_boot(
+        DetachedBoot {
+            name: "p-paused",
+            spec: &spec,
+            action: mp::SpecReconcile::Recreate {
+                changed: "cpus".to_string(),
+            },
+            secret_refs: None,
+        },
+        &lifecycle,
+        || Ok(()),
+    )
+    .expect("recreate");
+
+    assert_eq!(
+        verdict(&first.plan_id),
+        mvm_hostd::audit::session::Verdict::Verified
+    );
+    assert!(home.audit_text().contains(r#""seal.reason":"stopped""#));
+    assert!(!vm_state_dir("p-paused").join("plan.json").exists());
+}
+
+#[tokio::test]
+async fn a_forced_detached_recreate_stops_a_machine_live_on_a_non_default_backend() {
+    use crate::launch::detached::{DetachedBoot, machine_is_running, persist_and_boot};
+
+    let home = Isolated::new();
+    let first = mock_client()
+        .launch(relaunch(&home, "p-offdefault"))
+        .await
+        .expect("launch");
+    // A libkrun marker naming a live process: no default backend reads it.
+    let mut vmm = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("stand-in VMM");
+    let marker = vm_state_dir("p-offdefault").join("libkrun.pid");
+    std::fs::write(marker, vmm.id().to_string()).expect("write marker");
+    let pid = vmm.id() as i32;
+    // Reaped as it exits; the stop may get there first.
+    std::thread::spawn(move || vmm.wait());
+    assert!(!machine_is_running("p-offdefault"));
+    crate::launch::machine_start::refuse_over_unsealed_session("p-offdefault")
+        .expect("a live machine has not exited");
+    let mut spec = mp::load_machine_spec("p-offdefault").expect("spec");
+    spec.cpus += 1;
+    let lifecycle =
+        mvm_runtime::vm::instance_snapshot::MachineLifecycleLock::acquire("p-offdefault")
+            .expect("lock");
+
+    persist_and_boot(
+        DetachedBoot {
+            name: "p-offdefault",
+            spec: &spec,
+            action: mp::SpecReconcile::Recreate {
+                changed: "cpus".to_string(),
+            },
+            secret_refs: None,
+        },
+        &lifecycle,
+        || Ok(()),
+    )
+    .expect("recreate");
+
+    assert_eq!(
+        verdict(&first.plan_id),
+        mvm_hostd::audit::session::Verdict::Verified
+    );
+    assert!(home.audit_text().contains(r#""seal.reason":"stopped""#));
+    assert!(!mvm_vmm::host::process_liveness::pid_is_alive(pid));
+}
+
+#[tokio::test]
+async fn reconfiguring_a_running_machine_seals_it_and_starts_it_again() {
+    let home = Isolated::new();
+    let client = mock_client();
+    let first = client
+        .launch(relaunch(&home, "p-reconf"))
+        .await
+        .expect("launch");
+
+    let state = client
+        .reconfigure_machine(
+            &MachineId("p-reconf".to_string()),
+            mvm_core::client::dto::ReconfigureRequest {
+                cpus: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reconfigure a running machine");
+
+    assert_eq!(state.status, MachineStatus::Running);
+    assert_eq!(
+        verdict(&first.plan_id),
+        mvm_hostd::audit::session::Verdict::Verified
+    );
+    assert!(home.audit_text().contains(r#""seal.reason":"stopped""#));
+}
+
+#[tokio::test]
+async fn a_forced_recreate_seals_the_instance_it_stops_as_stopped() {
+    let home = Isolated::new();
+    let client = mock_client();
+    let first = client
+        .launch(relaunch(&home, "p-recreate"))
+        .await
+        .expect("launch");
+
+    let changed = persistent_request(&home.rootfs(), "p-recreate")
+        .cpus(2)
+        .force(true)
+        .build()
+        .expect("request");
+    client.launch(changed).await.expect("recreate");
+
+    assert_eq!(
+        verdict(&first.plan_id),
+        mvm_hostd::audit::session::Verdict::Verified
+    );
+    let audit = home.audit_text();
+    assert!(audit.contains(r#""seal.reason":"stopped""#), "{audit}");
+    assert!(!audit.contains("vmm-exited-outside-stop"), "{audit}");
+}
+
+#[tokio::test]
+async fn a_workload_that_exited_on_its_own_is_not_recorded_as_a_failure() {
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-exited").await;
+    std::fs::write(
+        mvm_core::exit_capture::exit_file_path(&vm_state_dir("p-exited")),
+        "0\n",
+    )
+    .expect("captured exit");
+
+    crate::reconcile::converge(false);
+
+    let audit = home.audit_text();
+    assert!(audit.contains("plan.exited"), "{audit}");
+    assert!(audit.contains(r#""seal.reason":"exited""#), "{audit}");
+    assert!(!audit.contains("plan.failed"), "{audit}");
+}
+
+#[tokio::test]
+async fn reconcile_leaves_a_machine_in_transition_alone_and_unsealed() {
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-busy").await;
+    let transition = mvm_runtime::vm::instance_snapshot::lock_resume("p-busy").expect("lock");
+
+    let report = crate::reconcile::converge(false);
+
+    assert!(report.dead_process_reaped.is_empty(), "{report:?}");
+    assert!(vm_state_dir("p-busy").is_dir());
+    assert!(!home.audit_text().contains("session.sealed"));
+    drop(transition);
+}
+
+#[tokio::test]
+async fn reconcile_does_not_seal_a_vmm_it_cannot_confirm_gone() {
+    let home = Isolated::new();
+    persistent_with_dead_vmm(&home, "p-unsure").await;
+    std::fs::write(vm_state_dir("p-unsure").join("fc.pid"), b"garbage").expect("marker");
+
+    crate::reconcile::converge(false);
+
+    let audit = home.audit_text();
+    assert!(!audit.contains("session.sealed"), "{audit}");
+    assert!(audit.contains("plan.teardown_failed"), "{audit}");
+    assert!(vm_state_dir("p-unsure").join("plan.json").is_file());
+}
+
 #[test]
 fn malformed_transient_plan_cannot_create_an_exit_seal() {
     let home = Isolated::new();
