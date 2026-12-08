@@ -45,15 +45,23 @@ pub struct PreloadedReservation {
     pub lifecycle: mvm_runtime::vm::instance_snapshot::MachineLifecycleLock,
 }
 
+/// A GPU channel or device selection is a boot-time shape absent from the
+/// standby compatibility key; neither may reuse or replenish a shared parent.
+#[must_use]
+pub fn gpu_warm_eligible(gpu: bool, gpu_device: Option<u32>) -> bool {
+    !gpu && gpu_device.is_none()
+}
+
 /// Reserve a compatible standby with a paused child before admission and name
 /// the launch after that child, so the plan is admitted under the name of the
 /// VM that will run.
 ///
-/// Only a launch with no host shares or disks qualifies: nothing derived from
-/// its name exists yet. What is already known to rule the child out is checked
-/// here, so such a launch never takes and then destroys one (see
-/// [`preload_known_unservable`]). Everything else is checked again after
-/// admission, which releases the reservation when the child cannot serve it.
+/// Only a launch with no host shares, disks or GPU request qualifies: nothing
+/// derived from its name exists yet, and a GPU shape cannot use a shared parent.
+/// What is already known to rule the child out is checked here, so such a launch
+/// never takes and then destroys one (see [`preload_known_unservable`]).
+/// Everything else is checked again after admission, which releases the
+/// reservation when the child cannot serve it.
 ///
 /// # Errors
 ///
@@ -66,6 +74,7 @@ pub fn reserve_preloaded_for_launch(
 ) -> Result<Option<PreloadedReservation>> {
     if has_host_volumes
         || config.warm_pool_size == 0
+        || !gpu_warm_eligible(config.gpu, config.gpu_device)
         || !backend.supports_preloaded_standby()
         || preload_known_unservable(
             config,

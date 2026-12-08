@@ -29,7 +29,7 @@ pub(super) fn standby_refill_for(
     if source.manifest
         || source.resolved_elsewhere
         || source.hypervisor.is_some()
-        || !crate::commands::pool::gpu_warm_eligible(source.gpu, source.gpu_device)
+        || !mvm_client::standby::gpu_warm_eligible(source.gpu, source.gpu_device)
     {
         return None;
     }

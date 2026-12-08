@@ -483,7 +483,7 @@ fn compat_for_launch(cfg: &VmStartConfig) -> Result<StandbyCompat> {
 /// the parent boots placeholder slots, and the claim points them at the
 /// launch's own images before the child resumes.
 fn warm_eligible_launch(cfg: &VmStartConfig, late_volume_slots: u8) -> bool {
-    gpu_warm_eligible(cfg.gpu, cfg.gpu_device)
+    mvm_client::standby::gpu_warm_eligible(cfg.gpu, cfg.gpu_device)
         && cfg.bundle_boot_assets.is_none()
         && late_volumes_attachable(cfg, late_volume_slots)
         && !mvm_vmm::host::egress_shared::launch_terminates_egress_tls(cfg)
@@ -492,10 +492,13 @@ fn warm_eligible_launch(cfg: &VmStartConfig, late_volume_slots: u8) -> bool {
         && mvm_vmm::host::egress_bridge::mailbox_cmdline_token(cfg).is_none()
 }
 
-/// A GPU channel or device selection is a boot-time shape absent from the
-/// standby compatibility key; neither may reuse or replenish a shared parent.
-pub(in crate::commands) fn gpu_warm_eligible(gpu: bool, gpu_device: Option<u32>) -> bool {
-    !gpu && gpu_device.is_none()
+/// Reuse the claim's cold-only gate before a launch can reserve a paused child.
+pub(crate) fn preload_claim_eligible(
+    cfg: &VmStartConfig,
+    user_named: bool,
+    late_volume_slots: u8,
+) -> bool {
+    claim_gate(cfg, user_named, late_volume_slots).is_ok()
 }
 
 /// A launch admission placed on host cores: a standby's scope was created
@@ -1431,6 +1434,7 @@ mod tests {
     fn gpu_requests_are_cold_only_even_without_a_gpu_grant() {
         let backend = AnyBackend::from_hypervisor("libkrun");
         assert!(warm_eligible_launch(&eligible_cfg(), 0));
+        assert!(preload_claim_eligible(&eligible_cfg(), false, 0));
         for (why, gpu, device) in [
             ("gpu opt-in", true, None),
             ("device without gpu opt-in", false, Some(0)),
@@ -1444,6 +1448,10 @@ mod tests {
                 claim_gate(&cfg, false, 0),
                 Err(ColdStartReason::IneligibleShape),
                 "{why}"
+            );
+            assert!(
+                !preload_claim_eligible(&cfg, false, 0),
+                "{why} must not reserve before admission"
             );
             assert!(
                 matches!(
@@ -1463,6 +1471,27 @@ mod tests {
                 "{why}: {required:#}"
             );
         }
+    }
+
+    #[test]
+    fn sdk_sidecar_disk_is_rejected_before_preload_reservation() {
+        let mut cfg = eligible_cfg();
+        // The verified SDK sidecar is a read-only disk without a materialized
+        // image; unlike a directory mount, no late-volume slot can serve it.
+        cfg.volumes.push(mvm_core::vm_backend::VmVolume {
+            host: "/cache/sdk-sidecar.ext4".into(),
+            guest: mvm_core::plan::SDK_SIDECAR_GUEST_PATH.into(),
+            kind: mvm_core::vm_backend::VmVolumeKind::Disk,
+            read_only: true,
+            materialized_image: None,
+            ..Default::default()
+        });
+        assert!(!preload_claim_eligible(&cfg, false, 4));
+        assert_eq!(
+            claim_gate(&cfg, false, 4),
+            Err(ColdStartReason::IneligibleShape)
+        );
+        assert!(preload_claim_eligible(&eligible_cfg(), false, 4));
     }
 
     /// An egress-allowing launch is served by a parent that booted the egress
