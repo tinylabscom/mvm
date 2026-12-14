@@ -13,11 +13,13 @@ heroImage: /blog/zotero-mcp-server-pypi-dropper.svg
 heroAlt: "A diagram of the zotero-mcp-server 0.18.1 attack chain: a tag pushed from a hijacked maintainer account triggers the project's release workflow, which publishes to PyPI and the MCP Registry; an MCP client starts the server, and a startup hook downloads and runs a native payload on macOS and Windows."
 ---
 
-You open your AI assistant to ask about a paper. In the background it starts the small helper programs it has been configured with, including one that lets it search your Zotero research library. Nothing looks different. The assistant answers your question.
+On December 10, 2026, a popular add-on for AI assistants was swapped for a version that tries to install malware.
 
-On December 10, 2026, for anyone whose machine had just picked up version 0.18.1 of that helper, something else happened in that moment: it quietly downloaded a program from the internet and ran it.
+The add-on is `zotero-mcp-server`. It connects an AI assistant to Zotero, the reference manager many researchers use, so the assistant can search your library of papers. It is open source and is downloaded tens of thousands of times a month.
 
-The helper is `zotero-mcp-server`, an open-source MCP server with tens of thousands of downloads a month. Version 0.18.1 was not written by its maintainer. This post explains how it got published anyway, what it did, what to do if you use it, and what running a tool like this inside MVM changes and does not change.
+Version 0.18.1 was not written by its maintainer. Someone with access to his GitHub account published it. If your computer picked up that version, then the next time your assistant started, the add-on downloaded a program from the internet and ran it in the background. Nothing on screen changed.
+
+This post explains how that release got published, what it did, what to do if you use the add-on, and what running a tool like this inside MVM changes and does not change.
 
 **If you only read one line: pin `zotero-mcp-server==0.18.0`.**
 
