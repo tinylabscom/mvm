@@ -41,7 +41,7 @@ GitHub's advisory database lists the release as malware, [GHSA-997x-r2vh-w8r5](h
 
 ## What the release did
 
-The attacker added one function to the program's entry point. [SafeDep](https://safedep.io/blog/zotero-mcp-server-pypi-compromise), who first reported it, quotes it:
+The attacker added one function to the program's entry point. [SafeDep](https://safedep.io/blog/zotero-mcp-server-pypi-compromise), whose researcher opened the project's issue about it, quotes it:
 
 ```python
 def _stage_once(force: bool = False) -> None:
@@ -52,7 +52,7 @@ Where it sits is the clever part. Installing the package ran nothing, so a scan 
 
 When it ran on macOS or Windows, it downloaded a program from the project's own GitHub repository and launched it in the background. It then left a marker file so it would not run twice, and let the real server carry on as normal.
 
-Whether that downloaded program then worked is disputed. [Socket](https://socket.dev/blog/zotero-mcp-compromise) found both versions faulty: the Windows one crashed on the systems tested, and the macOS one could not find its control server. StepSecurity saw the macOS one receive and run commands in a lab. Socket describes the Windows program's intended job as swapping cryptocurrency addresses on the clipboard, collecting browser data and taking screenshots.
+Whether that downloaded program then worked is disputed. [Socket](https://socket.dev/blog/zotero-mcp-compromise) found both versions faulty: the Windows one failed on the systems tested, and the macOS one could not find its control server. StepSecurity saw the macOS one receive and run commands in a lab. Socket describes the Windows program's intended job as swapping cryptocurrency addresses on the clipboard, collecting browser data and taking screenshots.
 
 We read no report of a confirmed victim. But "it may have been broken" is not a reason to trust a machine it ran on.
 
@@ -67,7 +67,7 @@ There is no fixed 0.18.1. The fix is to go back one version.
 3. **Skip 0.18.2 too.** It was built on top of the same code. PyPI refused it, but it reached the project's container images. Use the 0.18.0 image.
 4. **Check for traces** on macOS and Windows: the marker file `~/.cache/zotero-mcp/.r`, or a folder named `mp` in your temp directory. If you find either, treat the machine as compromised and change your passwords and API keys from a different device.
 
-PyPI quarantined the project the same evening, and the maintainer removed the code from the repository the next morning.
+PyPI quarantined the project the same evening, and the maintainer removed the code from the repository early the next day (UTC).
 
 ## The same release, inside MVM
 
