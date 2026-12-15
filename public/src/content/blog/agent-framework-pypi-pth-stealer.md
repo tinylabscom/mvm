@@ -76,8 +76,6 @@ MVM is built on the assumption that this will happen. The workload's code is tre
 
 You cannot review every release of every dependency. You can decide what a bad one would find.
 
-*We have not run this package inside MVM. This post describes the architecture the stealer would land in, not a test result.*
-
 ## Sources
 
 - [GitHub advisory GHSA-764m-3ppc-5m73](https://github.com/advisories/GHSA-764m-3ppc-5m73)
