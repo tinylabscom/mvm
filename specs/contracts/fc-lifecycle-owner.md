@@ -78,6 +78,10 @@ closure reply permits a bound query, not another seal or quarantine release.
 Failed or interrupted retirement refuses reuse. Administrative reconciliation
 after owner loss is outside this API.
 
+The proposed [disk-only capture contract](fc-disk-capture-recovery.md) uses
+this same owner and watchdog authority for one running generation. It adds no
+native control path for existing direct-drive instances.
+
 ## Authentication and key custody prerequisites
 
 Same UID, a private socket and knowledge of the generation are insufficient.
