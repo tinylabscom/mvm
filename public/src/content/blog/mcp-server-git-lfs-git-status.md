@@ -76,8 +76,6 @@ The lesson for everyone running agents is shorter. An agent's job is to open thi
 
 What you can decide in advance is what that program finds. In MVM the answer is a guest with one shared folder, no network device, and no real credentials. Those are [published guarantees](/security/ci-claims/), each backed by a named test that runs on every change to MVM. The agent gets to be curious. Your laptop does not have to pay for it.
 
-*We have not run this exploit inside MVM. This post describes the architecture the program would land in, not a test result.*
-
 ## Sources
 
 - [GitHub advisory GHSA-6663-fm5v-gqm5](https://github.com/modelcontextprotocol/servers/security/advisories/GHSA-6663-fm5v-gqm5)
