@@ -13,6 +13,14 @@ fn context() -> AuditContext {
     }
 }
 
+fn production_context() -> AuditContext {
+    let mut context = context();
+    if let AuditContext::Workload { plan } = &mut context {
+        plan.agent_verbs = Some(Vec::new());
+    }
+    context
+}
+
 fn recorder(signer: Arc<dyn AuditSigner>) -> Arc<Recorder> {
     Arc::new(Recorder::new(
         signer,
@@ -328,6 +336,246 @@ fn flow_and_async_service_failures_share_one_streak() {
 }
 
 #[test]
+fn production_latches_only_on_third_classified_append_and_never_clears_on_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let signer = Arc::new(SwitchableSigner {
+        fail: AtomicBool::new(false),
+    });
+    let recorder = recorder(signer.clone());
+    let sink = Arc::new(
+        BoundRecorder::builder(
+            recorder.clone(),
+            runtime.handle().clone(),
+            production_context(),
+        )
+        .health_file(dir.path().join("health.json"))
+        .build()
+        .unwrap(),
+    );
+    let shared: Arc<dyn AuditSink> = sink.clone();
+    recorder.bind_audit_sink(&shared).unwrap();
+    signer.fail.store(true, Ordering::SeqCst);
+    for count in 1..=2 {
+        assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+        assert_eq!(sink.health().consecutive_write_failures, count);
+        assert!(!sink.stop_snapshot().stop_requested);
+    }
+    sink.suppress_denial();
+    assert!(sink.record("unsupported.event", BTreeMap::new()).is_err());
+    assert_eq!(sink.health().consecutive_write_failures, 2);
+    assert!(!sink.stop_snapshot().stop_requested);
+    assert!(
+        runtime
+            .block_on(recorder.record_unbound(
+                EventCategory::Secret,
+                "secret.substituted",
+                BTreeMap::new()
+            ))
+            .is_err()
+    );
+    assert_eq!(sink.health().consecutive_write_failures, 3);
+    assert!(sink.stop_snapshot().stop_requested);
+    assert!(!sink.stop_snapshot().append_in_flight);
+    signer.fail.store(false, Ordering::SeqCst);
+    sink.record("host.flow.allowed", BTreeMap::new()).unwrap();
+    assert_eq!(sink.health().consecutive_write_failures, 0);
+    assert!(sink.stop_snapshot().stop_requested);
+}
+
+#[test]
+fn development_keeps_incomplete_evidence_without_stop_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let signer = Arc::new(SwitchableSigner {
+        fail: AtomicBool::new(false),
+    });
+    let sink = BoundRecorder::builder(
+        recorder(signer.clone()),
+        runtime.handle().clone(),
+        context(),
+    )
+    .health_file(dir.path().join("health.json"))
+    .build()
+    .unwrap();
+    signer.fail.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    }
+    assert_eq!(sink.health().consecutive_write_failures, 4);
+    assert!(sink.health().host_record_incomplete());
+    assert!(!sink.stop_snapshot().stop_requested);
+}
+
+#[test]
+fn snapshot_remains_available_while_recorder_lock_and_append_are_stalled() {
+    struct BlockingSigner {
+        calls: std::sync::atomic::AtomicUsize,
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    #[async_trait::async_trait]
+    impl AuditSigner for BlockingSigner {
+        async fn sign_and_emit(&self, _entry: &PlanAuditEntry) -> Result<(), AuditError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Ok(());
+            }
+            if call < 3 {
+                return Err(AuditError::Io("injected write failure".into()));
+            }
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Err(AuditError::Io("injected stalled append".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(
+        BoundRecorder::builder(
+            recorder(Arc::new(BlockingSigner {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            })),
+            runtime.handle().clone(),
+            production_context(),
+        )
+        .health_file(dir.path().join("health.json"))
+        .build()
+        .unwrap(),
+    );
+    for _ in 0..2 {
+        assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    }
+    assert!(!sink.stop_snapshot().stop_requested);
+    let writer = Arc::clone(&sink);
+    let thread = std::thread::spawn(move || writer.record("host.flow.denied", BTreeMap::new()));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let lock_held = sink.state.try_lock().is_err();
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+    let reader_sink = Arc::clone(&sink);
+    let reader = std::thread::spawn(move || {
+        snapshot_tx.send(reader_sink.stop_snapshot()).unwrap();
+    });
+    let observed = snapshot_rx.recv_timeout(std::time::Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    assert!(thread.join().unwrap().is_err());
+    reader.join().unwrap();
+    assert!(lock_held, "a stalled append must hold the streak lock");
+    assert_eq!(
+        observed.expect("snapshot must not wait for the stalled recorder lock"),
+        AuditStopSnapshot {
+            append_in_flight: true,
+            stop_requested: false,
+            health_persist_failed: false,
+        }
+    );
+    assert!(!sink.stop_snapshot().append_in_flight);
+    assert!(sink.stop_snapshot().stop_requested);
+}
+
+#[test]
+fn a_failed_writer_cannot_clear_the_next_writers_in_flight_marker() {
+    struct SequencedSigner {
+        calls: std::sync::atomic::AtomicUsize,
+        third_entered: std::sync::mpsc::Sender<()>,
+        release_third: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    #[async_trait::async_trait]
+    impl AuditSigner for SequencedSigner {
+        async fn sign_and_emit(&self, _entry: &PlanAuditEntry) -> Result<(), AuditError> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()), // the readiness append
+                1 | 2 => Err(AuditError::Io("injected write failure".into())),
+                _ => {
+                    self.third_entered.send(()).unwrap();
+                    self.release_third.lock().unwrap().recv().unwrap();
+                    Err(AuditError::Io("injected stalled third failure".into()))
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let (third_entered_tx, third_entered_rx) = std::sync::mpsc::channel();
+    let (release_third_tx, release_third_rx) = std::sync::mpsc::channel();
+    let mut sink = BoundRecorder::builder(
+        recorder(Arc::new(SequencedSigner {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            third_entered: third_entered_tx,
+            release_third: Mutex::new(release_third_rx),
+        })),
+        runtime.handle().clone(),
+        production_context(),
+    )
+    .health_file(dir.path().join("health.json"))
+    .build()
+    .unwrap();
+    let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::channel();
+    let (release_second_tx, release_second_rx) = std::sync::mpsc::channel();
+    let release_second_rx = Mutex::new(release_second_rx);
+    sink.after_failed = Some(Arc::new(move |state, streak| {
+        if streak == 2 {
+            at_boundary_tx.send(state.try_lock().is_err()).unwrap();
+            release_second_rx.lock().unwrap().recv().unwrap();
+        }
+    }));
+    let sink = Arc::new(sink);
+    assert!(sink.record("host.flow.denied", BTreeMap::new()).is_err());
+    let second_sink = Arc::clone(&sink);
+    let second =
+        std::thread::spawn(move || second_sink.record("host.flow.denied", BTreeMap::new()));
+    let guard_held = at_boundary_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let third_sink = Arc::clone(&sink);
+    let third = std::thread::spawn(move || third_sink.record("host.flow.denied", BTreeMap::new()));
+    let third_started_early = third_entered_rx
+        .recv_timeout(std::time::Duration::from_millis(100))
+        .is_ok();
+    release_second_tx.send(()).unwrap();
+    assert!(second.join().unwrap().is_err());
+    let third_entered = if third_started_early {
+        true
+    } else {
+        third_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    };
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+    let reader_sink = Arc::clone(&sink);
+    let reader = std::thread::spawn(move || {
+        snapshot_tx.send(reader_sink.stop_snapshot()).unwrap();
+    });
+    let observed = snapshot_rx.recv_timeout(std::time::Duration::from_secs(2));
+    release_third_tx.send(()).unwrap();
+    assert!(third.join().unwrap().is_err());
+    reader.join().unwrap();
+    let snapshot = observed.expect("snapshot must not wait for the third writer's lock");
+    assert!(
+        guard_held,
+        "the second writer released its lock before clearing its marker"
+    );
+    assert!(
+        !third_started_early,
+        "the third writer entered while the second still held its lock"
+    );
+    assert!(third_entered, "the third writer never reached the signer");
+    assert!(
+        snapshot.append_in_flight,
+        "the third writer's marker was cleared by the second"
+    );
+    assert!(!snapshot.stop_requested);
+    assert!(sink.stop_snapshot().stop_requested);
+}
+
+#[test]
 fn repeated_write_errors_remain_counted_and_recovery_preserves_incomplete_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime();
@@ -416,7 +664,7 @@ fn signer_refusal_without_an_append_marks_unknown_evidence_not_a_write_streak() 
     let sink = BoundRecorder::builder(
         recorder(signer.clone()),
         runtime.handle().clone(),
-        context(),
+        production_context(),
     )
     .health_file(dir.path().join("health.json"))
     .build()
@@ -426,6 +674,7 @@ fn signer_refusal_without_an_append_marks_unknown_evidence_not_a_write_streak() 
     assert!(sink.health().host_record_incomplete());
     assert_eq!(sink.health().write_failures, 1);
     assert_eq!(sink.health().consecutive_write_failures, 0);
+    assert!(!sink.stop_snapshot().stop_requested);
 }
 
 #[test]
@@ -441,7 +690,7 @@ fn health_persistence_failure_does_not_advance_journal_append_streak() {
     let sink = BoundRecorder::builder(
         recorder(signer.clone()),
         runtime.handle().clone(),
-        context(),
+        production_context(),
     )
     .health_file(health_file.clone())
     .build()
@@ -457,9 +706,12 @@ fn health_persistence_failure_does_not_advance_journal_append_streak() {
     assert_eq!(sink.health().consecutive_write_failures, 1);
     assert_eq!(sink.health().write_failures, 3);
     assert!(sink.health().host_record_incomplete());
+    assert!(sink.stop_snapshot().health_persist_failed);
+    assert!(!sink.stop_snapshot().stop_requested);
 
     sink.record("host.flow.allowed", BTreeMap::new()).unwrap();
     assert_eq!(sink.health().consecutive_write_failures, 0);
+    assert!(sink.stop_snapshot().health_persist_failed);
     std::fs::remove_file(&health_dir).unwrap();
     std::fs::create_dir(&health_dir).unwrap();
     sink.flush_health().unwrap();
