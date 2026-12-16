@@ -38,6 +38,7 @@ rustPlatform.buildRustPackage {
     "--bin"
     "mvm-setpriv"
   ];
+  buildType = "guest_executable";
   doCheck = false;
 
   meta = with lib; {

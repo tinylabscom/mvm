@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 use super::cdylib::{GPU_SHIM_CDYLIBS, GuestCdylib, guest_cdylibs};
 use super::member::GuestBinsMember;
 use crate::guest_agent_build::{
-    self, Freshness, GuestAgentBuildError, GuestAgentBuildSpec, gnu_target_triple,
-    musl_target_triple, package_bin_args,
+    self, Freshness, GUEST_EXECUTABLE_PROFILE, GuestAgentBuildError, GuestAgentBuildSpec,
+    gnu_target_triple, musl_target_triple, package_bin_args,
 };
 use crate::process_memo::ProcessMemo;
 
@@ -56,8 +56,10 @@ pub(crate) struct ExtraBuild {
     pub selection: Vec<String>,
     /// Environment added on top of the pinned guest-build environment.
     pub env: Vec<(String, String)>,
-    /// The path cargo writes it to, relative to `target/<triple>/release/`.
+    /// The path cargo writes it to, relative to `target/<triple>/<profile>/`.
     pub output: String,
+    /// Cargo profile for this artifact; shared objects and PID 1 remain release.
+    pub profile: &'static str,
 }
 
 impl ExtraBuild {
@@ -72,10 +74,13 @@ impl ExtraBuild {
                 "zigbuild"
             }
             .to_string(),
-            "--release".to_string(),
-            "--target".to_string(),
-            self.target.clone(),
         ];
+        if self.profile == "release" {
+            args.push("--release".to_string());
+        } else {
+            args.extend(["--profile".to_string(), self.profile.to_string()]);
+        }
+        args.extend(["--target".to_string(), self.target.clone()]);
         args.extend(self.selection.iter().cloned());
         args
     }
@@ -83,7 +88,7 @@ impl ExtraBuild {
     fn output_path(&self, target_dir: &Path) -> PathBuf {
         target_dir
             .join(self.cargo_triple)
-            .join("release")
+            .join(self.profile)
             .join(&self.output)
     }
 }
@@ -106,7 +111,7 @@ fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `mvm-setpriv`: static musl, its own leaf package, default release profile.
+/// `mvm-setpriv`: static musl, its own leaf package.
 fn setpriv_build(arch: GuestArch) -> Result<ExtraBuild, GuestAgentBuildError> {
     let triple = musl_target_triple(arch);
     Ok(ExtraBuild {
@@ -116,6 +121,7 @@ fn setpriv_build(arch: GuestArch) -> Result<ExtraBuild, GuestAgentBuildError> {
         selection: package_bin_args("mvm-setpriv", &["mvm-setpriv"]),
         env: Vec::new(),
         output: "mvm-setpriv".to_string(),
+        profile: GUEST_EXECUTABLE_PROFILE,
     })
 }
 
@@ -136,6 +142,7 @@ fn initramfs_agent_build(arch: GuestArch) -> ExtraBuild {
         selection: package_bin_args("mvm-agentd", &[super::member::INITRAMFS_AGENT_NAME]),
         env,
         output: super::member::INITRAMFS_AGENT_NAME.to_string(),
+        profile: "release",
     }
 }
 
@@ -190,6 +197,7 @@ fn cdylib_build(
         selection: cdylib.cargo_selection(),
         env,
         output: cdylib.cargo_output_file(),
+        profile: "release",
     })
 }
 
@@ -524,12 +532,28 @@ mod tests {
         );
         assert_eq!(env_of(&agent, "CARGO_PROFILE_RELEASE_PANIC"), Some("abort"));
         assert_eq!(env_of(&agent, "CARGO_PROFILE_RELEASE_LTO"), Some("thin"));
+        assert_eq!(agent.profile, "release");
+        assert_eq!(
+            agent.output_path(Path::new("/target")),
+            PathBuf::from("/target/x86_64-unknown-linux-musl/release/mvm-guest-agent")
+        );
     }
 
     #[test]
     fn setpriv_is_its_own_static_package_build() {
         let setpriv = by_path(GuestArch::Aarch64, "aarch64/bin/mvm-setpriv");
         assert_eq!(setpriv.args()[0], "build");
+        assert_eq!(setpriv.profile, GUEST_EXECUTABLE_PROFILE);
+        assert!(
+            setpriv
+                .args()
+                .windows(2)
+                .any(|pair| pair == ["--profile", GUEST_EXECUTABLE_PROFILE])
+        );
+        assert_eq!(
+            setpriv.output_path(Path::new("/target")),
+            PathBuf::from("/target/aarch64-unknown-linux-musl/guest_executable/mvm-setpriv")
+        );
         assert_eq!(setpriv.target, "aarch64-unknown-linux-musl");
         assert_eq!(
             setpriv.selection,
