@@ -24,4 +24,4 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 # lane) execute the compiled `.wasm` test binary under wasmtime instead of
 # trying to exec it as a native binary.
 [target.wasm32-wasip1]
-runner = "wasmtime"
+runner = ["wasmtime", "--dir=."]

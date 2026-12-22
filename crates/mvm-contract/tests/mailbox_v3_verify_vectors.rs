@@ -43,8 +43,9 @@ use mailbox_v3_support::*;
 
 const NONCE: Id = [22; 32];
 
+// Relative to the package, where cargo runs tests: the wasm runner grants only that.
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mailbox_v3")
+    PathBuf::from("tests/fixtures/mailbox_v3")
 }
 
 fn hx(b: &[u8]) -> String {

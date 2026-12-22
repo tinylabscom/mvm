@@ -1949,8 +1949,9 @@ fn body_json() -> Value {
     })
 }
 
+// Relative to the package, where cargo runs tests: the wasm runner grants only that.
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mailbox_v3")
+    PathBuf::from("tests/fixtures/mailbox_v3")
 }
 
 fn expected_files() -> Vec<(String, String)> {
